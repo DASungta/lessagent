@@ -2,7 +2,7 @@ import { record } from './Wire';
 import { AgentFeedbackMode, parseAgentFeedbackMode } from './AgentFeedback';
 import { WorktreeSettingsConnection } from './WorktreeSettings';
 
-export type LabsSettingKey = 'linkedEnvironmentsEnabled' | 'fastWorktreeCheckout';
+export type LabsSettingKey = 'linkedEnvironmentsEnabled' | 'fastWorktreeCheckout' | 'workflowsEnabled';
 
 export interface LabsField {
   value: boolean | undefined;
@@ -19,7 +19,14 @@ export interface LabsSettings {
   managedBy: string;
   linkedEnvironmentsEnabled: LabsField;
   fastWorktreeCheckout: LabsField;
+  workflowsEnabled: LabsField;
   agentFeedback: LabsAgentFeedbackField;
+}
+
+function labsFieldOf(settings: LabsSettings, key: LabsSettingKey): LabsField {
+  if (key === 'linkedEnvironmentsEnabled') return settings.linkedEnvironmentsEnabled;
+  if (key === 'fastWorktreeCheckout') return settings.fastWorktreeCheckout;
+  return settings.workflowsEnabled;
 }
 
 export function labsSettings(config: Object, expectedEnvironment: string): LabsSettings {
@@ -46,6 +53,7 @@ export function labsSettings(config: Object, expectedEnvironment: string): LabsS
     managedBy: typeof policy.organization === 'string' ? policy.organization : '组织',
     linkedEnvironmentsEnabled: field('linkedEnvironmentsEnabled', capabilities.peerLinks === true),
     fastWorktreeCheckout: field('fastWorktreeCheckout', capabilities.fastWorktreeCheckout === true),
+    workflowsEnabled: field('workflowsEnabled', true),
     agentFeedback: {
       value: feedbackMode,
       locked: isLocked('agentFeedback')
@@ -62,18 +70,27 @@ export async function readLabsSettings(connection: WorktreeSettingsConnection, e
 
 export async function writeLabsSetting(connection: WorktreeSettingsConnection,
   environmentId: string, key: LabsSettingKey, value: boolean): Promise<LabsSettings> {
-  if ((key !== 'linkedEnvironmentsEnabled' && key !== 'fastWorktreeCheckout') || typeof value !== 'boolean') {
+  if ((key !== 'linkedEnvironmentsEnabled' && key !== 'fastWorktreeCheckout' && key !== 'workflowsEnabled') ||
+    typeof value !== 'boolean') {
     throw new Error('不支持此实验设置');
   }
-  if (connection.canScope('settings:write') === false) throw new Error('此连接没有修改设置的权限');
+  const initialScope = connection.canScope('settings:write');
+  if (initialScope !== true) {
+    throw new Error(initialScope === undefined ? '会话权限尚未确认，暂无法修改设置' : '此连接没有修改设置的权限');
+  }
   const current = await readLabsSettings(connection, environmentId);
-  if (connection.canScope('settings:write') === false) throw new Error('修改设置的权限已变化');
-  if (current[key].value === undefined || current[key].locked) throw new Error('设置不受支持或受组织策略限制');
-  if (current[key].value === value) return current;
-  const patch = key === 'linkedEnvironmentsEnabled' ? { linkedEnvironmentsEnabled: value } : { fastWorktreeCheckout: value };
+  if (connection.canScope('settings:write') !== true) throw new Error('修改设置的权限已变化');
+  const currentField = labsFieldOf(current, key);
+  if (currentField.value === undefined || currentField.locked) throw new Error('设置不受支持或受组织策略限制');
+  if (currentField.value === value) return current;
+  const patch: Record<string, Object> = key === 'linkedEnvironmentsEnabled'
+    ? { linkedEnvironmentsEnabled: value }
+    : key === 'fastWorktreeCheckout'
+      ? { fastWorktreeCheckout: value }
+      : { workflowsEnabled: value };
   await connection.rpcRequest('server.updateSettings', { patch }, 15000, false);
   const result = await readLabsSettings(connection, environmentId);
-  if (result[key].value !== value) throw new Error('回读结果与修改不一致，请刷新核对');
+  if (labsFieldOf(result, key).value !== value) throw new Error('回读结果与修改不一致，请刷新核对');
   return result;
 }
 
@@ -85,9 +102,12 @@ export async function writeAgentFeedbackMode(
   if (mode !== 'off' && mode !== 'on-request' && mode !== 'auto') {
     throw new Error('不支持此反馈模式');
   }
-  if (connection.canScope('settings:write') === false) throw new Error('此连接没有修改设置的权限');
+  const initialScope = connection.canScope('settings:write');
+  if (initialScope !== true) {
+    throw new Error(initialScope === undefined ? '会话权限尚未确认，暂无法修改设置' : '此连接没有修改设置的权限');
+  }
   const current = await readLabsSettings(connection, environmentId);
-  if (connection.canScope('settings:write') === false) throw new Error('修改设置的权限已变化');
+  if (connection.canScope('settings:write') !== true) throw new Error('修改设置的权限已变化');
   if (current.agentFeedback.value === undefined || current.agentFeedback.locked) {
     throw new Error('设置不受支持或受组织策略限制');
   }

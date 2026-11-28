@@ -240,6 +240,10 @@ interface MessageDispatchMode { type: string; }
 interface FileSearchPayload { cwd: string; query: string; limit: number; imageOnly?: boolean; }
 interface SubagentStopCommand { type: string; commandId: string; threadId: string; runId: string; subagentId: string; }
 interface WorkflowStopPayload { threadId: string; subagentId: string; }
+interface WorkflowSubscribePayload { changes?: boolean; }
+interface WorkflowRunIdPayload { runId: string; }
+interface WorkflowAnswerPayload { runId: string; name: string; choice: string; reason?: string; }
+interface WorkflowCancelPayload { runId: string; reason?: string; }
 interface GuestCloseCommand { type: string; commandId: string; threadId: string; }
 interface GuestMessageCommand {
   type: string; commandId: string; threadId: string; guestMessageId: string;
@@ -444,6 +448,7 @@ export class T3Client {
   private shellChunk: ((value: Object) => void) | undefined = undefined;
   private configChunk: ((value: Object) => void) | undefined = undefined;
   private worktreeChunk: ((value: Object) => void) | undefined = undefined;
+  private workflowSubscriptions: Set<(sendInterrupt: boolean, error?: Error) => void> = new Set();
   worktreeSetupThreadId: string = '';
   private shellRetryTimer: number = 0;
   private shellRetryDelay: number = 250;
@@ -466,6 +471,7 @@ export class T3Client {
   scratchWorkspaceRoot: string = '';
   addProjectBaseDirectory: string = '';
   ghqCloneLayout: boolean = false;
+  workflowsEnabled: boolean = false;
   snoozePresets: SnoozePresetSetting[] = snoozeSettingsFrom(undefined);
   offeredSourceControlProviders: Record<string, boolean> = {};
   sessionAccess: Object | undefined = undefined;
@@ -715,6 +721,225 @@ export class T3Client {
     return this.rpcRequest('orchestration.searchThreads', payload, 8000, false);
   }
 
+  private stopWorkflowSubscriptions(sendInterrupt: boolean, notifyError?: Error): void {
+    if (this.workflowSubscriptions.size === 0) return;
+    const stops = Array.from(this.workflowSubscriptions);
+    this.workflowSubscriptions.clear();
+    for (const stop of stops) {
+      try { stop(sendInterrupt, notifyError); } catch (_) {}
+    }
+  }
+
+  private requireWorkflowScope(scope: 'orchestration:read' | 'orchestration:operate'): void {
+    const allowed = this.canScope(scope);
+    if (allowed === true) return;
+    if (allowed === undefined) {
+      throw new Error(scope === 'orchestration:read'
+        ? '会话权限尚未确认，暂无法查看工作流'
+        : '会话权限尚未确认，暂无法操作工作流');
+    }
+    throw new Error(scope === 'orchestration:read'
+      ? '此连接没有查看工作流的权限'
+      : '此连接没有操作工作流的权限');
+  }
+
+  async workflowCounts(): Promise<Object> {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    this.requireWorkflowScope('orchestration:read');
+    const payload: EmptyPayload = {};
+    // Upstream `workflows.counts` is a stream RPC emitting WorkflowCounts chunks; accept both
+    // a first streamed Chunk (cancelling immediately) and a direct Exit(Success) response.
+    return new Promise<Object>((resolve, reject) => {
+      let settled = false;
+      const finishResolve = (raw: Object): void => {
+        if (settled) return;
+        settled = true;
+        if (rpc !== this.rpc || generation !== this.generation) {
+          reject(new Error('连接已变更'));
+          return;
+        }
+        try {
+          resolve(record(raw));
+        } catch (error) {
+          reject(error instanceof Error ? error : new Error('工作流计数响应格式无效'));
+        }
+      };
+      const finishReject = (error: Error): void => {
+        if (settled) return;
+        settled = true;
+        if (rpc !== this.rpc || generation !== this.generation) {
+          reject(new Error('连接已变更'));
+          return;
+        }
+        reject(error);
+      };
+      const onChunk = (value: Object): void => {
+        if (settled) return;
+        if (rpc !== this.rpc || generation !== this.generation) {
+          finishReject(new Error('连接已变更'));
+          return;
+        }
+        rpc.cancelStream(onChunk);
+        finishResolve(value);
+      };
+      void rpc.request('workflows.counts', payload, onChunk, 15000, false).then((value: Object) => {
+        finishResolve(value);
+      }).catch((error: Error) => {
+        finishReject(error instanceof Error ? error : new Error('获取工作流计数失败'));
+      });
+    });
+  }
+
+  async workflowRunDetail(runId: string): Promise<Object> {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    this.requireWorkflowScope('orchestration:read');
+    if (typeof runId !== 'string' || runId.length === 0) throw new Error('工作流运行标识无效');
+    const payload: WorkflowRunIdPayload = { runId };
+    const value = await rpc.request('workflows.get', payload, undefined, 15000, false);
+    if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
+    return record(value);
+  }
+
+  async workflowRunsAbout(payload: Object): Promise<Object> {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    this.requireWorkflowScope('orchestration:read');
+    const input = record(payload);
+    if (typeof input.subject !== 'string' || input.subject.trim().length === 0) {
+      throw new Error('工作流查询主题无效');
+    }
+    if (input.pullRequest !== undefined) {
+      const pr = record(input.pullRequest);
+      if (typeof pr.projectId !== 'string' || pr.projectId.trim().length === 0) {
+        throw new Error('PR 缺少有效 projectId');
+      }
+      if (typeof pr.repository !== 'string' || pr.repository.trim().length === 0) {
+        throw new Error('PR 缺少有效 repository');
+      }
+      if (typeof pr.number !== 'number' || !Number.isSafeInteger(pr.number) || pr.number <= 0) {
+        throw new Error('PR 编号无效');
+      }
+      if (pr.host !== undefined && (typeof pr.host !== 'string' || pr.host.trim().length === 0)) {
+        throw new Error('PR host 无效');
+      }
+    }
+    if (input.issue !== undefined) {
+      const issue = record(input.issue);
+      if (typeof issue.projectId !== 'string' || issue.projectId.trim().length === 0) {
+        throw new Error('Issue 缺少有效 projectId');
+      }
+      if (typeof issue.tracker !== 'string' || issue.tracker.trim().length === 0) {
+        throw new Error('Issue 缺少有效 tracker');
+      }
+      if (typeof issue.scope !== 'string' || issue.scope.trim().length === 0) {
+        throw new Error('Issue 缺少有效 scope');
+      }
+      if (typeof issue.key !== 'string' || issue.key.trim().length === 0) {
+        throw new Error('Issue 缺少有效 key');
+      }
+      if (issue.host !== undefined && (typeof issue.host !== 'string' || issue.host.trim().length === 0)) {
+        throw new Error('Issue host 无效');
+      }
+    }
+    const value = await rpc.request('workflows.about', input, undefined, 15000, false);
+    if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
+    return record(value);
+  }
+
+  subscribeWorkflows(
+    onFrame: (frame: Object) => void,
+    onError?: (error: Error) => void,
+    changes: boolean = true
+  ): () => void {
+    const rpc = this.requireRpc();
+    this.requireWorkflowScope('orchestration:read');
+    const generation = this.generation;
+    const payload: WorkflowSubscribePayload = changes ? { changes: true } : {};
+    let active = true;
+    const isCurrent = (): boolean => active && rpc === this.rpc && generation === this.generation;
+    let stop: (sendInterrupt: boolean, error?: Error) => void = () => {};
+    const chunk = (value: Object): void => {
+      if (!isCurrent()) return;
+      let frame: Record<string, Object>;
+      try {
+        frame = record(value);
+      } catch (error) {
+        stop(true, error instanceof Error ? error : new Error('工作流推送帧格式无效'));
+        return;
+      }
+      try {
+        onFrame(frame);
+      } catch (error) {
+        if (!isCurrent()) return;
+        stop(true, error instanceof Error ? error : new Error('处理工作流推送帧失败'));
+      }
+    };
+    stop = (sendInterrupt: boolean, error?: Error): void => {
+      if (!active) return;
+      active = false;
+      this.workflowSubscriptions.delete(stop);
+      if (sendInterrupt && this.rpc === rpc && generation === this.generation) {
+        rpc.cancelStream(chunk);
+      }
+      if (error && onError) {
+        try { onError(error); } catch (_) {}
+      }
+    };
+    this.workflowSubscriptions.add(stop);
+    void rpc.request('workflows.subscribe', payload, chunk, STREAM_SUBSCRIBE_TIMEOUT_MS, false).then(() => {
+      if (!active) return;
+      stop(false, new Error('工作流订阅已结束'));
+    }).catch((error: Error) => {
+      if (!active) return;
+      stop(false, error instanceof Error ? error : new Error('工作流订阅失败'));
+    });
+    return (): void => { stop(true); };
+  }
+
+  async answerWorkflowQuestion(runId: string, name: string, choice: string, reason?: string): Promise<void> {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    this.requireWorkflowScope('orchestration:operate');
+    if (typeof runId !== 'string' || runId.length === 0) throw new Error('工作流运行标识无效');
+    if (typeof name !== 'string' || name.length === 0) throw new Error('工作流问题标识无效');
+    if (typeof choice !== 'string' || choice.length === 0) throw new Error('请选择有效的答复选项');
+    const payload: WorkflowAnswerPayload = { runId, name, choice };
+    if (reason !== undefined && reason !== null) {
+      if (typeof reason !== 'string') throw new Error('答复原因格式无效');
+      const trimmedReason = reason.trim();
+      if (trimmedReason.length > 0) payload.reason = trimmedReason;
+    }
+    await rpc.request('workflows.answer', payload, undefined, 20000, false);
+    if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
+  }
+
+  async resumeWorkflowRun(runId: string): Promise<void> {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    this.requireWorkflowScope('orchestration:operate');
+    if (typeof runId !== 'string' || runId.length === 0) throw new Error('工作流运行标识无效');
+    const payload: WorkflowRunIdPayload = { runId };
+    await rpc.request('workflows.resume', payload, undefined, 20000, false);
+    if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
+  }
+
+  async cancelWorkflowRun(runId: string, reason?: string): Promise<void> {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    this.requireWorkflowScope('orchestration:operate');
+    if (typeof runId !== 'string' || runId.length === 0) throw new Error('工作流运行标识无效');
+    const payload: WorkflowCancelPayload = { runId };
+    if (reason !== undefined && reason !== null) {
+      if (typeof reason !== 'string') throw new Error('取消原因格式无效');
+      const trimmedReason = reason.trim();
+      if (trimmedReason.length > 0) payload.reason = trimmedReason;
+    }
+    await rpc.request('workflows.cancel', payload, undefined, 20000, false);
+    if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
+  }
+
   private startHeartbeat(rpc: RpcClient, generation: number): void {
     clearInterval(this.timer);
     this.heartbeat = createHeartbeatState(Date.now());
@@ -843,6 +1068,7 @@ export class T3Client {
     clearTimeout(this.directDpopRenewal); this.directDpopRenewal = 0;
     clearTimeout(this.shellRetryTimer); this.shellRetryTimer = 0;
     clearTimeout(this.threadRetryTimer); this.threadRetryTimer = 0;
+    this.stopWorkflowSubscriptions(true);
   }
 
   suspend(): void {
@@ -1535,6 +1761,10 @@ export class T3Client {
     const capabilities = record(config.environment).capabilities; const settings = config.settings;
     this.offersPeerLinks = !!capabilities && record(capabilities).peerLinks === true &&
       !!settings && record(settings).linkedEnvironmentsEnabled === true;
+    this.workflowsEnabled = !!settings && record(settings).workflowsEnabled === true;
+    if (Object.keys(this.config).length > 0) {
+      this.config['workflowsEnabled'] = this.workflowsEnabled;
+    }
     const state = record(await this.httpJson(this.activeBase(), '/api/auth/session', http.RequestMethod.GET,
       '', saved?.token || '', false, !!this.cloud));
     if (rpc !== this.rpc) throw new Error('连接已变更');
@@ -1633,7 +1863,16 @@ export class T3Client {
       const empty: EmptyPayload = {};
       const next = await rpc.request('server.getConfig', empty, undefined, 15000, false);
       if (rpc === this.rpc) {
-        this.config = record(next);
+        const refreshed = record(next);
+        if (refreshed.environment !== undefined && refreshed.environment !== null) {
+          this.applyConfig(refreshed);
+        } else {
+          const settingsObj = refreshed.settings !== undefined && refreshed.settings !== null
+            ? record(refreshed.settings) : undefined;
+          this.workflowsEnabled = settingsObj !== undefined && settingsObj.workflowsEnabled === true;
+          refreshed['workflowsEnabled'] = this.workflowsEnabled;
+          this.config = refreshed;
+        }
         this.emitUpdate();
       }
     } catch (_) {}
@@ -2506,22 +2745,26 @@ export class T3Client {
   }
 
   private applyConfig(config: Record<string, Object>): void {
-    this.config = config;
-    this.models = config.providers ? models(config) : [];
-    const environment = record(config.environment);
+    const nextConfig: Record<string, Object> = {};
+    for (const key of Object.keys(config)) nextConfig[key] = config[key];
+    this.models = nextConfig.providers ? models(nextConfig) : [];
+    const environment = record(nextConfig.environment);
     this.capabilities = environment.capabilities === undefined || environment.capabilities === null ?
       {} : record(environment.capabilities);
     const platform = environment.platform === undefined || environment.platform === null ? undefined : record(environment.platform);
     this.platform = platform === undefined ? '' : objectText(platform, 'os');
-    this.serverSettings = config.settings === undefined || config.settings === null ? {} : record(config.settings);
-    this.newProjectsRoot = objectText(config, 'newProjectsRoot');
-    this.scratchWorkspaceRoot = objectText(config, 'scratchWorkspaceRoot');
+    this.serverSettings = nextConfig.settings === undefined || nextConfig.settings === null ? {} : record(nextConfig.settings);
+    this.newProjectsRoot = objectText(nextConfig, 'newProjectsRoot');
+    this.scratchWorkspaceRoot = objectText(nextConfig, 'scratchWorkspaceRoot');
     this.addProjectBaseDirectory = objectText(this.serverSettings, 'addProjectBaseDirectory');
     this.ghqCloneLayout = objectBool(this.serverSettings, 'ghqCloneLayout');
+    this.workflowsEnabled = this.serverSettings.workflowsEnabled === true;
+    nextConfig['workflowsEnabled'] = this.workflowsEnabled;
+    this.config = nextConfig;
     this.snoozePresets = snoozeSettingsFrom(this.serverSettings.snoozePresets);
     this.offeredSourceControlProviders = offeredProvidersFrom(this.serverSettings.offeredSourceControlProviders);
-    this.captureDirectAddresses(config);
-    this.requireDeviceApproval = !!config.settings && record(config.settings).requireConnectDeviceApproval === true;
+    this.captureDirectAddresses(nextConfig);
+    this.requireDeviceApproval = !!nextConfig.settings && record(nextConfig.settings).requireConnectDeviceApproval === true;
     this.offersPeerLinks = this.capabilities.peerLinks === true &&
       this.serverSettings.linkedEnvironmentsEnabled === true;
   }
@@ -2624,6 +2867,7 @@ export class T3Client {
     clearTimeout(this.shellRetryTimer); this.shellRetryTimer = 0;
     clearTimeout(this.threadRetryTimer); this.threadRetryTimer = 0;
     this.generation++;
+    this.stopWorkflowSubscriptions(false, recover ? new Error(message) : undefined);
     this.heartbeat = createHeartbeatState(0);
     this.mediaCache.clear();
     this.runtimeModeLimitsCache.clear();
@@ -2662,6 +2906,7 @@ export class T3Client {
     if (clearShell) this.scratchWorkspaceRoot = '';
     this.addProjectBaseDirectory = '';
     this.ghqCloneLayout = false;
+    this.workflowsEnabled = false;
     this.snoozePresets = snoozeSettingsFrom(undefined);
     this.offeredSourceControlProviders = {};
     this.sessionAccess = undefined;

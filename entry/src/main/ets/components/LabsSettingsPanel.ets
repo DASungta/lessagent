@@ -58,6 +58,9 @@ export struct LabsSettingsPanel {
       this.message = this.machines().length > 0 ? '请连接选中的环境后刷新' : '请先连接一个环境';
       return;
     }
+    if (connection.canScope('settings:write') === undefined && typeof connection.refreshSessionAccess === 'function') {
+      void connection.refreshSessionAccess();
+    }
     const epoch = ++this.epoch;
     this.busy = true;
     this.message = '';
@@ -66,6 +69,7 @@ export struct LabsSettingsPanel {
       if (this.current(entry, connection, epoch)) {
         this.snapshot = result;
         this.needsRefresh = false;
+        this.syncWorkflowsEnabled(connection, result);
       }
     } catch (_) {
       if (this.epoch === epoch) {
@@ -76,9 +80,16 @@ export struct LabsSettingsPanel {
       if (this.epoch === epoch) this.busy = false;
     }
   }
+  private syncWorkflowsEnabled(connection: T3Client, result: LabsSettings): void {
+    if (result.workflowsEnabled.value !== undefined && connection.workflowsEnabled !== result.workflowsEnabled.value) {
+      connection.workflowsEnabled = result.workflowsEnabled.value;
+      connection.onUpdate();
+    }
+  }
   private field(key: LabsSettingKey): LabsField | undefined {
-    return key === 'linkedEnvironmentsEnabled'
-      ? this.snapshot?.linkedEnvironmentsEnabled : this.snapshot?.fastWorktreeCheckout;
+    if (key === 'linkedEnvironmentsEnabled') return this.snapshot?.linkedEnvironmentsEnabled;
+    if (key === 'fastWorktreeCheckout') return this.snapshot?.fastWorktreeCheckout;
+    return this.snapshot?.workflowsEnabled;
   }
   private canEdit(key: LabsSettingKey): boolean {
     const entry = this.target();
@@ -86,7 +97,7 @@ export struct LabsSettingsPanel {
     const field = this.field(key);
     return !this.busy && !this.needsRefresh && !!entry && !!connection?.ready &&
       entry.environmentId === this.snapshot?.environmentId &&
-      connection.canScope('settings:write') !== false && field?.value !== undefined && !field.locked;
+      connection.canScope('settings:write') === true && field?.value !== undefined && !field.locked;
   }
   private async toggleSetting(key: LabsSettingKey): Promise<void> {
     const entry = this.target();
@@ -100,6 +111,7 @@ export struct LabsSettingsPanel {
       const result = await writeLabsSetting(connection, entry.environmentId, key, value);
       if (this.current(entry, connection, epoch)) {
         this.snapshot = result;
+        this.syncWorkflowsEnabled(connection, result);
         this.message = '已保存并核对服务端结果';
       }
     } catch (_) {
@@ -117,7 +129,16 @@ export struct LabsSettingsPanel {
     const field = this.snapshot?.agentFeedback;
     return !this.busy && !this.needsRefresh && !!entry && !!connection?.ready &&
       entry.environmentId === this.snapshot?.environmentId &&
-      connection.canScope('settings:write') !== false && field?.value !== undefined && !field.locked;
+      connection.canScope('settings:write') === true && field?.value !== undefined && !field.locked;
+  }
+  private writeAccessMessage(): string {
+    const entry = this.target();
+    const connection = entry ? this.connectionFor(entry.localId) : undefined;
+    if (!connection || !connection.ready) return '';
+    const allowed = connection.canScope('settings:write');
+    if (allowed === false) return '当前连接仅可查看，无权修改实验设置';
+    if (allowed !== true) return '正在确认当前连接权限，暂不可修改实验设置';
+    return '';
   }
   private async chooseFeedbackMode(mode: AgentFeedbackMode): Promise<void> {
     const entry = this.target();
@@ -191,24 +212,30 @@ export struct LabsSettingsPanel {
               .padding({ left: Space.xxs, right: Space.xxs, top: Space.xs }).width('100%')
           }
           if (this.snapshot) {
-            if (this.connectionFor(this.selectedLocalId)?.canScope('settings:write') === false) {
-              Text('当前连接仅可查看').fontSize(FontSize.callout).fontColor($r('app.color.muted'))
+            if (this.writeAccessMessage()) {
+              Text(this.writeAccessMessage()).fontSize(FontSize.callout).fontColor($r('app.color.muted'))
                 .padding({ left: Space.xxs, right: Space.xxs, top: Space.xs }).width('100%')
             }
             if (this.snapshot.linkedEnvironmentsEnabled.value === undefined &&
               this.snapshot.fastWorktreeCheckout.value === undefined &&
+              this.snapshot.workflowsEnabled.value === undefined &&
               this.snapshot.agentFeedback.value === undefined) {
               GroupCard() {
                 FormRow({ kind: 'value', label: '当前环境未提供实验功能', value: '', valueMuted: true, chevron: false, isFirst: true })
               }
             } else {
               if (this.snapshot.linkedEnvironmentsEnabled.value !== undefined ||
-                this.snapshot.fastWorktreeCheckout.value !== undefined) {
+                this.snapshot.fastWorktreeCheckout.value !== undefined ||
+                this.snapshot.workflowsEnabled.value !== undefined) {
                 GroupCard({ title: '实验功能（Beta）' }) {
                   this.setting('关联环境（Beta）', '允许代理通过已建立的关联在不同环境工作。关闭后，已运行的任务可继续完成。',
                     'linkedEnvironmentsEnabled', true)
                   this.setting('快速检出工作树（Beta）', 'Mac 使用缓存加快工作树检出。关闭后服务端清除检出缓存。',
                     'fastWorktreeCheckout', this.field('linkedEnvironmentsEnabled')?.value === undefined)
+                  this.setting('持久化工作流（Workflows）', '开启后可在首页工作流标签页查看运行时间线、回答工作流提问及恢复暂停任务。',
+                    'workflowsEnabled',
+                    this.field('linkedEnvironmentsEnabled')?.value === undefined &&
+                      this.field('fastWorktreeCheckout')?.value === undefined)
                 }
               }
               if (this.snapshot.agentFeedback.value !== undefined) {

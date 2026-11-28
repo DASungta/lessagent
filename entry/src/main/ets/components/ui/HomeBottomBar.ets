@@ -1,40 +1,66 @@
 import { Sizes, Space } from '../../common/Theme';
 
-export type HomeTab = 'sessions' | 'home-pulls' | 'usage' | 'settings';
+export type HomeTab = 'sessions' | 'home-pulls' | 'workflows' | 'usage' | 'settings';
 
 @Component
 struct HomeTabButton {
   icon: Resource = $r('app.media.ui_tab_chats');
   @Prop label: string = '';
   @Prop selected: boolean = false;
+  @Prop badgeCount: number = 0;
   onTap: () => void = () => {};
+
+  private normalizedBadgeCount(): number {
+    return Number.isFinite(this.badgeCount) && this.badgeCount > 0 ? Math.floor(this.badgeCount) : 0;
+  }
+
+  private accessibilityLabel(): string {
+    const count = this.normalizedBadgeCount();
+    const badge = count > 0 ? '，' + count + ' 项待处理' : '';
+    return this.label + badge + (this.selected ? '，已选中' : '');
+  }
 
   build() {
     Button({ type: ButtonType.Normal, stateEffect: true }) {
-      Image(this.icon)
-        .width(Sizes.icon)
-        .height(Sizes.icon)
-        .objectFit(ImageFit.Contain)
-        .draggable(false)
-        .opacity(this.selected ? 1 : 0.65)
-        .accessibilityLevel('no')
+      Stack({ alignContent: Alignment.Center }) {
+        Image(this.icon)
+          .width(Sizes.icon)
+          .height(Sizes.icon)
+          .objectFit(ImageFit.Contain)
+          .draggable(false)
+          .opacity(this.selected ? 1 : 0.65)
+          .accessibilityLevel('no')
+        if (this.normalizedBadgeCount() > 0) {
+          Circle()
+            .width(8)
+            .height(8)
+            .fill($r('app.color.warning'))
+            .stroke(this.selected ? $r('app.color.tab_bar_active') : $r('app.color.tab_bar_bg'))
+            .strokeWidth(1.5)
+            .offset({ x: 10, y: -9 })
+            .accessibilityLevel('no')
+        }
+      }
+      .width(Sizes.icon + 6)
+      .height(Sizes.icon + 6)
     }
     .layoutWeight(1)
     .height(42)
     .borderRadius(21)
     .backgroundColor(this.selected ? $r('app.color.tab_bar_active') : Color.Transparent)
-    .accessibilityText(this.label + (this.selected ? '，已选中' : ''))
+    .accessibilityText(this.accessibilityLabel())
     .onClick(() => this.onTap())
   }
 }
 
 /**
- * 首页底部悬浮四栏 + 右侧新任务按钮。
- * 左侧胶囊容器承载 4 个一级标签（会话 / 拉取请求 / 用量 / 设置），右侧为深色方形圆角 FAB。
+ * 首页底部悬浮五栏 + 右侧新任务按钮。
+ * 左侧胶囊容器承载 5 个一级标签（会话 / 拉取请求 / 工作流 / 用量 / 设置），右侧为深色方形圆角 FAB。
  */
 @Component
 export struct HomeBottomBar {
   @Prop activeTab: HomeTab = 'sessions';
+  @Prop workflowsBadgeCount: number = 0;
   onSelectTab: (tab: HomeTab) => void = () => {};
   onNewTask: () => void = () => {};
 
@@ -45,6 +71,9 @@ export struct HomeBottomBar {
           selected: this.activeTab === 'sessions', onTap: () => this.onSelectTab('sessions') })
         HomeTabButton({ icon: $r('app.media.ui_tab_pulls'), label: '拉取请求',
           selected: this.activeTab === 'home-pulls', onTap: () => this.onSelectTab('home-pulls') })
+        HomeTabButton({ icon: $r('app.media.ui_tab_workflows'), label: '工作流',
+          selected: this.activeTab === 'workflows', badgeCount: this.workflowsBadgeCount,
+          onTap: () => this.onSelectTab('workflows') })
         HomeTabButton({ icon: $r('app.media.ui_tab_usage'), label: '用量',
           selected: this.activeTab === 'usage', onTap: () => this.onSelectTab('usage') })
         HomeTabButton({ icon: $r('app.media.ui_tab_settings'), label: '设置',

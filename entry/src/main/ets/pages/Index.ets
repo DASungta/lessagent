@@ -100,7 +100,22 @@ import {
 import { FilesPanel } from '../components/FilesPanel';
 import { ReviewPanel } from '../components/ReviewPanel';
 import { GitPanel } from '../components/GitPanel';
-import { PullRequestsPanel } from '../components/PullRequestsPanel';
+import { PullRequestsPanel, PullRequestOpenTarget } from '../components/PullRequestsPanel';
+import { WorkflowsPanel, WorkflowEnvironmentSnapshotEntry } from '../components/WorkflowsPanel';
+import { WorkflowRunPanel } from '../components/WorkflowRunPanel';
+import {
+  applyWorkflowRunsUpdate,
+  isWorkflowAccessDeniedOrDisabledError,
+  isWorkflowDisabledError,
+  parseWorkflowCounts,
+  parseWorkflowRunsUpdate,
+  workflowNeedsYouCount,
+  WorkflowRunSubject,
+  WorkflowRunsSnapshot,
+  workflowReferencePullRequest,
+  workflowReferenceThreadId,
+  workflowSafeWebUrl
+} from '../protocol/Workflows';
 import { picker, fileIo, fileUri } from '@kit.CoreFileKit';
 import { systemShare } from '@kit.ShareKit';
 import { Attachment, Choice, ModelChoice, ActionCard, cards, LinkRequestView, linkRequests, linkAccessChoices } from '../protocol/Core';
@@ -135,6 +150,7 @@ import {
   LinkedThreadTarget,
   ParsedThreadLink,
   parseThreadLinkHref,
+  PeerLinkName,
   peerLinkRemoveMessage,
   prepareLinkedEnvironmentConnection,
   resolveLinkedThreadOpen,
@@ -233,6 +249,21 @@ interface WorktreeDraftRecovery {
   context: ComposerContextRecord[];
   settings: TaskSettings;
   workspace: DraftWorkspace;
+}
+
+interface WorkflowThreadReturnTarget {
+  localId: string;
+  environmentId: string;
+  runId: string;
+  history: string[];
+  returnPage: string;
+}
+
+interface WorkflowBadgeCandidate {
+  tier: number;
+  seq: number;
+  lastAt: number;
+  count: number;
 }
 
 @Entry
@@ -381,6 +412,39 @@ struct Index {
   @State @Watch('onPageChanged') page: string = 'sessions';
   @State searchOpen: boolean = false;
   @State homeTabDetailOpen: boolean = false;
+  @State workflowEntries: WorkflowEnvironmentSnapshotEntry[] = [];
+  @State workflowRevision: number = 0;
+  @State workflowBadgeCount: number = 0;
+  @State workflowRunLocalId: string = '';
+  @State workflowRunEnvironmentId: string = '';
+  @State workflowRunId: string = '';
+  @State workflowThreadReturnTarget: WorkflowThreadReturnTarget | undefined = undefined;
+  @State prOpenTarget: PullRequestOpenTarget | undefined = undefined;
+  private prOpenNonce: number = 0;
+  @State workflowReturnPage: string = 'workflows';
+  private workflowRunHistory: string[] = [];
+  private workflowNavEpoch: number = 0;
+  private preservePageDuringEnvSelectDepth: number = 0;
+  private workflowPeerLinkNamesLoadedGen: Map<string, number> = new Map();
+  @State linkedThreadReturnPage: string = 'chat';
+  @State pullRequestsLocalId: string = '';
+  @State pullRequestsProjectId: string = '';
+  @State pullRequestsProjectLabel: string = '';
+  private workflowSnapshots: Map<string, WorkflowRunsSnapshot> = new Map();
+  private workflowSnapshotEpoch: Map<string, number> = new Map();
+  private workflowCountUpdatedSeq: Map<string, number> = new Map();
+  private workflowCountSeq: number = 0;
+  private workflowErrors: Map<string, string> = new Map();
+  private workflowLoading: Set<string> = new Set();
+  private workflowUnsubs: Map<string, () => void> = new Map();
+  private workflowSubKeys: Map<string, string> = new Map();
+  private workflowFailedSubKeys: Map<string, string> = new Map();
+  private workflowCountsCache: Map<string, number> = new Map();
+  private workflowCountsFetchedKeys: Map<string, string> = new Map();
+  private workflowCountsLastAt: Map<string, number> = new Map();
+  private workflowCountsInFlight: Set<string> = new Set();
+  private lastWorkflowMetaSignature: string = '';
+  private lastWorkflowAccessSignature: string = '';
   @State showTools: boolean = false;
   @State threadTerminalEnabled: boolean = false;
   @Provide('t3CanOpenDiff') canOpenDiff: boolean = false;
@@ -805,6 +869,7 @@ struct Index {
       }
       this.ensureDeviceWatch();
       this.ensureBrowserPreviewWatch();
+      this.syncWorkflowsLifecycle();
       this.refreshLinkedWhenChanged();
       this.rebuildWorkspace();
       this.syncDelayedConnectionUi();
@@ -1231,10 +1296,15 @@ struct Index {
   }
 
   private onPageChanged(): void {
-    if (this.isChatSubpage()) {
+    this.workflowNavEpoch += 1;
+    if (this.isChatSubpage() || this.page === 'workflow-run') {
       this.blurChatFocus();
     }
+    if (this.page === 'workflows' || this.page === 'workflow-run') {
+      this.workflowFailedSubKeys.clear();
+    }
     this.ensureBrowserPreviewWatch();
+    this.syncWorkflowsLifecycle();
   }
 
   private stopBrowserPreviewWatch(clearState: boolean = true): void {
@@ -1432,7 +1502,7 @@ struct Index {
       this.expandedUserMessages = {};
       this.canOpenDiff = false;
       this.projectId = ''; this.modelIndex = 0;
-      if (!this.savingShare || this.page !== 'share') this.page = 'sessions';
+      if ((this.preservePageDuringEnvSelectDepth || 0) === 0 && (!this.savingShare || this.page !== 'share')) this.page = 'sessions';
       this.threadId = next?.thread?.threadId || next?.recovery?.threadId || '';
       this.prompt = this.draftMode ? '' : this.textDrafts.get(this.draftKey()) || '';
       this.draftContext = (this.contextDrafts.get(this.draftKey()) || []).slice();
@@ -1577,6 +1647,8 @@ struct Index {
     try {
       if (this.draftMode) await this.persistDraft();
       clearNotificationTarget(); this.panelOpen = false;
+      this.workflowThreadReturnTarget = undefined;
+      this.workflowReturnPage = 'workflows';
       await this.openScopedThread(thread);
     } catch (_) { this.status = '无法打开通知会话，请重试'; }
     finally { this.openingNotification = false; }
@@ -1949,6 +2021,8 @@ struct Index {
   }
   private async openArchivedThread(thread: ScopedThread): Promise<void> {
     try {
+      this.workflowThreadReturnTarget = undefined;
+      this.workflowReturnPage = 'workflows';
       await this.registry().select(thread.localId);
       this.projectId = thread.projectId;
       await this.workspace().visit(thread, true, '');
@@ -2158,6 +2232,7 @@ struct Index {
     this.alive = false; this.linkPermissionGeneration++; this.linkOwner = undefined; this.linkedGeneration++;
     this.deviceWatchGeneration++; this.deviceWatchKey = ''; client.stopAuthAccess();
     this.stopBrowserPreviewWatch(false);
+    this.stopAllWorkflowSubscriptions();
     if (this.clockTimer) clearInterval(this.clockTimer);
     if (this.snoozeTimer) clearTimeout(this.snoozeTimer);
     if (this.searchTimer) clearTimeout(this.searchTimer);
@@ -2404,6 +2479,8 @@ struct Index {
 
   private async beginDraft(projectId: string, draftId: string = ''): Promise<void> {
     if (this.busy || this.unknown) { this.status = '请先等待提交完成或核对上次结果'; return; }
+    this.workflowThreadReturnTarget = undefined;
+    this.workflowReturnPage = 'workflows';
     if (this.draftMode && this.activeDraftId && this.activeDraftId !== draftId) void this.persistDraft().catch(() => {});
     else if (this.threadId) {
       this.textDrafts.set(this.draftKey(), this.prompt);
@@ -3780,13 +3857,28 @@ struct Index {
     finally { this.busy = false; }
   }
 
-  private async watch(id: string, preserveScroll: boolean = false): Promise<void> {
+  private async watch(
+    id: string,
+    preserveScroll: boolean = false,
+    isStillValid?: () => boolean,
+    onBeforeCommit?: () => void
+  ): Promise<boolean> {
+    if (isStillValid && !isStillValid()) return false;
     this.clearInlineMention();
     const previousKey = this.draftKey();
-    if (this.draftMode) await this.persistDraft();
-    else {
+    if (this.draftMode) {
+      await this.persistDraft();
+      if (isStillValid && !isStillValid()) return false;
+    } else {
       this.textDrafts.set(previousKey, this.prompt);
       this.contextDrafts.set(previousKey, this.draftContext.slice());
+    }
+    if (onBeforeCommit) onBeforeCommit();
+    const liveSelectedClient = typeof this.optionalRegistry === 'function'
+      ? this.optionalRegistry()?.clients.get(this.selectedLocalId)
+      : undefined;
+    if (liveSelectedClient && liveSelectedClient !== client) {
+      bindClient(liveSelectedClient);
     }
     this.draftMode = false; client.draftScope = '';
     this.canRetryAttachment = this.picker.canRetry();
@@ -3850,6 +3942,7 @@ struct Index {
     }
     catch (error) { this.status = (error as Error).message; }
     finally { this.busy = false; this.incomingPairing(); }
+    return true;
   }
 
   private async send(): Promise<void> {
@@ -4278,24 +4371,46 @@ struct Index {
     await this.watch(point.threadId, true);
     return true;
   }
+  private returnToWorkflowFromChat(): boolean {
+    const target = this.workflowThreadReturnTarget;
+    if (!target) return false;
+    this.workflowThreadReturnTarget = undefined;
+    this.sideThreadReturnStack = [];
+    this.pendingScrollRestore = undefined;
+    this.panelOpen = false;
+    this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
+    this.workflowRunLocalId = target.localId;
+    this.workflowRunEnvironmentId = target.environmentId;
+    this.workflowRunId = target.runId;
+    this.workflowRunHistory = target.history ? target.history.slice() : [];
+    this.workflowReturnPage = target.returnPage || 'workflows';
+    this.page = 'workflow-run';
+    return true;
+  }
   private async leaveChatOrReturnParent(): Promise<void> {
     if (this.sideThreadReturnStack.length > 0) {
       const returned = await this.returnToParentThread();
       if (returned) return;
     }
+    if (this.returnToWorkflowFromChat()) return;
     this.sideThreadReturnStack = [];
     this.pendingScrollRestore = undefined;
+    this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
+    this.workflowReturnPage = 'workflows';
     this.page = 'sessions';
   }
   private async leaveLinkedThreadPage(): Promise<void> {
     this.linkedThreadTarget = undefined;
     this.linkedConnectNotice = '';
     this.linkedConnectError = false;
+    this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
     if (this.sideThreadReturnStack.length > 0) {
       const returned = await this.returnToParentThread();
       if (returned) return;
     }
-    this.page = 'chat';
+    const returnPage = this.linkedThreadReturnPage || 'chat';
+    this.linkedThreadReturnPage = 'chat';
+    this.page = returnPage;
   }
   private async openSideThread(
     requestedKind: SideThreadKind,
@@ -4402,6 +4517,7 @@ struct Index {
       this.linkedConnecting = false;
       this.linkedConnectNotice = '';
       this.linkedConnectError = false;
+      this.linkedThreadReturnPage = 'chat';
       if (targetMode === 'main') {
         const parentPos = this.captureCurrentChatPosition();
         if (parentPos) {
@@ -5457,6 +5573,9 @@ struct Index {
     this.panelOpen = false; this.page = 'git';
   }
   private openPullRequests(): void {
+    this.pullRequestsLocalId = this.selectedLocalId;
+    this.pullRequestsProjectId = this.projectId;
+    this.pullRequestsProjectLabel = this.projects.find((project: ProjectView) => project.id === this.projectId)?.label || '';
     this.panelOpen = false; this.page = 'pull-requests';
   }
   private messageTime(value: string | undefined): string {
@@ -5475,6 +5594,7 @@ struct Index {
     }
     if (this.panelOpen && ['peer-link', 'task-settings', 'queue'].includes(this.panel) && this.busy) return true;
     if (this.panelOpen) {
+      this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
       if (this.panel === 'cloud') { this.closeCloudPanel(); return true; }
       if (this.panel === 'connection-new') {
         const backToLinked = this.linkedConnectTarget !== undefined && this.linkedThreadTarget !== undefined;
@@ -5500,12 +5620,37 @@ struct Index {
       if (this.threadQuery) this.setThreadQuery('');
       return true;
     }
+    if (this.page === 'workflow-run') {
+      this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
+      if (this.workflowRunHistory && this.workflowRunHistory.length > 0) {
+        const previousRunId = this.workflowRunHistory.pop();
+        if (previousRunId) {
+          this.workflowRunId = previousRunId;
+          return true;
+        }
+      }
+      this.workflowRunId = '';
+      const targetReturnPage = this.workflowReturnPage || 'workflows';
+      this.workflowReturnPage = 'workflows';
+      this.page = targetReturnPage;
+      return true;
+    }
+    if (this.page === 'workflows') {
+      this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
+      this.workflowReturnPage = 'workflows';
+      this.page = 'sessions';
+      return true;
+    }
     if (this.page === 'home-pulls' || this.page === 'usage') {
+      this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
       this.homeTabDetailOpen = false;
+      this.workflowThreadReturnTarget = undefined;
+      this.workflowReturnPage = 'workflows';
       this.page = 'sessions';
       return true;
     }
     if (this.page === 'linked-thread') {
+      this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
       void this.leaveLinkedThreadPage();
       return true;
     }
@@ -5514,6 +5659,21 @@ struct Index {
         void this.returnToParentThread();
         return true;
       }
+      if (this.workflowThreadReturnTarget) {
+        const target = this.workflowThreadReturnTarget;
+        this.workflowThreadReturnTarget = undefined;
+        this.pendingScrollRestore = undefined;
+        this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
+        this.workflowRunLocalId = target.localId;
+        this.workflowRunEnvironmentId = target.environmentId;
+        this.workflowRunId = target.runId;
+        this.workflowRunHistory = target.history ? target.history.slice() : [];
+        this.workflowReturnPage = target.returnPage || 'workflows';
+        this.page = 'workflow-run';
+        return true;
+      }
+      this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
+      this.workflowReturnPage = 'workflows';
       this.page = 'sessions';
       return true;
     }
@@ -5534,7 +5694,7 @@ struct Index {
     if (this.page === 'files' || this.page === 'html-viewer') { this.returnToChatWithScrollRestore(); return true; }
     if (this.page === 'review') { this.page = 'chat'; return true; }
     if (this.page === 'git') { this.page = 'chat'; return true; }
-    if (this.page === 'pull-requests') { this.page = 'chat'; return true; }
+    if (this.page === 'pull-requests') { this.workflowReturnPage = 'workflows'; this.page = 'chat'; return true; }
     return false;
   }
 
@@ -5585,15 +5745,42 @@ struct Index {
     saveWorkspacePreferences();
     this.rebuildWorkspace();
   }
-  private async openScopedThread(thread: ScopedThread): Promise<void> {
+  private async openScopedThread(
+    thread: ScopedThread,
+    isStillValid?: () => boolean,
+    onBeforeCommit?: () => void
+  ): Promise<boolean> {
     try {
-      await this.registry().select(thread.localId);
-      this.projectId = thread.projectId;
+      if (isStillValid && !isStillValid()) return false;
+      this.preservePageDuringEnvSelectDepth = (this.preservePageDuringEnvSelectDepth || 0) + 1;
+      try {
+        await this.registry().select(thread.localId);
+      } finally {
+        this.preservePageDuringEnvSelectDepth = Math.max(0, (this.preservePageDuringEnvSelectDepth || 0) - 1);
+      }
+      if (isStillValid && !isStillValid()) return false;
       const owner = this.registry().clients.get(thread.localId);
+      const ownerGen = owner ? owner.generationValue() : -1;
+      const targetStillValid = (): boolean => {
+        if (isStillValid && !isStillValid()) return false;
+        if (this.selectedLocalId !== thread.localId) return false;
+        const live = this.registry().clients.get(thread.localId);
+        if (live !== owner || (owner && live && live.generationValue() !== ownerGen)) return false;
+        return true;
+      };
+      if (!targetStillValid()) return false;
       if (owner?.ready) {
         await this.workspace().visit(thread, true, this.threadQuery);
-        await this.watch(thread.id);
+        if (!targetStillValid()) return false;
+        const committed = await this.watch(thread.id, false, targetStillValid, () => {
+          if (onBeforeCommit) onBeforeCommit();
+          this.projectId = thread.projectId;
+        });
+        return committed !== false;
       } else {
+        if (!targetStillValid()) return false;
+        if (onBeforeCommit) onBeforeCommit();
+        this.projectId = thread.projectId;
         this.draftMode = false;
         this.threadId = thread.id;
         this.cachedChatTitle = thread.label;
@@ -5602,8 +5789,14 @@ struct Index {
         if (owner && !owner.connectionPending) {
           void this.registry().reconnect(thread.localId).catch(() => {});
         }
+        return true;
       }
-    } catch (error) { this.status = (error as Error).message; }
+    } catch (error) {
+      if (!isStillValid || isStillValid()) {
+        this.status = (error as Error).message;
+      }
+      return false;
+    }
   }
 
   private environmentOptions(): SelectOption[] {
@@ -5630,6 +5823,7 @@ struct Index {
 
   private openPanel(name: string): void {
     this.clearInlineMention();
+    this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
     this.panel = name; this.panelOpen = true;
     this.linkedSignature = ''; this.linkedGeneration++;
     this.refreshLinkedWhenChanged();
@@ -5642,6 +5836,7 @@ struct Index {
       if (this.snoozeTimer) { clearTimeout(this.snoozeTimer); this.snoozeTimer = 0; }
       this.ensureDeviceWatch();
       this.ensureBrowserPreviewWatch();
+      this.stopAllWorkflowSubscriptions();
       return;
     }
     this.nowMs = Date.now();
@@ -5655,6 +5850,8 @@ struct Index {
     this.ensureDeviceWatch();
     this.drainNewConnectDeviceAlerts();
     this.ensureBrowserPreviewWatch();
+    this.workflowFailedSubKeys.clear();
+    this.syncWorkflowsLifecycle();
   }
   private refreshLinkedWhenChanged(): void {
     if (!this.appForeground || !this.panelOpen || this.panel !== 'server') return;
@@ -5780,12 +5977,867 @@ struct Index {
         return;
       }
       this.homeTabDetailOpen = false;
+      this.workflowThreadReturnTarget = undefined;
+      this.workflowReturnPage = 'workflows';
+      this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
       await this.beginDraft(targetProject);
       this.prompt = prompt;
       this.page = 'chat';
     } catch (reason) {
       this.status = (reason as Error).message || '无法发起 PR Agent 任务';
     }
+  }
+
+  private optionalRegistry(): EnvironmentRegistry | undefined {
+    try { return this.registry(); } catch (_) { return undefined; }
+  }
+
+  private isWorkflowPageActive(): boolean {
+    return this.alive && this.appForeground && (this.page === 'workflows' || this.page === 'workflow-run');
+  }
+
+  private workflowsNeedsYouCount(): number {
+    return this.workflowBadgeCount;
+  }
+
+  private bumpWorkflowSnapshotEpoch(localId: string): void {
+    if (!this.workflowSnapshotEpoch) {
+      this.workflowSnapshotEpoch = new Map<string, number>();
+    }
+    this.workflowSnapshotEpoch.set(localId, (this.workflowSnapshotEpoch.get(localId) || 0) + 1);
+  }
+
+  private markWorkflowCountUpdated(localId: string): void {
+    if (!this.workflowCountUpdatedSeq) {
+      this.workflowCountUpdatedSeq = new Map<string, number>();
+    }
+    this.workflowCountSeq = (this.workflowCountSeq || 0) + 1;
+    this.workflowCountUpdatedSeq.set(localId, this.workflowCountSeq);
+  }
+
+  private isWorkflowsOffError(error: Object | undefined): boolean {
+    return isWorkflowDisabledError(error);
+  }
+
+  private isWorkflowAccessOrOffError(error: Object | undefined): boolean {
+    return isWorkflowAccessDeniedOrDisabledError(error);
+  }
+
+  private updateWorkflowBadgeCount(): void {
+    const registry = this.optionalRegistry();
+    if (!registry) return;
+    const byEnv = new Map<string, WorkflowBadgeCandidate>();
+    for (const entry of this.environmentEntries) {
+      if (entry.deleting || entry.enabled === false || entry.pendingBase) continue;
+      const conn = registry.clients.get(entry.localId);
+      if (!conn || !conn.ready || conn.workflowsEnabled !== true ||
+        conn.canScope('orchestration:read') !== true) continue;
+      const liveEnvId = typeof conn.currentEnvironmentId === 'function' ? (conn.currentEnvironmentId() || '').trim() : '';
+      const envKey = liveEnvId || (entry.environmentId || '').trim() || entry.localId;
+      const snap = this.workflowSnapshots.get(entry.localId);
+      const hasActiveSnap = snap !== undefined && this.workflowUnsubs.has(entry.localId);
+      const hasCachedCount = this.workflowCountsCache.has(entry.localId);
+      let tier = 1;
+      let count = 0;
+      if (hasActiveSnap && snap !== undefined) {
+        tier = 3;
+        count = workflowNeedsYouCount(snap);
+      } else if (hasCachedCount) {
+        tier = 2;
+        count = this.workflowCountsCache.get(entry.localId) || 0;
+      } else if (snap !== undefined) {
+        tier = 2;
+        count = workflowNeedsYouCount(snap);
+      }
+      const seq = this.workflowCountUpdatedSeq ? (this.workflowCountUpdatedSeq.get(entry.localId) || 0) : 0;
+      const lastAt = this.workflowCountsLastAt ? (this.workflowCountsLastAt.get(entry.localId) || 0) : 0;
+      const existing = byEnv.get(envKey);
+      if (!existing ||
+        tier > existing.tier ||
+        (tier === existing.tier && seq > existing.seq) ||
+        (tier === existing.tier && seq === existing.seq && lastAt > existing.lastAt)) {
+        byEnv.set(envKey, { tier, seq, lastAt, count });
+      }
+    }
+    let total = 0;
+    byEnv.forEach((candidate: WorkflowBadgeCandidate) => {
+      total += candidate.count;
+    });
+    if (this.workflowBadgeCount !== total) {
+      this.workflowBadgeCount = total;
+    }
+  }
+
+  private stopWorkflowSubscriptionFor(localId: string): void {
+    const hadActive = this.workflowUnsubs.has(localId) || this.workflowSubKeys.has(localId);
+    const unsub = this.workflowUnsubs.get(localId);
+    this.workflowUnsubs.delete(localId);
+    this.workflowSubKeys.delete(localId);
+    this.workflowLoading.delete(localId);
+    if (hadActive) {
+      this.bumpWorkflowSnapshotEpoch(localId);
+    }
+    if (unsub) {
+      try { unsub(); } catch (_) {}
+    }
+  }
+
+  private stopAllWorkflowSubscriptions(): void {
+    if (this.workflowUnsubs.size === 0 && this.workflowSubKeys.size === 0 && this.workflowLoading.size === 0) return;
+    const stoppedIds = new Set<string>();
+    this.workflowUnsubs.forEach((_unsub: () => void, id: string) => stoppedIds.add(id));
+    this.workflowSubKeys.forEach((_key: string, id: string) => stoppedIds.add(id));
+    const unsubs = Array.from(this.workflowUnsubs.values());
+    this.workflowUnsubs.clear();
+    this.workflowSubKeys.clear();
+    this.workflowLoading.clear();
+    stoppedIds.forEach((id: string) => this.bumpWorkflowSnapshotEpoch(id));
+    for (const unsub of unsubs) {
+      try { unsub(); } catch (_) {}
+    }
+  }
+
+  private rebuildWorkflowEntries(): void {
+    const registry = this.optionalRegistry();
+    if (!registry) return;
+    const next: WorkflowEnvironmentSnapshotEntry[] = [];
+    for (const entry of this.environmentEntries) {
+      if (entry.deleting || entry.enabled === false || entry.pendingBase) continue;
+      const conn = registry.clients.get(entry.localId);
+      const connected = !!conn && conn.ready === true;
+      const enabled = connected && conn.workflowsEnabled === true;
+      const readable = enabled && conn.canScope('orchestration:read') === true;
+      const envId = (conn && conn.currentEnvironmentId()) || entry.environmentId || '';
+      next.push({
+        localId: entry.localId,
+        environmentId: envId,
+        label: entry.label || envId || entry.localId,
+        connected,
+        workflowsEnabled: enabled,
+        snapshot: readable ? this.workflowSnapshots.get(entry.localId) : undefined,
+        loading: readable && this.workflowLoading.has(entry.localId),
+        error: readable ? (this.workflowErrors.get(entry.localId) || '') : ''
+      });
+    }
+    this.workflowEntries = next;
+    this.workflowRevision += 1;
+    this.updateWorkflowBadgeCount();
+  }
+
+  private clearWorkflowStateOnAccessOrOffError(localId: string, conn: T3Client, error: Object | undefined): void {
+    this.workflowSnapshots.delete(localId);
+    this.workflowCountsCache.delete(localId);
+    this.workflowCountsFetchedKeys.delete(localId);
+    this.workflowCountsLastAt.delete(localId);
+    if (this.workflowCountUpdatedSeq) {
+      this.workflowCountUpdatedSeq.delete(localId);
+    }
+    this.bumpWorkflowSnapshotEpoch(localId);
+    if (typeof conn.refreshSessionAccess === 'function') {
+      void conn.refreshSessionAccess().catch(() => {});
+    }
+    if (this.isWorkflowsOffError(error) && typeof conn.refreshPeerAccess === 'function') {
+      void conn.refreshPeerAccess().then(() => {
+        if (this.alive) this.syncWorkflowsLifecycle();
+      }).catch(() => {});
+    }
+  }
+
+  private startWorkflowSubscription(localId: string, conn: T3Client, subKey: string): void {
+    this.stopWorkflowSubscriptionFor(localId);
+    this.workflowLoading.add(localId);
+    this.workflowErrors.delete(localId);
+    this.workflowSubKeys.set(localId, subKey);
+    try {
+      const unsub = conn.subscribeWorkflows(
+        (frame: Object): void => {
+          if (!this.alive || !this.isWorkflowPageActive() || this.workflowSubKeys.get(localId) !== subKey) return;
+          const liveRegistry = this.optionalRegistry();
+          const liveConn = liveRegistry ? liveRegistry.clients.get(localId) : undefined;
+          if (liveConn !== conn || !liveConn.ready || liveConn.workflowsEnabled !== true ||
+            liveConn.canScope('orchestration:read') !== true) return;
+          const update = parseWorkflowRunsUpdate(frame);
+          const merged = applyWorkflowRunsUpdate(this.workflowSnapshots.get(localId), update);
+          this.workflowSnapshots.set(localId, merged);
+          this.bumpWorkflowSnapshotEpoch(localId);
+          this.workflowLoading.delete(localId);
+          this.workflowErrors.delete(localId);
+          this.workflowFailedSubKeys.delete(localId);
+          const needsYou = workflowNeedsYouCount(merged);
+          this.workflowCountsCache.set(localId, needsYou);
+          this.markWorkflowCountUpdated(localId);
+          this.workflowCountsFetchedKeys.set(localId, subKey + ':1');
+          this.rebuildWorkflowEntries();
+        },
+        (error: Error): void => {
+          if (!this.alive || this.workflowSubKeys.get(localId) !== subKey) return;
+          this.workflowUnsubs.delete(localId);
+          this.workflowSubKeys.delete(localId);
+          this.workflowLoading.delete(localId);
+          this.workflowFailedSubKeys.set(localId, subKey);
+          this.workflowErrors.set(localId, error.message || '工作流订阅失败');
+          if (this.isWorkflowAccessOrOffError(error)) {
+            this.clearWorkflowStateOnAccessOrOffError(localId, conn, error);
+          } else {
+            this.bumpWorkflowSnapshotEpoch(localId);
+          }
+          this.rebuildWorkflowEntries();
+        },
+        true
+      );
+      if (this.workflowSubKeys.get(localId) === subKey) {
+        this.workflowUnsubs.set(localId, unsub);
+      } else {
+        try { unsub(); } catch (_) {}
+      }
+    } catch (error) {
+      this.workflowUnsubs.delete(localId);
+      this.workflowSubKeys.delete(localId);
+      this.workflowLoading.delete(localId);
+      this.workflowFailedSubKeys.set(localId, subKey);
+      this.workflowErrors.set(localId, (error as Error).message || '无法订阅工作流');
+      if (this.isWorkflowAccessOrOffError(error as Object)) {
+        this.clearWorkflowStateOnAccessOrOffError(localId, conn, error as Object);
+      } else {
+        this.bumpWorkflowSnapshotEpoch(localId);
+      }
+    }
+  }
+
+  private refreshWorkflowBadgeCounts(): void {
+    if (!this.alive || !this.appForeground) return;
+    const registry = this.optionalRegistry();
+    if (!registry) return;
+    const now = Date.now();
+    for (const entry of this.environmentEntries) {
+      if (entry.deleting || entry.enabled === false || entry.pendingBase) continue;
+      const conn = registry.clients.get(entry.localId);
+      const readable = !!conn && conn.ready === true && conn.workflowsEnabled === true &&
+        conn.canScope('orchestration:read') === true;
+      if (!readable || !conn) continue;
+      if (this.workflowUnsubs.has(entry.localId)) continue;
+      const envId = conn.currentEnvironmentId() || entry.environmentId || '';
+      const countKey = String(conn.generationValue()) + ':' + envId + ':1';
+      if (this.workflowCountsInFlight.has(entry.localId)) continue;
+      const lastAt = this.workflowCountsLastAt.get(entry.localId) || 0;
+      if (this.workflowCountsFetchedKeys.get(entry.localId) === countKey && now - lastAt < 30000) continue;
+      if (now - lastAt < 10000) continue;
+      this.workflowCountsInFlight.add(entry.localId);
+      this.workflowCountsLastAt.set(entry.localId, now);
+      const localId = entry.localId;
+      const expectedGen = conn.generationValue();
+      const startEpoch = this.workflowSnapshotEpoch ? (this.workflowSnapshotEpoch.get(localId) || 0) : 0;
+      void conn.workflowCounts().then((raw: Object) => {
+        if (!this.alive) return;
+        const currentEpoch = this.workflowSnapshotEpoch ? (this.workflowSnapshotEpoch.get(localId) || 0) : 0;
+        if (currentEpoch !== startEpoch || this.workflowUnsubs.has(localId)) return;
+        const liveRegistry = this.optionalRegistry();
+        const liveConn = liveRegistry ? liveRegistry.clients.get(localId) : undefined;
+        if (liveConn !== conn || !liveConn.ready || liveConn.workflowsEnabled !== true ||
+          liveConn.canScope('orchestration:read') !== true ||
+          liveConn.generationValue() !== expectedGen) return;
+        const counts = parseWorkflowCounts(raw);
+        this.workflowCountsCache.set(localId, counts.needsYou);
+        this.markWorkflowCountUpdated(localId);
+        this.workflowCountsFetchedKeys.set(localId, countKey);
+        this.updateWorkflowBadgeCount();
+      }).catch((error: Object) => {
+        if (!this.alive) return;
+        const currentEpoch = this.workflowSnapshotEpoch ? (this.workflowSnapshotEpoch.get(localId) || 0) : 0;
+        if (currentEpoch !== startEpoch || this.workflowUnsubs.has(localId)) return;
+        const liveRegistry = this.optionalRegistry();
+        const liveConn = liveRegistry ? liveRegistry.clients.get(localId) : undefined;
+        if (liveConn !== conn || liveConn.generationValue() !== expectedGen) return;
+        if (this.isWorkflowAccessOrOffError(error)) {
+          this.workflowSnapshots.delete(localId);
+          this.workflowCountsCache.delete(localId);
+          this.workflowCountsFetchedKeys.delete(localId);
+          if (this.workflowCountUpdatedSeq) {
+            this.workflowCountUpdatedSeq.delete(localId);
+          }
+          this.bumpWorkflowSnapshotEpoch(localId);
+          this.rebuildWorkflowEntries();
+          if (typeof conn.refreshSessionAccess === 'function') {
+            void conn.refreshSessionAccess().catch(() => {});
+          }
+          if (this.isWorkflowsOffError(error) && typeof conn.refreshPeerAccess === 'function') {
+            void conn.refreshPeerAccess().then(() => {
+              if (this.alive) this.syncWorkflowsLifecycle();
+            }).catch(() => {});
+          }
+        }
+      }).finally(() => {
+        this.workflowCountsInFlight.delete(localId);
+      });
+    }
+  }
+
+  private syncWorkflowsLifecycle(): void {
+    const registry = this.optionalRegistry();
+    if (!registry) return;
+    const activeEntries: EnvironmentEntry[] = [];
+    const readableKeys = new Map<string, string>();
+    const metaParts: string[] = [];
+    for (const entry of this.environmentEntries) {
+      if (entry.deleting || entry.enabled === false || entry.pendingBase) continue;
+      activeEntries.push(entry);
+      const conn = registry.clients.get(entry.localId);
+      const connected = !!conn && conn.ready === true;
+      const rawEnabled = !!conn && conn.workflowsEnabled === true;
+      const enabled = connected && rawEnabled;
+      const canRead = connected && conn.canScope('orchestration:read') === true;
+      const canOperate = connected && conn.canScope('orchestration:operate') === true;
+      const readable = enabled && canRead;
+      const envId = (conn && conn.currentEnvironmentId()) || entry.environmentId || '';
+      const gen = conn ? String(conn.generationValue()) : '0';
+      if (readable && conn) {
+        readableKeys.set(entry.localId, gen + ':' + envId);
+      }
+      metaParts.push(entry.localId + ':' + envId + ':' + entry.label + ':' + gen + ':' +
+        (connected ? '1' : '0') + ':' + (rawEnabled ? '1' : '0') + ':' +
+        (canRead ? '1' : '0') + ':' + (canOperate ? '1' : '0'));
+    }
+
+    let stateChanged = false;
+    for (const id of Array.from(this.workflowSnapshots.keys())) {
+      if (!readableKeys.has(id)) {
+        this.workflowSnapshots.delete(id);
+        this.bumpWorkflowSnapshotEpoch(id);
+        stateChanged = true;
+      }
+    }
+    for (const id of Array.from(this.workflowErrors.keys())) {
+      if (!readableKeys.has(id)) {
+        this.workflowErrors.delete(id);
+        stateChanged = true;
+      }
+    }
+    for (const id of Array.from(this.workflowCountsCache.keys())) {
+      if (!readableKeys.has(id)) {
+        this.workflowCountsCache.delete(id);
+        this.workflowCountsFetchedKeys.delete(id);
+        this.workflowCountsLastAt.delete(id);
+        if (this.workflowCountUpdatedSeq) {
+          this.workflowCountUpdatedSeq.delete(id);
+        }
+        this.bumpWorkflowSnapshotEpoch(id);
+        stateChanged = true;
+      }
+    }
+    for (const id of Array.from(this.workflowFailedSubKeys.keys())) {
+      const nextKey = readableKeys.get(id);
+      if (!nextKey || this.workflowFailedSubKeys.get(id) !== nextKey) {
+        this.workflowFailedSubKeys.delete(id);
+      }
+    }
+
+    const metaSignature = metaParts.join('\n');
+    if (!this.isWorkflowPageActive()) {
+      if (this.workflowUnsubs.size > 0 || this.workflowSubKeys.size > 0 || this.workflowLoading.size > 0) {
+        this.stopAllWorkflowSubscriptions();
+      }
+      if (stateChanged || metaSignature !== this.lastWorkflowAccessSignature) {
+        this.lastWorkflowAccessSignature = metaSignature;
+        this.workflowRevision += 1;
+      }
+      if (this.alive && this.appForeground && this.isRootTab()) {
+        this.refreshWorkflowBadgeCounts();
+      }
+      this.updateWorkflowBadgeCount();
+      return;
+    }
+
+    for (const id of Array.from(this.workflowUnsubs.keys())) {
+      const wantedKey = readableKeys.get(id);
+      if (!wantedKey || this.workflowSubKeys.get(id) !== wantedKey) {
+        this.stopWorkflowSubscriptionFor(id);
+        stateChanged = true;
+      }
+    }
+    for (const entry of activeEntries) {
+      const subKey = readableKeys.get(entry.localId);
+      if (!subKey) continue;
+      if (this.workflowUnsubs.has(entry.localId) && this.workflowSubKeys.get(entry.localId) === subKey) continue;
+      if (this.workflowFailedSubKeys.get(entry.localId) === subKey) continue;
+      const conn = registry.clients.get(entry.localId);
+      if (!conn) continue;
+      this.startWorkflowSubscription(entry.localId, conn, subKey);
+      stateChanged = true;
+    }
+
+    if (stateChanged || metaSignature !== this.lastWorkflowMetaSignature ||
+      metaSignature !== this.lastWorkflowAccessSignature) {
+      this.lastWorkflowMetaSignature = metaSignature;
+      this.lastWorkflowAccessSignature = metaSignature;
+      this.rebuildWorkflowEntries();
+    } else {
+      this.updateWorkflowBadgeCount();
+    }
+  }
+
+  private refreshWorkflows(): void {
+    this.stopAllWorkflowSubscriptions();
+    this.workflowErrors.clear();
+    this.workflowFailedSubKeys.clear();
+    this.workflowCountsFetchedKeys.clear();
+    this.workflowCountsLastAt.clear();
+    this.lastWorkflowMetaSignature = '';
+    this.lastWorkflowAccessSignature = '';
+    this.syncWorkflowsLifecycle();
+  }
+
+  private handleWorkflowAccessOrOffError(
+    localId: string,
+    sourceClient: T3Client | undefined,
+    expectedGen: number,
+    error: Object | undefined
+  ): void {
+    if (!this.alive || !localId) return;
+    const registry = this.optionalRegistry();
+    const conn = registry ? registry.clients.get(localId) : undefined;
+    if (sourceClient !== undefined) {
+      if (!conn || conn !== sourceClient || conn.generationValue() !== expectedGen) return;
+    }
+    const entry = this.environmentEntries.find((item: EnvironmentEntry) => item.localId === localId);
+    const envId = (conn && typeof conn.currentEnvironmentId === 'function' ? conn.currentEnvironmentId() : '') ||
+      entry?.environmentId || '';
+    const gen = conn ? String(conn.generationValue()) : '0';
+    this.stopWorkflowSubscriptionFor(localId);
+    this.workflowFailedSubKeys.set(localId, gen + ':' + envId);
+    const msg = error instanceof Error && error.message.trim() !== ''
+      ? error.message.trim()
+      : (this.isWorkflowsOffError(error) ? '当前环境已关闭工作流功能' : '当前连接没有查看工作流的权限');
+    this.workflowErrors.set(localId, msg);
+    if (conn) {
+      this.clearWorkflowStateOnAccessOrOffError(localId, conn, error);
+    } else {
+      this.workflowSnapshots.delete(localId);
+      this.workflowCountsCache.delete(localId);
+      this.workflowCountsFetchedKeys.delete(localId);
+      this.workflowCountsLastAt.delete(localId);
+      if (this.workflowCountUpdatedSeq) {
+        this.workflowCountUpdatedSeq.delete(localId);
+      }
+      this.bumpWorkflowSnapshotEpoch(localId);
+    }
+    this.rebuildWorkflowEntries();
+  }
+
+  private workflowRunConnection(): T3Client | undefined {
+    const registry = this.optionalRegistry();
+    if (!this.workflowRunLocalId || !registry) return undefined;
+    return registry.clients.get(this.workflowRunLocalId);
+  }
+
+  private workflowRunEnvironmentLabel(): string {
+    const entry = this.environmentEntries.find((item: EnvironmentEntry) => item.localId === this.workflowRunLocalId);
+    const conn = this.workflowRunConnection();
+    return entry?.label || conn?.environmentLabel || this.workflowRunEnvironmentId || '环境';
+  }
+
+  private workflowRunCanRead(): boolean {
+    const conn = this.workflowRunConnection();
+    return !!conn && conn.ready === true && conn.canScope('orchestration:read') === true;
+  }
+
+  private workflowRunWorkflowsEnabled(): boolean {
+    const conn = this.workflowRunConnection();
+    return !!conn && conn.workflowsEnabled === true;
+  }
+
+  private workflowRunCanOperate(): boolean {
+    const conn = this.workflowRunConnection();
+    return !!conn && conn.ready === true && conn.canScope('orchestration:operate') === true;
+  }
+
+  private workflowSessionId(connection: T3Client | undefined): string {
+    if (!connection || !connection.sessionAccess) return '';
+    const row = optionalRecord(connection.sessionAccess);
+    return row && typeof row.sessionId === 'string' ? row.sessionId.trim() : '';
+  }
+
+  private consumePullRequestOpenTarget(token: number): void {
+    if (this.prOpenTarget && this.prOpenTarget.nonce === token) {
+      this.prOpenTarget = undefined;
+    }
+  }
+
+  private peerLinkNamesLoadedFor(localId: string, conn: T3Client | undefined): boolean {
+    if (!conn || !conn.ready) return false;
+    if (conn.peerLinkNamesSnapshot().length > 0) return true;
+    return this.workflowPeerLinkNamesLoadedGen.get(localId) === conn.generationValue();
+  }
+
+  private markPeerLinkNamesLoaded(localId: string, conn: T3Client, expectedGen: number): void {
+    if (conn.ready && conn.generationValue() === expectedGen) {
+      this.workflowPeerLinkNamesLoadedGen.set(localId, expectedGen);
+    }
+  }
+
+  private openWorkflowRun(
+    localId: string,
+    environmentId: string,
+    runId: string,
+    returnPage: string = 'workflows'
+  ): void {
+    if (typeof runId !== 'string' || runId.length === 0) return;
+    const resolvedLocalId = localId || this.selectedLocalId;
+    const entry = this.environmentEntries.find((item: EnvironmentEntry) => item.localId === resolvedLocalId);
+    const registry = this.optionalRegistry();
+    const conn = registry ? registry.clients.get(resolvedLocalId) : undefined;
+    const resolvedEnvId = environmentId || conn?.currentEnvironmentId() || entry?.environmentId || '';
+    this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
+    this.workflowThreadReturnTarget = undefined;
+    this.workflowReturnPage = returnPage || 'workflows';
+    this.workflowRunHistory = [];
+    this.workflowRunLocalId = resolvedLocalId;
+    this.workflowRunEnvironmentId = resolvedEnvId;
+    this.workflowRunId = runId;
+    this.panelOpen = false;
+    if (conn && conn.ready && conn.linkedEnvironmentsEnabled()) {
+      const prewarmGen = conn.generationValue();
+      void conn.refreshPeerLinkNamesLacking([]).then(() => {
+        if (!this.alive) return;
+        const liveRegistry = this.optionalRegistry();
+        if (liveRegistry && liveRegistry.clients.get(resolvedLocalId) === conn) {
+          this.markPeerLinkNamesLoaded(resolvedLocalId, conn, prewarmGen);
+        }
+      }).catch(() => {});
+    }
+    this.page = 'workflow-run';
+  }
+
+  private openWorkflowRunFromPullRequest(
+    localId: string,
+    environmentId: string,
+    runId: string,
+    returnPage: string = 'home-pulls'
+  ): void {
+    this.openWorkflowRun(localId, environmentId, runId, returnPage);
+  }
+
+  private openNestedWorkflowRun(runId: string): void {
+    if (typeof runId !== 'string' || runId.length === 0 || runId === this.workflowRunId) return;
+    this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
+    if (this.workflowRunId.length > 0) {
+      this.workflowRunHistory.push(this.workflowRunId);
+    }
+    this.workflowRunId = runId;
+  }
+
+  private leaveWorkflowRun(): void {
+    this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
+    if (this.workflowRunHistory.length > 0) {
+      const previousRunId = this.workflowRunHistory.pop();
+      if (previousRunId !== undefined && previousRunId.length > 0) {
+        this.workflowRunId = previousRunId;
+        return;
+      }
+    }
+    this.workflowRunId = '';
+    const targetReturnPage = this.workflowReturnPage || 'workflows';
+    this.workflowReturnPage = 'workflows';
+    this.page = targetReturnPage;
+  }
+
+  private openWorkflowLabs(): void {
+    this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
+    this.homeTabDetailOpen = false;
+    this.workflowThreadReturnTarget = undefined;
+    this.workflowReturnPage = 'workflows';
+    this.settingsSection = 'labs';
+    this.page = 'settings';
+    void this.refreshSessions();
+  }
+
+  private findWorkflowTargetEnvironment(targetEnvId: string): EnvironmentEntry | undefined {
+    const wanted = targetEnvId.trim();
+    if (!wanted) return undefined;
+    const registry = this.optionalRegistry();
+    let fallback: EnvironmentEntry | undefined = undefined;
+    for (const candidate of this.environmentEntries) {
+      if (candidate.deleting || candidate.enabled === false || candidate.pendingBase) continue;
+      const conn = registry ? registry.clients.get(candidate.localId) : undefined;
+      const liveEnvId = conn && typeof conn.currentEnvironmentId === 'function'
+        ? (conn.currentEnvironmentId() || '').trim()
+        : '';
+      const isReady = !!conn && conn.ready === true;
+      const matches = isReady
+        ? (liveEnvId ? liveEnvId === wanted : candidate.environmentId === wanted)
+        : (candidate.environmentId === wanted || (liveEnvId !== '' && liveEnvId === wanted));
+      if (!matches) continue;
+      if (isReady) {
+        return candidate;
+      }
+      if (!fallback) {
+        fallback = candidate;
+      }
+    }
+    return fallback;
+  }
+
+  private resolveWorkflowThreadOpenMode(
+    sourceLocalId: string,
+    sourceEnvironmentId: string,
+    threadId: string,
+    remoteEnvironmentId: string,
+    requireConfirmedLinked: boolean = false
+  ): 'direct' | 'linked' | 'unavailable' {
+    const tid = threadId.trim();
+    if (!tid) return 'unavailable';
+    const registry = this.optionalRegistry();
+    if (!registry) return 'unavailable';
+    const sourceClient = sourceLocalId ? registry.clients.get(sourceLocalId) : undefined;
+    const sourceEntry = this.environmentEntries.find((candidate: EnvironmentEntry) =>
+      !candidate.deleting && candidate.localId === sourceLocalId);
+    const viaEnvId = (sourceEnvironmentId || sourceClient?.currentEnvironmentId() || sourceEntry?.environmentId || '').trim();
+    const targetEnvId = (remoteEnvironmentId || viaEnvId).trim();
+    const ownEntry = targetEnvId
+      ? this.findWorkflowTargetEnvironment(targetEnvId)
+      : sourceEntry;
+    const ownClient = ownEntry ? registry.clients.get(ownEntry.localId) : undefined;
+    const ownConnected = ownEntry !== undefined && ownClient !== undefined && ownClient.ready === true;
+    if ((viaEnvId !== '' && targetEnvId === viaEnvId) ||
+      (!targetEnvId && (sourceEntry !== undefined || sourceClient !== undefined))) {
+      return 'direct';
+    }
+    if (ownConnected) {
+      return 'direct';
+    }
+    const linkedEnabled = sourceClient !== undefined && sourceClient.ready === true &&
+      sourceClient.linkedEnvironmentsEnabled();
+    const knownPeerLinks = sourceClient ? sourceClient.peerLinkNamesSnapshot() : [];
+    const confirmedLinked = linkedEnabled &&
+      viaEnvId !== '' &&
+      targetEnvId !== '' &&
+      targetEnvId !== viaEnvId &&
+      knownPeerLinks.some((item: PeerLinkName) => item.environmentId === targetEnvId);
+    if (confirmedLinked) {
+      return 'linked';
+    }
+    if (ownEntry !== undefined) {
+      return 'direct';
+    }
+    const peerLinksLoaded = this.peerLinkNamesLoadedFor(sourceLocalId, sourceClient);
+    if (!requireConfirmedLinked && linkedEnabled && viaEnvId !== '' && targetEnvId !== '' &&
+      targetEnvId !== viaEnvId && !peerLinksLoaded) {
+      return 'linked';
+    }
+    return 'unavailable';
+  }
+
+  private async openWorkflowThread(
+    sourceLocalId: string,
+    sourceEnvironmentId: string,
+    threadId: string,
+    remoteEnvironmentId: string
+  ): Promise<void> {
+    if (this.busy) return;
+    const tid = threadId.trim();
+    if (!tid) return;
+    const registry = this.optionalRegistry();
+    if (!registry) return;
+    const sourceClient = sourceLocalId ? registry.clients.get(sourceLocalId) : undefined;
+    const sourceEntry = this.environmentEntries.find((candidate: EnvironmentEntry) =>
+      !candidate.deleting && candidate.localId === sourceLocalId);
+    const viaEnvId = (sourceEnvironmentId || sourceClient?.currentEnvironmentId() || sourceEntry?.environmentId || '').trim();
+    const targetEnvId = (remoteEnvironmentId || viaEnvId).trim();
+    this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
+    const epoch = this.workflowNavEpoch;
+    const sourcePage = this.page;
+    const sourceRunId = this.workflowRunId;
+    const sourceGen = sourceClient ? sourceClient.generationValue() : -1;
+    const stillCurrent = (): boolean => {
+      if (!this.alive) return false;
+      if ((this.workflowNavEpoch || 0) !== epoch) return false;
+      if (this.page !== sourcePage) return false;
+      if (this.workflowRunId !== sourceRunId) return false;
+      if (sourceClient) {
+        const liveRegistry = this.optionalRegistry();
+        const liveConn = liveRegistry ? liveRegistry.clients.get(sourceLocalId) : undefined;
+        if (liveConn !== sourceClient || liveConn.generationValue() !== sourceGen) return false;
+      }
+      return true;
+    };
+    const findOwnEntry = (): EnvironmentEntry | undefined => targetEnvId
+      ? this.findWorkflowTargetEnvironment(targetEnvId)
+      : sourceEntry;
+    const isConfirmedLinked = (): boolean => sourceClient !== undefined &&
+      sourceClient.ready === true &&
+      sourceClient.linkedEnvironmentsEnabled() &&
+      viaEnvId !== '' &&
+      targetEnvId !== '' &&
+      targetEnvId !== viaEnvId &&
+      sourceClient.peerLinkNamesSnapshot().some((item: PeerLinkName) => item.environmentId === targetEnvId);
+
+    const initialOwnEntry = findOwnEntry();
+    const initialOwnClient = initialOwnEntry ? registry.clients.get(initialOwnEntry.localId) : undefined;
+    const initialOwnConnected = initialOwnEntry !== undefined && initialOwnClient !== undefined && initialOwnClient.ready === true;
+    const isCrossEnv = targetEnvId !== '' && viaEnvId !== '' && targetEnvId !== viaEnvId;
+    if (isCrossEnv && !initialOwnConnected && !isConfirmedLinked() && sourceClient && sourceClient.ready) {
+      try {
+        await sourceClient.refreshPeerLinkNamesLacking([targetEnvId]);
+        if (sourceClient.ready && sourceClient.generationValue() === sourceGen) {
+          this.markPeerLinkNamesLoaded(sourceLocalId, sourceClient, sourceGen);
+        }
+      } catch (_) {}
+      if (!stillCurrent()) return;
+    }
+
+    const mode = this.resolveWorkflowThreadOpenMode(sourceLocalId, viaEnvId, tid, remoteEnvironmentId, true);
+    if (mode === 'direct') {
+      const ownEntry = findOwnEntry();
+      const targetLocalId = ownEntry ? ownEntry.localId : sourceLocalId;
+      const scoped = this.scopedThreads.find((t: ScopedThread) => t.localId === targetLocalId && t.id === tid);
+      const returnTarget: WorkflowThreadReturnTarget | undefined = sourcePage === 'workflow-run' && sourceRunId.length > 0
+        ? {
+            localId: this.workflowRunLocalId || sourceLocalId,
+            environmentId: this.workflowRunEnvironmentId || viaEnvId,
+            runId: sourceRunId,
+            history: this.workflowRunHistory ? this.workflowRunHistory.slice() : [],
+            returnPage: this.workflowReturnPage || 'workflows'
+          }
+        : undefined;
+      const prepareChatCommit = (): void => {
+        this.panelOpen = false;
+        this.sideThreadReturnStack = [];
+        this.pendingScrollRestore = undefined;
+        this.workflowThreadReturnTarget = returnTarget;
+        this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
+      };
+      try {
+        if (scoped) {
+          await this.openScopedThread(scoped, () => stillCurrent(), prepareChatCommit);
+          return;
+        }
+        if (targetLocalId && registry.clients.has(targetLocalId)) {
+          this.preservePageDuringEnvSelectDepth = (this.preservePageDuringEnvSelectDepth || 0) + 1;
+          try {
+            await registry.select(targetLocalId);
+            if (!stillCurrent()) return;
+            this.bindEnvironment();
+          } finally {
+            this.preservePageDuringEnvSelectDepth = Math.max(0, (this.preservePageDuringEnvSelectDepth || 0) - 1);
+          }
+        }
+        if (!stillCurrent()) return;
+        const targetClient = registry.clients.get(targetLocalId);
+        const targetGen = targetClient ? targetClient.generationValue() : -1;
+        const targetStillValid = (): boolean => {
+          if (!stillCurrent()) return false;
+          if (targetLocalId && this.selectedLocalId !== targetLocalId) return false;
+          if (targetClient) {
+            const live = registry.clients.get(targetLocalId);
+            if (live !== targetClient || live.generationValue() !== targetGen) return false;
+          }
+          return true;
+        };
+        if (!targetStillValid()) return;
+        if (!targetClient || targetClient.ready) {
+          await this.watch(tid, false, targetStillValid, prepareChatCommit);
+        } else {
+          prepareChatCommit();
+          this.draftMode = false;
+          this.threadId = tid;
+          this.page = 'chat';
+          if (!targetClient.connectionPending && typeof registry.reconnect === 'function') {
+            void registry.reconnect(targetLocalId).catch(() => {});
+          }
+        }
+      } catch (error) {
+        if (stillCurrent()) {
+          this.status = (error as Error).message || '无法打开工作流会话';
+        }
+      }
+      return;
+    }
+    if (mode === 'linked' && sourceClient && targetEnvId && isConfirmedLinked()) {
+      let label = sourceClient.peerLinkLabel(targetEnvId);
+      if (!label) {
+        try {
+          const names = await sourceClient.refreshPeerLinkNamesLacking([targetEnvId]);
+          if (sourceClient.ready && sourceClient.generationValue() === sourceGen) {
+            this.markPeerLinkNamesLoaded(sourceLocalId, sourceClient, sourceGen);
+          }
+          if (!stillCurrent()) return;
+          const matched = names.find((item: PeerLinkName) => item.environmentId === targetEnvId);
+          if (matched && matched.label) label = matched.label;
+        } catch (_) {
+          if (!stillCurrent()) return;
+        }
+        if (!isConfirmedLinked()) {
+          this.status = '当前环境未链接目标环境';
+          return;
+        }
+      }
+      if (!stillCurrent()) return;
+      this.linkedThreadTarget = {
+        viaLocalId: sourceLocalId,
+        viaEnvironmentId: viaEnvId,
+        viaLabel: sourceEntry?.label || sourceClient.environmentLabel || viaEnvId || '来源环境',
+        environmentId: targetEnvId,
+        threadId: tid,
+        label: label || targetEnvId
+      };
+      this.linkedConnecting = false;
+      this.linkedConnectNotice = '';
+      this.linkedConnectError = false;
+      this.linkedThreadReturnPage = this.page === 'workflow-run' ? 'workflow-run' : 'workflows';
+      this.panel = 'linked-thread';
+      this.panelOpen = true;
+      return;
+    }
+    this.status = '当前环境未链接目标环境';
+  }
+
+  private openWorkflowSubject(localId: string, environmentId: string, subject: WorkflowRunSubject): void {
+    const pr = workflowReferencePullRequest(subject);
+    if (pr !== null) {
+      const registry = this.optionalRegistry();
+      const targetLocalId = (localId || '').trim();
+      const conn = targetLocalId && registry ? registry.clients.get(targetLocalId) : undefined;
+      const expectedEnvId = (environmentId || '').trim();
+      const liveEnvId = conn ? (conn.currentEnvironmentId() || '').trim() : '';
+      if (conn && conn.ready && expectedEnvId !== '' && liveEnvId === expectedEnvId) {
+        this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
+        this.workflowThreadReturnTarget = undefined;
+        this.workflowReturnPage = 'workflows';
+        this.panelOpen = false;
+        this.prOpenTarget = {
+          localId: targetLocalId,
+          environmentId: expectedEnvId,
+          projectId: pr.projectId,
+          repository: pr.repository,
+          number: pr.number,
+          host: pr.host || '',
+          title: subject.title || '',
+          url: subject.url || '',
+          nonce: ++this.prOpenNonce
+        };
+        this.page = 'home-pulls';
+        return;
+      }
+      const fallbackUrl = workflowSafeWebUrl(subject.url);
+      if (fallbackUrl !== null) {
+        void this.openExternalUrl(fallbackUrl);
+        return;
+      }
+      this.status = '对应环境未连接，无法打开拉取请求';
+      return;
+    }
+    const threadId = workflowReferenceThreadId(subject);
+    if (threadId !== null) {
+      const addr = subject.address !== null ? optionalRecord(subject.address) : undefined;
+      const remoteEnvId = addr && typeof addr.environmentId === 'string' ? addr.environmentId.trim() : '';
+      void this.openWorkflowThread(localId, environmentId, threadId, remoteEnvId);
+      return;
+    }
+    const safeUrl = workflowSafeWebUrl(subject.url);
+    if (safeUrl !== null) {
+      void this.openExternalUrl(safeUrl);
+      return;
+    }
+    this.status = '暂不支持直接打开此主题';
   }
 
   private hasEnabledEnvironment(): boolean {
@@ -6702,6 +7754,7 @@ struct Index {
         },
         onConnect: (target: LinkedThreadTarget) => this.connectLinkedThreadEnvironment(target),
         onClose: () => {
+          this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
           this.panelOpen = false;
           this.linkedThreadTarget = undefined;
           this.linkedConnectNotice = '';
@@ -7009,7 +8062,7 @@ struct Index {
                 isFirst: true,
                 chevron: false,
                 disabled: !(this.ready && !this.busy && !this.draftMode),
-                onTap: () => this.watch(this.threadId)
+                onTap: () => { void this.watch(this.threadId); }
               })
               FormRow({
                 label: '会话状态、计划与子 Agent',
@@ -7103,7 +8156,14 @@ struct Index {
         settledLimit: this.settledLimit,
         searchOpen: this.searchOpen,
         bottomInset: 88,
-        onSelect: (thread: ScopedThread) => { this.sideThreadReturnStack = []; this.pendingScrollRestore = undefined; void this.openScopedThread(thread); },
+        onSelect: (thread: ScopedThread) => {
+          this.sideThreadReturnStack = [];
+          this.workflowThreadReturnTarget = undefined;
+          this.workflowReturnPage = 'workflows';
+          this.pendingScrollRestore = undefined;
+          this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
+          void this.openScopedThread(thread);
+        },
         onAction: (thread: ScopedThread, action: string) => { void this.threadAction(thread, action); },
         onSnooze: (thread: ScopedThread) => { this.snoozeThread = thread; this.openPanel('snooze'); },
         onMove: (thread: ScopedThread, ordered: ScopedThread[], up: boolean) => {
@@ -8342,13 +9402,16 @@ struct Index {
   }
 
   private isRootTab(): boolean {
-    return this.page === 'sessions' || this.page === 'home-pulls' || this.page === 'usage' || this.page === 'settings';
+    return this.page === 'sessions' || this.page === 'home-pulls' || this.page === 'workflows' || this.page === 'usage' || this.page === 'settings';
   }
 
   private isChatSubpage(): boolean {
     if (this.page === 'files' || this.page === 'review' || this.page === 'git' ||
       this.page === 'pull-requests' || this.page === 'terminal' || this.page === 'preview' ||
       this.page === 'device-picker' || this.page === 'voice') {
+      return true;
+    }
+    if (this.page === 'workflow-run' && this.workflowReturnPage === 'pull-requests') {
       return true;
     }
     if (this.page === 'html-viewer') return this.htmlViewerEntry !== undefined;
@@ -8360,12 +9423,14 @@ struct Index {
   private showHomeBottomBar(): boolean {
     return (this.page === 'sessions' && !this.searchFocused) ||
       (this.page === 'home-pulls' && !this.homeTabDetailOpen) ||
+      this.page === 'workflows' ||
       (this.page === 'usage' && !this.homeTabDetailOpen) ||
       (this.page === 'settings' && !this.settingsSection);
   }
 
   private activeHomeTab(): HomeTab {
     if (this.page === 'home-pulls') return 'home-pulls';
+    if (this.page === 'workflows') return 'workflows';
     if (this.page === 'usage') return 'usage';
     if (this.page === 'settings') return 'settings';
     return 'sessions';
@@ -8373,11 +9438,39 @@ struct Index {
 
   private selectHomeTab(tab: HomeTab): void {
     this.homeTabDetailOpen = false;
+    this.prOpenTarget = undefined;
+    this.workflowThreadReturnTarget = undefined;
+    this.workflowReturnPage = 'workflows';
+    this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
     if (tab === 'settings') {
       this.settingsSection = '';
       void this.refreshSessions();
     }
     this.page = tab;
+  }
+
+  private keepHomePullsMounted(): boolean {
+    if (this.page === 'home-pulls') return true;
+    if (this.page === 'workflow-run' && this.workflowReturnPage === 'home-pulls') return true;
+    if (this.page === 'linked-thread' && this.linkedThreadReturnPage === 'workflow-run' &&
+      this.workflowReturnPage === 'home-pulls') return true;
+    if (this.workflowThreadReturnTarget && this.workflowThreadReturnTarget.returnPage === 'home-pulls' &&
+      (this.page === 'chat' || this.isChatSubpage())) return true;
+    return false;
+  }
+
+  private keepChatPullRequestsMounted(): boolean {
+    if (this.page === 'pull-requests') return true;
+    if (this.page === 'workflow-run' && this.workflowReturnPage === 'pull-requests') return true;
+    if (this.page === 'linked-thread' && this.linkedThreadReturnPage === 'workflow-run' &&
+      this.workflowReturnPage === 'pull-requests') return true;
+    if (this.workflowThreadReturnTarget && this.workflowThreadReturnTarget.returnPage === 'pull-requests' &&
+      (this.page === 'chat' || this.isChatSubpage())) return true;
+    return false;
+  }
+
+  private isHomePullsWithWorkflowOverlay(): boolean {
+    return this.keepHomePullsMounted() && this.page !== 'home-pulls';
   }
 
   private toggleHomeSearch(): void {
@@ -8392,6 +9485,39 @@ struct Index {
         try { this.getUIContext().getFocusController().requestFocus('thread-search'); } catch (_) {}
       }
     }, 50);
+  }
+
+  @Builder
+  workflowRunView() {
+    WorkflowRunPanel({
+      connection: this.workflowRunConnection(),
+      localId: this.workflowRunLocalId,
+      environmentId: this.workflowRunEnvironmentId,
+      environmentLabel: this.workflowRunEnvironmentLabel(),
+      runId: this.workflowRunId,
+      snapshot: this.workflowRunCanRead() && this.workflowRunWorkflowsEnabled()
+        ? this.workflowSnapshots.get(this.workflowRunLocalId) : undefined,
+      snapshotRevision: this.workflowRevision,
+      sessionId: this.workflowSessionId(this.workflowRunConnection()),
+      canRead: this.workflowRunCanRead(),
+      workflowsEnabled: this.workflowRunWorkflowsEnabled(),
+      canOperate: this.workflowRunCanOperate(),
+      resolveThreadOpenMode: (threadId: string, remoteEnvironmentId: string): 'direct' | 'linked' | 'unavailable' =>
+        this.resolveWorkflowThreadOpenMode(this.workflowRunLocalId, this.workflowRunEnvironmentId, threadId, remoteEnvironmentId),
+      onBack: () => { this.leaveWorkflowRun(); },
+      onOpenRun: (runId: string) => { this.openNestedWorkflowRun(runId); },
+      onOpenThread: (threadId: string, remoteEnvironmentId: string) => {
+        void this.openWorkflowThread(this.workflowRunLocalId, this.workflowRunEnvironmentId, threadId, remoteEnvironmentId);
+      },
+      onOpenSubject: (subject: WorkflowRunSubject) => {
+        this.openWorkflowSubject(this.workflowRunLocalId, this.workflowRunEnvironmentId, subject);
+      },
+      onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); },
+      onRefreshList: () => { this.refreshWorkflows(); },
+      onAccessDeniedOrDisabled: (localId: string, sourceClient: T3Client, clientGen: number, error: Object) => {
+        this.handleWorkflowAccessOrOffError(localId, sourceClient, clientGen, error);
+      }
+    })
   }
 
   build() {
@@ -8409,53 +9535,93 @@ struct Index {
             })
           }.width('100%').padding({ left: Space.page, right: Space.page, top: Space.xs, bottom: Space.xxs })
         }
-        if (this.page === 'share') {
-          ShareImportPanel({ shareId: this.shareId, parts: this.shareParts, destination: this.shareDestination, busy: this.savingShare,
-            attachments: this.shareAttachments, uploading: this.uploadingShare, uploadedCount: this.shareUploadedCount,
-            error: this.shareError, onEdit: (id: number, value: string) => this.editSharePart(id, value),
-            onRemove: (id: number) => this.removeSharePart(id),
-            onRemoveAttachment: (id: string) => this.removeShareAttachment(id), onCancelUpload: () => this.cancelShareUpload(),
-            loadThumbnail: (shareId: number, attachmentId: string, stillSelected: () => boolean): Promise<image.PixelMap> =>
-              this.previewShareAttachment(shareId, attachmentId, stillSelected),
-            onConfirm: () => { void this.confirmShare(); },
-            onChooseDestination: () => {
-              this.shareError = ''; this.openProjectPicker(true);
-            }, onCancel: () => { removeIncomingShare(this.shareId); this.page = 'sessions'; } })
-        } else if (this.page === 'settings') {
-          SettingsPanel({ environments: this.environmentEntries, projects: this.scopedProjects, connection: client, connectionReady: this.ready,
-            activeLocalId: this.selectedLocalId,
-            scheduledConnectionKey: this.scheduledConnectionKey,
-            settingsWriteAllowed: this.settingsWriteAllowed,
-            embedded: true, bottomInset: 88,
-            connectionFor: (localId: string): T3Client | undefined => this.registry().clients.get(localId), section: $settingsSection, groupingMode: workspacePrefs.projectGroupingMode, projectCount: this.projectGroups.length,
-            archivedCount: this.archivedThreadCount(), environmentCount: this.environmentEntries.filter((entry: EnvironmentEntry) => !entry.deleting).length,
-            cloudConfigured: this.cloudConfigured, cloudSignedIn: this.cloudSignedIn,
-            cloudAccountLabel: this.cloudAccountSummary(), cloudCustomConfig: this.cloudCustomConfig,
-            onBack: () => this.page = 'sessions', onEnvironments: () => this.openPanel('server'),
-            onCloudAccount: () => this.openCloudPanel(''),
-            onProjects: () => this.openProjectOverview(), onArchive: () => this.openArchive(),
-            onGrouping: (mode: string) => this.chooseGrouping(mode),
-            workingShelfEnabled: this.shelves.workingShelfEnabled,
-            onWorkingShelf: async (enabled: boolean): Promise<void> => {
-              await setWorkingShelfEnabled(enabled);
-              this.rebuildWorkspace();
-            } })
-        } else if (this.page === 'home-pulls') {
-          PullRequestsPanel({ connection: client,
-            environments: this.environmentEntries,
-            projects: this.scopedProjects,
-            activeLocalId: this.selectedLocalId,
-            connectionFor: (localId: string): T3Client | undefined => this.registry().clients.get(localId),
-            projectId: '', projectLabel: '',
-            embedded: true, bottomInset: 88,
-            onDetailChange: (open: boolean) => { this.homeTabDetailOpen = open; },
-            onBack: () => { this.homeTabDetailOpen = false; this.page = 'sessions'; },
-            onStatus: (value: string) => this.status = value,
-            onCopy: (value: string) => { void this.copy(value); },
-            onStartAgentTask: (localId: string, projectId: string, prompt: string) => {
-              void this.startPrAgentTask(localId, projectId, prompt);
-            } })
-        } else if (this.page === 'usage') {
+        Stack() {
+          if (this.keepHomePullsMounted()) {
+            Column() {
+              PullRequestsPanel({ connection: client,
+                environments: this.environmentEntries,
+                projects: this.scopedProjects,
+                activeLocalId: this.selectedLocalId,
+                connectionFor: (localId: string): T3Client | undefined => this.registry().clients.get(localId),
+                projectId: '', projectLabel: '',
+                embedded: true, bottomInset: 88,
+                refreshTick: this.workflowRevision,
+                openTarget: this.prOpenTarget,
+                onConsumeOpenTarget: (token: number) => { this.consumePullRequestOpenTarget(token); },
+                onDetailChange: (open: boolean) => { this.homeTabDetailOpen = open; },
+                onBack: () => {
+                  this.homeTabDetailOpen = false;
+                  this.prOpenTarget = undefined;
+                  this.workflowThreadReturnTarget = undefined;
+                  this.workflowReturnPage = 'workflows';
+                  this.page = 'sessions';
+                },
+                onStatus: (value: string) => this.status = value,
+                onCopy: (value: string) => { void this.copy(value); },
+                onStartAgentTask: (localId: string, projectId: string, prompt: string) => {
+                  void this.startPrAgentTask(localId, projectId, prompt);
+                },
+                onOpenWorkflowRun: (localId: string, environmentId: string, runId: string) => {
+                  this.openWorkflowRunFromPullRequest(localId, environmentId, runId, 'home-pulls');
+                } })
+            }
+            .width('100%')
+            .height('100%')
+            .visibility(this.page === 'home-pulls' ? Visibility.Visible : Visibility.None)
+            .enabled(this.page === 'home-pulls')
+            .hitTestBehavior(this.page === 'home-pulls' ? HitTestMode.Default : HitTestMode.None)
+            .accessibilityLevel(this.page === 'home-pulls' ? 'auto' : 'no-hide-descendants')
+          }
+
+          if (this.page !== 'home-pulls') {
+            Column() {
+              if (this.page === 'share') {
+                ShareImportPanel({ shareId: this.shareId, parts: this.shareParts, destination: this.shareDestination, busy: this.savingShare,
+                  attachments: this.shareAttachments, uploading: this.uploadingShare, uploadedCount: this.shareUploadedCount,
+                  error: this.shareError, onEdit: (id: number, value: string) => this.editSharePart(id, value),
+                  onRemove: (id: number) => this.removeSharePart(id),
+                  onRemoveAttachment: (id: string) => this.removeShareAttachment(id), onCancelUpload: () => this.cancelShareUpload(),
+                  loadThumbnail: (shareId: number, attachmentId: string, stillSelected: () => boolean): Promise<image.PixelMap> =>
+                    this.previewShareAttachment(shareId, attachmentId, stillSelected),
+                  onConfirm: () => { void this.confirmShare(); },
+                  onChooseDestination: () => {
+                    this.shareError = ''; this.openProjectPicker(true);
+                  }, onCancel: () => { removeIncomingShare(this.shareId); this.page = 'sessions'; } })
+              } else if (this.page === 'settings') {
+                SettingsPanel({ environments: this.environmentEntries, projects: this.scopedProjects, connection: client, connectionReady: this.ready,
+                  activeLocalId: this.selectedLocalId,
+                  scheduledConnectionKey: this.scheduledConnectionKey,
+                  settingsWriteAllowed: this.settingsWriteAllowed,
+                  embedded: true, bottomInset: 88,
+                  connectionFor: (localId: string): T3Client | undefined => this.registry().clients.get(localId), section: $settingsSection, groupingMode: workspacePrefs.projectGroupingMode, projectCount: this.projectGroups.length,
+                  archivedCount: this.archivedThreadCount(), environmentCount: this.environmentEntries.filter((entry: EnvironmentEntry) => !entry.deleting).length,
+                  cloudConfigured: this.cloudConfigured, cloudSignedIn: this.cloudSignedIn,
+                  cloudAccountLabel: this.cloudAccountSummary(), cloudCustomConfig: this.cloudCustomConfig,
+                  onBack: () => this.page = 'sessions', onEnvironments: () => this.openPanel('server'),
+                  onCloudAccount: () => this.openCloudPanel(''),
+                  onProjects: () => this.openProjectOverview(), onArchive: () => this.openArchive(),
+                  onGrouping: (mode: string) => this.chooseGrouping(mode),
+                  workingShelfEnabled: this.shelves.workingShelfEnabled,
+                  onWorkingShelf: async (enabled: boolean): Promise<void> => {
+                    await setWorkingShelfEnabled(enabled);
+                    this.rebuildWorkspace();
+                  } })
+              } else if (this.page === 'workflows') {
+                WorkflowsPanel({
+                  entries: this.workflowEntries,
+                  refreshTick: this.workflowRevision,
+                  onRefresh: () => { this.refreshWorkflows(); },
+                  onOpenRun: (localId: string, environmentId: string, runId: string) => {
+                    this.openWorkflowRun(localId, environmentId, runId, 'workflows');
+                  },
+                  onOpenSubject: (localId: string, environmentId: string, subject: WorkflowRunSubject) => {
+                    this.openWorkflowSubject(localId, environmentId, subject);
+                  },
+                  onOpenLabs: () => { this.openWorkflowLabs(); }
+                })
+              } else if (this.page === 'workflow-run' && this.workflowReturnPage !== 'pull-requests') {
+                this.workflowRunView()
+              } else if (this.page === 'usage') {
           UsagePanel({ connection: client, environments: this.environmentEntries,
             connectionFor: (localId: string): T3Client | undefined => this.registry().clients.get(localId),
             embedded: true, bottomInset: 88,
@@ -8537,7 +9703,7 @@ struct Index {
             Row({ space: Space.xxs }) {
               IconButton({
                 icon: $r('app.media.ui_back'),
-                label: this.sideThreadReturnStack.length > 0 ? '返回父会话' : '返回会话列表',
+                label: this.sideThreadReturnStack.length > 0 ? '返回父会话' : (this.workflowThreadReturnTarget ? '返回工作流' : '返回会话列表'),
                 onTap: () => { void this.leaveChatOrReturnParent(); }
               })
               Column() {
@@ -8593,7 +9759,37 @@ struct Index {
           .hitTestBehavior(this.page === 'chat' ? HitTestMode.Default : HitTestMode.Block)
           .accessibilityLevel(this.page === 'chat' ? 'auto' : 'no-hide-descendants')
 
-          if (this.page !== 'chat') {
+          if (this.keepChatPullRequestsMounted()) {
+            Column() {
+              PullRequestsPanel({
+                connection: (this.pullRequestsLocalId ? this.registry().clients.get(this.pullRequestsLocalId) : undefined) || client,
+                environments: this.environmentEntries,
+                activeLocalId: this.pullRequestsLocalId || this.selectedLocalId,
+                connectionFor: (localId: string): T3Client | undefined => this.registry().clients.get(localId),
+                projectId: this.pullRequestsProjectId || this.projectId,
+                projectLabel: this.pullRequestsProjectLabel || this.projects.find((project: ProjectView) => project.id === this.projectId)?.label || '',
+                refreshTick: this.workflowRevision,
+                onBack: () => { this.workflowReturnPage = 'workflows'; this.page = 'chat'; },
+                onStatus: (value: string) => this.status = value,
+                onCopy: (value: string) => { void this.copy(value); },
+                onStartAgentTask: (localId: string, projectId: string, prompt: string) => {
+                  void this.startPrAgentTask(localId, projectId, prompt);
+                },
+                onOpenWorkflowRun: (localId: string, environmentId: string, runId: string) => {
+                  this.openWorkflowRunFromPullRequest(localId || this.pullRequestsLocalId || this.selectedLocalId, environmentId, runId, 'pull-requests');
+                }
+              })
+            }
+            .width('100%')
+            .height('100%')
+            .backgroundColor($r('app.color.group'))
+            .visibility(this.page === 'pull-requests' ? Visibility.Visible : Visibility.None)
+            .enabled(this.page === 'pull-requests')
+            .hitTestBehavior(this.page === 'pull-requests' ? HitTestMode.Default : HitTestMode.None)
+            .accessibilityLevel(this.page === 'pull-requests' ? 'auto' : 'no-hide-descendants')
+          }
+
+          if (this.page !== 'chat' && this.page !== 'pull-requests') {
             Column() {
               if (this.page === 'voice') {
                 VoiceInputPanel({ onBack: () => this.page = 'chat', onInsert: (value: string) => this.insertVoice(value) })
@@ -8809,14 +10005,8 @@ struct Index {
                   checkpoints: this.draftMode ? [] : client.threadCheckpoints(),
                   onBack: () => this.page = 'chat',
                   onStatus: (value: string) => this.reportScopedGitStatus(this.selectedLocalId, this.threadId, value) })
-              } else if (this.page === 'pull-requests') {
-                PullRequestsPanel({ connection: client, projectId: this.projectId,
-                  projectLabel: this.projects.find((project: ProjectView) => project.id === this.projectId)?.label || '',
-                  onBack: () => this.page = 'chat', onStatus: (value: string) => this.status = value,
-                  onCopy: (value: string) => { void this.copy(value); },
-                  onStartAgentTask: (localId: string, projectId: string, prompt: string) => {
-                    void this.startPrAgentTask(localId, projectId, prompt);
-                  } })
+              } else if (this.page === 'workflow-run' && this.workflowReturnPage === 'pull-requests') {
+                this.workflowRunView()
               } else if (this.page === 'linked-thread' && this.linkedThreadTarget) {
                 LinkedThreadPanel({
                   target: this.linkedThreadTarget,
@@ -8908,6 +10098,14 @@ struct Index {
           }.width('100%').layoutWeight(1).backgroundColor($r('app.color.screen'))
             .borderRadius({ topLeft: 26, topRight: 26 }).clip(true)
         }
+            }
+            .width('100%')
+            .height('100%')
+            .backgroundColor($r('app.color.group'))
+          }
+        }
+        .width('100%')
+        .layoutWeight(1)
       }.width('100%').height('100%')
       if (this.undoNotice || this.showHomeBottomBar()) {
         Column({ space: Space.xs }) {
@@ -8926,6 +10124,7 @@ struct Index {
           }
           if (this.showHomeBottomBar()) {
             HomeBottomBar({ activeTab: this.activeHomeTab(),
+              workflowsBadgeCount: this.workflowsNeedsYouCount(),
               onSelectTab: (tab: HomeTab) => this.selectHomeTab(tab),
               onNewTask: () => { void this.startNewTask(); } })
           }
@@ -9023,6 +10222,7 @@ struct Index {
         showClose: false,
         onWillDismiss: (action: DismissSheetAction) => {
           if (this.panel !== 'peer-link' || !this.busy) {
+            this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
             if (this.panel === 'mcp-app') this.fullscreenMcpApp = undefined;
             if (this.panel === 'connection-new') {
               this.credential = '';

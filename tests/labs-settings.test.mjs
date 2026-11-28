@@ -109,3 +109,152 @@ test('writes have no replay on RPC failure or mismatched readback', async () => 
   await assert.rejects(api.writeLabsSetting(connection, 'a', fast, true), /回读/);
   assert.equal(writes, 2);
 });
+
+test('Labs workflowsEnabled reads directly from settings, handles older servers, locks, and readback', async () => {
+  const wf = 'workflowsEnabled';
+  // Older server omits workflowsEnabled -> value is undefined and writes are refused.
+  const older = config('old', {});
+  const olderView = api.labsSettings(older, 'old');
+  assert.deepEqual(olderView.workflowsEnabled, { value: undefined, locked: false });
+
+  // Modern server exposes boolean workflowsEnabled even with empty capabilities.
+  const state = {
+    environment: { environmentId: 'a', capabilities: {} },
+    settings: { [linked]: false, [fast]: false, [wf]: false }
+  };
+  assert.deepEqual(api.labsSettings(state, 'a').workflowsEnabled, { value: false, locked: false });
+
+  // Non-boolean value from malformed server degrades to undefined.
+  const malformed = {
+    environment: { environmentId: 'a', capabilities: {} },
+    settings: { [wf]: 'true' }
+  };
+  assert.equal(api.labsSettings(malformed, 'a').workflowsEnabled.value, undefined);
+
+  // Organization lock blocks mutation.
+  const lockedState = {
+    environment: { environmentId: 'a', capabilities: {} },
+    settings: { [wf]: false },
+    managedPolicy: { organization: 'Acme', lockedSettings: [wf] }
+  };
+  assert.deepEqual(api.labsSettings(lockedState, 'a').workflowsEnabled, { value: false, locked: true });
+  const lockedConn = {
+    ready: true,
+    canScope: () => true,
+    rpcRequest: async method => {
+      assert.equal(method, 'server.getConfig');
+      return lockedState;
+    }
+  };
+  await assert.rejects(api.writeLabsSetting(lockedConn, 'a', wf, true), /组织/);
+
+  // Successful write + readback verification.
+  const calls = [];
+  const conn = {
+    ready: true,
+    canScope: scope => scope === 'settings:write',
+    rpcRequest: async (method, payload, _timeout, fatal) => {
+      calls.push({ method, payload, fatal });
+      if (method === 'server.updateSettings') Object.assign(state.settings, payload.patch);
+      return state;
+    }
+  };
+  const enabled = await api.writeLabsSetting(conn, 'a', wf, true);
+  assert.deepEqual(enabled.workflowsEnabled, { value: true, locked: false });
+  assert.deepEqual(calls, [
+    { method: 'server.getConfig', payload: {}, fatal: false },
+    { method: 'server.updateSettings', payload: { patch: { [wf]: true } }, fatal: false },
+    { method: 'server.getConfig', payload: {}, fatal: false }
+  ]);
+
+  // Older server missing field refuses writes without sending updateSettings.
+  const olderCalls = [];
+  const olderConn = {
+    ready: true,
+    canScope: () => true,
+    rpcRequest: async (method, payload) => {
+      olderCalls.push({ method, payload });
+      return older;
+    }
+  };
+  await assert.rejects(api.writeLabsSetting(olderConn, 'old', wf, true), /支持/);
+  assert.equal(olderCalls.filter(call => call.method === 'server.updateSettings').length, 0);
+
+  // Mismatched readback fails closed.
+  const mismatchConn = {
+    ready: true,
+    canScope: () => true,
+    rpcRequest: async () => ({
+      environment: { environmentId: 'a', capabilities: {} },
+      settings: { [wf]: false }
+    })
+  };
+  await assert.rejects(api.writeLabsSetting(mismatchConn, 'a', wf, true), /回读/);
+});
+
+test('writeLabsSetting and writeAgentFeedbackMode fail closed when session scope is pending or failed (undefined)', async () => {
+  const wf = 'workflowsEnabled';
+  // 1. Delayed /api/auth/session response: canScope returns undefined until session resolves
+  const pendingCalls = [];
+  let sessionScope = undefined;
+  const liveState = {
+    environment: { environmentId: 'a', capabilities: { peerLinks: true, agentFeedback: true } },
+    settings: { [linked]: false, [wf]: false, agentFeedback: { mode: 'off' } }
+  };
+  const delayedConn = {
+    ready: true,
+    canScope: () => sessionScope,
+    rpcRequest: async (method, payload) => {
+      pendingCalls.push({ method, payload });
+      if (method === 'server.updateSettings') {
+        Object.assign(liveState.settings, payload.patch);
+      }
+      return liveState;
+    }
+  };
+  await assert.rejects(api.writeLabsSetting(delayedConn, 'a', wf, true), /权限/);
+  await assert.rejects(api.writeAgentFeedbackMode(delayedConn, 'a', 'auto'), /权限/);
+  assert.equal(pendingCalls.length, 0);
+
+  // Once session resolves to true, writes succeed normally
+  sessionScope = true;
+  assert.equal((await api.writeLabsSetting(delayedConn, 'a', wf, true)).workflowsEnabled.value, true);
+  assert.equal((await api.writeAgentFeedbackMode(delayedConn, 'a', 'auto')).agentFeedback.value, 'auto');
+
+  // 2. Failed /api/auth/session fetch leaves canScope() === undefined permanently
+  const failedCalls = [];
+  const failedConn = {
+    ready: true,
+    canScope: () => undefined,
+    rpcRequest: async (method, payload) => {
+      failedCalls.push({ method, payload });
+      return liveState;
+    }
+  };
+  await assert.rejects(api.writeLabsSetting(failedConn, 'a', linked, true), /权限/);
+  await assert.rejects(api.writeAgentFeedbackMode(failedConn, 'a', 'on-request'), /权限/);
+  assert.equal(failedCalls.length, 0);
+
+  // 3. Re-check after readLabsSettings also fails closed if scope becomes undefined mid-flight
+  let midScope = true;
+  const midCalls = [];
+  const midFlightState = {
+    environment: { environmentId: 'a', capabilities: { peerLinks: true, agentFeedback: true } },
+    settings: { [linked]: false, [wf]: false, agentFeedback: { mode: 'off' } }
+  };
+  const midDropConn = {
+    ready: true,
+    canScope: () => midScope,
+    rpcRequest: async (method, payload) => {
+      midCalls.push({ method, payload });
+      if (method === 'server.getConfig') {
+        midScope = undefined;
+      }
+      return midFlightState;
+    }
+  };
+  await assert.rejects(api.writeLabsSetting(midDropConn, 'a', wf, true), /权限/);
+  midScope = true;
+  await assert.rejects(api.writeAgentFeedbackMode(midDropConn, 'a', 'auto'), /权限/);
+  assert.equal(midCalls.filter(call => call.method === 'server.updateSettings').length, 0);
+});

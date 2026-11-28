@@ -2,11 +2,22 @@ import { TopBar } from './ui/TopBar';
 import { GroupCard } from './ui/GroupCard';
 import { AppButton } from './ui/AppButton';
 import { IconButton } from './ui/IconButton';
-import { StatusBadge } from './ui/StatusBadge';
+import { BadgeTone, StatusBadge } from './ui/StatusBadge';
 import { FontSize, LineHeight, Radius, Sizes, Space, Weight } from '../common/Theme';
 import { EnvironmentEntry } from '../protocol/Environment';
 import { ScopedProject } from '../protocol/Projects';
 import { T3Client } from '../services/T3Client';
+import {
+  allWorkflowRunNodes,
+  groupWorkflowRuns,
+  parseWorkflowRunsAbout,
+  readWorkflowQuestion,
+  WorkflowRunNode,
+  workflowRunsAboutPayload,
+  workflowRunState,
+  WorkflowRunTone
+} from '../protocol/Workflows';
+import { WorkflowChip } from './WorkflowsPanel';
 import {
   deletePullRequestSavedView,
   localPullRequestSavedViews,
@@ -32,7 +43,7 @@ import { buildStackMergeHeads, canEnableStackAutoMerge, collectPullRequestStackN
   ReviewGuideNote, ReviewGuideStop, PullRequestActivityView, PullRequestCommentView, PullRequestThreadCommentView,
   PullRequestThreadView, PullRequestCheckView, singlePullRequestMergeAllowed, tagPullRequestRows,
   updateConfirmedPullRequestStackCache } from '../protocol/R5';
-import { configEnvironmentId, record, text } from '../protocol/Wire';
+import { configEnvironmentId, optionalRecord, record, text } from '../protocol/Wire';
 import { MarkdownView } from './MarkdownView';
 
 interface PullRequestListTarget {
@@ -50,6 +61,18 @@ interface PullRequestTargetFetchResult {
   errorMessage: string;
 }
 
+export interface PullRequestOpenTarget {
+  localId: string;
+  environmentId?: string;
+  projectId: string;
+  repository: string;
+  number: number;
+  host?: string;
+  title?: string;
+  url?: string;
+  nonce: number;
+}
+
 @Component
 export struct PullRequestsPanel {
   @StorageProp('t3CodeFontSize') codeFontSize: number = 13;
@@ -63,11 +86,15 @@ export struct PullRequestsPanel {
   @Prop projectLabel: string = '';
   @Prop embedded: boolean = false;
   @Prop bottomInset: number = 0;
+  @Prop @Watch('onRefreshTick') refreshTick: number = 0;
+  @Prop @Watch('openTargetChanged') openTarget: PullRequestOpenTarget | undefined = undefined;
+  onConsumeOpenTarget: (token: number) => void = () => {};
   onDetailChange: (open: boolean) => void = () => {};
   onBack: () => void = () => {};
   onStatus: (value: string) => void = () => {};
   onCopy: (value: string) => void = () => {};
   onStartAgentTask: (localId: string, projectId: string, prompt: string) => void = () => {};
+  onOpenWorkflowRun: (localId: string, environmentId: string, runId: string) => void = () => {};
 
   @State rows: PullRequestRow[] = [];
   @State filter: string = 'open';
@@ -129,9 +156,15 @@ export struct PullRequestsPanel {
   @State stackError: string = '';
   @State reviewedHeadSha: string = '';
   @State draftsStaleHead: boolean = false;
+  @State aboutWorkflowRuns: WorkflowRunNode[] = [];
 
   private alive: boolean = false;
   private readRevision: number = 0;
+  private aboutWorkflowGen: number = 0;
+  private aboutWorkflowLoadedKey: string = '';
+  private aboutWorkflowDeniedKey: string = '';
+  private detailExpectedEnvId: string = '';
+  private lastOpenTargetNonce: number = 0;
   private readingDetail: boolean = false;
   private loadedEnvironmentId: string = '';
   private draftsHeadSha: string = '';
@@ -146,13 +179,106 @@ export struct PullRequestsPanel {
   aboutToAppear(): void {
     this.alive = true;
     this.savedViews = localPullRequestSavedViews();
+    if (this.consumePendingOpenTarget()) {
+      return;
+    }
     void this.loadList();
   }
   aboutToDisappear(): void {
     this.alive = false;
     this.readRevision++;
+    this.invalidateAboutWorkflowRuns();
     this.detailConnection = undefined;
+    this.detailExpectedEnvId = '';
     this.finishDetailRead();
+  }
+
+  private openTargetChanged(): void {
+    this.consumePendingOpenTarget();
+  }
+
+  private consumePendingOpenTarget(): boolean {
+    const target = this.openTarget;
+    if (!this.alive || !target || target.nonce === this.lastOpenTargetNonce) return false;
+    this.lastOpenTargetNonce = target.nonce;
+    this.onConsumeOpenTarget(target.nonce);
+    void this.openFromTarget(target);
+    return true;
+  }
+
+  private clientEnvironmentId(connection: T3Client | undefined): string {
+    if (!connection) return '';
+    if (typeof connection.currentEnvironmentId === 'function') {
+      const live = connection.currentEnvironmentId();
+      if (live) return live.trim();
+    }
+    return configEnvironmentId(connection.config).trim();
+  }
+
+  private resolveStrictTargetClient(target: PullRequestOpenTarget): T3Client | undefined {
+    const localId = (target.localId || '').trim();
+    const expectedEnvId = (target.environmentId || '').trim();
+    if (!localId || !expectedEnvId || !this.connectionFor) return undefined;
+    if (this.environments && this.environments.length > 0) {
+      const entry = this.enabledEnvironments().find((item: EnvironmentEntry) => item.localId === localId);
+      if (!entry) return undefined;
+      if (entry.environmentId && entry.environmentId !== expectedEnvId) return undefined;
+    }
+    const conn = this.connectionFor(localId);
+    if (!conn || conn.ready !== true) return undefined;
+    const actualEnvId = this.clientEnvironmentId(conn);
+    if (!actualEnvId || actualEnvId !== expectedEnvId) return undefined;
+    return conn;
+  }
+
+  private async openFromTarget(target: PullRequestOpenTarget): Promise<void> {
+    if (target.nonce !== undefined && target.nonce !== this.lastOpenTargetNonce) {
+      this.lastOpenTargetNonce = target.nonce;
+      this.onConsumeOpenTarget(target.nonce);
+    }
+    const expectedEnvId = (target.environmentId || '').trim();
+    if (!expectedEnvId) {
+      const message = '目标拉取请求缺少环境标识，已取消打开';
+      this.error = message;
+      this.onStatus(message);
+      return;
+    }
+    const strictConn = this.resolveStrictTargetClient(target);
+    if (!strictConn) {
+      const message = '目标拉取请求所属环境不可用或身份不匹配，已取消打开';
+      this.error = message;
+      this.onStatus(message);
+      return;
+    }
+    const envEntry = target.localId
+      ? this.enabledEnvironments().find((item: EnvironmentEntry) => item.localId === target.localId)
+      : undefined;
+    const synthetic: PullRequestRow = {
+      provider: '',
+      host: target.host || '',
+      projectId: target.projectId,
+      projectTitle: '',
+      repository: target.repository,
+      number: target.number,
+      title: target.title || ('#' + String(target.number)),
+      url: target.url || '',
+      author: '',
+      headBranch: '',
+      baseBranch: '',
+      state: 'open',
+      draft: false,
+      additions: 0,
+      deletions: 0,
+      updatedAt: '',
+      reviewDecision: '',
+      checksState: '',
+      labels: [],
+      stackPosition: 0,
+      stackSize: 0,
+      localId: target.localId,
+      environmentLabel: envEntry ? (envEntry.label || envEntry.environmentId) : ''
+    };
+    await this.open(synthetic, strictConn, expectedEnvId);
   }
 
   private finishDetailRead(): void {
@@ -220,14 +346,13 @@ export struct PullRequestsPanel {
 
   private clientForRow(row: PullRequestRow | undefined): T3Client | undefined {
     if (row && row.localId) {
-      const found = this.resolveClient(row.localId);
-      if (found) return found;
+      return this.resolveClient(row.localId);
     }
     return this.connection;
   }
 
   private activeDetailClient(): T3Client | undefined {
-    return this.detailConnection || this.clientForRow(this.selected) || this.connection;
+    return this.detailConnection || this.clientForRow(this.selected) || (this.selected?.localId ? undefined : this.connection);
   }
 
   private listTargets(): PullRequestListTarget[] {
@@ -310,7 +435,12 @@ export struct PullRequestsPanel {
   }
 
   private scopeChanged(): void {
-    if (!this.alive || this.selected) return;
+    if (!this.alive) return;
+    if (this.selected) {
+      this.syncAboutWorkflowAccess();
+      return;
+    }
+    this.invalidateAboutWorkflowRuns();
     if (this.selectedEnvLocalId && !this.selectedEnvironmentEntry()) {
       this.selectedEnvLocalId = '';
     }
@@ -615,14 +745,30 @@ export struct PullRequestsPanel {
     this.stackError = errorMessage;
   }
 
-  private async open(row: PullRequestRow): Promise<void> {
-    const connection = this.clientForRow(row);
+  private async open(
+    row: PullRequestRow,
+    strictConnection?: T3Client,
+    expectedEnvironmentId?: string
+  ): Promise<void> {
+    const connection = strictConnection !== undefined ? strictConnection : this.clientForRow(row);
     if (!this.alive || !connection || (this.busy && !this.readingDetail)) return;
     const previousKey = this.currentPrKey();
     const nextKey = this.prKeyFor(row);
     const nextEnvId = this.envIdFor(connection, row);
     const isDifferentPr = !previousKey || previousKey !== nextKey ||
       (!!this.loadedEnvironmentId && this.loadedEnvironmentId !== nextEnvId);
+    const targetEnvId = (expectedEnvironmentId !== undefined
+      ? expectedEnvironmentId
+      : (!isDifferentPr ? this.detailExpectedEnvId : '')).trim();
+    if (targetEnvId) {
+      const liveEnvId = this.clientEnvironmentId(connection);
+      if (!liveEnvId || liveEnvId !== targetEnvId) {
+        const message = '目标环境身份不匹配，已取消打开 PR';
+        this.error = message;
+        this.onStatus(message);
+        return;
+      }
+    }
     const previousReviewedHead = isDifferentPr ? '' : this.reviewedHeadSha.trim();
     const revision = ++this.readRevision;
     const generation = connection.generationValue();
@@ -631,6 +777,7 @@ export struct PullRequestsPanel {
     const repository = row.repository;
     const number = row.number;
     this.detailConnection = connection;
+    this.detailExpectedEnvId = targetEnvId;
     const current = (): boolean => this.readCurrent(connection, generation, revision, projectId) &&
       !!this.selected && (this.selected.projectId || this.projectId) === rowProjectId &&
       this.selected.repository === repository && this.selected.number === number;
@@ -643,6 +790,7 @@ export struct PullRequestsPanel {
       this.lineEnd = -1;
     }
     this.detail = undefined; this.activity = undefined; this.patchFiles = []; this.diffError = '';
+    this.invalidateAboutWorkflowRuns();
     this.selectedFile = ''; this.selectedHunk = '';
     this.error = ''; this.notice = '';
     this.guide = undefined; this.guideError = ''; this.guideBusy = false; this.activityError = '';
@@ -670,6 +818,12 @@ export struct PullRequestsPanel {
       const ref = pullRequestRef(rowProjectId, repository, number, row.host || '');
       const detail = await connection.pullRequestDetail(ref);
       if (!current()) return;
+      if (targetEnvId) {
+        const liveEnvIdAfter = this.clientEnvironmentId(connection);
+        if (!liveEnvIdAfter || liveEnvIdAfter !== targetEnvId) {
+          throw new Error('PR 详情所属环境与目标环境不匹配');
+        }
+      }
       if (detail.number !== number || detail.repository !== repository ||
         (rowProjectId && detail.projectId !== rowProjectId)) throw new Error('PR 详情与所选页面不匹配');
       const nextHead = (detail.headSha || '').trim();
@@ -690,6 +844,7 @@ export struct PullRequestsPanel {
       }
       const stackCacheEnvId = this.envIdFor(connection, row);
       this.loadedEnvironmentId = stackCacheEnvId;
+      void this.loadAboutWorkflowRuns(connection, row, detail, rowProjectId, true);
       const cachedAfterDetail = readConfirmedPullRequestStack(this.confirmedStacks, stackCacheEnvId, nextKey);
       if (pullRequestHasConflictingStackNumbers({
         row,
@@ -784,7 +939,9 @@ export struct PullRequestsPanel {
         this.error = (reason as Error).message;
         this.selected = undefined;
         this.detailConnection = undefined;
+        this.detailExpectedEnvId = '';
         this.loadedEnvironmentId = '';
+        this.invalidateAboutWorkflowRuns();
         this.stackLayers = [];
         this.stackNumber = undefined;
         this.stackBase = '';
@@ -830,9 +987,220 @@ export struct PullRequestsPanel {
     }
   }
 
+  private aboutWorkflowEnvironmentId(): string {
+    const activeClient = this.activeDetailClient();
+    if (activeClient) {
+      const liveId = activeClient.currentEnvironmentId();
+      if (liveId) return liveId;
+      const fromConfig = configEnvironmentId(activeClient.config);
+      if (fromConfig) return fromConfig;
+    }
+    const targetLocal = this.selected?.localId || this.activeLocalId || '';
+    if (targetLocal) {
+      const entry = (this.environments || []).find((item: EnvironmentEntry) => item.localId === targetLocal);
+      if (entry && entry.environmentId) return entry.environmentId;
+    }
+    return this.loadedEnvironmentId || '';
+  }
+
+  private canReadAboutWorkflows(connection: T3Client | undefined): boolean {
+    if (!connection || connection.ready !== true || connection.workflowsEnabled !== true) {
+      return false;
+    }
+    return connection.canScope('orchestration:read') === true;
+  }
+
+  private aboutWorkflowAccessSignature(connection: T3Client): string {
+    const canRead = typeof connection.canScope === 'function' ? connection.canScope('orchestration:read') : undefined;
+    return String(connection.generationValue()) + ':' +
+      (connection.workflowsEnabled === true ? '1' : '0') + ':' +
+      (canRead === true ? '1' : (canRead === false ? '0' : 'u'));
+  }
+
+  private aboutWorkflowDeniedKeyFor(connection: T3Client, prKey: string): string {
+    const aboutKey = String(connection.generationValue()) + ':' + prKey;
+    return aboutKey + '\0' + this.aboutWorkflowAccessSignature(connection);
+  }
+
+  private isAboutWorkflowDeniedError(error: Object | undefined): boolean {
+    if (error === undefined || error === null) return false;
+    const row = optionalRecord(error);
+    if (row) {
+      const tag = typeof row.errorTag === 'string' ? row.errorTag :
+        (typeof row._tag === 'string' ? row._tag : '');
+      if (tag === 'EnvironmentAuthorizationError' ||
+        tag === 'AuthorizationError' ||
+        tag === 'UnauthorizedError' ||
+        tag === 'ForbiddenError') {
+        return true;
+      }
+      const reason = typeof row.errorReason === 'string' ? row.errorReason.toLowerCase() : '';
+      if (reason === 'unauthorized' ||
+        reason === 'forbidden' ||
+        reason === 'permission_denied' ||
+        reason === 'disabled' ||
+        reason === 'workflows_disabled') {
+        return true;
+      }
+    }
+    const parts: string[] = [];
+    if (row) {
+      if (typeof row.errorMessage === 'string' && row.errorMessage) parts.push(row.errorMessage);
+      if (typeof row.message === 'string' && row.message) parts.push(row.message);
+      if (typeof row.errorFailure === 'string' && row.errorFailure) parts.push(row.errorFailure);
+    }
+    if (error instanceof Error && typeof error.message === 'string' && error.message) {
+      parts.push(error.message);
+    }
+    const combined = parts.join(' ');
+    if (!combined) return false;
+    return /workflows\s+are\s+off|workflows?\s+(?:is|are)?\s*disabled|工作流未开启|未开启工作流|工作流已关闭|权限不足|没有查看工作流的权限|没有操作工作流的权限|会话权限尚未确认|无权查看|无权操作|无权限|unauthorized|not\s+authorized|forbidden|permission\s+denied|missing\s+scope|insufficient\s+scope/i.test(combined);
+  }
+
+  private invalidateAboutWorkflowRuns(): void {
+    this.aboutWorkflowGen++;
+    this.aboutWorkflowLoadedKey = '';
+    this.aboutWorkflowDeniedKey = '';
+    if (this.aboutWorkflowRuns.length > 0) {
+      this.aboutWorkflowRuns = [];
+    }
+  }
+
+  private syncAboutWorkflowAccess(): void {
+    const conn = this.detailConnection;
+    if (!this.selected || !this.detail || !this.canReadAboutWorkflows(conn)) {
+      this.invalidateAboutWorkflowRuns();
+      return;
+    }
+    if (this.selected.localId) {
+      if (this.environments && this.environments.length > 0) {
+        const envStillEnabled = this.enabledEnvironments().some(
+          (entry: EnvironmentEntry) => entry.localId === this.selected!.localId
+        );
+        if (!envStillEnabled) {
+          this.invalidateAboutWorkflowRuns();
+          return;
+        }
+      }
+      if (this.connectionFor) {
+        const live = this.connectionFor(this.selected.localId);
+        if (live !== conn) {
+          this.invalidateAboutWorkflowRuns();
+          return;
+        }
+      }
+    }
+    if (this.detailExpectedEnvId) {
+      const liveEnvId = this.clientEnvironmentId(conn);
+      if (!liveEnvId || liveEnvId !== this.detailExpectedEnvId) {
+        this.invalidateAboutWorkflowRuns();
+        return;
+      }
+    }
+    const prKey = this.currentPrKey();
+    const currentKey = String(conn!.generationValue()) + ':' + prKey;
+    const currentDeniedKey = this.aboutWorkflowDeniedKeyFor(conn!, prKey);
+    if (this.aboutWorkflowDeniedKey && this.aboutWorkflowDeniedKey === currentDeniedKey) {
+      return;
+    }
+    if (this.aboutWorkflowLoadedKey !== currentKey) {
+      void this.loadAboutWorkflowRuns(conn!, this.selected, this.detail, this.selected.projectId || this.projectId, false);
+    }
+  }
+
+  private onRefreshTick(): void {
+    if (!this.alive) return;
+    this.syncAboutWorkflowAccess();
+  }
+
+  private async loadAboutWorkflowRuns(
+    connection: T3Client,
+    row: PullRequestRow,
+    detail: PullRequestDetailView,
+    rowProjectId: string,
+    force: boolean = false
+  ): Promise<void> {
+    const expectedKey = this.prKeyFor(row);
+    const deniedKey = this.aboutWorkflowDeniedKeyFor(connection, expectedKey);
+    if (force) {
+      this.aboutWorkflowDeniedKey = '';
+    } else if (this.aboutWorkflowDeniedKey && this.aboutWorkflowDeniedKey === deniedKey) {
+      return;
+    }
+    const gen = ++this.aboutWorkflowGen;
+    this.aboutWorkflowRuns = [];
+    this.aboutWorkflowLoadedKey = '';
+    if (!this.alive || !this.canReadAboutWorkflows(connection)) {
+      return;
+    }
+    const generation = connection.generationValue();
+    const prProjectId = detail.projectId || rowProjectId;
+    const prRepo = detail.repository || row.repository;
+    const prNumber = detail.number;
+    const subject = (detail.url || row.url || (prRepo + '#' + String(prNumber))).trim();
+    if (!subject || !prProjectId || !prRepo || !Number.isSafeInteger(prNumber) || prNumber <= 0) {
+      return;
+    }
+    this.aboutWorkflowLoadedKey = String(generation) + ':' + expectedKey;
+    try {
+      const prRef = record(pullRequestRef(prProjectId, prRepo, prNumber, row.host || ''));
+      const payload = workflowRunsAboutPayload(subject, prRef);
+      const raw = await connection.workflowRunsAbout(payload);
+      if (!this.alive || this.aboutWorkflowGen !== gen || this.detailConnection !== connection ||
+        !this.canReadAboutWorkflows(connection) ||
+        connection.generationValue() !== generation || this.currentPrKey() !== expectedKey) {
+        if (this.aboutWorkflowGen === gen) {
+          this.aboutWorkflowLoadedKey = '';
+          this.aboutWorkflowRuns = [];
+        }
+        return;
+      }
+      this.aboutWorkflowDeniedKey = '';
+      const about = parseWorkflowRunsAbout(raw);
+      const groups = groupWorkflowRuns([], about.runs, about.questions);
+      this.aboutWorkflowRuns = allWorkflowRunNodes(groups);
+    } catch (reason) {
+      if (this.alive && this.aboutWorkflowGen === gen) {
+        this.aboutWorkflowRuns = [];
+        this.aboutWorkflowLoadedKey = '';
+        if (this.isAboutWorkflowDeniedError(reason as Object)) {
+          this.aboutWorkflowDeniedKey = deniedKey;
+          if (typeof connection.refreshSessionAccess === 'function') {
+            void connection.refreshSessionAccess().catch(() => {});
+          }
+        }
+      }
+    }
+  }
+
+  private workflowRunTitle(node: WorkflowRunNode): string {
+    const title = node.run.title ? node.run.title.trim() : '';
+    return title || node.run.workflow || node.run.runId;
+  }
+
+  private workflowQuestionTitle(node: WorkflowRunNode): string {
+    if (node.questions.length === 0) return '';
+    return readWorkflowQuestion(node.questions[0]).title;
+  }
+
+  private workflowRunWord(node: WorkflowRunNode): string {
+    return workflowRunState(node).word;
+  }
+
+  private workflowRunBadgeTone(node: WorkflowRunNode): BadgeTone {
+    const tone: WorkflowRunTone = workflowRunState(node).tone;
+    if (tone === 'input') return 'warning';
+    if (tone === 'failed') return 'danger';
+    if (tone === 'working') return 'info';
+    if (tone === 'done') return 'success';
+    return 'neutral';
+  }
+
   private closeDetail(): void {
     this.readRevision++;
+    this.invalidateAboutWorkflowRuns();
     this.detailConnection = undefined;
+    this.detailExpectedEnvId = '';
     this.loadedEnvironmentId = '';
     this.finishDetailRead();
     this.clearReviewDrafts();
@@ -1859,6 +2227,7 @@ export struct PullRequestsPanel {
   }
 
   private selectEnvironment(localId: string): void {
+    this.invalidateAboutWorkflowRuns();
     this.selectedEnvLocalId = localId;
     if (localId && this.selectedProjectKey) {
       const choice = this.selectedProjectChoice();
@@ -2407,6 +2776,61 @@ export struct PullRequestsPanel {
   }
 
   @Builder
+  workflowAboutSection() {
+    if (this.aboutWorkflowRuns.length > 0 && this.canReadAboutWorkflows(this.detailConnection)) {
+      GroupCard({ title: '关联工作流运行' }) {
+        ForEach(this.aboutWorkflowRuns, (node: WorkflowRunNode, index: number) => {
+          Row({ space: Space.sm }) {
+            WorkflowChip({ name: node.run.workflow })
+            Column({ space: 2 }) {
+              Text(this.workflowRunTitle(node))
+                .fontSize(FontSize.body)
+                .fontWeight(Weight.medium)
+                .fontColor($r('app.color.ink'))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+              if (this.workflowQuestionTitle(node)) {
+                Text('待回答：' + this.workflowQuestionTitle(node))
+                  .fontSize(FontSize.caption)
+                  .fontColor($r('app.color.warning'))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+              } else if (node.run.workflow && node.run.workflow !== this.workflowRunTitle(node)) {
+                Text(node.run.workflow)
+                  .fontSize(FontSize.caption)
+                  .fontColor($r('app.color.muted'))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+              }
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            StatusBadge({
+              text: this.workflowRunWord(node),
+              tone: this.workflowRunBadgeTone(node)
+            })
+            Image($r('app.media.ui_chevron_right'))
+              .width(Sizes.chevron)
+              .height(Sizes.chevron)
+              .opacity(0.55)
+              .accessibilityLevel('no')
+          }
+          .width('100%')
+          .constraintSize({ minHeight: Sizes.formRowMin })
+          .padding({ left: 14, right: 14, top: Space.xs, bottom: Space.xs })
+          .alignItems(VerticalAlign.Center)
+          .border({ width: { top: index === 0 ? 0 : Sizes.hairline }, color: { top: $r('app.color.separator') } })
+          .onClick(() => {
+            const targetLocal = this.selected?.localId || this.activeLocalId || '';
+            this.onOpenWorkflowRun(targetLocal, this.aboutWorkflowEnvironmentId(), node.run.runId);
+          })
+        }, (node: WorkflowRunNode) => node.run.runId + ':' + node.run.updatedAt + ':' + String(node.questions.length))
+      }
+    }
+  }
+
+  @Builder
   overviewTab() {
     if (this.detail) {
       Scroll() {
@@ -2465,6 +2889,8 @@ export struct PullRequestsPanel {
               }, (check: PullRequestCheckView, index: number) => check.name + index)
             }
           }
+
+          this.workflowAboutSection()
 
           GroupCard({ title: 'PR 操作' }) {
             Column({ space: Space.xs }) {

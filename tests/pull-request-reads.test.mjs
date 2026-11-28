@@ -5,9 +5,14 @@ import { compile, data, r5Url } from './load-core.mjs';
 
 const source = await readFile(new URL('../entry/src/main/ets/components/PullRequestsPanel.ets', import.meta.url), 'utf8');
 const wireUrl = new URL('../entry/src/main/ets/protocol/Wire.ts', import.meta.url).href;
+const workflowsSource = (await readFile(new URL('../entry/src/main/ets/protocol/Workflows.ts', import.meta.url), 'utf8'))
+  .replace("'./Wire'", JSON.stringify(wireUrl));
+const workflowsUrl = data(compile(workflowsSource));
 const reads = source.slice(source.indexOf('  private alive:'), source.indexOf('  private async saveEdit()'));
 const { PanelHarness, getLastDialog, clearLastDialog } = await import(data(compile(`
-  import { configEnvironmentId } from ${JSON.stringify(wireUrl)};
+  import { configEnvironmentId, optionalRecord, record } from ${JSON.stringify(wireUrl)};
+  import { allWorkflowRunNodes, groupWorkflowRuns, parseWorkflowRunsAbout, readWorkflowQuestion,
+    workflowRunsAboutPayload, workflowRunState } from ${JSON.stringify(workflowsUrl)};
   import { buildStackMergeHeads, canEnableStackAutoMerge, collectPullRequestStackNumbers, computeHunkWordDiffs,
     evaluatePullRequestStackScope, firstPullRequestCursor, hasPullRequestCursors, isIncompletePullRequestStack,
     isPullRequestFileViewed, isStalePullRequestHeadError, MAX_CONFIRMED_PULL_REQUEST_STACKS, mergePullRequestRows,
@@ -27,7 +32,11 @@ const { PanelHarness, getLastDialog, clearLastDialog } = await import(data(compi
     environments = [];
     projects = [];
     connectionFor = () => undefined;
+    refreshTick = 0;
+    openTarget = undefined;
+    onConsumeOpenTarget = () => {};
     onDetailChange = () => {};
+    onStatus = () => {};
     selectedEnvLocalId = '';
     selectedProjectKey = '';
     busy = false; loading = false; rows = []; errors = [];
@@ -44,6 +53,7 @@ const { PanelHarness, getLastDialog, clearLastDialog } = await import(data(compi
     viewedServerStates = {}; viewedOptimistic = {}; viewedError = '';
     stackLayers = []; stackNumber = undefined; stackBase = ''; stackFresh = false; stackCheckFailed = false; stackError = '';
     reviewedHeadSha = ''; draftsStaleHead = false;
+    aboutWorkflowRuns = [];
     ${reads}
   }
 `)));
@@ -1634,4 +1644,536 @@ test('Round 3 #2: single-PR merge and enable-auto-merge reject stale expectedHea
   await staleAutoDialog.secondaryButton.action();
   assert.equal(actionCalls.length, 0, 'stale single-PR enable-auto-merge dialog must not dispatch aaa after refresh to bbb');
   assert.match(panel.error, /最新提交已更新/);
+});
+
+test('Batch 7A Round 1 #2 & #4: revoking workflowsEnabled or orchestration:read clears aboutWorkflowRuns, drops in-flight response, and fail-closes when scope is undefined', async () => {
+  const { panel, connection } = harness();
+  let scopeAllowed = undefined;
+  let aboutCalls = 0;
+  const aboutDeferred = [];
+  const sampleRunReply = {
+    runs: [{
+      runId: 'wf-run-1',
+      workflow: 'pr-review',
+      version: 1,
+      title: 'Review PR #88',
+      status: 'waiting',
+      detail: null,
+      result: null,
+      pauses: 0,
+      retired: false,
+      resumesAt: null,
+      parentRunId: null,
+      parentStep: null,
+      startedAt: '2026-11-28T00:00:00Z',
+      updatedAt: '2026-11-28T00:01:00Z',
+      endedAt: null
+    }],
+    questions: []
+  };
+
+  connection.ready = true;
+  connection.workflowsEnabled = true;
+  connection.currentEnvironmentId = () => 'env-a';
+  connection.canScope = (scope) => (scope === 'orchestration:read' ? scopeAllowed : true);
+  connection.pullRequestDiff = async () => diff('src/a.ts');
+  connection.workflowRunsAbout = () => {
+    aboutCalls += 1;
+    return new Promise((resolve) => aboutDeferred.push(resolve));
+  };
+
+  // 1. Fail-closed when canScope('orchestration:read') === undefined
+  await panel.open({ ...row(88), url: 'https://github.com/org/repo/pull/88' });
+  assert.equal(aboutCalls, 0);
+  assert.deepEqual(panel.aboutWorkflowRuns, []);
+
+  // 2. When scope resolves to true and refreshTick fires, fetches and populates aboutWorkflowRuns
+  scopeAllowed = true;
+  panel.refreshTick += 1;
+  panel.onRefreshTick();
+  await wait();
+  assert.equal(aboutCalls, 1);
+  aboutDeferred.shift()(sampleRunReply);
+  await wait();
+  assert.equal(panel.aboutWorkflowRuns.length, 1);
+  assert.equal(panel.aboutWorkflowRuns[0].run.runId, 'wf-run-1');
+
+  // 3. Disabling workflowsEnabled + refreshTick clears aboutWorkflowRuns immediately
+  connection.workflowsEnabled = false;
+  panel.refreshTick += 1;
+  panel.onRefreshTick();
+  assert.deepEqual(panel.aboutWorkflowRuns, []);
+
+  // Re-enable and reload
+  connection.workflowsEnabled = true;
+  panel.refreshTick += 1;
+  panel.onRefreshTick();
+  await wait();
+  assert.equal(aboutCalls, 2);
+  aboutDeferred.shift()(sampleRunReply);
+  await wait();
+  assert.equal(panel.aboutWorkflowRuns.length, 1);
+
+  // 4. Revoking orchestration:read (false or undefined) + refreshTick clears aboutWorkflowRuns immediately
+  scopeAllowed = false;
+  panel.refreshTick += 1;
+  panel.onRefreshTick();
+  assert.deepEqual(panel.aboutWorkflowRuns, []);
+
+  // 5. In-flight workflowRunsAbout dropped when workflowsEnabled turns false before reply arrives
+  scopeAllowed = true;
+  panel.refreshTick += 1;
+  panel.onRefreshTick();
+  await wait();
+  assert.equal(aboutCalls, 3);
+  connection.workflowsEnabled = false;
+  aboutDeferred.shift()(sampleRunReply);
+  await wait();
+  assert.deepEqual(panel.aboutWorkflowRuns, []);
+
+  // 6. In-flight workflowRunsAbout invalidated by refreshTick on scope downgrade stays dropped even if scope later returns
+  connection.workflowsEnabled = true;
+  panel.refreshTick += 1;
+  panel.onRefreshTick();
+  await wait();
+  assert.equal(aboutCalls, 4);
+  const staleResolve = aboutDeferred.shift();
+  scopeAllowed = undefined;
+  panel.refreshTick += 1;
+  panel.onRefreshTick();
+  scopeAllowed = true;
+  staleResolve(sampleRunReply);
+  await wait();
+  assert.deepEqual(panel.aboutWorkflowRuns, []);
+});
+
+test('Batch 7A Round 1 #3: openTarget strictly requires matching localId and environmentId and never falls back to current connection', async () => {
+  const panel = new PanelHarness();
+  panel.alive = true;
+  panel.projectId = '';
+  panel.activeLocalId = 'loc-a';
+
+  const callsA = [];
+  const callsB = [];
+  let envIdB = 'env-b';
+  let readyB = true;
+  let mutateEnvDuringFetch = false;
+
+  const makeConn = (tag, calls, getEnvId, getReady) => ({
+    get ready() { return getReady(); },
+    workflowsEnabled: false,
+    generationValue: () => 1,
+    currentEnvironmentId: () => getEnvId(),
+    canScope: () => true,
+    listPullRequests: async () => ({ rows: [], errors: [], nextCursor: '' }),
+    pullRequestDetail: async (ref) => {
+      calls.push(ref.number);
+      if (tag === 'B' && mutateEnvDuringFetch) {
+        envIdB = 'env-mutated';
+      }
+      return {
+        projectId: ref.projectId,
+        repository: ref.repository,
+        number: ref.number,
+        title: tag + ' PR #' + ref.number,
+        body: '',
+        activity: {}
+      };
+    },
+    pullRequestActivity: async () => ({ comments: [], threads: [], commits: [] }),
+    pullRequestDiff: async () => diff('src/' + tag + '.ts'),
+    pullRequestChecks: async () => undefined,
+    pullRequestStack: async () => ({ stack: null }),
+    pullRequestReviewGuide: async () => undefined
+  });
+
+  const connA = makeConn('A', callsA, () => 'env-a', () => true);
+  const connB = makeConn('B', callsB, () => envIdB, () => readyB);
+  const registryMap = new Map([['loc-a', connA]]);
+
+  panel.connection = connA;
+  panel.connectionFor = (id) => registryMap.get(id);
+  panel.environments = [
+    { localId: 'loc-a', environmentId: 'env-a', label: 'Env A', enabled: true },
+    { localId: 'loc-b', environmentId: 'env-b', label: 'Env B', enabled: true }
+  ];
+
+  // 1. Target B removed from registry -> MUST NOT fall back to connA!
+  await panel.openFromTarget({
+    localId: 'loc-b',
+    environmentId: 'env-b',
+    projectId: 'proj-shared',
+    repository: 'org/repo',
+    number: 42,
+    nonce: 1
+  });
+  assert.deepEqual(callsA, []);
+  assert.deepEqual(callsB, []);
+  assert.equal(panel.selected, undefined);
+  assert.equal(panel.detailConnection, undefined);
+  assert.match(panel.error, /不可用|不匹配/);
+
+  // 2. Target B present in registry but offline -> refused, zero calls to connA or connB
+  registryMap.set('loc-b', connB);
+  readyB = false;
+  panel.error = '';
+  await panel.openFromTarget({
+    localId: 'loc-b',
+    environmentId: 'env-b',
+    projectId: 'proj-shared',
+    repository: 'org/repo',
+    number: 42,
+    nonce: 2
+  });
+  assert.deepEqual(callsA, []);
+  assert.deepEqual(callsB, []);
+  assert.equal(panel.selected, undefined);
+  assert.match(panel.error, /不可用|不匹配/);
+
+  // 3. Target B ready, but its live environmentId does not match target.environmentId -> refused
+  readyB = true;
+  envIdB = 'env-wrong';
+  panel.error = '';
+  await panel.openFromTarget({
+    localId: 'loc-b',
+    environmentId: 'env-b',
+    projectId: 'proj-shared',
+    repository: 'org/repo',
+    number: 42,
+    nonce: 3
+  });
+  assert.deepEqual(callsA, []);
+  assert.deepEqual(callsB, []);
+  assert.equal(panel.selected, undefined);
+  assert.match(panel.error, /不可用|不匹配/);
+
+  // 4. Target B matches initially, but environmentId drifts while detail is in-flight -> open() rejects post-response
+  envIdB = 'env-b';
+  mutateEnvDuringFetch = true;
+  panel.error = '';
+  await panel.openFromTarget({
+    localId: 'loc-b',
+    environmentId: 'env-b',
+    projectId: 'proj-shared',
+    repository: 'org/repo',
+    number: 42,
+    nonce: 4
+  });
+  assert.deepEqual(callsA, []);
+  assert.deepEqual(callsB, [42]);
+  assert.equal(panel.selected, undefined);
+  assert.equal(panel.detailConnection, undefined);
+  assert.match(panel.error, /不匹配/);
+
+  // 5. Target B matches both localId and environmentId -> opens strictly on connB
+  envIdB = 'env-b';
+  mutateEnvDuringFetch = false;
+  panel.error = '';
+  await panel.openFromTarget({
+    localId: 'loc-b',
+    environmentId: 'env-b',
+    projectId: 'proj-shared',
+    repository: 'org/repo',
+    number: 42,
+    nonce: 5
+  });
+  assert.deepEqual(callsA, []);
+  assert.deepEqual(callsB, [42, 42]);
+  assert.equal(panel.detailConnection, connB);
+  assert.equal(panel.detail.title, 'B PR #42');
+});
+
+test('Batch 7A Round 1 #7: openTarget invokes onConsumeOpenTarget immediately once on both failure and success', async () => {
+  const panel = new PanelHarness();
+  panel.alive = true;
+  panel.projectId = '';
+  const consumed = [];
+  const statuses = [];
+  const connB = {
+    ready: true,
+    workflowsEnabled: false,
+    generationValue: () => 1,
+    currentEnvironmentId: () => 'env-b',
+    canScope: () => true,
+    listPullRequests: async () => ({ rows: [], errors: [], nextCursor: '' }),
+    pullRequestDetail: async (ref) => ({
+      projectId: ref.projectId,
+      repository: ref.repository,
+      number: ref.number,
+      title: 'PR #' + ref.number,
+      body: '',
+      activity: {}
+    }),
+    pullRequestActivity: async () => ({ comments: [], threads: [], commits: [] }),
+    pullRequestDiff: async () => diff('src/b.ts'),
+    pullRequestChecks: async () => undefined,
+    pullRequestStack: async () => ({ stack: null }),
+    pullRequestReviewGuide: async () => undefined
+  };
+  panel.connectionFor = (id) => (id === 'loc-b' ? connB : undefined);
+  panel.onStatus = (msg) => statuses.push(msg);
+  panel.onConsumeOpenTarget = (token) => {
+    consumed.push(token);
+    if (panel.openTarget && panel.openTarget.nonce === token) {
+      panel.openTarget = undefined;
+    }
+  };
+
+  // 1. Unavailable target via openTargetChanged still consumes once and clears parent openTarget
+  panel.openTarget = {
+    localId: 'loc-missing',
+    environmentId: 'env-missing',
+    projectId: 'p1',
+    repository: 'org/repo',
+    number: 9,
+    nonce: 101
+  };
+  panel.openTargetChanged();
+  await wait();
+  assert.deepEqual(consumed, [101]);
+  assert.equal(panel.openTarget, undefined);
+  assert.equal(panel.selected, undefined);
+  assert.ok(statuses.length >= 1);
+
+  // 2. Valid target via aboutToAppear consumes once and opens detail without re-firing on duplicate openTargetChanged
+  const fresh = new PanelHarness();
+  const consumedFresh = [];
+  fresh.projectId = '';
+  fresh.connectionFor = (id) => (id === 'loc-b' ? connB : undefined);
+  fresh.onConsumeOpenTarget = (token) => {
+    consumedFresh.push(token);
+    if (fresh.openTarget && fresh.openTarget.nonce === token) {
+      fresh.openTarget = undefined;
+    }
+  };
+  fresh.openTarget = {
+    localId: 'loc-b',
+    environmentId: 'env-b',
+    projectId: 'p1',
+    repository: 'org/repo',
+    number: 10,
+    nonce: 202
+  };
+  fresh.aboutToAppear();
+  await wait();
+  assert.deepEqual(consumedFresh, [202]);
+  assert.equal(fresh.openTarget, undefined);
+  assert.equal(fresh.detail.number, 10);
+  // Repeating same nonce must not re-consume
+  fresh.openTarget = {
+    localId: 'loc-b',
+    environmentId: 'env-b',
+    projectId: 'p1',
+    repository: 'org/repo',
+    number: 10,
+    nonce: 202
+  };
+  fresh.openTargetChanged();
+  assert.deepEqual(consumedFresh, [202]);
+});
+
+test('Batch 7A Round 2 #3: openTarget requires non-empty environmentId, never backfills from client, consumes target, and reports error', async () => {
+  const panel = new PanelHarness();
+  panel.alive = true;
+  panel.projectId = '';
+  const detailCalls = [];
+  const consumed = [];
+  const statuses = [];
+  const connB = {
+    ready: true,
+    workflowsEnabled: false,
+    generationValue: () => 1,
+    currentEnvironmentId: () => 'env-b',
+    canScope: () => true,
+    listPullRequests: async () => ({ rows: [], errors: [], nextCursor: '' }),
+    pullRequestDetail: async (ref) => {
+      detailCalls.push(ref.number);
+      return {
+        projectId: ref.projectId,
+        repository: ref.repository,
+        number: ref.number,
+        title: 'PR #' + ref.number,
+        body: '',
+        activity: {}
+      };
+    },
+    pullRequestActivity: async () => ({ comments: [], threads: [], commits: [] }),
+    pullRequestDiff: async () => diff('src/b.ts'),
+    pullRequestChecks: async () => undefined,
+    pullRequestStack: async () => ({ stack: null }),
+    pullRequestReviewGuide: async () => undefined
+  };
+  panel.connection = connB;
+  panel.connectionFor = (id) => (id === 'loc-b' ? connB : undefined);
+  panel.environments = [{ localId: 'loc-b', environmentId: 'env-b', label: 'Env B', enabled: true }];
+  panel.onStatus = (msg) => statuses.push(msg);
+  panel.onConsumeOpenTarget = (token) => {
+    consumed.push(token);
+    if (panel.openTarget && panel.openTarget.nonce === token) {
+      panel.openTarget = undefined;
+    }
+  };
+
+  // 1. Missing environmentId (undefined) via openTargetChanged -> strictly rejected, consumed once, clear error
+  const missingTarget = {
+    localId: 'loc-b',
+    projectId: 'p1',
+    repository: 'org/repo',
+    number: 77,
+    nonce: 301
+  };
+  assert.equal(panel.resolveStrictTargetClient(missingTarget), undefined);
+  panel.openTarget = missingTarget;
+  panel.openTargetChanged();
+  await wait();
+  assert.deepEqual(consumed, [301]);
+  assert.equal(panel.openTarget, undefined);
+  assert.deepEqual(detailCalls, []);
+  assert.equal(panel.selected, undefined);
+  assert.equal(panel.detailConnection, undefined);
+  assert.match(panel.error, /缺少环境标识/);
+  assert.match(statuses.at(-1), /缺少环境标识/);
+
+  // 2. Whitespace-only environmentId -> strictly rejected, never backfilled from connB, consumed once
+  panel.error = '';
+  const blankTarget = {
+    localId: 'loc-b',
+    environmentId: '   ',
+    projectId: 'p1',
+    repository: 'org/repo',
+    number: 78,
+    nonce: 302
+  };
+  assert.equal(panel.resolveStrictTargetClient(blankTarget), undefined);
+  panel.openTarget = blankTarget;
+  panel.openTargetChanged();
+  await wait();
+  assert.deepEqual(consumed, [301, 302]);
+  assert.equal(panel.openTarget, undefined);
+  assert.deepEqual(detailCalls, []);
+  assert.equal(panel.selected, undefined);
+  assert.match(panel.error, /缺少环境标识/);
+
+  // 3. Direct openFromTarget call with empty environmentId also consumes target and refuses without RPC
+  panel.error = '';
+  await panel.openFromTarget({
+    localId: 'loc-b',
+    environmentId: '',
+    projectId: 'p1',
+    repository: 'org/repo',
+    number: 79,
+    nonce: 303
+  });
+  assert.deepEqual(consumed, [301, 302, 303]);
+  assert.deepEqual(detailCalls, []);
+  assert.equal(panel.selected, undefined);
+  assert.match(panel.error, /缺少环境标识/);
+});
+
+test('Batch 7A Round 2 Extra #4: denied or workflows-off workflowRunsAbout remembers denied key across 5 refreshTicks and retries on access/generation change or manual refresh', async () => {
+  const wire = await import(wireUrl);
+  const { panel, connection, swapGeneration } = harness();
+  let scopeAllowed = true;
+  let aboutCalls = 0;
+  let refreshAccessCalls = 0;
+  let mode = 'auth-denied';
+  const sampleRunReply = {
+    runs: [{
+      runId: 'wf-run-ok',
+      workflow: 'pr-review',
+      version: 1,
+      title: 'Review PR #99',
+      status: 'running',
+      detail: null,
+      result: null,
+      pauses: 0,
+      retired: false,
+      resumesAt: null,
+      parentRunId: null,
+      parentStep: null,
+      startedAt: '2026-11-28T00:00:00Z',
+      updatedAt: '2026-11-28T00:01:00Z',
+      endedAt: null
+    }],
+    questions: []
+  };
+
+  connection.ready = true;
+  connection.workflowsEnabled = true;
+  connection.currentEnvironmentId = () => 'env-a';
+  connection.canScope = (scope) => (scope === 'orchestration:read' ? scopeAllowed : true);
+  connection.refreshSessionAccess = async () => { refreshAccessCalls += 1; };
+  connection.pullRequestDiff = async () => diff('src/a.ts');
+  connection.workflowRunsAbout = async () => {
+    aboutCalls += 1;
+    if (mode === 'auth-denied') {
+      throw new wire.RpcFailure('没有查看工作流的权限', true, 'EnvironmentAuthorizationError', 'forbidden', 'not authorized');
+    }
+    if (mode === 'workflows-off') {
+      throw new Error('Workflows are off on this server');
+    }
+    return sampleRunReply;
+  };
+
+  // 1. Open PR #99 -> rejected by EnvironmentAuthorizationError -> calls refreshSessionAccess once and remembers deniedKey
+  await panel.open({ ...row(99), url: 'https://github.com/org/repo/pull/99' });
+  await wait();
+  assert.equal(aboutCalls, 1);
+  assert.equal(refreshAccessCalls, 1);
+  assert.deepEqual(panel.aboutWorkflowRuns, []);
+
+  // 2. Five consecutive refreshTicks with unchanged access/generation MUST NOT fire any additional RPCs
+  for (let i = 0; i < 5; i += 1) {
+    panel.refreshTick += 1;
+    panel.onRefreshTick();
+    await wait();
+  }
+  assert.equal(aboutCalls, 1, '5 refreshTicks after auth denial must still total only 1 workflowRunsAbout RPC');
+  assert.equal(refreshAccessCalls, 1);
+
+  // 3. Reconnecting (generation changes) invalidates deniedKey and retries -> workflows-off also remembered across 5 ticks
+  mode = 'workflows-off';
+  swapGeneration();
+  panel.refreshTick += 1;
+  panel.onRefreshTick();
+  await wait();
+  assert.equal(aboutCalls, 2);
+  assert.equal(refreshAccessCalls, 2);
+  assert.deepEqual(panel.aboutWorkflowRuns, []);
+  for (let i = 0; i < 5; i += 1) {
+    panel.refreshTick += 1;
+    panel.onRefreshTick();
+    await wait();
+  }
+  assert.equal(aboutCalls, 2, '5 refreshTicks after workflows-off denial must not re-request');
+
+  // 4. Explicit manual refresh (open / force=true) clears aboutWorkflowDeniedKey and succeeds once server allows
+  mode = 'ok';
+  await panel.open({ ...row(99), url: 'https://github.com/org/repo/pull/99' });
+  await wait();
+  assert.equal(aboutCalls, 3);
+  assert.equal(panel.aboutWorkflowRuns.length, 1);
+  assert.equal(panel.aboutWorkflowRuns[0].run.runId, 'wf-run-ok');
+
+  // 5. Scope drop + re-grant also clears deniedKey so recovery works automatically
+  mode = 'auth-denied';
+  await panel.loadAboutWorkflowRuns(connection, panel.selected, panel.detail, 'project', true);
+  assert.equal(aboutCalls, 4);
+  assert.deepEqual(panel.aboutWorkflowRuns, []);
+  for (let i = 0; i < 3; i += 1) {
+    panel.refreshTick += 1;
+    panel.onRefreshTick();
+    await wait();
+  }
+  assert.equal(aboutCalls, 4);
+  scopeAllowed = false;
+  panel.refreshTick += 1;
+  panel.onRefreshTick();
+  mode = 'ok';
+  scopeAllowed = true;
+  panel.refreshTick += 1;
+  panel.onRefreshTick();
+  await wait();
+  assert.equal(aboutCalls, 5);
+  assert.equal(panel.aboutWorkflowRuns.length, 1);
 });
