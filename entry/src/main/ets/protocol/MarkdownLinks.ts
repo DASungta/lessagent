@@ -36,6 +36,7 @@ const HOSTED_PATH = /^([A-Za-z0-9_%-]+)\/([A-Za-z0-9_%-]+)$/;
 const POSIX_FILE_ROOTS: string[] = [
   '/Users/', '/home/', '/tmp/', '/var/', '/etc/', '/opt/', '/mnt/', '/Volumes/',
   '/private/', '/root/', '/usr/', '/bin/', '/sbin/', '/lib/', '/lib64/', '/srv/',
+  '/dev/', '/proc/', '/sys/', '/run/', '/boot/', '/media/',
   '/workspace/', '/workspaces/'
 ];
 const EXTENSIONLESS_NAMES: string[] = [
@@ -44,6 +45,27 @@ const EXTENSIONLESS_NAMES: string[] = [
   'Podfile', 'Fastfile', 'BUILD', 'WORKSPACE', 'LICENSE', 'LICENCE', 'COPYING', 'NOTICE',
   'AUTHORS', 'CONTRIBUTORS', 'CHANGELOG', 'README', 'CODEOWNERS'
 ];
+const EXTENSIONLESS_PATTERN = EXTENSIONLESS_NAMES
+  .map((name: string) => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  .join('|');
+const POSIX_ROOT_SEGMENT_PATTERN =
+  'Users|home|tmp|var|etc|opt|mnt|Volumes|private|root|usr|bin|sbin|lib|lib64|srv|dev|proc|sys|run|boot|media|workspace|workspaces';
+
+export const ENRICHED_INLINE_FILE_LINK_REGEX = new RegExp(
+  '^(?!\\S*:\\/\\/)(?:' +
+    '(?:\\.{1,2}[\\\\/]|~[\\\\/]|\\/(?:' + POSIX_ROOT_SEGMENT_PATTERN + ')\\/|[A-Za-z]:[\\\\/])[^\\s\\x60]+' +
+    '|(?:[\\p{L}\\p{M}\\p{N}._$+@()\\[\\]-]+[\\\\/])+(?:[\\p{L}\\p{M}\\p{N}._$+@()\\[\\]-]+\\.[A-Za-z0-9_-]+|(?:' + EXTENSIONLESS_PATTERN + '))(?::\\d+(?::\\d+|-\\d+)?)?' +
+    '|[\\p{L}\\p{M}\\p{N}._$+()\\[\\]-]+\\.[A-Za-z0-9_-]+:\\d+(?::\\d+|-\\d+)?' +
+  ')$',
+  'u'
+);
+
+export function isInlineFileLinkCode(text: string): boolean {
+  const trimmed = (text || '').trim();
+  if (!trimmed || trimmed.length > 1024 || /[\x00-\x1f`]/.test(trimmed)) return false;
+  if (/(?:^|[\\/])(?:\.{3,}|…)(?:[\\/]|$)/.test(trimmed)) return false;
+  return ENRICHED_INLINE_FILE_LINK_REGEX.test(trimmed);
+}
 
 function safeDecode(value: string): string {
   try {
@@ -55,7 +77,7 @@ function safeDecode(value: string): string {
 
 function normalizeDestination(raw: string): string {
   const trimmed = (raw || '').trim();
-  return trimmed.startsWith('<') && trimmed.endsWith('>') ? trimmed.slice(1, -1).trim() : trimmed;
+  return trimmed.startsWith('<') && trimmed.endsWith('>') ? trimmed.slice(1, -1) : trimmed;
 }
 
 function isWindowsDrivePath(value: string): boolean {
@@ -154,25 +176,42 @@ function looksLikeFilePath(path: string, hasLine: boolean): boolean {
   if (!path || path.length > 1024 || /[\x00-\x1f]/.test(path)) return false;
   if (isNetworkPath(path)) return false;
   if (/(?:^|[\\/])(?:\.{3,}|…)(?:[\\/]|$)/.test(path)) return false;
-  if (path.startsWith('~/') || path.startsWith('~\\') || isWindowsDrivePath(path)) return true;
-  if (path.startsWith('./') || path.startsWith('../')) return true;
+  if ((path.startsWith('~/') && path.length > 2) || (path.startsWith('~\\') && path.length > 2) ||
+    isWindowsDrivePath(path)) {
+    return true;
+  }
+  if (path === '.' || path.startsWith('./') || path.startsWith('../')) return true;
   if (path.startsWith('/')) {
     if (POSIX_FILE_ROOTS.some((prefix: string) => path.startsWith(prefix))) return true;
     if (hasLine || path.endsWith('/')) return true;
     const base = path.slice(path.lastIndexOf('/') + 1);
-    return EXTENSIONLESS_NAMES.includes(base) || /\.[A-Za-z0-9_-]+$/.test(base);
+    return EXTENSIONLESS_NAMES.includes(base) || /\.[A-Za-z0-9_-]+$/.test(base.trim());
   }
   const clean = path.replace(/\\/g, '/');
   if (EXTENSIONLESS_NAMES.includes(clean)) return true;
   if (clean.includes('/')) return true;
-  // Bare relative filename like `README.md` or `t3code-android-upstream-eval.html` (avoid emails).
+  // Bare relative filename like `README.md`, `+page.svelte`, `posts.$id.tsx` (avoid emails).
   if (clean.includes('@')) return false;
-  return /^[^/\\:*?"<>|]+\.[A-Za-z0-9_-]+$/.test(clean);
+  return /^[^/\\:*?"<>|]+\.[A-Za-z0-9_-]+$/.test(clean.trim());
+}
+
+function trimTrailingDirectorySeparators(value: string): string {
+  if (/^\/+$/.test(value)) return '/';
+  if (/^[A-Za-z]:[\\/]+$/.test(value)) {
+    return value.slice(0, 2) + (value.includes('\\') ? '\\' : '/');
+  }
+  return value.replace(/[\\/]+$/, '');
 }
 
 export function parseMarkdownFileLink(rawHref: string): FileLinkTarget | undefined {
-  const href = normalizeDestination(rawHref);
-  if (!href || href.startsWith('#') || href.startsWith('?') || isNetworkPath(href) || /[\x00-\x1f]/.test(href)) {
+  const input = rawHref || '';
+  const trimmedRaw = input.trim();
+  if (!trimmedRaw || /[\x00-\x1f]/.test(input)) {
+    return undefined;
+  }
+  const isAngle = trimmedRaw.startsWith('<') && trimmedRaw.endsWith('>');
+  const href = isAngle ? trimmedRaw.slice(1, -1) : input;
+  if (!href.trim() || href.startsWith('#') || href.startsWith('?') || isNetworkPath(href)) {
     return undefined;
   }
   let rawPath = '';
@@ -191,14 +230,14 @@ export function parseMarkdownFileLink(rawHref: string): FileLinkTarget | undefin
     hash = hashIdx >= 0 ? safeDecode(href.slice(hashIdx)) : '';
     const queryIdx = withoutHash.indexOf('?');
     const withoutQuery = queryIdx >= 0 ? withoutHash.slice(0, queryIdx) : withoutHash;
-    rawPath = stripLeadingWindowsSlash(safeDecode(withoutQuery.trim()));
+    rawPath = stripLeadingWindowsSlash(safeDecode(withoutQuery));
   }
   if (!rawPath || hasDisallowedScheme(rawPath)) return undefined;
   const split = splitPathPosition(rawPath, hash);
   if (!looksLikeFilePath(split.path, split.line > 0)) return undefined;
-  const isDirectoryHint = /[\\/]$/.test(split.path);
-  const trimmedPath = isDirectoryHint && split.path.length > 1
-    ? split.path.replace(/[\\/]+$/, '')
+  const isDirectoryHint = /[\\/]$/.test(split.path) || split.path === '.';
+  const trimmedPath = isDirectoryHint
+    ? trimTrailingDirectorySeparators(split.path)
     : split.path;
   const isHomeRelative = trimmedPath.startsWith('~/') || trimmedPath.startsWith('~\\');
   const isAbsolute = trimmedPath.startsWith('/') || isWindowsDrivePath(trimmedPath);
@@ -213,25 +252,32 @@ export function parseMarkdownFileLink(rawHref: string): FileLinkTarget | undefin
 }
 
 export function classifyMarkdownLink(rawHref: string): ClassifiedMarkdownLink {
-  const href = normalizeDestination(rawHref);
-  if (!href || href.startsWith('#') || /[\x00-\x1f]/.test(href)) {
-    return { kind: 'blocked', href };
+  const input = rawHref || '';
+  const trimmed = input.trim();
+  if (!trimmed || /[\x00-\x1f]/.test(input)) {
+    return { kind: 'blocked', href: '' };
   }
-  const thread = parseThreadLinkHref(href);
+  const isAngle = trimmed.startsWith('<') && trimmed.endsWith('>');
+  const unwrapped = isAngle ? trimmed.slice(1, -1) : input;
+  const trimmedHref = unwrapped.trim();
+  if (!trimmedHref || trimmedHref.startsWith('#')) {
+    return { kind: 'blocked', href: trimmedHref };
+  }
+  const thread = parseThreadLinkHref(trimmedHref);
   if (thread) {
-    return { kind: 'thread', href, thread };
+    return { kind: 'thread', href: trimmedHref, thread };
   }
-  if (/^https?:\/\//i.test(href)) {
-    return { kind: 'external', href };
+  if (/^https?:\/\//i.test(trimmedHref)) {
+    return { kind: 'external', href: trimmedHref };
   }
-  if (/^(?:mailto|tel):/i.test(href)) {
-    return { kind: 'mailto', href };
+  if (/^(?:mailto|tel):/i.test(trimmedHref)) {
+    return { kind: 'mailto', href: trimmedHref };
   }
-  const file = parseMarkdownFileLink(href);
+  const file = parseMarkdownFileLink(isAngle ? trimmed : unwrapped);
   if (file) {
-    return { kind: 'file', href, file };
+    return { kind: 'file', href: unwrapped, file };
   }
-  return { kind: 'blocked', href };
+  return { kind: 'blocked', href: unwrapped };
 }
 
 function normalizeRelativeSegments(value: string): string {
@@ -248,37 +294,68 @@ function normalizeRelativeSegments(value: string): string {
   return stack.join('/');
 }
 
-export function resolveFileLinkForWorkspace(cwd: string, target: FileLinkTarget): ResolvedFileLink | undefined {
-  const root = (cwd || '').trim().replace(/[\\/]+$/, '');
-  if (target.isHomeRelative) {
-    return {
-      path: target.path,
-      absolutePath: target.path,
-      line: target.line,
-      column: target.column,
-      isOutsideWorkspace: true,
-      isDirectoryHint: target.isDirectoryHint
-    };
+export function inferHomeFromCwd(cwd: string): string | undefined {
+  const trimmed = (cwd || '').trim();
+  if (!trimmed) return undefined;
+  const posixUser = /^\/Users\/([^/]+)/.exec(trimmed);
+  if (posixUser && posixUser[1]) {
+    return '/Users/' + posixUser[1];
   }
-  if (target.isAbsolute) {
-    const normalizedTarget = target.path.replace(/\\/g, '/');
+  const posixHome = /^\/home\/([^/]+)/.exec(trimmed);
+  if (posixHome && posixHome[1]) {
+    return '/home/' + posixHome[1];
+  }
+  const windowsUser = /^([A-Za-z]:[\\/]Users[\\/][^\\/]+)/i.exec(trimmed);
+  if (windowsUser && windowsUser[1]) {
+    return windowsUser[1];
+  }
+  return undefined;
+}
+
+function normalizeWorkspaceRoot(cwd: string): string {
+  const raw = cwd || '';
+  if (!raw.trim()) return '';
+  return trimTrailingDirectorySeparators(raw);
+}
+
+export function resolveFileLinkForWorkspace(cwd: string, target: FileLinkTarget): ResolvedFileLink | undefined {
+  const root = normalizeWorkspaceRoot(cwd);
+  let effectivePath = target.path;
+  let isAbsolute = target.isAbsolute;
+
+  if (target.isHomeRelative) {
+    const home = inferHomeFromCwd(root);
+    if (!home) return undefined;
+    const subpath = normalizeRelativeSegments(target.path.slice(2));
+    if (!subpath) return undefined;
+    effectivePath = joinRootPath(home, subpath);
+    isAbsolute = true;
+  }
+
+  if (isAbsolute) {
+    const normalizedTarget = effectivePath.replace(/\\/g, '/');
     const normalizedRoot = root.replace(/\\/g, '/');
-    if (normalizedRoot && normalizedTarget === normalizedRoot) {
+    const caseInsensitive = isWindowsDrivePath(effectivePath) || isWindowsDrivePath(root);
+    const comparableTarget = caseInsensitive ? normalizedTarget.toLowerCase() : normalizedTarget;
+    const comparableRoot = caseInsensitive ? normalizedRoot.toLowerCase() : normalizedRoot;
+    if (normalizedRoot && comparableTarget === comparableRoot) {
       return {
         path: '',
-        absolutePath: target.path,
+        absolutePath: effectivePath,
         line: target.line,
         column: target.column,
         isOutsideWorkspace: false,
         isDirectoryHint: true
       };
     }
-    if (normalizedRoot && normalizedTarget.startsWith(normalizedRoot + '/')) {
-      const rel = normalizeRelativeSegments(normalizedTarget.slice(normalizedRoot.length + 1));
+    const rootPrefix = normalizedRoot.endsWith('/') ? normalizedRoot : (normalizedRoot + '/');
+    const comparablePrefix = caseInsensitive ? rootPrefix.toLowerCase() : rootPrefix;
+    if (normalizedRoot && comparableTarget.startsWith(comparablePrefix)) {
+      const rel = normalizeRelativeSegments(normalizedTarget.slice(rootPrefix.length));
       if (rel) {
         return {
           path: rel,
-          absolutePath: target.path,
+          absolutePath: effectivePath,
           line: target.line,
           column: target.column,
           isOutsideWorkspace: false,
@@ -287,20 +364,30 @@ export function resolveFileLinkForWorkspace(cwd: string, target: FileLinkTarget)
       }
     }
     return {
-      path: target.path,
-      absolutePath: target.path,
+      path: effectivePath,
+      absolutePath: effectivePath,
       line: target.line,
       column: target.column,
       isOutsideWorkspace: true,
       isDirectoryHint: target.isDirectoryHint
     };
   }
-  const rel = normalizeRelativeSegments(target.path);
+  const cleanRelative = effectivePath.replace(/\\/g, '/').replace(/\/+$/, '');
+  if ((cleanRelative === '.' || cleanRelative === './') && root) {
+    return {
+      path: '',
+      absolutePath: root,
+      line: target.line,
+      column: target.column,
+      isOutsideWorkspace: false,
+      isDirectoryHint: true
+    };
+  }
+  const rel = normalizeRelativeSegments(effectivePath);
   if (!rel || !root) return undefined;
-  const sep = isWindowsDrivePath(root) ? '\\' : '/';
   return {
     path: rel,
-    absolutePath: root + sep + rel.replace(/\//g, sep),
+    absolutePath: joinRootPath(root, rel),
     line: target.line,
     column: target.column,
     isOutsideWorkspace: false,
@@ -325,9 +412,12 @@ function basenameOf(path: string): string {
 }
 
 function joinRootPath(root: string, rel: string): string {
-  const cleanRoot = root.replace(/[\\/]+$/, '');
   const cleanRel = rel.replace(/^[\\/]+/, '');
-  const sep = isWindowsDrivePath(cleanRoot) ? '\\' : '/';
+  const sep = isWindowsDrivePath(root) ? (root.includes('\\') ? '\\' : '/') : '/';
+  if (root === '/' || /^[A-Za-z]:[\\/]$/.test(root)) {
+    return root + cleanRel.replace(/\//g, sep);
+  }
+  const cleanRoot = root.replace(/[\\/]+$/, '');
   return cleanRoot + sep + cleanRel.replace(/\//g, sep);
 }
 

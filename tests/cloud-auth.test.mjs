@@ -328,3 +328,72 @@ test('getRelayToken throws CloudSessionExpiredError on Clerk 401 and clear revok
   assert.equal(removed, true);
   assert.equal(s.store.value, undefined);
 });
+
+test('#42311: authAccess tracks devicesKnown and unseenConnectDevices/connectNewDeviceAlert drive online security notices', () => {
+  const withoutDevices = cloud.authAccess({ pairingLinks: [] });
+  assert.equal(withoutDevices.devicesKnown, false);
+  assert.deepEqual(withoutDevices.devices, []);
+
+  const withDevices = cloud.authAccess({
+    pairingLinks: [],
+    connectDevices: [{
+      proofKeyThumbprint: 'thumb-1',
+      verificationCode: 'AAAA-BBBB',
+      client: { label: 'My Mac', os: 'macOS' },
+      approvedAt: '2026-11-24T10:00:00.000Z'
+    }]
+  });
+  assert.equal(withDevices.devicesKnown, true);
+  assert.equal(withDevices.devices.length, 1);
+
+  const afterApproved = cloud.applyAuthAccessEvent(withoutDevices, {
+    type: 'device_approved',
+    payload: {
+      proofKeyThumbprint: 'thumb-2',
+      verificationCode: 'CCCC-DDDD',
+      client: { label: 'Unknown Phone', os: 'iOS' },
+      approvedAt: '2026-11-24T10:05:00.000Z'
+    }
+  });
+  assert.equal(afterApproved.devicesKnown, true);
+  assert.equal(afterApproved.devices.length, 1);
+
+  const afterRevoked = cloud.applyAuthAccessEvent(afterApproved, {
+    type: 'device_revoked',
+    payload: { proofKeyThumbprint: 'thumb-2' }
+  });
+  assert.equal(afterRevoked.devicesKnown, true);
+  assert.equal(afterRevoked.devices.length, 0);
+
+  // First sight seeds watermark with zero alerts
+  const own = { proofKeyThumbprint: 'own', verificationCode: 'AAAA-AAAA', label: 'My Phone', approvedAt: 1000 };
+  const seeded = cloud.unseenConnectDevices([own], undefined);
+  assert.deepEqual(seeded, { unseen: [], newest: 1000, newestThumbprints: ['own'] });
+
+  // Later arrival produces alert
+  const stranger = { proofKeyThumbprint: 'stranger', verificationCode: 'BBBB-BBBB', label: 'Chrome · Linux', approvedAt: 2000 };
+  const next = cloud.unseenConnectDevices([own, stranger], seeded.newest, seeded.newestThumbprints);
+  assert.deepEqual(next, { unseen: [stranger], newest: 2000, newestThumbprints: ['stranger'] });
+
+  // Same-timestamp second device is still detected when boundary thumbprints are tracked
+  const sameTsStranger = { proofKeyThumbprint: 'stranger-2', verificationCode: 'CCCC-CCCC', label: 'Safari · macOS', approvedAt: 2000 };
+  const sameTsDiff = cloud.unseenConnectDevices([own, stranger, sameTsStranger], next.newest, next.newestThumbprints);
+  assert.deepEqual(sameTsDiff, { unseen: [sameTsStranger], newest: 2000, newestThumbprints: ['stranger', 'stranger-2'] });
+
+  // Empty host seeded at 0 still alerts on first device
+  const emptySeed = cloud.unseenConnectDevices([], undefined);
+  assert.deepEqual(emptySeed, { unseen: [], newest: 0, newestThumbprints: [] });
+  assert.deepEqual(cloud.unseenConnectDevices([stranger], emptySeed.newest).unseen, [stranger]);
+
+  assert.equal(cloud.connectNewDeviceAlert('Studio Mac', []), undefined);
+  const single = cloud.connectNewDeviceAlert('Studio Mac', [stranger]);
+  assert.equal(single.title, '有新设备登录了 Studio Mac');
+  assert.match(single.message, /Chrome · Linux/);
+  assert.match(single.message, /T3 Connect/);
+  assert.match(single.message, /连接/);
+  assert.ok(single.inspectLabel.length > 0);
+
+  const multi = cloud.connectNewDeviceAlert('Studio Mac', [own, stranger]);
+  assert.equal(multi.title, '有新设备登录了 Studio Mac');
+  assert.match(multi.message, /2 台新设备/);
+});

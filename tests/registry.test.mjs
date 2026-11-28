@@ -9,6 +9,7 @@ const data=s=>'data:text/javascript;base64,'+Buffer.from(s).toString('base64');
 const environment=data(compile((await readFile(new URL('../entry/src/main/ets/protocol/Environment.ts',import.meta.url),'utf8')).replace("'./Core'",JSON.stringify(coreUrl)).replace("'./Wire'",JSON.stringify(new URL('../entry/src/main/ets/protocol/Wire.ts',import.meta.url).href))));
 const environmentModule=await import(environment);
 const hosts=data(compile(await readFile(new URL('../entry/src/main/ets/protocol/Hosts.ts',import.meta.url),'utf8')));
+const powerPolicy=data(compile(await readFile(new URL('../entry/src/main/ets/protocol/PowerPolicy.ts',import.meta.url),'utf8')));
 const original=await readFile(new URL('../entry/src/main/ets/services/EnvironmentRegistry.ets',import.meta.url),'utf8');
 async function setup(){
  const records=new Map(),offline=new Set(),slowRoutes=new Map(),attempts=[],probes=[],backgrounds=[];
@@ -35,12 +36,13 @@ async function setup(){
   async verifyIdentity(){if(this.expectedEnvironmentId!==identity)throw Error('identity')}
   enterBackground(){backgrounds.push(this.connectedBase||this.expectedEnvironmentId||'unknown')}
   async resume(){}
+  async handleNetworkPathChange(){}
   hydrateShellCache(cached){this.hydratedCache=structuredClone(cached);this.shell.projects=cached.projects.slice();this.shell.threads=cached.threads.slice();this.shell.hasSnapshot=true}
   exportShellCache(){if(!this.shellSynced)return undefined;return {environmentId:this.expectedEnvironmentId||identity,savedAt:Date.now(),scratchWorkspaceRoot:'',capabilities:{threadSettlement:true},projects:this.shell.projects.slice(),threads:this.shell.threads.slice()}}
   disconnect(msg,recover,clearShell){this.ready=false;if(msg)this.status=msg;if(clearShell){this.shell.projects=[];this.shell.threads=[];this.shell.hasSnapshot=false;this.shell.liveSynced=false;this.shellSynced=false}}
  }
  globalThis.__registryKit={T3Client:Client,SessionStore:Store,EnvironmentStore:Directory,ShellCacheStore:ShellCache,ProtectedEnvironmentAssets:Assets,url:{URL},util:{generateRandomUUID:()=>String(++serial)},pairingTarget:(base,code)=>({base,code})};
- const source=original.replace(/^import .*? from .*?;\n/gm,line=>line.includes("'../protocol/Environment'")?line.replace("'../protocol/Environment'",JSON.stringify(environment)):line.includes("'../protocol/Core'")?line.replace("'../protocol/Core'",JSON.stringify(coreUrl)):line.includes("'../protocol/Hosts'")?line.replace("'../protocol/Hosts'",JSON.stringify(hosts)):'')
+ const source=original.replace(/^import .*? from .*?;\n/gm,line=>line.includes("'../protocol/Environment'")?line.replace("'../protocol/Environment'",JSON.stringify(environment)):line.includes("'../protocol/Core'")?line.replace("'../protocol/Core'",JSON.stringify(coreUrl)):line.includes("'../protocol/Hosts'")?line.replace("'../protocol/Hosts'",JSON.stringify(hosts)):line.includes("'../protocol/PowerPolicy'")?line.replace("'../protocol/PowerPolicy'",JSON.stringify(powerPolicy)):'')
  .replace('class ScopedRecovery','const {T3Client,SessionStore,EnvironmentStore,ShellCacheStore,ProtectedEnvironmentAssets,util,url,pairingTarget}=globalThis.__registryKit;\nclass ScopedRecovery');
  const {EnvironmentRegistry}=await import(data(compile(source)+'\n//'+Math.random()));
  const registry=new EnvironmentRegistry('/synthetic');await registry.initialize();
@@ -266,4 +268,248 @@ test('cloud endpoint rotation keeps the original recovery anchor and unknown sub
  assert.equal(s.records.get(entry.recovery[0].alias).pendingId,'unknown');
  await s.registry.reload();
  assert.equal(s.registry.entry(cloud).recoveryBase,'https://old.example.test');
+});
+
+test('resume(true) skips when never backgrounded and wakes active environment first with max concurrency 2 and in-flight dedup',async()=>{
+ const s=await setup();
+ s.setIdentity('env-1');const id1=await s.registry.add('https://e1','code');
+ s.setIdentity('env-2');const id2=await s.registry.add('https://e2','code');
+ s.setIdentity('env-3');const id3=await s.registry.add('https://e3','code');
+ s.setIdentity('env-4');const id4=await s.registry.add('https://e4','code');
+ await s.registry.select(id3);
+
+ const order=[];
+ const finished=[];
+ const callCounts=new Map();
+ let activeFinishedBeforeRest=false;
+ let inFlight=0,maxInFlight=0;
+ for (const id of [id1,id2,id3,id4]) {
+  s.registry.clients.get(id).resume=async()=>{
+   callCounts.set(id,(callCounts.get(id)||0)+1);
+   order.push(id);
+   if(id!==id3 && !activeFinishedBeforeRest) activeFinishedBeforeRest=finished.includes(id3);
+   inFlight++;maxInFlight=Math.max(maxInFlight,inFlight);
+   await new Promise(r=>setTimeout(r,20));
+   inFlight--;
+   finished.push(id);
+  };
+ }
+
+ // Never backgrounded -> resume(true) skips immediately
+ await s.registry.resume(true);
+ assert.equal(order.length,0);
+
+ // After suspend(), overlapping resume(true) and resume() coalesce via wakeInFlight dedup
+ s.registry.suspend();
+ const p1=s.registry.resume(true);
+ const p2=s.registry.resume(false);
+ await Promise.all([p1,p2]);
+ assert.equal(order[0],id3);
+ assert.equal(activeFinishedBeforeRest,true);
+ assert.equal(maxInFlight,2);
+ for (const id of [id1,id2,id3,id4]) assert.equal(callCounts.get(id),1);
+
+ // Subsequent resume(true) without another suspend() skips
+ await s.registry.resume(true);
+ assert.equal(order.length,4);
+});
+
+test('resume applies 150ms unfreeze settle delay after >= 2500ms background and handleNetworkPathChange uses bounded active-first dedup',async()=>{
+ const s=await setup();
+ s.setIdentity('env-1');const id1=await s.registry.add('https://e1','code');
+ s.setIdentity('env-2');const id2=await s.registry.add('https://e2','code');
+ s.setIdentity('env-3');const id3=await s.registry.add('https://e3','code');
+ await s.registry.select(id2);
+
+ let receivedMs=-1;
+ for (const id of [id1,id2,id3]) {
+  s.registry.clients.get(id).resume=async(ms)=>{if(id===id2)receivedMs=ms};
+ }
+
+ // Simulate 3s backgrounded state so Spike B 150ms unfreeze settle delay triggers
+ s.registry.suspend();
+ s.registry.backgroundedAt=Date.now()-3000;
+ const started=Date.now();
+ await s.registry.resume(true);
+ const elapsed=Date.now()-started;
+ assert.ok(receivedMs>=2900,`expected backgroundDurationMs >= 2900, got ${receivedMs}`);
+ assert.ok(elapsed>=130,`expected >=130ms unfreeze settle delay, got ${elapsed}ms`);
+
+ // handleNetworkPathChange runs active-first, concurrency <= 2, and dedups overlapping path changes
+ const pathOrder=[];
+ const pathFinished=[];
+ const pathCalls=new Map();
+ let pathActiveFirst=false;
+ let pathInFlight=0,pathMax=0;
+ for (const id of [id1,id2,id3]) {
+  s.registry.clients.get(id).handleNetworkPathChange=async()=>{
+   pathCalls.set(id,(pathCalls.get(id)||0)+1);
+   pathOrder.push(id);
+   if(id!==id2 && !pathActiveFirst) pathActiveFirst=pathFinished.includes(id2);
+   pathInFlight++;pathMax=Math.max(pathMax,pathInFlight);
+   await new Promise(r=>setTimeout(r,20));
+   pathInFlight--;
+   pathFinished.push(id);
+  };
+ }
+ s.registry.handleNetworkPathChange();
+ s.registry.handleNetworkPathChange();
+ await new Promise(r=>setTimeout(r,100));
+ assert.equal(pathOrder[0],id2);
+ assert.equal(pathActiveFirst,true);
+ assert.equal(pathMax,2);
+ for (const id of [id1,id2,id3]) assert.equal(pathCalls.get(id),1);
+});
+
+test('suspend() during active resume cancels queued environments and gates handleNetworkPathChange',async()=>{
+ const s=await setup();
+ s.setIdentity('env-1');const id1=await s.registry.add('https://e1','code');
+ s.setIdentity('env-2');const id2=await s.registry.add('https://e2','code');
+ await s.registry.select(id1);
+
+ let releaseSelectedResume;
+ let selectedStarted=false;
+ let secondResumeCalls=0;
+ s.registry.clients.get(id1).resume=async()=>{
+  selectedStarted=true;
+  await new Promise(resolve=>{releaseSelectedResume=resolve;});
+ };
+ s.registry.clients.get(id2).resume=async()=>{
+  secondResumeCalls+=1;
+ };
+
+ s.registry.suspend();
+ const resumePromise=s.registry.resume(true);
+ // Wait until selected env's resume() is actively pending.
+ await new Promise(r=>setTimeout(r,0));
+ assert.equal(selectedStarted,true);
+ assert.equal(typeof releaseSelectedResume,'function');
+
+ // Return app to background while selected env's resume() is still pending.
+ s.registry.suspend();
+ releaseSelectedResume();
+ await resumePromise;
+ assert.equal(secondResumeCalls,0,'queued environment must not wake after suspend()');
+
+ // While backgrounded, handleNetworkPathChange() must not wake any environment.
+ let pathCallsWhileBackground=0;
+ s.registry.clients.get(id1).handleNetworkPathChange=async()=>{pathCallsWhileBackground+=1;};
+ s.registry.clients.get(id2).handleNetworkPathChange=async()=>{pathCallsWhileBackground+=1;};
+ s.registry.handleNetworkPathChange();
+ await new Promise(r=>setTimeout(r,20));
+ assert.equal(pathCallsWhileBackground,0,'handleNetworkPathChange must be ignored while backgrounded');
+
+ // Foreground, then suspend mid-path-change: queued env must not receive handleNetworkPathChange().
+ s.registry.clients.get(id1).resume=async()=>{};
+ await s.registry.resume(true);
+ let releaseSelectedPath;
+ let secondPathCalls=0;
+ s.registry.clients.get(id1).handleNetworkPathChange=async()=>{
+  await new Promise(resolve=>{releaseSelectedPath=resolve;});
+ };
+ s.registry.clients.get(id2).handleNetworkPathChange=async()=>{
+  secondPathCalls+=1;
+ };
+ s.registry.handleNetworkPathChange();
+ await new Promise(r=>setTimeout(r,0));
+ assert.equal(typeof releaseSelectedPath,'function');
+ s.registry.suspend();
+ releaseSelectedPath();
+ await new Promise(r=>setTimeout(r,20));
+ assert.equal(secondPathCalls,0,'queued environment must not run handleNetworkPathChange after suspend()');
+});
+
+test('Finding #5: rapid FG -> BG -> FG while first resume() is pending chains a second resume instead of reusing stale wake promise',async()=>{
+ const s=await setup();
+ s.setIdentity('env-1');const id1=await s.registry.add('https://e1','code');
+ await s.registry.select(id1);
+ const client=s.registry.clients.get(id1);
+
+ let foregrounded=false;
+ let resumeCalls=0;
+ let activeResumes=0;
+ let maxConcurrent=0;
+ const resolvers=[];
+ client.enterBackground=()=>{ foregrounded=false; };
+ client.resume=async()=>{
+  resumeCalls+=1;
+  activeResumes+=1;
+  maxConcurrent=Math.max(maxConcurrent,activeResumes);
+  await new Promise(resolve=>{ resolvers.push(resolve); });
+  activeResumes-=1;
+  foregrounded=true;
+ };
+
+ // Initial suspend -> FG #1 starts pending resume #1.
+ s.registry.suspend();
+ assert.equal(foregrounded,false);
+ const fg1=s.registry.resume(true);
+ await new Promise(r=>setTimeout(r,0));
+ assert.equal(resumeCalls,1);
+ assert.equal(resolvers.length,1);
+
+ // Rapid BG -> FG #2 while resume #1 is still in flight.
+ s.registry.suspend();
+ assert.equal(foregrounded,false);
+ const fg2=s.registry.resume(true);
+ await new Promise(r=>setTimeout(r,0));
+ // Second resume must wait for first resume to settle (no concurrent overlap).
+ assert.equal(resumeCalls,1);
+ assert.equal(maxConcurrent,1);
+
+ // Settle resume #1 -> chained resume #2 MUST now run!
+ resolvers[0]();
+ await new Promise(r=>setTimeout(r,0));
+ assert.equal(resumeCalls,2,'second foreground transition must execute a fresh resume after first settles');
+ assert.equal(resolvers.length,2);
+ assert.equal(maxConcurrent,1);
+
+ // Settle resume #2 -> both promises resolve and client ends foregrounded.
+ resolvers[1]();
+ await Promise.all([fg1,fg2]);
+ assert.equal(foregrounded,true);
+ assert.equal(resumeCalls,2);
+
+ // Rapid FG #3 -> BG -> FG #4 -> BG -> FG #5 while resume #3 is pending skips intermediate FG #4 and runs FG #5 once.
+ resumeCalls=0;
+ resolvers.length=0;
+ s.registry.suspend();
+ const fg3=s.registry.resume(true);
+ await new Promise(r=>setTimeout(r,0));
+ assert.equal(resumeCalls,1);
+ s.registry.suspend();
+ const fg4=s.registry.resume(true);
+ s.registry.suspend();
+ const fg5=s.registry.resume(true);
+ await new Promise(r=>setTimeout(r,0));
+ assert.equal(resumeCalls,1);
+
+ resolvers[0]();
+ await new Promise(r=>setTimeout(r,0));
+ assert.equal(resumeCalls,2,'only the latest foreground epoch should execute after first settles');
+ assert.equal(resolvers.length,2);
+ resolvers[1]();
+ await Promise.all([fg3,fg4,fg5]);
+ assert.equal(foregrounded,true);
+ assert.equal(maxConcurrent,1);
+
+ // Round 3 #5: network path change during 150ms foreground settle MUST NOT steal the second foreground resume!
+ resumeCalls=0;
+ resolvers.length=0;
+ let netCalls=0;
+ client.handleNetworkPathChange=async()=>{
+  netCalls+=1;
+  if(!foregrounded)return;
+ };
+ s.registry.suspend();
+ s.registry.backgroundedAt=Date.now()-5000; // triggers 150ms unfreeze settle delay
+ const fgSlow=s.registry.resume(true);
+ // Fire network path change during the 150ms settle window
+ s.registry.handleNetworkPathChange();
+ await new Promise(r=>setTimeout(r,200));
+ assert.equal(netCalls,0,'network path change during settle window must not preempt pending resume');
+ assert.equal(resumeCalls,1,'foreground resume must still run after settle');
+ resolvers[0]();
+ await fgSlow;
+ assert.equal(foregrounded,true);
 });

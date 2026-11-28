@@ -188,3 +188,83 @@ test('RelayTokenStore persists >1024-byte relay DPoP tokens across Asset chunks 
   await s.relayStore.clear();
   assert.equal(await s.relayStore.load(), undefined);
 });
+
+test('#42311: ConnectDevicesSeenStore persists watermarks atomically, validates values, and caps at 200 entries', async () => {
+  const files = new Map();
+  let nextFd = 1;
+  const openFds = new Map();
+  globalThis.__prefsFileIo = {
+    OpenMode: { CREATE: 1, READ_WRITE: 2, TRUNC: 4 },
+    openSync(path) {
+      const fd = nextFd++;
+      openFds.set(fd, { path, chunks: [] });
+      return { fd };
+    },
+    writeSync(fd, content) {
+      openFds.get(fd).chunks.push(String(content));
+    },
+    fsyncSync() {},
+    closeSync(file) {
+      const entry = openFds.get(file.fd);
+      files.set(entry.path, entry.chunks.join(''));
+      openFds.delete(file.fd);
+    },
+    renameSync(from, to) {
+      files.set(to, files.get(from));
+      files.delete(from);
+    },
+    readTextSync(path) {
+      if (!files.has(path)) throw new Error('ENOENT');
+      return files.get(path);
+    },
+    unlinkSync(path) {
+      files.delete(path);
+    }
+  };
+  const prefsSource = (await readFile(new URL('../entry/src/main/ets/storage/CloudPrefsStore.ets', import.meta.url), 'utf8'))
+    .replace("import { fileIo } from '@kit.CoreFileKit';", 'const fileIo = globalThis.__prefsFileIo;')
+    .replace("from '../protocol/Cloud';", 'from ' + JSON.stringify(cloudUrl) + ';');
+  const prefsMod = await import(data(compile(prefsSource) + '\n//' + Math.random()));
+  const store = new prefsMod.ConnectDevicesSeenStore('/data/app');
+
+  assert.equal(store.get('env-1'), undefined);
+  assert.equal(store.set('env-1', 0), 0);
+  assert.equal(store.get('env-1'), 0);
+  assert.equal(store.set('env-1', 5000), 5000);
+  // Monotonic watermark never regresses
+  assert.equal(store.set('env-1', 3000), 5000);
+  assert.equal(store.get('env-1'), 5000);
+  // Invalid values ignored
+  assert.equal(store.set('env-bad', -1), 0);
+  assert.equal(store.set('env-bad', Number.NaN), 0);
+  assert.equal(store.get('env-bad'), undefined);
+
+  // Corrupt entries in persisted JSON are filtered out on load
+  files.set('/data/app/t3-connect-devices-seen.json', JSON.stringify({
+    'env-ok': 1234,
+    'env-neg': -5,
+    'env-str': 'bad',
+    '': 999
+  }));
+  assert.deepEqual(store.loadAll(), { 'env-ok': 1234 });
+
+  // Clear single environment vs all
+  store.set('env-2', 9000);
+  store.clear('env-ok');
+  assert.equal(store.get('env-ok'), undefined);
+  assert.equal(store.get('env-2'), 9000);
+  store.clear();
+  assert.deepEqual(store.loadAll(), {});
+
+  // Cap at 200 entries keeping the newest watermarks
+  const seed = {};
+  for (let i = 1; i <= 205; i += 1) seed['env-' + i] = i * 100;
+  files.set('/data/app/t3-connect-devices-seen.json', JSON.stringify(seed));
+  store.set('env-206', 20600);
+  const all = store.loadAll();
+  assert.equal(Object.keys(all).length, 200);
+  assert.equal(all['env-206'], 20600);
+  assert.equal(all['env-1'], undefined);
+
+  delete globalThis.__prefsFileIo;
+});

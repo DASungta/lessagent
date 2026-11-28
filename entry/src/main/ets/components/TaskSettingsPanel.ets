@@ -10,6 +10,7 @@ import { ModelChoice } from '../protocol/Core';
 import {
   ModelSelection, OptionSelection, TaskSettings, ModelOptionControl, ModelOptionValue,
   ModelFavoriteEntry, modelFavoriteKey, parseModelFavorites, serverHasModelFavorites,
+  ProviderRuntimeModeLimit, RuntimeModeChoice, runtimeModeChoices,
   optionControls, supportedModes, interactionModes
 } from '../protocol/Composer';
 import { record } from '../protocol/Wire';
@@ -19,6 +20,7 @@ export struct TaskSettingsPanel {
   @Prop models: ModelChoice[] = [];
   @Prop config: Record<string, Object> = {};
   @Prop localFavorites: ModelFavoriteEntry[] = [];
+  @Prop runtimeModeLimits: ProviderRuntimeModeLimit[] = [];
   @Prop @Watch('syncSettings') settings: TaskSettings;
   @Prop busy: boolean = false;
   @Prop status: string = '';
@@ -27,6 +29,7 @@ export struct TaskSettingsPanel {
   onInstall: (instanceId: string) => void = () => {};
   onAuth: (instanceId: string) => void = () => {};
   onRefreshProviders: (instanceId: string) => void = () => {};
+  onProviderInstanceChange: (instanceId: string) => void = () => {};
   onToggleFavorite: (provider: string, model: string, favorite: boolean) => Promise<void> = async () => {};
   @State selected: ModelSelection = { instanceId: '', model: '' };
   @State permission: string = 'approval-required';
@@ -50,6 +53,21 @@ export struct TaskSettingsPanel {
   }
   private controls(): ModelOptionControl[] { return optionControls(this.config, this.selected); }
   private modes(): string[] { return supportedModes(this.config, this.selected); }
+  private modeChoices(): RuntimeModeChoice[] {
+    return runtimeModeChoices(this.config, this.selected, this.runtimeModeLimits, this.permission);
+  }
+  private activeDisabledModeReason(): string {
+    const current = this.modeChoices().find((choice: RuntimeModeChoice) => choice.mode === this.permission);
+    return current && !current.selectable ? current.disabledReason : '';
+  }
+  private canSaveCurrentPermission(): boolean {
+    if (!this.selected.model) return false;
+    if (!this.modes().includes(this.permission)) return false;
+    const current = this.modeChoices().find((choice: RuntimeModeChoice) => choice.mode === this.permission);
+    if (!current) return false;
+    if (current.selectable) return true;
+    return this.permission === this.settings.runtimeMode;
+  }
   private effectiveFavoriteKeys(): Set<string> {
     const source = serverHasModelFavorites(this.config) ? parseModelFavorites(this.config) : this.localFavorites;
     const keys: Set<string> = new Set();
@@ -152,7 +170,7 @@ export struct TaskSettingsPanel {
         AppButton({
           label: '保存',
           kind: 'text',
-          disabled: this.busy || !this.modes().includes(this.permission) || !this.selected.model,
+          disabled: this.busy || !this.canSaveCurrentPermission(),
           onTap: () => this.onSave({ modelSelection: this.selected, runtimeMode: this.permission, interactionMode: this.interaction })
         })
       }
@@ -265,9 +283,16 @@ export struct TaskSettingsPanel {
                           disabled: this.busy,
                           isFirst: true,
                           onTap: () => {
+                            const prevInstanceId = this.selected.instanceId;
                             this.selected = { instanceId: model.instanceId, model: model.model, options: [] };
+                            if (model.instanceId !== prevInstanceId) {
+                              this.onProviderInstanceChange(model.instanceId);
+                            }
                             const modes = this.modes();
-                            if (!modes.includes(this.permission)) this.permission = modes[0] || '';
+                            if (!modes.includes(this.permission)) {
+                              const firstSelectable = this.modeChoices().find((choice: RuntimeModeChoice) => choice.selectable);
+                              this.permission = firstSelectable ? firstSelectable.mode : (modes[0] || '');
+                            }
                             if (!interactionModes(this.config, this.selected).includes(this.interaction)) this.interaction = 'default';
                           }
                         })
@@ -342,17 +367,40 @@ export struct TaskSettingsPanel {
               }
             }, (control: ModelOptionControl) => control.id)
 
-            Row({ space: 10 }) {
-              Text('权限模式').fontSize(FontSize.body).fontColor($r('app.color.ink')).flexShrink(0)
-              Select(this.modes().map((mode: string): SelectOption => { return { value: mode }; }))
-                .value(this.permission).layoutWeight(1).constraintSize({ minHeight: 38 }).enabled(!this.busy)
-                .backgroundColor(Color.Transparent).fontColor($r('app.color.ink'))
-                .onSelect((index: number) => this.permission = this.modes()[index])
+            Column({ space: 0 }) {
+              Row({ space: 10 }) {
+                Text('权限模式').fontSize(FontSize.callout).fontWeight(Weight.medium).fontColor($r('app.color.muted'))
+              }
+              .width('100%')
+              .padding({ left: 14, right: 14, top: Space.sm, bottom: Space.xxs })
+
+              if (this.activeDisabledModeReason()) {
+                Text(this.activeDisabledModeReason())
+                  .fontSize(FontSize.caption)
+                  .lineHeight(LineHeight.caption)
+                  .fontColor($r('app.color.warning'))
+                  .width('100%')
+                  .padding({ left: 14, right: 14, bottom: Space.xs })
+              }
+
+              ForEach(this.modeChoices(), (choice: RuntimeModeChoice, index: number) => {
+                FormRow({
+                  kind: 'choice',
+                  label: choice.label,
+                  subtitle: choice.disabledReason,
+                  checked: this.permission === choice.mode,
+                  disabled: this.busy || !choice.selectable,
+                  isFirst: index === 0,
+                  onTap: () => {
+                    if (!this.busy && choice.selectable) {
+                      this.permission = choice.mode;
+                    }
+                  }
+                })
+              }, (choice: RuntimeModeChoice) => choice.mode + ':' + String(choice.selectable) + ':' + choice.disabledReason)
             }
             .width('100%')
-            .alignItems(VerticalAlign.Center)
-            .padding({ left: 14, right: 14, top: Space.xs, bottom: Space.xs })
-            .constraintSize({ minHeight: Sizes.formRowMin })
+            .alignItems(HorizontalAlign.Start)
             .border({ width: { top: this.controls().length === 0 ? 0 : Sizes.hairline }, color: { top: $r('app.color.separator') } })
 
             Row({ space: 10 }) {

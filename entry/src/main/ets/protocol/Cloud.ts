@@ -1183,6 +1183,28 @@ export interface CloudPairingLink {
 export interface AuthAccess {
   pairingLinks: CloudPairingLink[];
   devices: CloudDevice[];
+  devicesKnown?: boolean;
+}
+export type CloudAuthAccess = AuthAccess;
+
+export const MAX_CONNECT_DEVICE_BOUNDARY_THUMBPRINTS = 512;
+
+export interface ConnectDeviceWatermark {
+  seenThrough: number;
+  boundaryThumbprints: string[];
+  boundaryOverflowed?: boolean;
+}
+
+export interface UnseenConnectDevicesResult {
+  unseen: CloudDevice[];
+  newest: number;
+  newestThumbprints: string[];
+}
+
+export interface ConnectNewDeviceAlert {
+  title: string;
+  message: string;
+  inspectLabel: string;
 }
 
 function clientDescription(value: Object | undefined): { label: string; os: string; browser: string } {
@@ -1208,6 +1230,26 @@ function pairingLink(value: Object): CloudPairingLink {
     clientLabel: client.label, clientOs: client.os, clientBrowser: client.browser };
 }
 
+function parseCloudDevice(value: Object): CloudDevice {
+  const device = record(value);
+  const thumbprint = text(device.proofKeyThumbprint);
+  const approvedAt = typeof device.approvedAt === 'number'
+    ? device.approvedAt
+    : Date.parse(text(device.approvedAt));
+  const client = clientDescription(device.client);
+  const fallbackLabel = typeof device.label === 'string' ? device.label.trim() : '';
+  if (!thumbprint || !Number.isFinite(approvedAt)) throw new Error('已批准设备记录无效');
+  const verificationCode = device.verificationCode === undefined
+    ? connectDeviceVerificationCode(thumbprint)
+    : text(device.verificationCode);
+  return {
+    proofKeyThumbprint: thumbprint,
+    verificationCode,
+    label: client.label || client.browser || client.os || fallbackLabel || '新设备',
+    approvedAt
+  };
+}
+
 export function authAccess(value: Object): AuthAccess {
   const row = record(value);
   const pairingLinks: CloudPairingLink[] = [];
@@ -1216,19 +1258,14 @@ export function authAccess(value: Object): AuthAccess {
     if (pairingLinks.some((existing: CloudPairingLink) => existing.id === link.id)) throw new Error('设备批准请求无效');
     pairingLinks.push(link);
   }
+  const devicesKnown = Array.isArray(row.connectDevices);
   const devices: CloudDevice[] = [];
   if (row.connectDevices !== undefined) {
     for (const item of objects(row.connectDevices)) {
-      const device = record(item);
-      const thumbprint = text(device.proofKeyThumbprint);
-      const approvedAt = Date.parse(text(device.approvedAt));
-      const client = clientDescription(device.client);
-      if (!thumbprint || !Number.isFinite(approvedAt)) throw new Error('已批准设备记录无效');
-      devices.push({ proofKeyThumbprint: thumbprint, verificationCode: text(device.verificationCode),
-        label: client.label || client.browser || client.os || '新设备', approvedAt });
+      devices.push(parseCloudDevice(item));
     }
   }
-  return { pairingLinks, devices };
+  return { pairingLinks, devices, devicesKnown };
 }
 
 export function applyAuthAccessEvent(current: AuthAccess, value: Object): AuthAccess {
@@ -1236,16 +1273,248 @@ export function applyAuthAccessEvent(current: AuthAccess, value: Object): AuthAc
   const type = text(event.type);
   if (type === 'snapshot') return authAccess(record(event.payload));
   const payload = record(event.payload);
+  const devicesKnown = current.devicesKnown === true;
   if (type === 'pairingLinkUpserted') {
     const link = pairingLink(payload);
-    return { pairingLinks: [link].concat(current.pairingLinks.filter((item: CloudPairingLink) => item.id !== link.id)), devices: current.devices };
+    return {
+      pairingLinks: [link].concat(current.pairingLinks.filter((item: CloudPairingLink) => item.id !== link.id)),
+      devices: current.devices,
+      devicesKnown
+    };
   }
   if (type === 'pairingLinkRemoved') {
     const id = text(payload.id);
-    return { pairingLinks: current.pairingLinks.filter((item: CloudPairingLink) => item.id !== id), devices: current.devices };
+    return {
+      pairingLinks: current.pairingLinks.filter((item: CloudPairingLink) => item.id !== id),
+      devices: current.devices,
+      devicesKnown
+    };
   }
-  if (type === 'clientUpserted' || type === 'clientRemoved') return current;
+  if (type === 'device_approved' || type === 'connectDeviceUpserted') {
+    const deviceSource = payload.device !== undefined && payload.device !== null ? payload.device : payload;
+    const device = parseCloudDevice(deviceSource);
+    return {
+      pairingLinks: current.pairingLinks,
+      devices: [device].concat(current.devices.filter((item: CloudDevice) => item.proofKeyThumbprint !== device.proofKeyThumbprint)),
+      devicesKnown: true
+    };
+  }
+  if (type === 'device_revoked' || type === 'connectDeviceRemoved') {
+    const thumbprint = text(payload.proofKeyThumbprint);
+    return {
+      pairingLinks: current.pairingLinks,
+      devices: current.devices.filter((item: CloudDevice) => item.proofKeyThumbprint !== thumbprint),
+      devicesKnown: true
+    };
+  }
+  if (type === 'clientUpserted' || type === 'clientRemoved') {
+    return { pairingLinks: current.pairingLinks, devices: current.devices, devicesKnown };
+  }
   throw new Error('未知设备访问事件');
+}
+
+function uniqueThumbprintsAt(devices: CloudDevice[], timestamp: number): string[] {
+  const result: string[] = [];
+  for (const device of devices) {
+    if (Number.isFinite(device.approvedAt) && device.approvedAt === timestamp &&
+      device.proofKeyThumbprint && !result.includes(device.proofKeyThumbprint)) {
+      result.push(device.proofKeyThumbprint);
+    }
+  }
+  return result;
+}
+
+export function advanceConnectDeviceWatermark(
+  current: ConnectDeviceWatermark | undefined,
+  newest: number,
+  newestThumbprints: string[]
+): ConnectDeviceWatermark {
+  const safeNewest = Number.isFinite(newest) && newest >= 0 ? newest : 0;
+  const cleanNew = newestThumbprints.filter((tp: string) => !!tp);
+  if (!current || !Number.isFinite(current.seenThrough) || safeNewest > current.seenThrough) {
+    const deduped: string[] = [];
+    for (const tp of cleanNew) {
+      if (!deduped.includes(tp)) deduped.push(tp);
+    }
+    if (deduped.length > MAX_CONNECT_DEVICE_BOUNDARY_THUMBPRINTS) {
+      return { seenThrough: safeNewest, boundaryThumbprints: [], boundaryOverflowed: true };
+    }
+    return { seenThrough: safeNewest, boundaryThumbprints: deduped };
+  }
+  if (safeNewest === current.seenThrough) {
+    if (current.boundaryOverflowed === true) {
+      return { seenThrough: current.seenThrough, boundaryThumbprints: [], boundaryOverflowed: true };
+    }
+    const merged: string[] = current.boundaryThumbprints.slice();
+    for (const tp of cleanNew) {
+      if (!merged.includes(tp)) merged.push(tp);
+    }
+    if (merged.length > MAX_CONNECT_DEVICE_BOUNDARY_THUMBPRINTS) {
+      return { seenThrough: current.seenThrough, boundaryThumbprints: [], boundaryOverflowed: true };
+    }
+    return { seenThrough: current.seenThrough, boundaryThumbprints: merged };
+  }
+  if (current.boundaryOverflowed === true) {
+    return { seenThrough: current.seenThrough, boundaryThumbprints: [], boundaryOverflowed: true };
+  }
+  return { seenThrough: current.seenThrough, boundaryThumbprints: current.boundaryThumbprints.slice() };
+}
+
+export function unseenConnectDevices(
+  devices: CloudDevice[],
+  seenThrough: number | undefined,
+  seenBoundaryThumbprints?: string[]
+): UnseenConnectDevicesResult {
+  let newest = 0;
+  for (const device of devices) {
+    if (Number.isFinite(device.approvedAt) && device.approvedAt > newest) {
+      newest = device.approvedAt;
+    }
+  }
+  const newestThumbprints = uniqueThumbprintsAt(devices, newest);
+  if (seenThrough === undefined) {
+    return { unseen: [], newest, newestThumbprints };
+  }
+  const trackBoundary = Array.isArray(seenBoundaryThumbprints) && seenBoundaryThumbprints.length > 0;
+  const unseen = devices.filter((device: CloudDevice) => {
+    if (!Number.isFinite(device.approvedAt)) return false;
+    if (device.approvedAt > seenThrough) return true;
+    if (trackBoundary && device.approvedAt === seenThrough) {
+      return !!device.proofKeyThumbprint && !seenBoundaryThumbprints!.includes(device.proofKeyThumbprint);
+    }
+    return false;
+  });
+  const effectiveNewest = Math.max(seenThrough, newest);
+  const effectiveThumbprints = effectiveNewest === newest
+    ? newestThumbprints
+    : (seenBoundaryThumbprints ? seenBoundaryThumbprints.slice() : []);
+  return { unseen, newest: effectiveNewest, newestThumbprints: effectiveThumbprints };
+}
+
+export function connectNewDeviceAlert(
+  environmentLabel: string,
+  unseen: CloudDevice[]
+): ConnectNewDeviceAlert | undefined {
+  if (unseen.length === 0) return undefined;
+  const env = environmentLabel.trim() || '当前环境';
+  const title = '有新设备登录了 ' + env;
+  const inspectLabel = '查看已连接设备';
+  if (unseen.length === 1) {
+    const deviceLabel = unseen[0].label.trim() || '新设备';
+    return {
+      title,
+      message: deviceLabel + ' 已通过 T3 Connect 连接。如果不是你本人，请在「连接」中查看并撤销该设备，或在那台电脑的 T3 Code 中前往 设置 → 访问权限 将其移除。',
+      inspectLabel
+    };
+  }
+  return {
+    title,
+    message: unseen.length + ' 台新设备已通过 T3 Connect 连接。如果不是你本人，请在「连接」中查看并撤销这些设备，或在那台电脑的 T3 Code 中前往 设置 → 访问权限 将其移除。',
+    inspectLabel
+  };
+}
+
+export interface PendingNewDeviceAlert {
+  envId: string;
+  envLabel: string;
+  devices: CloudDevice[];
+  newest: number;
+  newestThumbprints: string[];
+}
+
+export function enqueuePendingNewDeviceAlert(
+  queue: PendingNewDeviceAlert[],
+  envId: string,
+  envLabel: string,
+  unseen: CloudDevice[],
+  newest: number
+): PendingNewDeviceAlert[] {
+  if (!envId || unseen.length === 0) return queue;
+  const next: PendingNewDeviceAlert[] = queue.map((entry: PendingNewDeviceAlert): PendingNewDeviceAlert => ({
+    envId: entry.envId,
+    envLabel: entry.envLabel,
+    devices: entry.devices.slice(),
+    newest: entry.newest,
+    newestThumbprints: entry.newestThumbprints.slice()
+  }));
+  const existing = next.find((entry: PendingNewDeviceAlert) => entry.envId === envId);
+  if (existing) {
+    existing.envLabel = envLabel || existing.envLabel;
+    for (const dev of unseen) {
+      if (!existing.devices.some((item: CloudDevice) => item.proofKeyThumbprint === dev.proofKeyThumbprint)) {
+        existing.devices.push(dev);
+      }
+      if (Number.isFinite(dev.approvedAt) && dev.approvedAt > existing.newest) {
+        existing.newest = dev.approvedAt;
+      }
+    }
+    if (Number.isFinite(newest) && newest > existing.newest) {
+      existing.newest = newest;
+    }
+    existing.newestThumbprints = uniqueThumbprintsAt(existing.devices, existing.newest);
+    return next;
+  }
+  let effectiveNewest = Number.isFinite(newest) ? newest : 0;
+  for (const dev of unseen) {
+    if (Number.isFinite(dev.approvedAt) && dev.approvedAt > effectiveNewest) {
+      effectiveNewest = dev.approvedAt;
+    }
+  }
+  next.push({
+    envId,
+    envLabel,
+    devices: unseen.slice(),
+    newest: effectiveNewest,
+    newestThumbprints: uniqueThumbprintsAt(unseen, effectiveNewest)
+  });
+  return next;
+}
+
+export interface DequeuedNewDeviceAlert {
+  alert?: PendingNewDeviceAlert;
+  remaining: PendingNewDeviceAlert[];
+}
+
+export function takePendingNewDeviceAlert(
+  queue: PendingNewDeviceAlert[],
+  seenByEnv: Record<string, number>,
+  seenBoundaryByEnv: Record<string, string[]> = {}
+): DequeuedNewDeviceAlert {
+  const rest = queue.slice();
+  while (rest.length > 0) {
+    const head = rest.shift()!;
+    const seenVal = seenByEnv[head.envId];
+    const seenThrough = typeof seenVal === 'number' && Number.isFinite(seenVal) ? seenVal : undefined;
+    const boundary = Array.isArray(seenBoundaryByEnv[head.envId]) ? seenBoundaryByEnv[head.envId] : [];
+    const trackBoundary = boundary.length > 0;
+    const filtered = seenThrough === undefined
+      ? head.devices.slice()
+      : head.devices.filter((dev: CloudDevice) => {
+        if (!Number.isFinite(dev.approvedAt)) return false;
+        if (dev.approvedAt > seenThrough) return true;
+        if (trackBoundary && dev.approvedAt === seenThrough) {
+          return !!dev.proofKeyThumbprint && !boundary.includes(dev.proofKeyThumbprint);
+        }
+        return false;
+      });
+    if (filtered.length > 0) {
+      let newest = 0;
+      for (const dev of filtered) {
+        if (dev.approvedAt > newest) newest = dev.approvedAt;
+      }
+      return {
+        alert: {
+          envId: head.envId,
+          envLabel: head.envLabel,
+          devices: filtered,
+          newest,
+          newestThumbprints: uniqueThumbprintsAt(filtered, newest)
+        },
+        remaining: rest
+      };
+    }
+  }
+  return { remaining: [] };
 }
 
 export interface DeviceApprovalPrompt { pairingLinkId: string; title: string; message: string; }

@@ -56,11 +56,126 @@ export interface ReviewPreview {
   incomplete: boolean;
 }
 
-function headerPath(value: string): string {
-  let path = value.trim();
-  if (path.startsWith('"') && path.endsWith('"')) path = path.slice(1, -1);
+const LONE_FILE_HEADER =
+  /^(--- "?a\/|\+\+\+ "?b\/|(---|\+\+\+) (\/dev\/null(\t|$)|[^\t]+\t\d{4}-\d\d-\d\d \d\d:\d\d:\d\d))/;
+
+function decodeUtf8Bytes(bytes: number[]): string {
+  let out = '';
+  let i = 0;
+  while (i < bytes.length) {
+    const b0 = bytes[i++];
+    if (b0 < 0x80) {
+      out += String.fromCharCode(b0);
+    } else if ((b0 & 0xe0) === 0xc0 && i < bytes.length) {
+      const b1 = bytes[i++];
+      out += String.fromCharCode(((b0 & 0x1f) << 6) | (b1 & 0x3f));
+    } else if ((b0 & 0xf0) === 0xe0 && i + 1 < bytes.length) {
+      const b1 = bytes[i++];
+      const b2 = bytes[i++];
+      out += String.fromCharCode(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
+    } else if ((b0 & 0xf8) === 0xf0 && i + 2 < bytes.length) {
+      const b1 = bytes[i++];
+      const b2 = bytes[i++];
+      const b3 = bytes[i++];
+      const cp = (((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f)) - 0x10000;
+      out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+    } else {
+      out += String.fromCharCode(b0);
+    }
+  }
+  return out;
+}
+
+function unescapeGitQuotedPath(inner: string): string {
+  let out = '';
+  let i = 0;
+  while (i < inner.length) {
+    if (inner[i] !== '\\' || i + 1 >= inner.length) {
+      out += inner[i++];
+      continue;
+    }
+    if (/^[0-7]{3}/.test(inner.slice(i + 1, i + 4))) {
+      const bytes: number[] = [];
+      while (i < inner.length && inner[i] === '\\' && /^[0-7]{3}/.test(inner.slice(i + 1, i + 4))) {
+        bytes.push(parseInt(inner.slice(i + 1, i + 4), 8));
+        i += 4;
+      }
+      out += decodeUtf8Bytes(bytes);
+      continue;
+    }
+    const next = inner[i + 1];
+    i += 2;
+    if (next === 'n') out += '\n';
+    else if (next === 'r') out += '\r';
+    else if (next === 't') out += '\t';
+    else if (next === 'b') out += '\b';
+    else if (next === 'f') out += '\f';
+    else out += next;
+  }
+  return out;
+}
+
+function stripGitPathDecorations(value: string): string {
+  let raw = value.endsWith('\r') ? value.slice(0, -1) : value;
+  if (raw.startsWith('"')) {
+    let end = 1;
+    while (end < raw.length) {
+      if (raw[end] === '\\' && end + 1 < raw.length) {
+        end += 2;
+        continue;
+      }
+      if (raw[end] === '"') break;
+      end += 1;
+    }
+    if (end < raw.length && raw[end] === '"' && (end === raw.length - 1 || raw[end + 1] === '\t')) {
+      return unescapeGitQuotedPath(raw.slice(1, end));
+    }
+  }
+  const tab = raw.indexOf('\t');
+  if (tab >= 0) raw = raw.slice(0, tab);
+  return raw;
+}
+
+export function headerPath(value: string): string {
+  let path = stripGitPathDecorations(value);
   if (path.startsWith('a/') || path.startsWith('b/')) path = path.slice(2);
   return path;
+}
+
+function parseDiffGitHeader(line: string): string[] {
+  const rest = line.slice('diff --git '.length);
+  if (rest.startsWith('"')) {
+    let end = 1;
+    while (end < rest.length) {
+      if (rest[end] === '\\' && end + 1 < rest.length) {
+        end += 2;
+        continue;
+      }
+      if (rest[end] === '"') break;
+      end += 1;
+    }
+    if (end < rest.length && rest[end] === '"' && rest[end + 1] === ' ') {
+      return [headerPath(rest.slice(0, end + 1)), headerPath(rest.slice(end + 2))];
+    }
+  }
+  if (rest.startsWith('a/')) {
+    const mid = (rest.length - 1) / 2;
+    if (Number.isInteger(mid) && rest[mid] === ' ' && rest.slice(mid + 1, mid + 3) === 'b/' &&
+      rest.slice(2, mid) === rest.slice(mid + 3)) {
+      const p = rest.slice(2, mid);
+      return [p, p];
+    }
+    const sep = rest.indexOf(' b/');
+    if (sep > 2) {
+      return [headerPath(rest.slice(0, sep)), headerPath(rest.slice(sep + 1))];
+    }
+    const qSep = rest.indexOf(' "b/');
+    if (qSep > 2) {
+      return [headerPath(rest.slice(0, qSep)), headerPath(rest.slice(qSep + 1))];
+    }
+  }
+  const match = /^(.+?) (.+)$/.exec(rest);
+  return match ? [headerPath(match[1]), headerPath(match[2])] : ['', ''];
 }
 
 export function parseDiff(patch: string): DiffFile[] {
@@ -69,41 +184,100 @@ export function parseDiff(patch: string): DiffFile[] {
   let hunk: DiffHunk | undefined = undefined;
   let oldLine = 0;
   let newLine = 0;
-  for (const line of patch.replace(/\r\n?/g, '\n').split('\n')) {
+  let remainingOld = 0;
+  let remainingNew = 0;
+  let justSawMinusHeader = false;
+  const lines = patch.replace(/\r\n?/g, '\n').split('\n');
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (file && hunk && (remainingOld > 0 || remainingNew > 0)) {
+      if (line.startsWith('\\ No newline')) continue;
+      if (line.startsWith('+') && remainingNew > 0) {
+        hunk.rows.push({ kind: 'add', text: line.slice(1), oldLine: 0, newLine });
+        hunk.lastNewLine = newLine;
+        newLine += 1;
+        remainingNew -= 1;
+        file.additions += 1;
+        continue;
+      }
+      if (line.startsWith('-') && remainingOld > 0) {
+        hunk.rows.push({ kind: 'del', text: line.slice(1), oldLine, newLine: 0 });
+        hunk.lastOldLine = oldLine;
+        oldLine += 1;
+        remainingOld -= 1;
+        file.deletions += 1;
+        continue;
+      }
+      if (line.startsWith(' ') && (remainingOld > 0 || remainingNew > 0)) {
+        hunk.rows.push({ kind: 'context', text: line.slice(1), oldLine, newLine });
+        hunk.lastOldLine = oldLine;
+        hunk.lastNewLine = newLine;
+        oldLine += 1;
+        newLine += 1;
+        if (remainingOld > 0) remainingOld -= 1;
+        if (remainingNew > 0) remainingNew -= 1;
+        continue;
+      }
+    }
     if (line.startsWith('diff --git ')) {
-      const match = /^diff --git (?:a\/)?(.+?) (?:b\/)?(.+)$/.exec(line);
-      file = { path: match ? headerPath(match[2]) : '', previousPath: match ? headerPath(match[1]) : '',
+      const pair = parseDiffGitHeader(line);
+      file = { path: pair[1], previousPath: pair[0],
         changeType: 'change', additions: 0, deletions: 0, binary: false, hunks: [] };
       files.push(file);
       hunk = undefined;
+      remainingOld = 0;
+      remainingNew = 0;
+      justSawMinusHeader = false;
       continue;
     }
+    const isMinusFileHeader = line.startsWith('--- ') && (
+      LONE_FILE_HEADER.test(line) ||
+      (i + 1 < lines.length && lines[i + 1].startsWith('+++ ')) ||
+      (file !== undefined && file.hunks.length === 0)
+    );
+    const isPlusFileHeader = line.startsWith('+++ ') && (
+      LONE_FILE_HEADER.test(line) ||
+      justSawMinusHeader ||
+      (file !== undefined && file.hunks.length === 0)
+    );
     if (!file) {
-      if (!line.startsWith('--- ') && !line.startsWith('@@')) continue;
+      if (!isMinusFileHeader && !line.startsWith('@@')) continue;
       file = { path: '', previousPath: '', changeType: 'change', additions: 0, deletions: 0, binary: false, hunks: [] };
       files.push(file);
     }
-    if (line.startsWith('new file mode')) { file.changeType = 'new'; continue; }
-    if (line.startsWith('deleted file mode')) { file.changeType = 'deleted'; continue; }
-    if (line.startsWith('rename from ')) { file.previousPath = line.slice(12).trim(); file.changeType = 'rename-pure'; continue; }
-    if (line.startsWith('rename to ')) { file.path = line.slice(10).trim(); file.changeType = 'rename-pure'; continue; }
-    if (line.startsWith('similarity index')) continue;
-    if (line.startsWith('index ')) continue;
-    if (line.startsWith('--- ')) {
+    if (isMinusFileHeader) {
+      if (file.hunks.length > 0) {
+        file = { path: '', previousPath: '', changeType: 'change', additions: 0, deletions: 0, binary: false, hunks: [] };
+        files.push(file);
+        hunk = undefined;
+        remainingOld = 0;
+        remainingNew = 0;
+      }
       const path = headerPath(line.slice(4));
       if (path !== '/dev/null') file.previousPath = path;
+      justSawMinusHeader = true;
       continue;
     }
-    if (line.startsWith('+++ ')) {
+    if (isPlusFileHeader) {
       const path = headerPath(line.slice(4));
       if (path !== '/dev/null') file.path = path;
+      justSawMinusHeader = false;
       continue;
     }
+    justSawMinusHeader = false;
+    if (line.startsWith('new file mode')) { file.changeType = 'new'; continue; }
+    if (line.startsWith('deleted file mode')) { file.changeType = 'deleted'; continue; }
+    if (line.startsWith('rename from ')) { file.previousPath = stripGitPathDecorations(line.slice(12)); file.changeType = 'rename-pure'; continue; }
+    if (line.startsWith('rename to ')) { file.path = stripGitPathDecorations(line.slice(10)); file.changeType = 'rename-pure'; continue; }
+    if (line.startsWith('similarity index')) continue;
+    if (line.startsWith('index ')) continue;
     if (/^Binary files .* differ$/.test(line) || line === 'GIT binary patch') { file.binary = true; continue; }
-    const hunkHeader = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/.exec(line);
+    const hunkHeader = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/.exec(line);
     if (hunkHeader) {
       oldLine = Number(hunkHeader[1]);
-      newLine = Number(hunkHeader[2]);
+      remainingOld = hunkHeader[2] !== undefined ? Number(hunkHeader[2]) : 1;
+      newLine = Number(hunkHeader[3]);
+      remainingNew = hunkHeader[4] !== undefined ? Number(hunkHeader[4]) : 1;
       hunk = { header: line, rows: [], lastOldLine: 0, lastNewLine: 0 };
       file.hunks.push(hunk);
       continue;
@@ -126,7 +300,7 @@ export function parseDiff(patch: string): DiffFile[] {
       oldLine += 1; newLine += 1;
     }
   }
-  return files.filter((entry: DiffFile) => !!entry.path || !!entry.previousPath);
+  return files.filter((entry: DiffFile) => entry.path.length > 0 || entry.previousPath.length > 0);
 }
 
 export function diffStats(files: DiffFile[]): { additions: number; deletions: number } {
@@ -545,6 +719,7 @@ function escapeAttribute(value: string): string {
 }
 
 export function reviewCommentContext(selection: DiffSelection, comment: string, contextId: string): Object {
+  if (selection.filePath.length === 0 || selection.sectionId.length === 0) throw new Error('文件路径无效');
   if (!comment.trim()) throw new Error('请输入评论');
   if (comment.length > 16000 || selection.diff.length > 32000) throw new Error('审阅评论过长');
   let fence = '```';
@@ -567,6 +742,7 @@ export function reviewCommentContext(selection: DiffSelection, comment: string, 
 
 export function fileSelectionContext(filePath: string, from: number, to: number, textValue: string,
   contextId: string): Object {
+  if (filePath.length === 0) throw new Error('文件路径无效');
   const label = from === to ? '行 ' + (from + 1) : '行 ' + (from + 1) + '–' + (to + 1);
   return { version: 1, kind: 'review-comment', contextId, label: filePath + ' · ' + label,
     payload: { sectionId: 'file:' + filePath + ':' + from, sectionTitle: filePath, filePath,
@@ -576,6 +752,7 @@ export function fileSelectionContext(filePath: string, from: number, to: number,
 }
 
 export function fileCommentContext(filePath: string, comment: string, contextId: string): Object {
+  if (filePath.length === 0) throw new Error('文件路径无效');
   if (!comment.trim() || comment.length > 16000) throw new Error('文件评论无效或过长');
   return { version: 1, kind: 'review-comment', contextId, label: filePath + ' · 文件评论',
     payload: { sectionId: 'file:' + filePath, sectionTitle: filePath, filePath,
@@ -673,6 +850,27 @@ export function gitActionInput(actionId: string, cwd: string, action: string, co
   return input;
 }
 
+export function gitCommitSucceeded(result: Object | undefined): boolean {
+  if (result === undefined || result === null || typeof result !== 'object' || Array.isArray(result)) {
+    return false;
+  }
+  const row = record(result);
+  if (row.commit === undefined || row.commit === null || typeof row.commit !== 'object' || Array.isArray(row.commit)) {
+    return false;
+  }
+  return record(row.commit).status === 'created';
+}
+
+export function shouldClearCommitMessage(action: string, result: Object | undefined): boolean {
+  return action !== 'create_pr' && gitCommitSucceeded(result);
+}
+
+export function gitCommitDraftKey(environmentId: string, cwd: string): string {
+  const trimmedCwd = cwd.trim();
+  if (!trimmedCwd) return '';
+  return environmentId.trim() + '\u0000' + trimmedCwd;
+}
+
 export function pullInput(cwd: string): Object {
   if (!cwd.trim()) throw new Error('缺少工作目录');
   return { cwd };
@@ -684,6 +882,13 @@ export function switchRefInput(cwd: string, refName: string): Object {
 }
 
 export interface RefView { name: string; isRemote: boolean; current: boolean; isDefault: boolean; worktreePath: string; }
+
+export interface RefPage {
+  refs: RefView[];
+  nextCursor: number | null;
+  totalCount: number;
+  isRepo: boolean;
+}
 
 export interface PullRequestPage {
   rows: PullRequestRow[];
@@ -710,9 +915,19 @@ export interface ReviewerCandidateView {
   requested: boolean;
 }
 
-export function listRefs(cwd: string, query: string = ''): Object {
-  const payload: Record<string, Object> = { cwd, refKind: 'all', limit: 100 };
+export function listRefs(
+  cwd: string,
+  query: string = '',
+  refKind: 'local' | 'all' | 'remote' = 'all',
+  cursor?: number,
+  limit: number = 100
+): Object {
+  const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+  const payload: Record<string, Object> = { cwd, refKind, limit: safeLimit };
   if (query.trim()) payload.query = query.trim().slice(0, 256);
+  if (cursor !== undefined && Number.isSafeInteger(cursor) && cursor >= 0) {
+    payload.cursor = cursor;
+  }
   return payload;
 }
 
@@ -727,6 +942,31 @@ export function refs(value: Object): RefView[] {
     return { name: text(row.name), isRemote: row.isRemote === true, current: row.current === true,
       isDefault: row.isDefault === true, worktreePath: row.worktreePath === null || row.worktreePath === undefined ? '' : text(row.worktreePath) };
   });
+}
+
+export function refsPage(value: Object, localOnlyFallback: boolean = false): RefPage {
+  const row = record(value);
+  const allRefs = refs(value);
+  const filtered = localOnlyFallback
+    ? allRefs.filter((item: RefView) => !item.isRemote)
+    : allRefs;
+  const nextCursor = typeof row.nextCursor === 'number' && Number.isSafeInteger(row.nextCursor) && row.nextCursor >= 0
+    ? row.nextCursor
+    : null;
+  const totalCount = typeof row.totalCount === 'number' && Number.isSafeInteger(row.totalCount) && row.totalCount >= 0
+    ? row.totalCount
+    : filtered.length;
+  const isRepo = row.isRepo === undefined ? allRefs.length > 0 : row.isRepo === true;
+  return { refs: filtered, nextCursor, totalCount, isRepo };
+}
+
+export function mergeRefPages(existing: RefView[], incoming: RefView[]): RefView[] {
+  const byName: Map<string, RefView> = new Map();
+  for (const item of existing) byName.set(item.name, item);
+  for (const item of incoming) byName.set(item.name, item);
+  const result: RefView[] = [];
+  byName.forEach((item: RefView) => { result.push(item); });
+  return result;
 }
 
 export interface PullRequestRow {
@@ -751,6 +991,8 @@ export interface PullRequestRow {
   labels: string[];
   stackPosition: number;
   stackSize: number;
+  stackNumber?: number;
+  stackBase?: string;
   localId?: string;
   environmentLabel?: string;
 }
@@ -909,31 +1151,40 @@ export function pullRequestProjectChoices(projects: PullRequestProjectSource[],
 }
 
 export function tagPullRequestRows(rows: PullRequestRow[], localId: string, environmentLabel: string): PullRequestRow[] {
-  return rows.map((row: PullRequestRow): PullRequestRow => ({
-    provider: row.provider,
-    host: row.host,
-    projectId: row.projectId,
-    projectTitle: row.projectTitle,
-    repository: row.repository,
-    number: row.number,
-    title: row.title,
-    url: row.url,
-    author: row.author,
-    headBranch: row.headBranch,
-    baseBranch: row.baseBranch,
-    state: row.state,
-    draft: row.draft,
-    additions: row.additions,
-    deletions: row.deletions,
-    updatedAt: row.updatedAt,
-    reviewDecision: row.reviewDecision,
-    checksState: row.checksState,
-    labels: row.labels,
-    stackPosition: row.stackPosition,
-    stackSize: row.stackSize,
-    localId,
-    environmentLabel
-  }));
+  return rows.map((row: PullRequestRow): PullRequestRow => {
+    const tagged: PullRequestRow = {
+      provider: row.provider,
+      host: row.host,
+      projectId: row.projectId,
+      projectTitle: row.projectTitle,
+      repository: row.repository,
+      number: row.number,
+      title: row.title,
+      url: row.url,
+      author: row.author,
+      headBranch: row.headBranch,
+      baseBranch: row.baseBranch,
+      state: row.state,
+      draft: row.draft,
+      additions: row.additions,
+      deletions: row.deletions,
+      updatedAt: row.updatedAt,
+      reviewDecision: row.reviewDecision,
+      checksState: row.checksState,
+      labels: row.labels,
+      stackPosition: row.stackPosition,
+      stackSize: row.stackSize,
+      localId,
+      environmentLabel
+    };
+    if (row.stackNumber !== undefined && Number.isSafeInteger(row.stackNumber) && row.stackNumber > 0) {
+      tagged.stackNumber = row.stackNumber;
+    }
+    if (row.stackBase !== undefined && row.stackBase.trim().length > 0) {
+      tagged.stackBase = row.stackBase.trim();
+    }
+    return tagged;
+  });
 }
 
 export function pullRequestRowIdentity(row: PullRequestRow, crossEnvironment: boolean): string {
@@ -1014,7 +1265,7 @@ export function pullRequestRows(value: Object): { rows: PullRequestRow[]; errors
   const rows = compactArray(objects(result.entries), (entry: Object): PullRequestRow => {
     const row = record(entry);
     const stack = row.stack === undefined || row.stack === null ? undefined : record(row.stack);
-    return {
+    const parsed: PullRequestRow = {
       provider: text(row.provider),
       host: typeof row.host === 'string' ? row.host : '',
       projectId: text(row.projectId), projectTitle: text(row.projectTitle),
@@ -1030,6 +1281,16 @@ export function pullRequestRows(value: Object): { rows: PullRequestRow[]; errors
       stackPosition: stack === undefined ? 0 : Number(stack.position),
       stackSize: stack === undefined ? 0 : Number(stack.size)
     };
+    if (stack !== undefined) {
+      const rawStackNum = stack.number !== undefined ? stack.number : stack.stackNumber;
+      if (typeof rawStackNum === 'number' && Number.isSafeInteger(rawStackNum) && rawStackNum > 0) {
+        parsed.stackNumber = rawStackNum;
+      }
+      if (typeof stack.base === 'string' && stack.base.trim().length > 0) {
+        parsed.stackBase = stack.base.trim();
+      }
+    }
+    return parsed;
   });
   const errors = compactArray(result.errors, (error: Object) => text(record(error).message));
   const providers = compactArray(result.providers, (provider: Object) => {
@@ -1156,6 +1417,19 @@ export interface PullRequestCapabilitiesView {
   stackAutoMerge: boolean;
 }
 
+export interface PullRequestAutoMergePlanView {
+  scope?: string;
+  stackNumber?: number;
+}
+
+export interface PullRequestDetailStackView {
+  number?: number;
+  stackNumber?: number;
+  size?: number;
+  position?: number;
+  base?: string;
+}
+
 export interface PullRequestDetailView {
   number: number;
   title: string;
@@ -1183,10 +1457,17 @@ export interface PullRequestDetailView {
   viewer: string;
   headSha?: string;
   autoMergeEnabled?: boolean;
+  autoMergeMethod?: string;
+  autoMergePlan?: PullRequestAutoMergePlanView;
   viewedFilesSupported?: boolean;
   stacks?: boolean;
   stackActions?: boolean;
   stackAutoMerge?: boolean;
+  stackNumber?: number;
+  stackSize?: number;
+  stackPosition?: number;
+  stackBase?: string;
+  stack?: PullRequestDetailStackView;
   capabilities?: PullRequestCapabilitiesView;
   activity: PullRequestActivityView;
 }
@@ -1312,7 +1593,7 @@ export function pullRequestDetail(value: Object): PullRequestDetailView {
         (typeof item.status === 'string' ? item.status : String(item.conclusion || 'unknown')),
       url: typeof item.url === 'string' ? item.url : '', description: typeof item.description === 'string' ? item.description : '' };
   });
-  return {
+  const detail: PullRequestDetailView = {
     number: Number(row.number), title: text(row.title), body: typeof row.body === 'string' ? row.body : '',
     url: text(row.url), state: text(row.state), draft: row.isDraft === true,
     repository: text(row.repository), projectId: text(row.projectId),
@@ -1330,7 +1611,8 @@ export function pullRequestDetail(value: Object): PullRequestDetailView {
     labels: compactArray(row.labels, (label: Object) => text(record(label).name)),
     viewer: typeof row.viewer === 'string' ? row.viewer : '',
     headSha: typeof row.headSha === 'string' ? row.headSha : '',
-    autoMergeEnabled: row.autoMerge !== undefined && row.autoMerge !== null && row.autoMerge !== false,
+    autoMergeEnabled: row.autoMergeEnabled === true || (row.autoMerge !== undefined && row.autoMerge !== null && row.autoMerge !== false),
+    autoMergeMethod: typeof row.autoMergeMethod === 'string' ? row.autoMergeMethod : '',
     viewedFilesSupported: typeof caps.viewedFiles === 'string' && (caps.viewedFiles === 'host' || caps.viewedFiles === 'environment'),
     stacks: caps.stacks === true,
     stackActions: caps.stackActions === true,
@@ -1342,6 +1624,45 @@ export function pullRequestDetail(value: Object): PullRequestDetailView {
     },
     activity: pullRequestActivity(row)
   };
+  const stackObj = row.stack !== undefined && row.stack !== null && typeof row.stack === 'object' && !Array.isArray(row.stack)
+    ? record(row.stack) : undefined;
+  const rawStackNumber = stackObj !== undefined
+    ? (stackObj.number !== undefined ? stackObj.number : stackObj.stackNumber)
+    : row.stackNumber;
+  if (typeof rawStackNumber === 'number' && Number.isSafeInteger(rawStackNumber) && rawStackNumber > 0) {
+    detail.stackNumber = rawStackNumber;
+  }
+  const rawStackSize = stackObj !== undefined ? stackObj.size : row.stackSize;
+  if (typeof rawStackSize === 'number' && Number.isSafeInteger(rawStackSize) && rawStackSize > 0) {
+    detail.stackSize = rawStackSize;
+  }
+  const rawStackPos = stackObj !== undefined ? stackObj.position : row.stackPosition;
+  if (typeof rawStackPos === 'number' && Number.isSafeInteger(rawStackPos) && rawStackPos > 0) {
+    detail.stackPosition = rawStackPos;
+  }
+  const rawStackBase = stackObj !== undefined ? stackObj.base : row.stackBase;
+  if (typeof rawStackBase === 'string' && rawStackBase.trim().length > 0) {
+    detail.stackBase = rawStackBase.trim();
+  }
+  const rawPlan = row.autoMergePlan !== undefined && row.autoMergePlan !== null &&
+    typeof row.autoMergePlan === 'object' && !Array.isArray(row.autoMergePlan)
+    ? record(row.autoMergePlan)
+    : (row.autoMerge !== undefined && row.autoMerge !== null && typeof row.autoMerge === 'object' && !Array.isArray(row.autoMerge)
+      ? record(row.autoMerge) : undefined);
+  if (rawPlan !== undefined) {
+    const plan: PullRequestAutoMergePlanView = {};
+    let hasPlanField = false;
+    if (typeof rawPlan.scope === 'string' && rawPlan.scope.trim().length > 0) {
+      plan.scope = rawPlan.scope.trim();
+      hasPlanField = true;
+    }
+    if (typeof rawPlan.stackNumber === 'number' && Number.isSafeInteger(rawPlan.stackNumber) && rawPlan.stackNumber > 0) {
+      plan.stackNumber = rawPlan.stackNumber;
+      hasPlanField = true;
+    }
+    if (hasPlanField) detail.autoMergePlan = plan;
+  }
+  return detail;
 }
 
 export interface PullRequestCommentView {
@@ -1593,16 +1914,38 @@ export interface PullRequestStackLayer {
   headSha: string;
   mergeable: string;
   position: number;
+  isDraft?: boolean;
+  headBranch?: string;
 }
 
 export interface PullRequestStackInfo {
   number: number | undefined;
   layers: PullRequestStackLayer[];
+  base?: string;
+  incomplete?: boolean;
+}
+
+export interface PullRequestStackScope {
+  position: number;
+  layers: PullRequestStackLayer[];
+  heads: PullRequestStackHead[];
+  reason: string;
+}
+
+export function isIncompletePullRequestStack(info: PullRequestStackInfo | undefined): boolean {
+  if (!info) return false;
+  const validNumber = info.number !== undefined && Number.isSafeInteger(info.number) && info.number > 0;
+  if (validNumber) return false;
+  return info.incomplete === true || info.layers.length > 0;
 }
 
 export function parsePullRequestStackLayers(value: Object): PullRequestStackLayer[] {
   const row = record(value);
-  const stackObj = row.stack !== undefined && row.stack !== null ? record(row.stack) : row;
+  let stackObj: Record<string, Object> = row;
+  if (row.stack !== undefined && row.stack !== null) {
+    if (typeof row.stack !== 'object' || Array.isArray(row.stack)) return [];
+    stackObj = record(row.stack);
+  }
   const rawLayers = stackObj.layers !== undefined ? stackObj.layers : stackObj.entries;
   return compactArray(rawLayers, (entry: Object): PullRequestStackLayer => {
     const item = record(entry);
@@ -1612,27 +1955,108 @@ export function parsePullRequestStackLayers(value: Object): PullRequestStackLaye
       state: typeof item.state === 'string' ? item.state : '',
       headSha: typeof item.headSha === 'string' ? item.headSha : '',
       mergeable: typeof item.mergeability === 'string' ? item.mergeability : (typeof item.mergeable === 'string' ? item.mergeable : 'unknown'),
-      position: typeof item.position === 'number' ? item.position : 0
+      position: typeof item.position === 'number' ? item.position : 0,
+      isDraft: item.isDraft === true || item.draft === true,
+      headBranch: typeof item.headBranch === 'string' ? item.headBranch : ''
     };
   });
 }
 
 export function parsePullRequestStack(value: Object): PullRequestStackInfo {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return { number: undefined, layers: [] };
+    return { number: undefined, layers: [], incomplete: true };
   }
   const row = record(value);
   if (row.stack === null) {
     return { number: undefined, layers: [] };
   }
-  const stackObj = row.stack !== undefined ? record(row.stack) : row;
-  const rawNumber = stackObj.number;
+  if (row.stack !== undefined && (typeof row.stack !== 'object' || Array.isArray(row.stack))) {
+    return { number: undefined, layers: [], incomplete: true };
+  }
+  const hasStackObject = row.stack !== undefined;
+  const stackObj = hasStackObject ? record(row.stack) : row;
+  const rawNumber = stackObj.number !== undefined ? stackObj.number : stackObj.stackNumber;
   const stackNumber = typeof rawNumber === 'number' && Number.isSafeInteger(rawNumber) && rawNumber > 0
     ? rawNumber : undefined;
-  return {
+  const layers = parsePullRequestStackLayers(value);
+  const rawSize = stackObj.size !== undefined ? stackObj.size : stackObj.stackSize;
+  const rawPosition = stackObj.position !== undefined ? stackObj.position : stackObj.stackPosition;
+  const hasStackSize = typeof rawSize === 'number' && Number.isFinite(rawSize) && rawSize > 1;
+  const hasStackPosition = typeof rawPosition === 'number' && Number.isFinite(rawPosition) && rawPosition > 0;
+  const info: PullRequestStackInfo = {
     number: stackNumber,
-    layers: parsePullRequestStackLayers(value)
+    layers
   };
+  if (typeof stackObj.base === 'string' && stackObj.base.trim().length > 0) {
+    info.base = stackObj.base.trim();
+  }
+  if (stackNumber === undefined && (layers.length > 0 || hasStackSize || hasStackPosition || hasStackObject)) {
+    info.incomplete = true;
+  }
+  return info;
+}
+
+export function evaluatePullRequestStackScope(
+  layers: PullRequestStackLayer[],
+  targetNumber: number
+): PullRequestStackScope {
+  const position = Number.isSafeInteger(targetNumber) && targetNumber > 0
+    ? layers.findIndex((layer: PullRequestStackLayer) => layer.number === targetNumber)
+    : -1;
+  const unmerged = position >= 0
+    ? layers.slice(0, position + 1).filter((layer: PullRequestStackLayer) => layer.state !== 'merged')
+    : [];
+  const heads: PullRequestStackHead[] = [];
+  for (const layer of unmerged) {
+    const sha = typeof layer.headSha === 'string' ? layer.headSha.trim() : '';
+    if (sha.length > 0 && Number.isSafeInteger(layer.number) && layer.number > 0) {
+      heads.push({ number: layer.number, headSha: sha });
+    }
+  }
+  let reason = '';
+  if (position < 0) {
+    reason = '此 PR 已不在该 Stack 中，请刷新后再操作。';
+  } else if (layers[position].state !== 'open' || unmerged.length === 0) {
+    reason = '当前没有可合并的开放 Stack 层级。';
+  } else if (unmerged.some((layer: PullRequestStackLayer) => layer.state !== 'open')) {
+    reason = '请先重新打开下层已关闭的 PR 再操作。';
+  } else if (unmerged.some((layer: PullRequestStackLayer) => layer.isDraft === true)) {
+    reason = '请先将待合并的所有草稿 PR 标记为就绪。';
+  } else if (heads.length !== unmerged.length) {
+    reason = '请刷新 Stack 以获取所有层级的最新提交 SHA。';
+  }
+  return { position, layers: unmerged, heads, reason };
+}
+
+export function singlePullRequestMergeAllowed(
+  supportsStackActions: boolean,
+  hasStack: boolean,
+  stackFresh: boolean
+): boolean {
+  return !supportsStackActions || (!hasStack && stackFresh);
+}
+
+export function canEnableStackAutoMerge(
+  detail: PullRequestDetailView | undefined,
+  stackNumber: number | undefined,
+  stackLayers: PullRequestStackLayer[],
+  stackFresh: boolean
+): boolean {
+  if (!detail) return false;
+  if (detail.autoMergeEnabled === true) return false;
+  if (detail.draft === true) return false;
+  if (detail.state && detail.state !== 'open') return false;
+  const supportsActions = detail.stackActions === true || detail.capabilities?.stackActions === true;
+  const supportsAuto = detail.stackAutoMerge === true || detail.capabilities?.stackAutoMerge === true;
+  if (!supportsActions || !supportsAuto) return false;
+  if (!stackFresh) return false;
+  if (stackNumber === undefined || !Number.isSafeInteger(stackNumber) || stackNumber <= 0) return false;
+  if (stackLayers.length === 0) return false;
+  if (!detail.actions.includes('enable-auto-merge')) return false;
+  if (detail.mergeMethods.length === 0) return false;
+  if (!(detail.headSha || '').trim()) return false;
+  const scope = evaluatePullRequestStackScope(stackLayers, detail.number);
+  return scope.reason === '' && scope.heads.length > 0;
 }
 
 export function buildStackMergeHeads(layers: PullRequestStackLayer[], targetNumber: number): PullRequestStackHead[] | undefined {
@@ -1652,6 +2076,249 @@ export function buildStackMergeHeads(layers: PullRequestStackLayer[], targetNumb
     heads.push({ number: layer.number, headSha: sha });
   }
   return heads;
+}
+
+export const MAX_CONFIRMED_PULL_REQUEST_STACKS = 64;
+
+export function pullRequestStackCacheKey(environmentId: string, prKey: string): string {
+  const key = prKey.trim();
+  if (!key) return '';
+  return environmentId.trim() + '\u0000' + key;
+}
+
+export function clonePullRequestStackInfo(info: PullRequestStackInfo): PullRequestStackInfo {
+  const layers: PullRequestStackLayer[] = [];
+  for (const layer of info.layers) {
+    const copy: PullRequestStackLayer = {
+      number: layer.number,
+      title: layer.title,
+      state: layer.state,
+      headSha: layer.headSha,
+      mergeable: layer.mergeable,
+      position: layer.position
+    };
+    if (layer.isDraft !== undefined) copy.isDraft = layer.isDraft;
+    if (layer.headBranch !== undefined) copy.headBranch = layer.headBranch;
+    layers.push(copy);
+  }
+  const cloned: PullRequestStackInfo = { number: info.number, layers };
+  if (info.base !== undefined && info.base.trim().length > 0) {
+    cloned.base = info.base.trim();
+  }
+  return cloned;
+}
+
+export function updateConfirmedPullRequestStackCache(
+  cache: Map<string, PullRequestStackInfo>,
+  environmentId: string,
+  prKey: string,
+  info: PullRequestStackInfo | undefined,
+  maxEntries: number = MAX_CONFIRMED_PULL_REQUEST_STACKS
+): void {
+  const key = pullRequestStackCacheKey(environmentId, prKey);
+  if (!key) return;
+  if (info === undefined) {
+    cache.delete(key);
+    return;
+  }
+  const validNumber = info.number !== undefined &&
+    Number.isSafeInteger(info.number) && info.number > 0;
+  if (!validNumber) {
+    if (!isIncompletePullRequestStack(info)) {
+      cache.delete(key);
+    }
+    return;
+  }
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, clonePullRequestStackInfo(info));
+  const limit = maxEntries > 0 ? maxEntries : MAX_CONFIRMED_PULL_REQUEST_STACKS;
+  while (cache.size > limit) {
+    const oldest = cache.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
+export function readConfirmedPullRequestStack(
+  cache: Map<string, PullRequestStackInfo>,
+  environmentId: string,
+  prKey: string
+): PullRequestStackInfo | undefined {
+  const key = pullRequestStackCacheKey(environmentId, prKey);
+  if (!key) return undefined;
+  const stored = cache.get(key);
+  if (!stored) return undefined;
+  return clonePullRequestStackInfo(stored);
+}
+
+export interface PullRequestStackMembershipInput {
+  row?: PullRequestRow;
+  detail?: PullRequestDetailView;
+  stackNumber?: number;
+  stackLayers?: PullRequestStackLayer[];
+  confirmedStack?: PullRequestStackInfo;
+}
+
+function validPositiveStackNumber(value: number | undefined): number | undefined {
+  return value !== undefined && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+export function collectPullRequestStackNumbers(input: PullRequestStackMembershipInput): number[] {
+  const candidates: Array<number | undefined> = [
+    input.stackNumber,
+    input.confirmedStack ? input.confirmedStack.number : undefined,
+    input.detail && input.detail.autoMergePlan ? input.detail.autoMergePlan.stackNumber : undefined,
+    input.detail ? input.detail.stackNumber : undefined,
+    input.detail && input.detail.stack ? input.detail.stack.stackNumber : undefined,
+    input.detail && input.detail.stack ? input.detail.stack.number : undefined,
+    input.row ? input.row.stackNumber : undefined
+  ];
+  const unique: number[] = [];
+  for (const candidate of candidates) {
+    const valid = validPositiveStackNumber(candidate);
+    if (valid !== undefined && !unique.includes(valid)) {
+      unique.push(valid);
+    }
+  }
+  return unique;
+}
+
+export function pullRequestHasConflictingStackNumbers(input: PullRequestStackMembershipInput): boolean {
+  return collectPullRequestStackNumbers(input).length > 1;
+}
+
+export function pullRequestKnownStackNumber(input: PullRequestStackMembershipInput): number | undefined {
+  const numbers = collectPullRequestStackNumbers(input);
+  return numbers.length === 1 ? numbers[0] : undefined;
+}
+
+export function pullRequestKnownInStack(input: PullRequestStackMembershipInput): boolean {
+  if (collectPullRequestStackNumbers(input).length > 0) return true;
+  if (input.stackLayers && input.stackLayers.length > 0) return true;
+  if (input.confirmedStack && (input.confirmedStack.layers.length > 0 || input.confirmedStack.incomplete === true)) {
+    return true;
+  }
+  if (input.row) {
+    if (typeof input.row.stackSize === 'number' && input.row.stackSize > 1) return true;
+    if (typeof input.row.stackPosition === 'number' && input.row.stackPosition > 0) return true;
+  }
+  if (input.detail) {
+    if (typeof input.detail.stackSize === 'number' && input.detail.stackSize > 1) return true;
+    if (typeof input.detail.stackPosition === 'number' && input.detail.stackPosition > 0) return true;
+    if (input.detail.stack) {
+      if (typeof input.detail.stack.size === 'number' && input.detail.stack.size > 1) return true;
+      if (typeof input.detail.stack.position === 'number' && input.detail.stack.position > 0) return true;
+    }
+    if (input.detail.autoMergePlan && input.detail.autoMergePlan.scope === 'stack') return true;
+  }
+  return false;
+}
+
+export interface DisableAutoMergeTargetInput {
+  supportsStackActions: boolean;
+  supportsStackAutoMerge: boolean;
+  stackNumber?: number | undefined;
+  freshStackNumber?: number | undefined;
+  cachedStackNumber?: number | undefined;
+  detailStackNumber?: number | undefined;
+  planStackNumber?: number | undefined;
+  rowStackNumber?: number | undefined;
+  row?: PullRequestRow;
+  detail?: PullRequestDetailView;
+  confirmedStack?: PullRequestStackInfo;
+  stackLayers?: PullRequestStackLayer[];
+  knownInStack: boolean;
+  stackFresh: boolean;
+  stackCheckFailed: boolean;
+  incompleteStackReply?: boolean;
+  hasStackConflict?: boolean;
+}
+
+export interface DisableAutoMergeTargetResolution {
+  allowed: boolean;
+  stackNumber: number | undefined;
+  isStackCancel: boolean;
+  reason: string;
+}
+
+export function resolveDisableAutoMergeTarget(
+  input: DisableAutoMergeTargetInput
+): DisableAutoMergeTargetResolution {
+  if (!input.supportsStackActions || !input.supportsStackAutoMerge) {
+    return { allowed: true, stackNumber: undefined, isStackCancel: false, reason: '' };
+  }
+  const hasLayers = !!input.stackLayers && input.stackLayers.length > 0;
+  const incompleteReply = input.incompleteStackReply === true;
+  if (input.stackFresh && !input.stackCheckFailed && !incompleteReply) {
+    const freshNum = validPositiveStackNumber(
+      input.freshStackNumber !== undefined ? input.freshStackNumber : input.stackNumber
+    );
+    if (freshNum !== undefined) {
+      return { allowed: true, stackNumber: freshNum, isStackCancel: true, reason: '' };
+    }
+    if (hasLayers) {
+      return {
+        allowed: false,
+        stackNumber: undefined,
+        isStackCancel: false,
+        reason: 'Stack 信息缺少编号，请先刷新重试，避免仅取消当前 PR 而遗留栈内下层自动合并。'
+      };
+    }
+    return { allowed: true, stackNumber: undefined, isStackCancel: false, reason: '' };
+  }
+  const candidates: Array<number | undefined> = [
+    input.freshStackNumber,
+    input.stackNumber,
+    input.cachedStackNumber,
+    input.confirmedStack ? input.confirmedStack.number : undefined,
+    input.detailStackNumber,
+    input.detail ? input.detail.stackNumber : undefined,
+    input.detail && input.detail.stack ? input.detail.stack.stackNumber : undefined,
+    input.detail && input.detail.stack ? input.detail.stack.number : undefined,
+    input.planStackNumber,
+    input.detail && input.detail.autoMergePlan ? input.detail.autoMergePlan.stackNumber : undefined,
+    input.rowStackNumber,
+    input.row ? input.row.stackNumber : undefined
+  ];
+  const distinctNumbers: number[] = [];
+  for (const candidate of candidates) {
+    const valid = validPositiveStackNumber(candidate);
+    if (valid !== undefined && !distinctNumbers.includes(valid)) {
+      distinctNumbers.push(valid);
+    }
+  }
+  if (input.hasStackConflict === true || distinctNumbers.length > 1) {
+    return {
+      allowed: false,
+      stackNumber: undefined,
+      isStackCancel: false,
+      reason: 'Stack 编号与最新 PR 详情不一致，请先刷新确认 Stack 后再取消自动合并。'
+    };
+  }
+  if (distinctNumbers.length === 1) {
+    return { allowed: true, stackNumber: distinctNumbers[0], isStackCancel: true, reason: '' };
+  }
+  const inferredKnownInStack = input.knownInStack || incompleteReply || hasLayers ||
+    pullRequestKnownInStack({
+      row: input.row,
+      detail: input.detail,
+      stackNumber: input.stackNumber,
+      stackLayers: input.stackLayers,
+      confirmedStack: input.confirmedStack
+    });
+  if (inferredKnownInStack) {
+    return {
+      allowed: false,
+      stackNumber: undefined,
+      isStackCancel: false,
+      reason: incompleteReply
+        ? 'Stack 信息缺少编号，请先刷新重试，避免仅取消当前 PR 而遗留栈内下层自动合并。'
+        : input.stackCheckFailed
+          ? 'Stack 信息查询失败，无法确认所属 Stack 编号。请先刷新重试，避免仅取消当前 PR 而遗留栈内下层自动合并。'
+          : '正在查询所属 Stack 信息，请稍候或刷新后再取消自动合并，避免仅取消当前 PR 而遗留栈内下层自动合并。'
+    };
+  }
+  return { allowed: true, stackNumber: undefined, isStackCancel: false, reason: '' };
 }
 
 export type PullRequestAgentTask = 'ask' | 'explain' | 'feedback' | 'conflicts' | 'watch';

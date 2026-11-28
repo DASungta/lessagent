@@ -10,6 +10,7 @@ import {
   mathText,
   ResolvedMarkdownMedia
 } from '../protocol/Markdown';
+import { isInlineFileLinkCode } from '../protocol/MarkdownLinks';
 import { canSaveToPhotoGallery, mediaCopyLabel, mediaCopyValue, mediaFileName } from '../protocol/MediaTransfer';
 import { parseMermaid, parseMermaidClass, parseMermaidSequence, parseMermaidState } from '../protocol/Mermaid';
 import { MermaidView } from './MermaidView';
@@ -483,8 +484,17 @@ export struct MarkdownView {
           } else if (span.kind === 'strike') {
             Span(span.text).decoration({ type: TextDecorationType.LineThrough, color: $r('app.color.muted') })
           } else if (span.kind === 'code') {
-            Span(span.text).fontFamily('monospace').fontSize(size - 2)
-              .fontWeight(span.bold ? FontWeight.Bold : weight).backgroundColor($r('app.color.group'))
+            if (isInlineFileLinkCode(span.text)) {
+              Span(span.text).fontFamily('monospace').fontSize(size - 2)
+                .fontWeight(span.bold ? FontWeight.Bold : weight)
+                .fontColor($r('app.color.primary_text'))
+                .decoration({ type: TextDecorationType.Underline, color: $r('app.color.primary_text') })
+                .backgroundColor($r('app.color.group'))
+                .onClick(() => { this.onOpenLink(span.text); })
+            } else {
+              Span(span.text).fontFamily('monospace').fontSize(size - 2)
+                .fontWeight(span.bold ? FontWeight.Bold : weight).backgroundColor($r('app.color.group'))
+            }
           } else if (span.kind === 'link') {
             if (span.href && span.href.startsWith('t3-context://')) {
               Span(span.text).fontColor($r('app.color.primary_text')).fontWeight(FontWeight.Medium)

@@ -1,5 +1,5 @@
 // Execute the actual NetworkKit adapter with a small fake kit; HAP build checks the SDK types.
-import { coreUrl, projectsUrl, composerUrl, r4Url, mentionsUrl, filesUrl, r5Url, floatingStatusUrl, markdownUrl, htmlRenderUrl, threadRepositoriesUrl, linkedThreadUrl, linkBatchUrl, serverClockUrl, agentFeedbackUrl, filePreviewUrl, mcpAppUrl } from './load-core.mjs';
+import { coreUrl, projectsUrl, composerUrl, r4Url, mentionsUrl, filesUrl, r5Url, floatingStatusUrl, markdownUrl, htmlRenderUrl, threadRepositoriesUrl, linkedThreadUrl, linkBatchUrl, serverClockUrl, agentFeedbackUrl, filePreviewUrl, mcpAppUrl, powerPolicyUrl } from './load-core.mjs';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -39,16 +39,44 @@ async function setup(options = {}) {
     util: {
       generateRandomUUID: () => 'test-' + Math.random().toString(36).slice(2),
       TextDecoder: {
-        create: (_enc, opts) => {
-          const dec = new TextDecoder('utf-8', opts);
-          return { decodeToString: (bytes) => dec.decode(bytes) };
+        create: (enc, opts) => {
+          const dec = new TextDecoder(enc || 'utf-8', opts);
+          return { decodeToString: (bytes, decodeOpts) => dec.decode(bytes, decodeOpts) };
         }
       }
     },
     http: {
       RequestMethod: { GET: 'GET', POST: 'POST' }, HttpDataType: { STRING: 'string', ARRAY_BUFFER: 'arraybuffer' },
-      createHttp: () => ({
-        request: async (url, args) => {
+      createHttp: () => {
+        const listeners = {};
+        let isDestroyed = false;
+        const req = {
+          on: (event, cb) => { listeners[event] = cb; },
+          off: (event) => { delete listeners[event]; },
+          requestInStream: async (url, args) => {
+            requests.push({ url, args, stream: true });
+            if (options.httpError && (!options.httpErrorPath || url.includes(options.httpErrorPath))) {
+              throw Object.assign(new Error('network error'), options.httpError);
+            }
+            if (url.includes('/api/assets/') && options.onAssetStream) {
+              return await options.onAssetStream(url, args, {
+                headers: (h) => { if (!isDestroyed) listeners.headersReceive?.(h); },
+                chunk: (buf) => { if (!isDestroyed) listeners.dataReceive?.(buf); },
+                end: () => { if (!isDestroyed) listeners.dataEnd?.(); },
+                destroyed: () => isDestroyed
+              });
+            }
+            const res = url.includes('/api/assets/') && options.onAssetRequest
+              ? await options.onAssetRequest(url, args)
+              : { responseCode: 200, result: new Uint8Array([1, 2, 3]).buffer };
+            if (!isDestroyed && res.header) listeners.headersReceive?.(res.header);
+            if (!isDestroyed && res.result instanceof ArrayBuffer && res.result.byteLength > 0) {
+              listeners.dataReceive?.(res.result);
+            }
+            if (!isDestroyed) listeners.dataEnd?.();
+            return res.responseCode ?? 200;
+          },
+          request: async (url, args) => {
           requests.push({ url, args });
           if (options.httpError && (!options.httpErrorPath || url.includes(options.httpErrorPath))) {
             throw Object.assign(new Error('network error'), options.httpError);
@@ -113,8 +141,10 @@ async function setup(options = {}) {
           }
           return { responseCode: status, result: JSON.stringify(value) };
         },
-        destroy: () => destroyed++
-      })
+        destroy: () => { isDestroyed = true; destroyed++; }
+        };
+        return req;
+      }
     },
     webSocket: {
       createWebSocket: () => {
@@ -240,6 +270,7 @@ async function setup(options = {}) {
     .replace("'../protocol/AgentFeedback'", JSON.stringify(agentFeedbackUrl))
     .replace("'../protocol/FilePreview'", JSON.stringify(filePreviewUrl))
     .replace("'../protocol/McpApp'", JSON.stringify(mcpAppUrl))
+    .replace("'../protocol/PowerPolicy'", JSON.stringify(powerPolicyUrl))
     .replace("'../protocol/R5'", JSON.stringify(r5Url));
   const sourceWithR4 = source
     .replace("'../protocol/R4'", JSON.stringify(r4Url))
@@ -2302,6 +2333,8 @@ test('C3: reconnect loop survives unexpected exceptions in store, reconnectSaved
       pings++;
       if (pings === 1) throw new Error('unexpected ping defect');
     };
+    // Simulate idle elapsed > HEARTBEAT_PING_SUPPRESS_MS so heartbeat ticks send probes
+    s4.client.heartbeat.lastInboundAt = Date.now() - 6000;
     capturedTick();
     capturedTick();
     assert.equal(pings, 2, 'heartbeat must keep ticking after an unexpected exception');
@@ -3699,4 +3732,739 @@ test('R2 fixes: record_failed retains secret recovery, MCP recovery skips recove
   } finally {
     wtSub.client.disconnect();
   }
+});
+
+test('6B-1: downloadWorkspaceZipPreview enforces 50 MiB pre-flight metadata, Content-Length, and stream hard cap without shrinking downloadWorkspaceFile', async () => {
+  const FIFTY_MIB = 50 * 1024 * 1024;
+  let metadataBytes = FIFTY_MIB + 1;
+  let assetCalls = 0;
+  let streamMode = 'ok';
+  const s = await setup({
+    onRequest: (frame, sock) => {
+      if (frame.tag === 'filesystem.getMetadata') {
+        sock.emit({
+          _tag: 'Exit',
+          requestId: frame.id,
+          exit: {
+            _tag: 'Success',
+            value: { entries: metadataBytes === undefined ? [{ kind: 'file' }] : [{ kind: 'file', byteLength: metadataBytes }] }
+          }
+        });
+        return 'handled';
+      }
+      if (frame.tag === 'assets.createUrl') {
+        assetCalls += 1;
+        sock.emit({
+          _tag: 'Exit',
+          requestId: frame.id,
+          exit: { _tag: 'Success', value: { relativeUrl: '/api/assets/zip.sig/archive.zip', expiresAt: Date.now() + 120000 } }
+        });
+        return 'handled';
+      }
+      return undefined;
+    },
+    onAssetStream: async (_url, _args, emit) => {
+      if (streamMode === 'header-too-large') {
+        emit.headers({ 'Content-Length': String(FIFTY_MIB + 10) });
+        assert.equal(emit.destroyed(), true, 'must abort stream immediately on oversized Content-Length');
+        return 200;
+      }
+      if (streamMode === 'chunk-overflow') {
+        emit.headers({});
+        const chunk = new Uint8Array(10 * 1024 * 1024).buffer;
+        for (let i = 0; i < 6; i += 1) {
+          emit.chunk(chunk);
+          if (emit.destroyed()) break;
+        }
+        assert.equal(emit.destroyed(), true, 'must hard-abort chunked stream when exceeding 50 MiB');
+        return 200;
+      }
+      emit.headers({ 'content-length': '4' });
+      emit.chunk(new Uint8Array([0x50, 0x4b, 0x05, 0x06]).buffer);
+      emit.end();
+      return 200;
+    },
+    onAssetRequest: async (_url, args) => {
+      assert.equal(args.maxLimit, 100 * 1024 * 1024, 'downloadWorkspaceFile must retain 100 MB cap');
+      return { responseCode: 200, result: new Uint8Array([1, 2, 3, 4]).buffer };
+    }
+  });
+  try {
+    await s.client.connect('https://test', 'synthetic');
+    await s.client.watch('thread-zip');
+    await new Promise(setImmediate);
+
+    // 1. Pre-flight metadata > 50 MiB rejects BEFORE assets.createUrl / HTTP GET
+    const reqsBefore = s.requests.length;
+    await assert.rejects(() => s.client.downloadWorkspaceZipPreview('/repo', 'huge.zip'), /50\s*(?:MB|MiB)/);
+    assert.equal(assetCalls, 0);
+    assert.equal(s.requests.length, reqsBefore);
+
+    // 2. Unknown metadata + oversized Content-Length header rejects immediately
+    metadataBytes = undefined;
+    streamMode = 'header-too-large';
+    await assert.rejects(() => s.client.downloadWorkspaceZipPreview('/repo', 'unknown.zip'), /50\s*(?:MB|MiB)/);
+    assert.equal(assetCalls, 1);
+
+    // 3. Unknown metadata + missing Content-Length hard-aborts when streamed bytes exceed 50 MiB
+    streamMode = 'chunk-overflow';
+    await assert.rejects(() => s.client.downloadWorkspaceZipPreview('/repo', 'chunked.zip'), /50\s*(?:MB|MiB)/);
+    assert.equal(assetCalls, 2);
+
+    // 4. Valid <= 50 MiB ZIP succeeds
+    streamMode = 'ok';
+    const okBuf = await s.client.downloadWorkspaceZipPreview('/repo', 'small.zip');
+    assert.equal(okBuf.byteLength, 4);
+
+    // 5. Ordinary downloadWorkspaceFile keeps 100 MB cap
+    const ordinary = await s.client.downloadWorkspaceFile('/repo', 'big.bin');
+    assert.equal(ordinary.byteLength, 4);
+  } finally {
+    s.client.disconnect();
+  }
+});
+
+test('6B-1: downloadFullWorkspaceTextDecoded decodes GBK/GB18030 and UTF-8 BOM via unified byte decoder', async () => {
+  // GBK bytes for "中文" (0xD6 0xD0 0xCE 0xC4) + 4-byte GB18030 U+20000 (0x95 0x32 0x82 0x36)
+  const gbkBytes = new Uint8Array([0xd6, 0xd0, 0xce, 0xc4, 0x95, 0x32, 0x82, 0x36]);
+  const s = await setup({
+    onRequest: (frame, sock) => {
+      if (frame.tag === 'assets.createUrl') {
+        sock.emit({
+          _tag: 'Exit',
+          requestId: frame.id,
+          exit: { _tag: 'Success', value: { relativeUrl: '/api/assets/gbk.sig/notes.txt', expiresAt: Date.now() + 120000 } }
+        });
+        return 'handled';
+      }
+      return undefined;
+    },
+    onAssetRequest: async () => ({ responseCode: 200, result: gbkBytes.buffer })
+  });
+  try {
+    await s.client.connect('https://test', 'synthetic');
+    await s.client.watch('thread-gbk');
+    await new Promise(setImmediate);
+
+    const result = await s.client.downloadFullWorkspaceTextDecoded('/repo', 'notes.txt');
+    assert.ok(result);
+    assert.equal(result.decoded.encoding, 'gb18030');
+    assert.equal(result.decoded.text, '中文\u{20000}');
+    assert.equal(result.decoded.truncated, false);
+  } finally {
+    s.client.disconnect();
+  }
+});
+
+test('6B-2: heartbeat suppresses redundant ping after inbound frame and enterBackground clears cloudRenewal while resume re-arms it', async () => {
+  const s = await setup();
+  const realSetInterval = globalThis.setInterval;
+  const realClearInterval = globalThis.clearInterval;
+  let capturedTick = null;
+  let capturedInterval = 0;
+  globalThis.setInterval = (fn, ms) => { capturedTick = fn; capturedInterval = ms; return 88888; };
+  globalThis.clearInterval = (id) => { if (id !== 88888) realClearInterval(id); };
+  try {
+    await s.client.connect('https://test', 'synthetic');
+    assert.equal(capturedInterval, 10000, 'idle heartbeat interval must be 10s');
+    let pings = 0;
+    s.client.rpc.ping = () => { pings += 1; };
+
+    // Recent inbound frame (< 5s) suppresses redundant ping
+    s.client.heartbeat.lastInboundAt = Date.now() - 1000;
+    capturedTick();
+    assert.equal(pings, 0, 'recent inbound frame must suppress active ping');
+
+    // Idle >= 5s emits probe ping
+    s.client.heartbeat.lastInboundAt = Date.now() - 6000;
+    capturedTick();
+    assert.equal(pings, 1);
+
+    // Cloud renewal timer cleared in enterBackground and re-armed on resume
+    let renewCalls = 0;
+    s.client.cloud = {
+      environmentId: 'env',
+      label: 'Cloud',
+      endpoint: async () => ({ httpBaseUrl: 'https://test', wsBaseUrl: 'wss://test', providerKind: 'cloud' }),
+      tokenExpiresAt: () => Date.now() + 90000,
+      requestJson: async () => ({}),
+      socketUrl: async () => 'wss://test/rpc',
+      renew: async () => { renewCalls += 1; return Date.now() + 3600000; },
+      reset: async () => {}
+    };
+    s.client.scheduleCloudRenewal(s.client.generation);
+    assert.notEqual(s.client.cloudRenewal, 0, 'cloudRenewal must be scheduled in foreground');
+    s.client.enterBackground();
+    assert.equal(s.client.cloudRenewal, 0, 'enterBackground must clear cloudRenewal');
+    await s.client.resume(1000);
+    assert.notEqual(s.client.cloudRenewal, 0, 'resume must re-arm cloudRenewal when live socket survives');
+    assert.equal(renewCalls, 0, 'fresh token must not renew immediately');
+  } finally {
+    globalThis.setInterval = realSetInterval;
+    globalThis.clearInterval = realClearInterval;
+    s.client.disconnect();
+  }
+});
+
+test('6B-6: providerRuntimeModeLimits, stop unconfirmed auto-queue, queued-run.edit reconnect dedup, authAccess without approval gate, peerLinks refresh, and local branch pagination', async () => {
+  let limitsCalls = 0;
+  let peerNamesCalls = 0;
+  let editFrames = [];
+  let dropFirstEdit = true;
+  let rejectEditModelSelection = false;
+  let silentDropEditModelSelection = false;
+  let threadSubRequestId = '';
+  let threadSubSock = null;
+  let nextSeq = 11;
+  let queuedModelSelection = { instanceId: 'claude', model: 'sonnet' };
+  let queuedText = 'initial prompt';
+  let branchCalls = [];
+  const s = await setup({
+    peerLinks: false,
+    capabilities: { peerLinks: true },
+    settings: { linkedEnvironmentsEnabled: false, requireConnectDeviceApproval: false },
+    sessionState: { authenticated: true, permissions: ['access:read', 'access:write'] },
+    onSubscribeThread: (frame, sock) => {
+      threadSubRequestId = frame.id;
+      threadSubSock = sock;
+      sock.emit({
+        _tag: 'Chunk',
+        requestId: frame.id,
+        values: [{
+          kind: 'snapshot',
+          snapshotSequence: nextSeq - 1,
+          projection: {
+            thread: { id: frame.payload.threadId },
+            runs: [
+              { id: 'run-active', status: 'running' },
+              { id: 'run-queued', status: 'queued', userMessageId: 'msg-queued', modelSelection: queuedModelSelection }
+            ],
+            messages: [
+              { id: 'msg-queued', threadId: frame.payload.threadId, role: 'user', text: queuedText, streaming: false }
+            ]
+          }
+        }]
+      });
+    },
+    onRequest: (frame, sock) => {
+      if (frame.tag === 'server.getProviderRuntimeModeLimits') {
+        limitsCalls += 1;
+        sock.emit({
+          _tag: 'Exit',
+          requestId: frame.id,
+          exit: { _tag: 'Success', value: { limits: [{ mode: 'auto', reason: 'managed-settings' }] } }
+        });
+        return 'handled';
+      }
+      if (frame.tag === 'subscribeAuthAccess') {
+        sock.emit({
+          _tag: 'Chunk',
+          requestId: frame.id,
+          values: [{
+            type: 'snapshot',
+            payload: {
+              pairingLinks: [],
+              connectDevices: [{ proofKeyThumbprint: 'fp-1', label: 'MacBook', approvedAt: '2026-11-28T00:00:00Z' }]
+            }
+          }]
+        });
+        return 'handled';
+      }
+      if (frame.tag === 'server.getConfig') {
+        sock.emit({
+          _tag: 'Exit',
+          requestId: frame.id,
+          exit: {
+            _tag: 'Success',
+            value: {
+              environment: { environmentId: 'env', capabilities: { peerLinks: true } },
+              providers: [],
+              settings: { linkedEnvironmentsEnabled: true, requireConnectDeviceApproval: false }
+            }
+          }
+        });
+        return 'handled';
+      }
+      if (frame.tag === 'peerLinks.names') {
+        peerNamesCalls += 1;
+        sock.emit({
+          _tag: 'Exit',
+          requestId: frame.id,
+          exit: { _tag: 'Success', value: { links: [{ environmentId: 'peer-new', label: 'Mac Studio' }] } }
+        });
+        return 'handled';
+      }
+      if (frame.tag === 'vcs.listRefs') {
+        branchCalls.push(frame.payload);
+        sock.emit({
+          _tag: 'Exit',
+          requestId: frame.id,
+          exit: {
+            _tag: 'Success',
+            value: {
+              refs: [
+                { name: 'main', current: true, isDefault: true, isRemote: false },
+                { name: 'origin/main', current: false, isDefault: false, isRemote: true }
+              ],
+              isRepo: true,
+              nextCursor: 100,
+              totalCount: 150
+            }
+          }
+        });
+        return 'handled';
+      }
+      if (frame.tag === 'orchestration.dispatchCommand' && frame.payload?.type === 'queued-run.edit') {
+        editFrames.push(frame.payload);
+        if (rejectEditModelSelection) {
+          sock.emit({
+            _tag: 'Exit',
+            requestId: frame.id,
+            exit: { _tag: 'Failure', cause: { _tag: 'Fail', error: { message: 'Unexpected key modelSelection in schema decode' } } }
+          });
+          return 'handled';
+        }
+        if (dropFirstEdit) {
+          dropFirstEdit = false;
+          setTimeout(() => sock.emitClose(), 5);
+          return 'handled';
+        }
+        const seq = nextSeq++;
+        queuedText = frame.payload.text;
+        if (silentDropEditModelSelection) {
+          // Simulate pre-#41814 server: edits message text only, drops modelSelection, returns Success({ sequence })
+          if (sock === threadSubSock) {
+            sock.emit({
+              _tag: 'Chunk',
+              requestId: threadSubRequestId,
+              values: [{
+                kind: 'event',
+                sequence: seq,
+                event: {
+                  threadId: frame.payload.threadId,
+                  type: 'message.updated',
+                  payload: { id: 'msg-queued', threadId: frame.payload.threadId, role: 'user', text: frame.payload.text, streaming: false }
+                }
+              }]
+            });
+          }
+        } else if (frame.payload.modelSelection) {
+          queuedModelSelection = frame.payload.modelSelection;
+          if (sock === threadSubSock) {
+            sock.emit({
+              _tag: 'Chunk',
+              requestId: threadSubRequestId,
+              values: [{
+                kind: 'event',
+                sequence: seq,
+                event: {
+                  threadId: frame.payload.threadId,
+                  type: 'run.updated',
+                  payload: {
+                    id: 'run-queued',
+                    status: 'queued',
+                    userMessageId: 'msg-queued',
+                    modelSelection: frame.payload.modelSelection
+                  }
+                }
+              }]
+            });
+          }
+        }
+        sock.emit({
+          _tag: 'Exit',
+          requestId: frame.id,
+          exit: { _tag: 'Success', value: { sequence: seq } }
+        });
+        return 'handled';
+      }
+      return undefined;
+    }
+  });
+  try {
+    await s.client.connect('https://test', 'synthetic');
+    await s.client.watch('thread-6b');
+    await new Promise(setImmediate);
+
+    // #43162: providerRuntimeModeLimits + TTL cache
+    const limits1 = await s.client.providerRuntimeModeLimits('claude', '/repo');
+    const limits2 = await s.client.providerRuntimeModeLimits('claude', '/repo');
+    assert.deepEqual(limits1, [{ mode: 'auto', reason: 'managed-settings' }]);
+    assert.deepEqual(limits2, limits1);
+    assert.equal(limitsCalls, 1, 'second call within TTL must hit cache');
+
+    // #42918: stop sets unconfirmedStopRunId immediately before confirmation
+    const stopPromise = s.client.stop();
+    assert.equal(s.client.unconfirmedStopRunId(), 'run-active');
+    await stopPromise;
+
+    // #42311: watchAuthAccess works even when requireDeviceApproval is false
+    await s.client.refreshPeerAccess();
+    let deviceUpdates = 0;
+    s.client.watchAuthAccess(() => { deviceUpdates += 1; });
+    await new Promise(setImmediate);
+    assert.equal(deviceUpdates, 1);
+    assert.equal(s.client.authAccess.devicesKnown, true);
+    assert.equal(s.client.authAccess.devices.length, 1);
+
+    // #41722: refreshPeerLinkNamesLacking refreshes config + dedups peerLinks.names
+    const [n1, n2] = await Promise.all([
+      s.client.refreshPeerLinkNamesLacking(['peer-new']),
+      s.client.refreshPeerLinkNamesLacking(['peer-new'])
+    ]);
+    assert.equal(s.client.linkedEnvironmentsEnabled(), true);
+    assert.equal(n1[0]?.label, 'Mac Studio');
+    assert.equal(n2[0]?.label, 'Mac Studio');
+    assert.equal(peerNamesCalls, 1, 'concurrent refreshPeerLinkNamesLacking must dedup');
+
+    // #43719: workspaceRefsPage & listBranchesPage paginate local refs and filter remotes as fallback
+    const refPage = await s.client.workspaceRefsPage('/repo', 'feat', 100, 'local', 100);
+    assert.equal(refPage.nextCursor, 100);
+    assert.equal(refPage.totalCount, 150);
+    assert.deepEqual(refPage.refs.map((r) => r.name), ['main']);
+    assert.equal(branchCalls[0].refKind, 'local');
+    assert.equal(branchCalls[0].cursor, 100);
+
+    // #41814: queued-run.edit reconnect replays with identical commandId and modelSelection
+    const sel = { instanceId: 'codex', model: 'gpt-6.2', options: [{ id: 'reasoningEffort', value: 'high' }] };
+    await s.client.queue('edit', 'run-queued', null, 'updated prompt', sel);
+    assert.equal(editFrames.length, 2, 'edit must replay once across reconnect');
+    assert.equal(editFrames[0].commandId, editFrames[1].commandId, 'replayed edit must reuse exact commandId');
+    assert.deepEqual(editFrames[1].modelSelection, sel);
+
+    // #41814 Finding #3: pre-#41814 server silently drops modelSelection while returning Success({ sequence })
+    silentDropEditModelSelection = true;
+    const otherSel = { instanceId: 'claude', model: 'opus' };
+    await assert.rejects(
+      () => s.client.queue('edit', 'run-queued', null, 'text only applied', otherSel),
+      /文本已更新，但当前服务端版本不支持修改排队消息的模型或选项/
+    );
+    // Text-only edit without modelSelection still succeeds on older servers
+    await s.client.queue('edit', 'run-queued', null, 'pure text edit');
+    silentDropEditModelSelection = false;
+
+    // #41814: old server rejecting modelSelection with schema failure surfaces clear Chinese error
+    rejectEditModelSelection = true;
+    await assert.rejects(
+      () => s.client.queue('edit', 'run-queued', null, 'updated prompt', otherSel),
+      /当前服务端版本不支持修改排队消息的模型或选项/
+    );
+  } finally {
+    s.client.disconnect();
+  }
+});
+
+test('6B review regressions: #4 HTTP 403 error body never resolves as preview, #12 pre-send stop failure clears marker, #13 subscribeSideThread sends afterSequence', async () => {
+  let receivedRangeHeader = '';
+  let streamStatus = 403;
+  let streamBody = 'Error: Forbidden access denied body longer than limit';
+  let streamHeaders = {};
+  let sideSubPayloads = [];
+  const s = await setup({
+    onSubscribeThread: (frame, sock) => {
+      if (frame.payload.threadId === 'side-t1') {
+        sideSubPayloads.push(frame.payload);
+        sock.emit({ _tag: 'Exit', requestId: frame.id, exit: { _tag: 'Success', value: null } });
+        return;
+      }
+      sock.emit({
+        _tag: 'Chunk',
+        requestId: frame.id,
+        values: [{
+          kind: 'snapshot',
+          snapshotSequence: 10,
+          projection: {
+            thread: { id: frame.payload.threadId },
+            runs: [{ id: 'run-live', status: 'running' }],
+            messages: []
+          }
+        }]
+      });
+    },
+    onAssetStream: async (_url, args, emit) => {
+      receivedRangeHeader = args?.header?.Range || '';
+      emit.headers(streamHeaders);
+      emit.chunk(new TextEncoder().encode(streamBody).buffer);
+      emit.end();
+      return streamStatus;
+    }
+  });
+  try {
+    await s.client.connect('https://test', 'synthetic');
+    await s.client.watch('thread-reg');
+    await new Promise(setImmediate);
+
+    // Finding #4: 403 with body exceeding 5-byte truncation limit MUST reject, never return "Error"
+    await assert.rejects(
+      () => s.client.downloadBoundedAssetBytes('https://test/api/assets/x/secret.txt', 5, true),
+      /403/
+    );
+    assert.equal(receivedRangeHeader, 'bytes=0-5');
+
+    // Finding #4: valid 206 Partial Content truncates cleanly and flags truncated=true
+    streamStatus = 206;
+    streamBody = 'abcdef';
+    streamHeaders = { 'Content-Range': 'bytes 0-5/100' };
+    const okPartial = await s.client.downloadBoundedAssetBytes('https://test/api/assets/x/ok.txt', 5, true);
+    assert.equal(new TextDecoder().decode(okPartial.bytes), 'abcde');
+    assert.equal(okPartial.truncated, true);
+
+    // Finding #4: 416 with Content-Range bytes */0 resolves as empty file
+    streamStatus = 416;
+    streamBody = '';
+    streamHeaders = { 'Content-Range': 'bytes */0' };
+    const emptyFile = await s.client.downloadBoundedAssetBytes('https://test/api/assets/x/empty.txt', 5, true);
+    assert.equal(emptyFile.bytes.byteLength, 0);
+    assert.equal(emptyFile.truncated, false);
+
+    // Round 2 #4: malformed 416 Content-Range `bytes */` MUST reject, never treat Number('') === 0 as empty
+    streamStatus = 416;
+    streamBody = '';
+    streamHeaders = { 'Content-Range': 'bytes */' };
+    await assert.rejects(
+      () => s.client.downloadBoundedAssetBytes('https://test/api/assets/x/bad416.txt', 5, true),
+      /416/
+    );
+
+    // Round 2 #4: legal 200 OK ignoring Range with 4 MiB body and 1 MiB preview cap succeeds truncated
+    streamStatus = 200;
+    streamHeaders = {};
+    streamBody = 'A'.repeat(4 * 1024 * 1024);
+    const ignoredRange = await s.client.downloadBoundedAssetBytes('https://test/api/assets/x/4mb.txt', 1024 * 1024, true);
+    assert.equal(ignoredRange.bytes.byteLength, 1024 * 1024);
+    assert.equal(ignoredRange.truncated, true);
+    streamBody = '';
+
+    // Finding #12: proven pre-send stop failure (recovery store write error) clears unconfirmedStopRunId AND restores pendingId so next stop works
+    const prevStore = s.client.recoveryStore;
+    s.client.recoveryStore = {
+      async load() { return undefined; },
+      async save() { throw new Error('disk full'); },
+      async clear() {}
+    };
+    await assert.rejects(() => s.client.stop(), /未发送任何请求/);
+    assert.equal(s.client.unconfirmedStopRunId(), '', 'proven pre-send failure must clear stop marker');
+    assert.equal(s.client.recovery.pendingId, '', 'recovery.pendingId must be restored cleanly so next stop is not blocked');
+
+    // Round 2 #12: socket replacement during saveRecovery clears stop marker (zero RPC sent) and does not leak pendingId
+    let releaseSlowSave;
+    const slowSavePromise = new Promise((r) => { releaseSlowSave = r; });
+    s.client.recoveryStore = {
+      async load() { return undefined; },
+      async save() { await slowSavePromise; },
+      async clear() {}
+    };
+    const prevRpc = s.client.rpc;
+    const stopReplaced = s.client.stop();
+    s.client.rpc = { request: () => { throw new Error('must not be called'); }, cancelStream() {}, close() {}, fail() {} };
+    releaseSlowSave();
+    await assert.rejects(() => stopReplaced, /连接已变更，未发送请求/);
+    assert.equal(s.client.unconfirmedStopRunId(), '', 'socket replacement before rpc.request must clear stop marker');
+    assert.equal(s.client.recovery.pendingId, '', 'pre-send socket replacement must not leave pendingId set');
+    s.client.rpc = prevRpc;
+    s.client.recoveryStore = prevStore;
+    // Subsequent normal stop succeeds cleanly without being blocked by stale pendingId!
+    await s.client.stop();
+    assert.equal(s.client.unconfirmedStopRunId(), 'run-live');
+
+    // Finding #13: subscribeSideThread passes afterSequence when provided
+    const cancel1 = s.client.subscribeSideThread('side-t1', () => {}, () => {}, () => {}, 42);
+    const cancel2 = s.client.subscribeSideThread('side-t1', () => {}, () => {}, () => {});
+    await new Promise(setImmediate);
+    cancel1();
+    cancel2();
+    assert.equal(sideSubPayloads[0].afterSequence, 42);
+    assert.equal(sideSubPayloads[0].initialTurnItemLimit, undefined);
+    assert.equal(sideSubPayloads[1].afterSequence, undefined);
+    assert.equal(sideSubPayloads[1].initialTurnItemLimit, 60);
+  } finally {
+    s.client.disconnect();
+  }
+});
+
+test('6B review regression #11: pending new-device alerts queue and coalesce without losing a second device while first alert is visible', async () => {
+  const cloudMod = await import(cloud);
+  let queue = [];
+  const seen = { env1: 1000 };
+  const devA = { proofKeyThumbprint: 'fp-a', verificationCode: 'AAAA-BBBB', label: 'MacBook A', approvedAt: 2000 };
+  const devB = { proofKeyThumbprint: 'fp-b', verificationCode: 'CCCC-DDDD', label: 'iPad B', approvedAt: 3000 };
+
+  // First device arrives while idle -> enqueued, watermark NOT yet bumped
+  const diff1 = cloudMod.unseenConnectDevices([devA], seen.env1);
+  queue = cloudMod.enqueuePendingNewDeviceAlert(queue, 'env1', 'Host 1', diff1.unseen, diff1.newest);
+  // First alert presented -> watermark advances to 2000
+  const first = cloudMod.takePendingNewDeviceAlert(queue, seen);
+  queue = first.remaining;
+  assert.equal(first.alert.devices.length, 1);
+  assert.equal(first.alert.devices[0].proofKeyThumbprint, 'fp-a');
+  seen.env1 = first.alert.newest;
+
+  // Second device arrives while first dialog is STILL visible -> enqueued, watermark stays 2000
+  const diff2 = cloudMod.unseenConnectDevices([devA, devB], seen.env1);
+  assert.equal(diff2.unseen.length, 1);
+  queue = cloudMod.enqueuePendingNewDeviceAlert(queue, 'env1', 'Host 1', diff2.unseen, diff2.newest);
+  assert.equal(seen.env1, 2000, 'watermark must not advance before second alert is presented');
+
+  // First dialog dismissed -> drain presents second device and advances watermark to 3000
+  const second = cloudMod.takePendingNewDeviceAlert(queue, seen);
+  queue = second.remaining;
+  assert.equal(second.alert.devices.length, 1);
+  assert.equal(second.alert.devices[0].proofKeyThumbprint, 'fp-b');
+  seen.env1 = second.alert.newest;
+  assert.equal(seen.env1, 3000);
+
+  // Subsequent poll sees no unseen devices
+  const diff3 = cloudMod.unseenConnectDevices([devA, devB], seen.env1, ['fp-b']);
+  assert.equal(diff3.unseen.length, 0);
+
+  // Round 2 #11: two distinct devices sharing the exact same approvedAt timestamp are BOTH detected via boundary thumbprints
+  const devC = { proofKeyThumbprint: 'fp-c', verificationCode: 'EEEE-FFFF', label: 'Linux C', approvedAt: 3000 };
+  const boundary = { env1: ['fp-b'] };
+  const diffSameTs = cloudMod.unseenConnectDevices([devA, devB, devC], seen.env1, boundary.env1);
+  assert.deepEqual(diffSameTs.unseen.map((d) => d.proofKeyThumbprint), ['fp-c']);
+  queue = cloudMod.enqueuePendingNewDeviceAlert(queue, 'env1', 'Host 1', diffSameTs.unseen, diffSameTs.newest);
+  const third = cloudMod.takePendingNewDeviceAlert(queue, seen, boundary);
+  assert.ok(third.alert);
+  assert.deepEqual(third.alert.devices.map((d) => d.proofKeyThumbprint), ['fp-c']);
+  const advanced = cloudMod.advanceConnectDeviceWatermark(
+    { seenThrough: seen.env1, boundaryThumbprints: boundary.env1 },
+    third.alert.newest,
+    third.alert.newestThumbprints
+  );
+  assert.equal(advanced.seenThrough, 3000);
+  assert.deepEqual(advanced.boundaryThumbprints, ['fp-b', 'fp-c']);
+  assert.equal(cloudMod.unseenConnectDevices([devA, devB, devC], advanced.seenThrough, advanced.boundaryThumbprints).unseen.length, 0);
+});
+
+test('6B Round 2 regressions: #3 missing run fails verification and #12 concurrent rejected edit cannot erase sent stop marker', async () => {
+  let threadSubReqId = '';
+  let holdStopExit = false;
+  let stopFrameId = '';
+  const s = await setup({
+    onSubscribeThread: (frame, sock) => {
+      threadSubReqId = frame.id;
+      sock.emit({
+        _tag: 'Chunk',
+        requestId: frame.id,
+        values: [{
+          kind: 'snapshot',
+          snapshotSequence: 10,
+          projection: {
+            thread: { id: frame.payload.threadId },
+            runs: [
+              { id: 'run-live', status: 'running' },
+              { id: 'run-queued', status: 'queued', userMessageId: 'msg-q', modelSelection: { instanceId: 'claude', model: 'sonnet' } }
+            ],
+            messages: [
+              { id: 'msg-q', threadId: frame.payload.threadId, role: 'user', text: 'before', streaming: false }
+            ]
+          }
+        }]
+      });
+    },
+    onRequest: (frame, sock) => {
+      if (frame.tag === 'orchestration.dispatchCommand' && frame.payload?.type === 'queued-run.edit') {
+        // Return acknowledged snapshot omitting run-queued -> must NOT falsely confirm model change
+        sock.emit({
+          _tag: 'Chunk',
+          requestId: threadSubReqId,
+          values: [{
+            kind: 'snapshot',
+            snapshotSequence: 11,
+            projection: {
+              thread: { id: frame.payload.threadId },
+              runs: [{ id: 'run-live', status: 'running' }],
+              messages: []
+            }
+          }]
+        });
+        sock.emit({ _tag: 'Exit', requestId: frame.id, exit: { _tag: 'Success', value: { sequence: 11 } } });
+        return 'handled';
+      }
+      if (frame.tag === 'orchestration.dispatchCommand' && frame.payload?.type === 'thread.stop' && holdStopExit) {
+        stopFrameId = frame.id;
+        return 'handled';
+      }
+      return undefined;
+    }
+  });
+  try {
+    await s.client.connect('https://test', 'synthetic');
+    await s.client.watch('thread-r2');
+    await new Promise(setImmediate);
+
+    // Round 2 #3: acknowledged snapshot omitting run-queued MUST reject as unverified (never resolve true)
+    await assert.rejects(
+      () => s.client.queue('edit', 'run-queued', null, 'after', { instanceId: 'codex', model: 'gpt-6.2' }),
+      /未能确认排队消息的模型修改已生效/
+    );
+
+    // Round 2 #12: concurrent rejected mutation while stop is in flight cannot clear stop's sent state
+    holdStopExit = true;
+    stopFrameId = '';
+    const stop2 = s.client.stop();
+    await new Promise(setImmediate);
+    assert.ok(stopFrameId, 'stop RPC must have been sent');
+    await assert.rejects(() => s.client.send('concurrent'), /上次提交结果未知/);
+    const pendingStop = s.client.rpc.pending.get(stopFrameId);
+    assert.ok(pendingStop);
+    clearTimeout(pendingStop.timer);
+    s.client.rpc.pending.delete(stopFrameId);
+    pendingStop.reject(new Error('请求超时'));
+    await assert.rejects(() => stop2, /请求超时/);
+    assert.equal(s.client.unconfirmedStopRunId(), 'run-live', 'concurrent pre-send failure must NOT clear genuinely sent stop marker');
+
+    // Round 3 #12: two consecutive stop() calls on the SAME run -> 2nd rejected pre-send MUST NOT clear 1st stop's marker!
+    s.client.recovery = { base: 'https://test', environmentId: 'env', threadId: 'thread-r2', pendingId: '', pendingKind: '' };
+    s.client.stopRequestedToken = 0;
+    s.client.stopRequestedThreadId = '';
+    s.client.stopRequestedRunId = '';
+    holdStopExit = true;
+    stopFrameId = '';
+    const firstStop = s.client.stop();
+    await new Promise(setImmediate);
+    assert.ok(stopFrameId, 'first stop RPC must have been sent');
+    // Second stop() on the same run fails pre-send because first stop is already mutating
+    await assert.rejects(() => s.client.stop(), /上次提交结果未知/);
+    // Now first stop times out -> stop marker must STILL be 'run-live'!
+    const pendingFirst = s.client.rpc.pending.get(stopFrameId);
+    assert.ok(pendingFirst);
+    clearTimeout(pendingFirst.timer);
+    s.client.rpc.pending.delete(stopFrameId);
+    pendingFirst.reject(new Error('请求超时'));
+    await assert.rejects(() => firstStop, /请求超时/);
+    assert.equal(s.client.unconfirmedStopRunId(), 'run-live', 'duplicate rejected stop() must NOT clear the first sent stop marker');
+  } finally {
+    s.client.disconnect();
+  }
+});
+
+test('6B Round 3 #11: >64 same-timestamp devices never re-alert on refresh and >512 overflows cleanly', async () => {
+  const cloudMod = await import(cloud);
+  // 65 devices with the EXACT SAME approvedAt timestamp
+  const devices65 = Array.from({ length: 65 }, (_, i) => ({
+    proofKeyThumbprint: 'fp-' + i,
+    verificationCode: 'AAAA-' + String(i).padStart(4, '0'),
+    label: 'Device ' + i,
+    approvedAt: 5000
+  }));
+  const seed = cloudMod.unseenConnectDevices(devices65, undefined);
+  const wm = cloudMod.advanceConnectDeviceWatermark(undefined, seed.newest, seed.newestThumbprints);
+  assert.equal(wm.boundaryThumbprints.length, 65);
+  assert.equal(wm.boundaryOverflowed, undefined);
+  // Refreshing the exact same 65 devices MUST produce 0 unseen!
+  assert.equal(cloudMod.unseenConnectDevices(devices65, wm.seenThrough, wm.boundaryThumbprints).unseen.length, 0);
+
+  // 600 devices at the same timestamp exceeds 512 cap -> boundaryOverflowed = true, no infinite re-alert
+  const devices600 = Array.from({ length: 600 }, (_, i) => ({
+    proofKeyThumbprint: 'fp-ov-' + i,
+    verificationCode: 'BBBB-0000',
+    label: 'Dev ' + i,
+    approvedAt: 9000
+  }));
+  const seed600 = cloudMod.unseenConnectDevices(devices600, undefined);
+  const wm600 = cloudMod.advanceConnectDeviceWatermark(undefined, seed600.newest, seed600.newestThumbprints);
+  assert.equal(wm600.boundaryOverflowed, true);
+  assert.equal(wm600.boundaryThumbprints.length, 0);
+  assert.equal(cloudMod.unseenConnectDevices(devices600, wm600.seenThrough, wm600.boundaryThumbprints).unseen.length, 0);
 });

@@ -433,3 +433,79 @@ test('deriveFloatingCapsuleModel exposes browser preview indicator for working a
   assert.match(capsuleSource, /app\.media\.ui_globe/);
   assert.match(indexSource, /onOpenBrowserPreview:\s*\(\)\s*=>\s*\{\s*void this\.openPreview\(\);\s*\}/);
 });
+
+test('#44393: derivePendingBackgroundWork always enriches existing tasks with remoteChild metadata and resolves open targets & env badges', async () => {
+  const tasks = F.derivePendingBackgroundWork(
+    [{ id: 'r1', ordinal: 1, status: 'waiting' }],
+    [{
+      id: 'pt-1',
+      pendingBackgroundTasks: [
+        { taskId: 'bg-by-item', itemId: 'ti-remote-1', kind: 'subagent', description: 'Remote by itemId' },
+        { taskId: 'bg-by-native', nativeItemId: 'nat-2', kind: 'subagent', description: 'Remote by nativeId' },
+        { taskId: 'bg-by-child', kind: 'subagent', description: 'Local subagent', childThreadId: 'local-child-3' }
+      ]
+    }],
+    [
+      {
+        id: 'ti-remote-1', runId: 'r1', type: 'subagent', status: 'running', title: 'Remote 1',
+        remoteChild: { environmentId: 'env-build', threadId: 'rem-thr-1', label: 'Build Mac' }
+      },
+      {
+        id: 'ti-remote-2', runId: 'r1', type: 'subagent', status: 'running', title: 'Remote 2',
+        nativeItemRef: { nativeId: 'nat-2' },
+        remoteChild: { environmentId: 'env-gpu', threadId: 'rem-thr-2' }
+      }
+    ],
+    { activeProviderThreadId: 'pt-1' }
+  );
+
+  assert.equal(tasks.length, 3);
+  const t1 = tasks.find(t => t.taskId === 'bg-by-item');
+  const t2 = tasks.find(t => t.taskId === 'bg-by-native');
+  const t3 = tasks.find(t => t.taskId === 'bg-by-child');
+
+  assert.equal(t1.remoteEnvironmentId, 'env-build');
+  assert.equal(t1.remoteThreadId, 'rem-thr-1');
+  assert.equal(t1.remoteLabel, 'Build Mac');
+  assert.equal(F.backgroundTaskEnvironmentLabel(t1, 'Local Mac'), 'Build Mac');
+  assert.deepEqual(F.backgroundTaskOpenTarget(t1), {
+    threadId: 'rem-thr-1',
+    remoteEnvironmentId: 'env-build',
+    remoteLabel: 'Build Mac'
+  });
+
+  assert.equal(t2.remoteEnvironmentId, 'env-gpu');
+  assert.equal(t2.remoteThreadId, 'rem-thr-2');
+  assert.equal(F.backgroundTaskEnvironmentLabel(t2, 'Local Mac'), 'env-gpu');
+  assert.deepEqual(F.backgroundTaskOpenTarget(t2), {
+    threadId: 'rem-thr-2',
+    remoteEnvironmentId: 'env-gpu',
+    remoteLabel: 'env-gpu'
+  });
+
+  assert.equal(F.backgroundTaskEnvironmentLabel(t3, 'Local Mac'), 'Local Mac');
+  assert.deepEqual(F.backgroundTaskOpenTarget(t3), {
+    threadId: 'local-child-3',
+    remoteEnvironmentId: '',
+    remoteLabel: ''
+  });
+
+  assert.equal(F.backgroundTaskEnvironmentLabel({ taskId: 'c1', kind: 'command', label: 'ls', childThreadId: '', awaited: false }, 'Local Mac'), '');
+  assert.equal(F.backgroundTaskOpenTarget({ taskId: 'c1', kind: 'command', label: 'ls', childThreadId: '', awaited: false }), undefined);
+
+  const panelSource = await readFile(new URL('../entry/src/main/ets/components/ThreadBackgroundWorkPanel.ets', import.meta.url), 'utf8');
+  assert.match(panelSource, /@Prop currentEnvironmentLabel: string = ''/);
+  assert.match(panelSource, /backgroundTaskEnvironmentLabel\(/);
+  assert.match(panelSource, /backgroundTaskOpenTarget\(/);
+  assert.match(panelSource, /远端 · /);
+});
+
+test('#42918: runStopRequested detects both local pending stop and server run_interrupt_request on the active run', () => {
+  const activeRuns = [{ id: 'r1', ordinal: 1, status: 'completed' }, { id: 'r2', ordinal: 2, status: 'running' }];
+  assert.equal(F.runStopRequested(activeRuns, [], ''), false);
+  assert.equal(F.runStopRequested(activeRuns, [], 'r1'), false);
+  assert.equal(F.runStopRequested(activeRuns, [], 'r2'), true);
+  assert.equal(F.runStopRequested(activeRuns, [{ id: 'i1', runId: 'r1', type: 'run_interrupt_request' }], ''), false);
+  assert.equal(F.runStopRequested(activeRuns, [{ id: 'i2', runId: 'r2', type: 'run_interrupt_request' }], ''), true);
+  assert.equal(F.runStopRequested([{ id: 'r2', ordinal: 2, status: 'interrupted' }], [{ id: 'i2', runId: 'r2', type: 'run_interrupt_request' }], 'r2'), false);
+});

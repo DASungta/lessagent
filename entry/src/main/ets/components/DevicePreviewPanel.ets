@@ -2,7 +2,7 @@ import { image } from '@kit.ImageKit';
 import { FontSize, Radius, Space } from '../common/Theme';
 import { DevicePreviewStream } from '../services/DevicePreviewStream';
 import { DeviceStreamAccess, DeviceScreen, DevicePoint, devicePoint, deviceTouch, deviceButton,
-  deviceKey, deviceNextOrientation } from '../protocol/DevicePreview';
+  deviceKey, deviceNextOrientation, resolveHomeButtonTap } from '../protocol/DevicePreview';
 import { AppButton } from './ui/AppButton';
 import { TopBar } from './ui/TopBar';
 
@@ -35,6 +35,7 @@ export struct DevicePreviewPanel {
   private lastPoint: DevicePoint = { x: 0, y: 0 };
   private queue: DeviceQueuedInput[] = [];
   private sending: boolean = false;
+  private lastHomePressMs: number = -Infinity;
 
   private foregroundChanged(): void {
     if (this.foreground) return;
@@ -47,6 +48,7 @@ export struct DevicePreviewPanel {
     this.stream?.stop(); this.stream = undefined;
     this.ready = false; this.touching = false; this.rendered = false;
     this.queue = []; this.sending = false;
+    this.lastHomePressMs = -Infinity;
     if (this.frame) void this.frame.release().catch(() => {});
     if (this.retired) void this.retired.release().catch(() => {});
     this.frame = undefined; this.retired = undefined;
@@ -74,7 +76,7 @@ export struct DevicePreviewPanel {
         if (this.touching) this.enqueue(3, deviceTouch('end', this.lastPoint));
         this.touching = false; this.rendered = false; this.screen = screen;
       };
-      stream.onInput = (ready: boolean): void => { if (generation !== this.generation) return; this.ready = ready; if (!ready) { this.queue = []; this.touching = false; } };
+      stream.onInput = (ready: boolean): void => { if (generation !== this.generation) return; this.ready = ready; if (!ready) { this.queue = []; this.touching = false; this.lastHomePressMs = -Infinity; } };
       stream.onFailure = (message: string): void => { if (generation !== this.generation) return; this.ready = false; this.error = message; this.status = '设备画面已停止'; this.queue = []; };
       this.status = '正在连接设备画面…'; await stream.start(access);
     } catch (reason) { this.error = (reason as Error).message; }
@@ -115,6 +117,11 @@ export struct DevicePreviewPanel {
     this.enqueue(3, deviceTouch(ending ? 'end' : 'move', this.lastPoint), !ending);
     if (ending) this.touching = false;
   }
+  private pressButton(pressed: string): void {
+    const resolved = resolveHomeButtonTap(pressed, this.lastHomePressMs, Date.now());
+    this.lastHomePressMs = resolved.nextLastHomePressMs;
+    this.enqueue(4, deviceButton(resolved.button));
+  }
   private sendKey(usage: number): void { this.enqueue(6, deviceKey(usage, true)); this.enqueue(6, deviceKey(usage, false)); }
   build() {
     Column() {
@@ -148,10 +155,10 @@ export struct DevicePreviewPanel {
         Row({ space: Space.xs }) {
           Button('主屏幕').height(42).fontSize(FontSize.callout).borderRadius(Radius.button).layoutWeight(1)
             .backgroundColor($r('app.color.card')).fontColor($r('app.color.ink'))
-            .onClick(() => this.enqueue(4, deviceButton('home')))
+            .onClick(() => this.pressButton('home'))
           Button('切换应用').height(42).fontSize(FontSize.callout).borderRadius(Radius.button).layoutWeight(1)
             .backgroundColor($r('app.color.card')).fontColor($r('app.color.ink'))
-            .onClick(() => this.enqueue(4, deviceButton('app_switcher')))
+            .onClick(() => this.pressButton('appSwitcher'))
           Button('旋转').height(42).fontSize(FontSize.callout).borderRadius(Radius.button).layoutWeight(1)
             .backgroundColor($r('app.color.card')).fontColor($r('app.color.ink'))
             .onClick(() => { if (this.screen) this.enqueue(7, deviceNextOrientation(this.screen)); })

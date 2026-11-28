@@ -1,6 +1,12 @@
 import { FontSize, LineHeight, Radius, Sizes, Space, Weight } from '../common/Theme';
-import { PendingBackgroundTaskView } from '../protocol/FloatingStatus';
+import {
+  BackgroundTaskOpenTarget,
+  backgroundTaskEnvironmentLabel,
+  backgroundTaskOpenTarget,
+  PendingBackgroundTaskView
+} from '../protocol/FloatingStatus';
 import { AppButton } from './ui/AppButton';
+import { StatusBadge } from './ui/StatusBadge';
 import { TopBar } from './ui/TopBar';
 
 function kindLabel(kind: string): string {
@@ -19,12 +25,37 @@ function kindIcon(kind: string): Resource {
 @Component
 export struct ThreadBackgroundWorkPanel {
   @Prop tasks: PendingBackgroundTaskView[] = [];
+  @Prop currentEnvironmentLabel: string = '';
   @Prop canOperate: boolean = false;
   @Prop stopPending: boolean = false;
   @Prop busy: boolean = false;
   onClose: () => void = () => {};
-  onOpenThread: (threadId: string) => void = () => {};
+  onOpenThread: (threadId: string, remoteEnvironmentId?: string, remoteLabel?: string) => void = () => {};
   onStopAll: () => void = () => {};
+
+  private openTarget(task: PendingBackgroundTaskView): BackgroundTaskOpenTarget | undefined {
+    return backgroundTaskOpenTarget(task);
+  }
+
+  private isRemoteTask(task: PendingBackgroundTaskView): boolean {
+    return (task.remoteEnvironmentId || '').trim() !== '';
+  }
+
+  private environmentBadgeText(task: PendingBackgroundTaskView): string {
+    const label = backgroundTaskEnvironmentLabel(task, this.currentEnvironmentLabel);
+    if (!label) return '';
+    return this.isRemoteTask(task) ? '远端 · ' + label : label;
+  }
+
+  private accessibilityLabelFor(task: PendingBackgroundTaskView): string {
+    const target = this.openTarget(task);
+    const env = this.environmentBadgeText(task);
+    const suffix = env ? '，' + env : '';
+    if (target !== undefined) {
+      return '打开子 Agent：' + task.label + suffix;
+    }
+    return task.label + '，' + kindLabel(task.kind) + suffix;
+  }
 
   build() {
     Column() {
@@ -53,7 +84,7 @@ export struct ThreadBackgroundWorkPanel {
           } else {
             Column() {
               ForEach(this.tasks, (task: PendingBackgroundTaskView, index: number) => {
-                Button({ type: ButtonType.Normal, stateEffect: task.childThreadId !== '' }) {
+                Button({ type: ButtonType.Normal, stateEffect: this.openTarget(task) !== undefined }) {
                   Row({ space: Space.sm }) {
                     Image(kindIcon(task.kind))
                       .width(16)
@@ -61,7 +92,7 @@ export struct ThreadBackgroundWorkPanel {
                       .objectFit(ImageFit.Contain)
                       .opacity(0.78)
                       .accessibilityLevel('no')
-                    Column({ space: 2 }) {
+                    Column({ space: 3 }) {
                       Text(task.label)
                         .fontSize(FontSize.body)
                         .lineHeight(LineHeight.body)
@@ -70,15 +101,24 @@ export struct ThreadBackgroundWorkPanel {
                         .maxLines(2)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
                         .width('100%')
-                      Text(kindLabel(task.kind) + (task.awaited ? ' · 等待完成' : ''))
-                        .fontSize(FontSize.caption)
-                        .lineHeight(LineHeight.caption)
-                        .fontColor($r('app.color.muted'))
-                        .width('100%')
+                      Row({ space: Space.xs }) {
+                        Text(kindLabel(task.kind) + (task.awaited ? ' · 等待完成' : ''))
+                          .fontSize(FontSize.caption)
+                          .lineHeight(LineHeight.caption)
+                          .fontColor($r('app.color.muted'))
+                        if (this.environmentBadgeText(task)) {
+                          StatusBadge({
+                            text: this.environmentBadgeText(task),
+                            tone: this.isRemoteTask(task) ? 'info' : 'neutral'
+                          })
+                        }
+                      }
+                      .width('100%')
+                      .alignItems(VerticalAlign.Center)
                     }
                     .layoutWeight(1)
                     .alignItems(HorizontalAlign.Start)
-                    if (task.childThreadId) {
+                    if (this.openTarget(task) !== undefined) {
                       Image($r('app.media.ui_chevron_right'))
                         .width(Sizes.chevron)
                         .height(Sizes.chevron)
@@ -97,13 +137,21 @@ export struct ThreadBackgroundWorkPanel {
                   width: { top: index > 0 ? Sizes.hairline : 0 },
                   color: { top: $r('app.color.separator') }
                 })
-                .enabled(task.childThreadId !== '')
-                .accessibilityText(task.childThreadId ? '打开子 Agent：' + task.label : task.label + '，' + kindLabel(task.kind))
+                .enabled(this.openTarget(task) !== undefined)
+                .accessibilityText(this.accessibilityLabelFor(task))
                 .onClick(() => {
-                  if (task.childThreadId) this.onOpenThread(task.childThreadId);
+                  const target = this.openTarget(task);
+                  if (target !== undefined) {
+                    this.onOpenThread(
+                      target.threadId,
+                      target.remoteEnvironmentId || undefined,
+                      target.remoteLabel || undefined
+                    );
+                  }
                 })
               }, (task: PendingBackgroundTaskView) => task.taskId + '|' + task.kind + '|' + task.label + '|' +
-                task.childThreadId + '|' + String(task.awaited))
+                task.childThreadId + '|' + String(task.awaited) + '|' + (task.remoteEnvironmentId || '') + '|' +
+                (task.remoteThreadId || '') + '|' + (task.remoteLabel || '') + '|' + this.currentEnvironmentLabel)
             }
             .width('100%')
             .backgroundColor($r('app.color.card'))

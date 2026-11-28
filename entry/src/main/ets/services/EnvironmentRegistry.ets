@@ -7,6 +7,7 @@ import { ShellCacheStore, ShellCacheStorage } from '../storage/ShellCacheStore';
 import { EnvironmentDirectory, EnvironmentEntry, EnvironmentAssets, RecoveryReference, DirectRoute, canRemoveRoute, environmentRoutes, environmentDirectory, migrateLegacy, savedSession, pullRequestRoutingAllowed } from '../protocol/Environment';
 import { CachedShellEntry, RecoveryState, RecoveryStorage, SessionStorage, recoveryState, SavedSession } from '../protocol/Core';
 import { pairingTarget } from '../protocol/Pairing';
+import { classifyForegroundWakeup, foregroundSettleDelayMs, MAX_CONCURRENT_WAKEUPS, planEnvironmentWakeups, runBoundedWakeups, WakeCandidate } from '../protocol/PowerPolicy';
 
 const ROUTE_PROBE_TIMEOUT_MS = 2500;
 const ROUTE_HEAD_START_MS = 500;
@@ -61,6 +62,13 @@ class ProbeHandle {
   }
 }
 
+interface WakeInFlightEntry {
+  epoch: number;
+  kind: 'resume' | 'network';
+  generation: number;
+  promise: Promise<void>;
+}
+
 export class EnvironmentRegistry {
   directory: EnvironmentDirectory = { schemaVersion: 2, generation: 0, selectedLocalId: '', entries: [] };
   clients: Map<string, T3Client> = new Map();
@@ -78,6 +86,10 @@ export class EnvironmentRegistry {
   private cacheSaveTimer: number = 0;
   private cacheDirty: boolean = false;
   private backgroundedAt: number = 0;
+  private suspendEpoch: number = 0;
+  private wakeGeneration: number = 0;
+  private settlePending: boolean = false;
+  private wakeInFlight: Map<string, WakeInFlightEntry> = new Map();
   private writes: Promise<void> = Promise.resolve();
   constructor(filesDir: string, assets: EnvironmentAssets = new ProtectedEnvironmentAssets(),
     legacySession: SessionStorage = new SessionStore(),
@@ -112,8 +124,11 @@ export class EnvironmentRegistry {
     await this.runInitialize(false);
   }
   async reload(): Promise<void> {
+    this.suspendEpoch += 1;
+    this.wakeGeneration += 1;
     this.clients.forEach((client: T3Client) => client.disconnect('正在重新读取环境目录'));
     this.clients.clear();
+    this.wakeInFlight.clear();
     this.initialized = false;
     await this.runInitialize(true);
   }
@@ -625,6 +640,7 @@ export class EnvironmentRegistry {
       await this.legacyRecovery.clear();
     }
     this.clients.delete(localId);
+    this.wakeInFlight.delete(localId);
     const next = this.copy(); next.entries = next.entries.filter((e: EnvironmentEntry) => e.localId !== localId);
     if (next.selectedLocalId === localId) next.selectedLocalId = next.entries.find((e: EnvironmentEntry) => !e.deleting)?.localId || '';
     await this.commit(next);
@@ -632,10 +648,16 @@ export class EnvironmentRegistry {
   }
   suspend(): void {
     this.backgroundedAt = Date.now();
+    this.settlePending = false;
+    this.suspendEpoch += 1;
+    this.wakeGeneration += 1;
     if (this.cacheDirty) void this.flushShellCache();
     this.clients.forEach((client: T3Client) => { try { client.enterBackground(); } catch (_) {} });
   }
   shutdown(): void {
+    this.settlePending = false;
+    this.suspendEpoch += 1;
+    this.wakeGeneration += 1;
     clearTimeout(this.cacheSaveTimer);
     this.cacheSaveTimer = 0;
     if (this.cacheDirty) void this.flushShellCache();
@@ -647,25 +669,109 @@ export class EnvironmentRegistry {
       try { this.clients.get(entry.localId)?.handleNetworkStatus(offline); } catch (_) {}
     }
   }
-  handleNetworkPathChange(): void {
-    for (const entry of this.directory.entries) {
-      if (!entry.enabled || entry.deleting || !this.entryVisible(entry)) continue;
-      const client = this.clients.get(entry.localId);
-      if (client) {
-        try { void client.handleNetworkPathChange().catch(() => {}); } catch (_) {}
-      }
-    }
+  private wakeIds(): string[] {
+    const candidates: WakeCandidate[] = this.directory.entries.map((entry: EnvironmentEntry): WakeCandidate => ({
+      localId: entry.localId,
+      enabled: entry.enabled,
+      deleting: entry.deleting,
+      visible: this.entryVisible(entry)
+    }));
+    return planEnvironmentWakeups(candidates, this.directory.selectedLocalId);
   }
-  async resume(): Promise<void> {
-    const backgroundDurationMs = this.backgroundedAt > 0 ? Math.max(0, Date.now() - this.backgroundedAt) : 0;
+  private canWake(wakeGen: number): boolean {
+    return this.backgroundedAt <= 0 && wakeGen === this.wakeGeneration;
+  }
+  private wakeClient(
+    localId: string,
+    kind: 'resume' | 'network',
+    run: (client: T3Client) => Promise<void>,
+    reportError: boolean,
+    wakeGen: number
+  ): Promise<void> {
+    if (!this.canWake(wakeGen)) return Promise.resolve();
+    const epoch = this.suspendEpoch;
+    const existing = this.wakeInFlight.get(localId);
+    if (existing && existing.epoch === epoch && (existing.kind === 'resume' || existing.kind === kind)) {
+      existing.generation = wakeGen;
+      return existing.promise;
+    }
+    if (!this.clients.has(localId)) return Promise.resolve();
+    const entry: WakeInFlightEntry = { epoch, kind, generation: wakeGen, promise: Promise.resolve() };
+    let done = false;
+    const task = (async (): Promise<void> => {
+      if (existing) {
+        await existing.promise.catch(() => {});
+      }
+      try {
+        if (!this.canWake(entry.generation)) return;
+        const currentClient = this.clients.get(localId);
+        if (!currentClient) return;
+        await run(currentClient);
+      } catch (error) {
+        if (reportError) {
+          const currentClient = this.clients.get(localId);
+          if (currentClient) {
+            currentClient.status = (error as Error).message || '该环境连接恢复失败';
+            this.notify();
+          }
+        }
+      } finally {
+        done = true;
+        if (this.wakeInFlight.get(localId) === entry) {
+          this.wakeInFlight.delete(localId);
+        }
+      }
+    })();
+    entry.promise = task;
+    if (!done && this.wakeInFlight.get(localId) === existing) {
+      this.wakeInFlight.set(localId, entry);
+    }
+    return task;
+  }
+  private wakeOne(localId: string, backgroundDurationMs: number, wakeGen: number): Promise<void> {
+    return this.wakeClient(localId, 'resume', (client: T3Client) => client.resume(backgroundDurationMs), true, wakeGen);
+  }
+  handleNetworkPathChange(): void {
+    if (this.backgroundedAt > 0 || this.settlePending) return;
+    const wakeGen = this.wakeGeneration;
+    const ids = this.wakeIds();
+    void runBoundedWakeups(
+      ids,
+      MAX_CONCURRENT_WAKEUPS,
+      async (id: string) => {
+        if (!this.canWake(wakeGen)) return;
+        await this.wakeClient(id, 'network', (client: T3Client) => client.handleNetworkPathChange(), false, wakeGen);
+      },
+      true
+    );
+  }
+  async resume(onlyIfBackgrounded: boolean = false): Promise<void> {
+    const now = Date.now();
+    const mode = classifyForegroundWakeup(this.backgroundedAt, now);
+    if (onlyIfBackgrounded && mode === 'skip') return;
+    const wakeGen = ++this.wakeGeneration;
+    const backgroundDurationMs = this.backgroundedAt > 0 ? Math.max(0, now - this.backgroundedAt) : 0;
     this.backgroundedAt = 0;
-    await Promise.all(this.directory.entries.filter((entry: EnvironmentEntry) =>
-      entry.enabled && !entry.deleting && this.entryVisible(entry))
-      .map(async (entry: EnvironmentEntry) => {
-        const client = this.clients.get(entry.localId);
-        try { await client?.resume(backgroundDurationMs); }
-        catch (error) { if (client) { client.status = (error as Error).message || '该环境连接恢复失败'; this.notify(); } }
-      }));
+    const settleDelayMs = foregroundSettleDelayMs(backgroundDurationMs);
+    if (settleDelayMs > 0) {
+      this.settlePending = true;
+      try {
+        await new Promise<void>((resolve) => { setTimeout(resolve, settleDelayMs); });
+      } finally {
+        if (wakeGen === this.wakeGeneration) this.settlePending = false;
+      }
+      if (!this.canWake(wakeGen)) return;
+    }
+    const ids = this.wakeIds();
+    await runBoundedWakeups(
+      ids,
+      MAX_CONCURRENT_WAKEUPS,
+      async (id: string) => {
+        if (!this.canWake(wakeGen)) return;
+        await this.wakeOne(id, backgroundDurationMs, wakeGen);
+      },
+      true
+    );
   }
 }
 

@@ -277,3 +277,13 @@ test('composer TextArea and other multiline editors allow native scrolling and n
   assert.match(stripSource, /composerAttachmentExtensionBadge/);
   assert.match(stripSource, /formatAttachmentSize/);
 });
+
+test('QueuePanel ForEach key uses structured JSON serialization of mutable display fields so queued-run.edit re-renders without delimiter collisions', async () => {
+  const queueSource = await readFile(new URL('../entry/src/main/ets/components/QueuePanel.ets', import.meta.url), 'utf8');
+  assert.match(queueSource, /private queueRowKey\(run: QueuedRun\): string\s*\{\s*return JSON\.stringify\(/);
+  assert.match(queueSource, /this\.queueRowKey\(run\)/);
+  assert.doesNotMatch(queueSource, /\},\s*\(run:\s*QueuedRun\)\s*=>\s*run\.id\)/);
+  // Prove ["a,b","c"] vs ["a","b,c"] produce distinct keys
+  const key = (attachments) => JSON.stringify(['r1', 0, false, false, null, attachments, 'hi']);
+  assert.notEqual(key(['a,b', 'c']), key(['a', 'b,c']));
+});

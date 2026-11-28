@@ -9,6 +9,7 @@ import {
   resolveEffectiveCloudConfig
 } from '../protocol/Cloud';
 import { EnvironmentEntry } from '../protocol/Environment';
+import { shouldRefreshCloudOnForeground } from '../protocol/PowerPolicy';
 import { environments } from './EnvironmentRegistry';
 import { CloudEnvironmentTokenStore, RelayTokenStore } from '../storage/CloudStores';
 import { CloudConfigOverrideStore, CloudOnboardingStore } from '../storage/CloudPrefsStore';
@@ -121,6 +122,8 @@ export class CloudManager {
   private onboardingStore: CloudOnboardingStore;
   private generation: number = 0;
   private refreshGeneration: number = 0;
+  private lastRefreshAt: number = 0;
+  private backgroundedAt: number = 0;
 
   constructor(baseConfig: CloudConfig, configError: string, filesDir: string) {
     this.baseConfig = baseConfig;
@@ -487,6 +490,7 @@ export class CloudManager {
     this.environments = [];
     this.showOnboarding = false;
     this.refreshing = false;
+    this.lastRefreshAt = 0;
   }
 
   async signOut(): Promise<void> {
@@ -576,6 +580,9 @@ export class CloudManager {
         }
         this.notify();
       }));
+      if (generation === this.refreshGeneration && this.sessionValue?.accountId === session.accountId) {
+        this.lastRefreshAt = Date.now();
+      }
     } catch (error) {
       if (generation === this.refreshGeneration) {
         this.error = errorText(error as Object);
@@ -673,8 +680,18 @@ export class CloudManager {
     this.notify();
   }
 
+  onBackground(): void {
+    this.backgroundedAt = Date.now();
+  }
+
   async onForeground(): Promise<void> {
+    const now = Date.now();
+    const backgroundDurationMs = this.backgroundedAt > 0 ? Math.max(0, now - this.backgroundedAt) : 0;
+    this.backgroundedAt = 0;
     if (!this.sessionValue || this.refreshing) return;
+    if (!shouldRefreshCloudOnForeground(this.lastRefreshAt, backgroundDurationMs, this.environments.length > 0, now)) {
+      return;
+    }
     try { await this.refresh(); } catch (_) {}
   }
 }

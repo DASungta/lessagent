@@ -96,3 +96,9 @@ export const serverClockUrl = data(compile(serverClockSource));
 const agentFeedbackSource = (await readFile(new URL('../entry/src/main/ets/protocol/AgentFeedback.ts', import.meta.url), 'utf8'))
   .replace("'./Wire'", JSON.stringify(wireUrl));
 export const agentFeedbackUrl = data(compile(agentFeedbackSource));
+
+const powerPolicySource = (await readFile(new URL('../entry/src/main/ets/protocol/PowerPolicy.ts', import.meta.url), 'utf8'));
+export const powerPolicyUrl = data(compile(powerPolicySource));
+
+const pdfPreviewSource = (await readFile(new URL('../entry/src/main/ets/protocol/PdfPreview.ts', import.meta.url), 'utf8'));
+export const pdfPreviewUrl = data(compile(pdfPreviewSource));

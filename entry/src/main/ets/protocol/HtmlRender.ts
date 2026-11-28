@@ -6,6 +6,13 @@ export const HTML_RENDER_MAX_HEIGHT = 2000;
 export const HTML_RENDER_MAX_FIT_HEIGHT = 20000;
 export const HTML_RENDER_MAX_TITLE_LENGTH = 200;
 export const HTML_RENDER_COLUMN_WIDTH = 728;
+export const HTML_RENDER_HIT_TEST_TYPE_IMG = 4;
+export const HTML_RENDER_IMAGE_TAP_MAX_TRAVEL_VP = 16;
+export const HTML_RENDER_IMAGE_TAP_MAX_DURATION_MS = 450;
+export const HTML_RENDER_MAX_GALLERY_IMAGES = 64;
+export const HTML_RENDER_MAX_IMAGE_DATA_URI_CHARS = 8 * 1024 * 1024;
+export const HTML_RENDER_MAX_IMAGE_PAYLOAD_CHARS = 12 * 1024 * 1024;
+export const HTML_RENDER_MAX_IMAGE_TITLE_LENGTH = 200;
 
 const MAX_MEASURED_HEIGHTS = 24;
 const MAX_PARSED_BYTES = 16384;
@@ -532,4 +539,372 @@ export function htmlRenderNestedScrollPolicy(nested: boolean, overflowY: boolean
 
 export function htmlRenderOverScrollPolicy(nested: boolean): HtmlRenderOverScrollPolicy {
   return nested ? 'never' : 'always';
+}
+
+export interface HtmlRenderImageItem {
+  src: string;
+  name: string;
+}
+
+export interface HtmlRenderImageRequest {
+  images: HtmlRenderImageItem[];
+  index: number;
+}
+
+const DATA_IMAGE_HEADER_RE =
+  /^data:image\/(?:png|jpe?g|gif|webp|bmp|avif|heic|heif|svg\+xml)(?:;charset=[a-z0-9._-]+)?;base64$/i;
+
+function isBase64Body(value: string, startIndex: number): boolean {
+  if (startIndex >= value.length) return false;
+  for (let i = startIndex; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    const ok =
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122) ||
+      (code >= 48 && code <= 57) ||
+      code === 43 ||
+      code === 47 ||
+      code === 61;
+    if (!ok) return false;
+  }
+  return true;
+}
+
+export function isSafeHtmlRenderImageSrc(src: string): boolean {
+  if (typeof src !== 'string' || !src) return false;
+  if (/[\u0000-\u001f\u007f]/.test(src)) return false;
+  const trimmed = src.trim();
+  if (!trimmed) return false;
+  if (/^https?:\/\//i.test(trimmed)) {
+    return isSafeExternalHttpUrl(trimmed);
+  }
+  if (/^data:/i.test(trimmed)) {
+    if (trimmed.length > HTML_RENDER_MAX_IMAGE_DATA_URI_CHARS) return false;
+    const comma = trimmed.indexOf(',');
+    if (comma <= 0 || comma > 96 || comma === trimmed.length - 1) return false;
+    const header = trimmed.slice(0, comma);
+    if (!DATA_IMAGE_HEADER_RE.test(header)) return false;
+    return isBase64Body(trimmed, comma + 1);
+  }
+  return false;
+}
+
+export function clampHtmlRenderImageTitle(raw: Object | undefined): string {
+  if (typeof raw !== 'string') return '图片';
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+  if (!cleaned) return '图片';
+  if (cleaned.length <= HTML_RENDER_MAX_IMAGE_TITLE_LENGTH) return cleaned;
+  const last = cleaned.charCodeAt(HTML_RENDER_MAX_IMAGE_TITLE_LENGTH - 1);
+  const end = HTML_RENDER_MAX_IMAGE_TITLE_LENGTH - (last >= 0xd800 && last <= 0xdbff ? 1 : 0);
+  const sliced = cleaned.slice(0, end).trim();
+  return sliced || '图片';
+}
+
+interface NativeSrcFingerprint {
+  len: number;
+  head: string;
+  tail: string;
+  h1: number;
+  h2: number;
+}
+
+const NATIVE_EXACT_MATCH_LIMIT = 2048;
+const NATIVE_SAMPLE_CHUNKS = 128;
+const NATIVE_SAMPLE_SPAN = 16;
+const GALLERY_BUDGET_HEADROOM = 65536;
+const PAYLOAD_ESCAPE_HEADROOM = 4096;
+
+function fingerprintNativeSrc(value: string): NativeSrcFingerprint {
+  const len = value.length;
+  let h1 = 2166136261;
+  let h2 = 5381;
+  for (let k = 0; k < NATIVE_SAMPLE_CHUNKS; k += 1) {
+    const start = Math.floor((k * (len - NATIVE_SAMPLE_SPAN)) / (NATIVE_SAMPLE_CHUNKS - 1));
+    for (let j = 0; j < NATIVE_SAMPLE_SPAN; j += 1) {
+      const c = value.charCodeAt(start + j);
+      h1 ^= c;
+      h1 = (h1 + (h1 << 1) + (h1 << 4) + (h1 << 7) + (h1 << 8) + (h1 << 24)) >>> 0;
+      h2 = (((h2 << 5) + h2) ^ c) >>> 0;
+    }
+  }
+  return {
+    len,
+    head: value.slice(0, 64),
+    tail: value.slice(-64),
+    h1,
+    h2
+  };
+}
+
+export function parseHtmlRenderJsStringResult(raw: string): string {
+  if (typeof raw !== 'string') return '';
+  if (raw.length === 0 || raw.length > HTML_RENDER_MAX_IMAGE_PAYLOAD_CHARS) return '';
+  let text = raw.trim();
+  if (!text || text === 'null' || text === 'undefined') return '';
+  if (text.startsWith('"')) {
+    try {
+      const unquoted: Object = JSON.parse(text) as Object;
+      if (typeof unquoted === 'string') {
+        text = unquoted;
+      } else {
+        return '';
+      }
+    } catch (_) {
+      return '';
+    }
+  }
+  if (text.length === 0 || text.length > HTML_RENDER_MAX_IMAGE_PAYLOAD_CHARS) return '';
+  return text;
+}
+
+function nativeFallbackRequest(pinnedSrc: string): HtmlRenderImageRequest {
+  return {
+    images: [{ src: pinnedSrc, name: clampHtmlRenderImageTitle('') }],
+    index: 0
+  };
+}
+
+export function resolveNativeHtmlRenderImageTap(
+  hitType: number,
+  nativeExtra: string,
+  rawJsResult: string
+): HtmlRenderImageRequest | undefined {
+  if (hitType !== HTML_RENDER_HIT_TEST_TYPE_IMG) {
+    return undefined;
+  }
+  const pinnedSrc = typeof nativeExtra === 'string' ? nativeExtra.trim() : '';
+  if (!pinnedSrc || !isSafeHtmlRenderImageSrc(pinnedSrc)) {
+    return undefined;
+  }
+
+  const jsonText = parseHtmlRenderJsStringResult(rawJsResult);
+  if (!jsonText) {
+    return nativeFallbackRequest(pinnedSrc);
+  }
+
+  let parsed: Object;
+  try {
+    parsed = JSON.parse(jsonText) as Object;
+  } catch (_) {
+    return nativeFallbackRequest(pinnedSrc);
+  }
+  if (parsed === null || parsed === undefined || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return nativeFallbackRequest(pinnedSrc);
+  }
+
+  const msg = parsed as Record<string, Object>;
+  if (msg.blocked === true) {
+    return undefined;
+  }
+  if (msg.found === false) {
+    return nativeFallbackRequest(pinnedSrc);
+  }
+
+  const rawSrc = typeof msg.src === 'string' ? msg.src.trim() : '';
+  const matchedNativeFlag = msg.matchedNative === true;
+  const rawIndex = typeof msg.index === 'number' && Number.isSafeInteger(msg.index) ? msg.index : -1;
+  const hasRawImages = Array.isArray(msg.images);
+  let clickedNameRaw: Object | undefined = msg.name;
+
+  if (rawSrc.length > 0 && rawSrc !== pinnedSrc) {
+    return nativeFallbackRequest(pinnedSrc);
+  }
+  let jsAgrees = matchedNativeFlag || rawSrc === pinnedSrc;
+  if (hasRawImages && rawIndex >= 0) {
+    const rawImages = msg.images as Object[];
+    if (rawIndex < rawImages.length) {
+      const entry = rawImages[rawIndex];
+      if (entry !== null && entry !== undefined && typeof entry === 'object' && !Array.isArray(entry)) {
+        const row = entry as Record<string, Object>;
+        const rowSrc = typeof row.src === 'string' ? row.src.trim() : '';
+        if (rowSrc.length > 0 && rowSrc !== pinnedSrc) {
+          return nativeFallbackRequest(pinnedSrc);
+        }
+        if (row.native === true || rowSrc === pinnedSrc) {
+          jsAgrees = true;
+          if (clickedNameRaw === undefined) {
+            clickedNameRaw = row.name;
+          }
+        }
+      }
+    }
+  }
+  if (!jsAgrees) {
+    return nativeFallbackRequest(pinnedSrc);
+  }
+
+  const clicked: HtmlRenderImageItem = {
+    src: pinnedSrc,
+    name: clampHtmlRenderImageTitle(clickedNameRaw)
+  };
+
+  if (!hasRawImages) {
+    return { images: [clicked], index: 0 };
+  }
+
+  const rawImages = msg.images as Object[];
+  const gallery: HtmlRenderImageItem[] = [];
+  let at = -1;
+  let totalChars = 0;
+  const scanLimit = Math.min(rawImages.length, HTML_RENDER_MAX_GALLERY_IMAGES * 4);
+  for (let pos = 0; pos < scanLimit && gallery.length < HTML_RENDER_MAX_GALLERY_IMAGES; pos += 1) {
+    const entry = rawImages[pos];
+    if (entry === null || entry === undefined || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const row = entry as Record<string, Object>;
+    let entrySrc = '';
+    if (row.native === true && pos === rawIndex) {
+      entrySrc = pinnedSrc;
+    } else if (typeof row.src === 'string') {
+      const trimmed = row.src.trim();
+      if (!isSafeHtmlRenderImageSrc(trimmed)) continue;
+      entrySrc = trimmed;
+    } else {
+      continue;
+    }
+    if (totalChars + entrySrc.length > HTML_RENDER_MAX_IMAGE_PAYLOAD_CHARS) continue;
+    totalChars += entrySrc.length;
+    if (pos === rawIndex) at = gallery.length;
+    gallery.push({
+      src: entrySrc,
+      name: clampHtmlRenderImageTitle(row.name)
+    });
+  }
+
+  if (at >= 0 && at < gallery.length && gallery[at].src === clicked.src) {
+    return { images: gallery, index: at };
+  }
+  return { images: [clicked], index: 0 };
+}
+
+export function htmlRenderInspectTappedImageScript(
+  tapX: number,
+  tapY: number,
+  nativeExtra: string = ''
+): string {
+  const safeX = Number.isFinite(tapX) ? tapX : -1;
+  const safeY = Number.isFinite(tapY) ? tapY : -1;
+  const cleanNative = typeof nativeExtra === 'string' ? nativeExtra.trim() : '';
+  const hasNative = cleanNative.length > 0;
+  const useExact = hasNative && cleanNative.length <= NATIVE_EXACT_MATCH_LIMIT;
+  const fp = hasNative && !useExact ? fingerprintNativeSrc(cleanNative) : undefined;
+  const nativeExactJson = useExact ? JSON.stringify(cleanNative) : 'null';
+  const fpLen = fp ? fp.len : 0;
+  const fpHeadJson = fp ? JSON.stringify(fp.head) : '""';
+  const fpTailJson = fp ? JSON.stringify(fp.tail) : '""';
+  const fpH1 = fp ? fp.h1 : 0;
+  const fpH2 = fp ? fp.h2 : 0;
+  const galleryBudget = HTML_RENDER_MAX_IMAGE_PAYLOAD_CHARS - GALLERY_BUDGET_HEADROOM;
+  const maxSerialized = HTML_RENDER_MAX_IMAGE_PAYLOAD_CHARS - PAYLOAD_ESCAPE_HEADROOM;
+  const titleCap = HTML_RENDER_MAX_IMAGE_TITLE_LENGTH + 16;
+
+  return '(function(){' +
+    'var X=' + safeX + ',Y=' + safeY + ';' +
+    'var HAS_NATIVE=' + (hasNative ? 'true' : 'false') + ';' +
+    'var NATIVE_EXACT=' + nativeExactJson + ';' +
+    'var NATIVE_LEN=' + fpLen + ',NATIVE_HEAD=' + fpHeadJson + ',NATIVE_TAIL=' + fpTailJson + ',NATIVE_H1=' + fpH1 + ',NATIVE_H2=' + fpH2 + ';' +
+    'var MAX_IMAGES=' + HTML_RENDER_MAX_GALLERY_IMAGES + ';' +
+    'var MAX_DATA=' + HTML_RENDER_MAX_IMAGE_DATA_URI_CHARS + ';' +
+    'var GALLERY_BUDGET=' + galleryBudget + ';' +
+    'var MAX_OUT=' + maxSerialized + ';' +
+    'var TITLE_CAP=' + titleCap + ';' +
+    'var BLOCKED="a[href],button,[role=\\"button\\"],[role=\\"link\\"]";' +
+    'function matchesNative(v){' +
+    'if(!HAS_NATIVE||typeof v!=="string")return false;' +
+    'var s=v.trim();' +
+    'if(NATIVE_EXACT!==null)return s===NATIVE_EXACT;' +
+    'if(s.length!==NATIVE_LEN)return false;' +
+    'if(s.slice(0,64)!==NATIVE_HEAD||s.slice(-64)!==NATIVE_TAIL)return false;' +
+    'var h1=2166136261,h2=5381;' +
+    'for(var k=0;k<' + NATIVE_SAMPLE_CHUNKS + ';k++){' +
+    'var st=Math.floor((k*(s.length-' + NATIVE_SAMPLE_SPAN + '))/' + (NATIVE_SAMPLE_CHUNKS - 1) + ');' +
+    'for(var j=0;j<' + NATIVE_SAMPLE_SPAN + ';j++){' +
+    'var c=s.charCodeAt(st+j);' +
+    'h1^=c;' +
+    'h1=(h1+(h1<<1)+(h1<<4)+(h1<<7)+(h1<<8)+(h1<<24))>>>0;' +
+    'h2=(((h2<<5)+h2)^c)>>>0;' +
+    '}' +
+    '}' +
+    'return h1===NATIVE_H1&&h2===NATIVE_H2;' +
+    '}' +
+    'function deepAt(x,y){' +
+    'if(typeof document.elementFromPoint!=="function")return null;' +
+    'var el=document.elementFromPoint(x,y),d=0;' +
+    'while(el&&el.shadowRoot&&typeof el.shadowRoot.elementFromPoint==="function"&&d<8){' +
+    'var nx=el.shadowRoot.elementFromPoint(x,y);' +
+    'if(!nx||nx===el)break;el=nx;d++;' +
+    '}' +
+    'return el;' +
+    '}' +
+    'function isBlocked(el){' +
+    'var cur=el,d=0;' +
+    'while(cur&&d<8){' +
+    'if(typeof cur.closest==="function"&&cur.closest(BLOCKED))return true;' +
+    'var root=typeof cur.getRootNode==="function"?cur.getRootNode():null;' +
+    'cur=root&&root.host?root.host:null;d++;' +
+    '}' +
+    'return false;' +
+    '}' +
+    'function isVisible(el){' +
+    'if(typeof getComputedStyle==="function"){' +
+    'var cs=getComputedStyle(el);' +
+    'if(cs&&(cs.display==="none"||cs.visibility==="hidden"||parseFloat(cs.opacity)===0))return false;' +
+    '}' +
+    'if(typeof el.getBoundingClientRect==="function"){' +
+    'var r=el.getBoundingClientRect();' +
+    'if(r&&(r.width<=0||r.height<=0))return false;' +
+    '}' +
+    'return true;' +
+    '}' +
+    'function readName(el){' +
+    'var n="";' +
+    'if(typeof el.alt==="string"&&el.alt.trim())n=el.alt.trim();' +
+    'else if(typeof el.title==="string"&&el.title.trim())n=el.title.trim();' +
+    'return n.length>TITLE_CAP?n.slice(0,TITLE_CAP):n;' +
+    '}' +
+    'var hit=null,vv=typeof window!=="undefined"?window.visualViewport:null;' +
+    'if(vv&&typeof vv.scale==="number"&&vv.scale>0&&(vv.scale!==1||vv.offsetLeft||vv.offsetTop)){' +
+    'hit=deepAt((vv.offsetLeft||0)+X/vv.scale,(vv.offsetTop||0)+Y/vv.scale);' +
+    '}' +
+    'if(!hit||hit.tagName!=="IMG"){' +
+    'var direct=deepAt(X,Y);' +
+    'if(direct&&(direct.tagName==="IMG"||!hit))hit=direct;' +
+    '}' +
+    'if(!hit)return JSON.stringify({found:false});' +
+    'var img=hit.tagName==="IMG"?hit:(typeof hit.closest==="function"?hit.closest("img"):null);' +
+    'if(img){if(isBlocked(img))return JSON.stringify({blocked:true});}' +
+    'else{if(isBlocked(hit))return JSON.stringify({blocked:true});return JSON.stringify({found:false});}' +
+    'if(!isVisible(img))return JSON.stringify({found:false});' +
+    'var u=img.currentSrc||img.src||"";' +
+    'if(typeof u!=="string")return JSON.stringify({found:false});' +
+    'u=u.trim();' +
+    'if(!u)return JSON.stringify({found:false});' +
+    'var matched=matchesNative(u);' +
+    'if(!matched&&u.length>MAX_DATA)return JSON.stringify({found:false});' +
+    'var name=readName(img);' +
+    'var single=matched?JSON.stringify({found:true,matchedNative:true,name:name}):JSON.stringify({found:true,src:u,name:name});' +
+    'var otherBudget=GALLERY_BUDGET-u.length;' +
+    'var g=[],idx=-1,otherUsed=0,imgs=document.images||[];' +
+    'for(var k=0;k<imgs.length&&g.length<MAX_IMAGES;k++){' +
+    'var m=imgs[k];' +
+    'if(!m||isBlocked(m))continue;' +
+    'if(m!==img&&!isVisible(m))continue;' +
+    'var v=m.currentSrc||m.src||"";' +
+    'if(typeof v!=="string")continue;' +
+    'v=v.trim();' +
+    'if(!v||v.length>MAX_DATA)continue;' +
+    'if(m===img){' +
+    'idx=g.length;' +
+    'g.push(matched?{native:true,name:name}:{src:u,name:name});' +
+    'continue;' +
+    '}' +
+    'if(otherUsed+v.length>otherBudget)continue;' +
+    'otherUsed+=v.length;' +
+    'g.push({src:v,name:readName(m)});' +
+    '}' +
+    'if(g.length>1&&idx>=0){' +
+    'var multi=matched?JSON.stringify({found:true,matchedNative:true,images:g,index:idx}):JSON.stringify({found:true,images:g,index:idx});' +
+    'if(multi.length<=MAX_OUT)return multi;' +
+    '}' +
+    'return single.length<=MAX_OUT?single:JSON.stringify({found:false});' +
+    '})()';
 }

@@ -3,6 +3,7 @@ import { T3Client } from '../services/T3Client';
 import { ChatMessage, ThreadState } from '../protocol/Wire';
 import { ProjectView } from '../protocol/Projects';
 import { isLinkedThreadWorking } from '../protocol/LinkedThread';
+import { shouldHoldForegroundStream } from '../protocol/PowerPolicy';
 import { sideThreadComposer, sideThreadKindLabel, SideThreadTarget } from '../protocol/SideThread';
 import {
   activityLines,
@@ -24,6 +25,7 @@ import { TopBar } from './ui/TopBar';
 
 @Component
 export struct SideThreadPanel {
+  @StorageLink('t3Foreground') @Watch('foregroundChanged') foreground: boolean = true;
   @Prop @Watch('onTargetChanged') target: SideThreadTarget | undefined = undefined;
   ownerClient: T3Client | undefined = undefined;
   @Prop @Watch('onTargetChanged') ownerReady: boolean = false;
@@ -55,22 +57,42 @@ export struct SideThreadPanel {
   private state: ThreadState | undefined = undefined;
   private cancelStream: (() => void) | undefined = undefined;
   private streamSeq: number = 0;
+  private loadOlderSeq: number = 0;
+  private alive: boolean = false;
   private scroller: Scroller = new Scroller();
 
   aboutToAppear(): void {
+    this.alive = true;
     this.startSubscription();
   }
 
   aboutToDisappear(): void {
+    this.alive = false;
     this.stopSubscription();
   }
 
+  private foregroundChanged(): void {
+    if (!this.foreground) {
+      this.stopSubscription();
+      return;
+    }
+    if (this.alive) {
+      const sameThread = !!this.target && this.state?.threadId === this.target.threadId && this.messages.length > 0;
+      this.startSubscription(sameThread);
+    }
+  }
+
   private onTargetChanged(): void {
-    this.startSubscription();
+    if (!this.alive) return;
+    const sameThread = !!this.target && this.state?.threadId === this.target.threadId && this.messages.length > 0;
+    this.startSubscription(sameThread);
   }
 
   private stopSubscription(): void {
     this.streamSeq += 1;
+    this.loadOlderSeq += 1;
+    this.loadingOlder = false;
+    this.itemLoading = {};
     if (this.cancelStream) {
       const cancel = this.cancelStream;
       this.cancelStream = undefined;
@@ -112,40 +134,58 @@ export struct SideThreadPanel {
     this.working = isLinkedThreadWorking(state.runs);
   }
 
-  private startSubscription(): void {
+  private startSubscription(preserveMessages: boolean = false, allowIncremental: boolean = true): void {
     this.stopSubscription();
     const seq = this.streamSeq;
     const target = this.target;
     const owner = this.ownerClient;
-    this.threadTitle = target?.title || '';
-    this.messages = [];
-    this.workMap = emptyWorkMap();
-    this.hasMoreHistory = false;
+    if (!preserveMessages) {
+      this.threadTitle = target?.title || '';
+      this.messages = [];
+      this.workMap = emptyWorkMap();
+      this.hasMoreHistory = false;
+      this.expandedGroups = {};
+      this.expandedItems = {};
+      this.itemBodies = {};
+      this.itemLoading = {};
+    }
     this.errorText = '';
     this.working = false;
-    this.expandedGroups = {};
-    this.expandedItems = {};
-    this.itemBodies = {};
-    this.itemLoading = {};
+    if (!this.foreground) {
+      this.loading = false;
+      return;
+    }
     if (!target || !owner) {
       this.loading = false;
       this.errorText = '未找到目标会话';
       return;
     }
-    if (!this.ownerReady || !owner.ready) {
+    if (!shouldHoldForegroundStream(this.foreground, this.alive, this.ownerReady && owner.ready)) {
       this.loading = false;
-      this.errorText = '当前环境未连接，请等待重连后重试';
+      if (!this.ownerReady || !owner.ready) {
+        this.errorText = '当前环境未连接，请等待重连后重试';
+      }
       return;
     }
-    this.loading = true;
-    this.state = new ThreadState(target.threadId);
+    this.loading = !preserveMessages || this.messages.length === 0;
+    if (!this.state || this.state.threadId !== target.threadId || !preserveMessages) {
+      this.state = new ThreadState(target.threadId);
+    }
     const localState = this.state;
-    this.cancelStream = owner.subscribeSideThread(
+    const afterSequence: number | undefined =
+      allowIncremental && preserveMessages && localState.cursor >= 0
+        ? localState.cursor
+        : undefined;
+    const cancel = owner.subscribeSideThread(
       target.threadId,
       (frame: Object) => {
         if (seq !== this.streamSeq) return;
         try {
-          localState.apply(frame);
+          if (preserveMessages) {
+            localState.applyPreservingHistory(frame);
+          } else {
+            localState.apply(frame);
+          }
           this.errorText = '';
           this.loading = false;
           this.syncViewFromState();
@@ -161,11 +201,21 @@ export struct SideThreadPanel {
       },
       (error: Error) => {
         if (seq !== this.streamSeq) return;
-        this.loading = false;
         this.cancelStream = undefined;
+        if (afterSequence !== undefined && this.alive && this.foreground && this.ownerReady && owner.ready) {
+          this.startSubscription(true, false);
+          return;
+        }
+        this.loading = false;
         this.errorText = error.message || '读取会话失败';
-      }
+      },
+      afterSequence
     );
+    if (seq === this.streamSeq) {
+      this.cancelStream = cancel;
+    } else {
+      cancel();
+    }
   }
 
   private async loadOlder(): Promise<void> {
@@ -175,17 +225,21 @@ export struct SideThreadPanel {
     if (!target || !owner || !state || !state.historyCursor || !state.hasMoreHistory || this.loadingOlder) return;
     this.loadingOlder = true;
     const seq = this.streamSeq;
+    const olderSeq = ++this.loadOlderSeq;
+    const startEpoch = state.historyEpoch;
     try {
       const page = await owner.sideThreadHistoryPage(target.threadId, state.historyCursor);
-      if (seq !== this.streamSeq || this.state !== state) return;
+      if (seq !== this.streamSeq || olderSeq !== this.loadOlderSeq || this.state !== state || state.historyEpoch !== startEpoch) return;
       state.prependHistory(page.items);
       state.historyCursor = page.nextCursor;
       state.hasMoreHistory = page.hasMoreHistory;
       this.syncViewFromState();
     } catch (error) {
-      if (seq === this.streamSeq) this.errorText = (error as Error).message;
+      if (seq === this.streamSeq && olderSeq === this.loadOlderSeq && this.state === state && state.historyEpoch === startEpoch) {
+        this.errorText = (error as Error).message;
+      }
     } finally {
-      if (seq === this.streamSeq) this.loadingOlder = false;
+      if (olderSeq === this.loadOlderSeq) this.loadingOlder = false;
     }
   }
 

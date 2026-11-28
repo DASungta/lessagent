@@ -63,7 +63,7 @@ test('reader uses actual optional file RPC only for inherited mode, refuses unau
 });
 
 const { r4Url } = await import('./load-core.mjs');
-const { switchDraftWorkspaceMode, draftWorkspaceForBranch } = await import(r4Url);
+const { switchDraftWorkspaceMode, draftWorkspaceForBranch, mergeBranchPages } = await import(r4Url);
 const branchRef = (name, flags = {}) => ({ name, isRemote: false, remoteName: '', current: false, isDefault: false, worktreePath: '', ...flags });
 
 test('worktree mode preserves resolved and saved origin choices; picking a remote branch is explicit', () => {
@@ -83,9 +83,9 @@ test('worktree mode preserves resolved and saved origin choices; picking a remot
 
 const index = await readFile(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
 const branchMethods = index.slice(index.indexOf('  private branchRequest:'), index.indexOf('  private async applyCurrentCheckoutBranch()'));
-globalThis.__draftBranchHelpers = { switchDraftWorkspaceMode, draftWorkspaceForBranch };
+globalThis.__draftBranchHelpers = { switchDraftWorkspaceMode, draftWorkspaceForBranch, mergeBranchPages };
 const { DraftBranchHarness, setClient } = await import(data(compile(`
-  const { switchDraftWorkspaceMode, draftWorkspaceForBranch } = globalThis.__draftBranchHelpers;
+  const { switchDraftWorkspaceMode, draftWorkspaceForBranch, mergeBranchPages } = globalThis.__draftBranchHelpers;
   let client;
   export function setClient(owner) { client = owner; }
   export class DraftBranchHarness {
@@ -93,8 +93,14 @@ const { DraftBranchHarness, setClient } = await import(data(compile(`
     busy = false; unknown = false; key = 'environment/draft'; cwd = '/repo'; saved = 0;
     draftWorkspace = { mode: 'local', branch: '', worktreePath: '', startFromOrigin: false };
     branches = [];
+    branchNextCursor = null;
+    branchesLoading = false;
+    branchesLoadingMore = false;
+    branchQuerySent = '';
+    branchSearchTimer = 0;
     draftKey() { return this.key; }
     draftCwd() { return this.cwd; }
+    draftProject() { return undefined; }
     scheduleDraftSave() { this.saved++; }
     ${branchMethods}
   }
@@ -104,7 +110,13 @@ test('newer refs and changes in draft or connection discard late branch results'
   const panel = new DraftBranchHarness();
   let finish;
   let generation = 1;
-  const owner = { ready: true, generationValue: () => generation, listBranches: () => new Promise(resolve => { finish = resolve; }) };
+  const owner = {
+    ready: true,
+    generationValue: () => generation,
+    listBranchesPage: () => new Promise(resolve => {
+      finish = (rows) => resolve({ branches: rows, nextCursor: null, totalCount: rows.length, isRepo: true });
+    })
+  };
   setClient(owner);
   const stale = panel.loadBranches();
   const finishStale = finish;
@@ -132,7 +144,7 @@ test('late checkout response cannot save a branch or origin into a different dra
   let generation = 1;
   const owner = { ready: true, generationValue: () => generation, canWriteSourceControl: () => true,
     switchBranch: () => { switches++; return new Promise(resolve => { finish = resolve; }); },
-    listBranches: async () => [] };
+    listBranchesPage: async () => ({ branches: [], nextCursor: null, totalCount: 0, isRepo: true }) };
   setClient(owner);
   const pending = panel.selectBranch(branchRef('other'));
   assert.equal(switches, 1);

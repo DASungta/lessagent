@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { cloudUrl } from './load-cloud.mjs';
 import { compile, data } from './load-core.mjs';
+const powerPolicyUrl = data(compile(await readFile(new URL('../entry/src/main/ets/protocol/PowerPolicy.ts', import.meta.url), 'utf8')));
 
 const endpoint = { httpBaseUrl: 'https://env.example.test', wsBaseUrl: 'wss://env.example.test/',
   providerKind: 'cloudflare_tunnel' };
@@ -32,7 +33,8 @@ async function load(handler) {
       'const { CloudHttpFailure, cloudHttp } = { CloudHttpFailure: globalThis.__cloudConnection.cloudHttpFailure, cloudHttp: globalThis.__cloudConnection.cloudHttp };')
     .replace("import { CloudRelay } from './CloudRelay';", 'const CloudRelay = Object;')
     .replace("import { CloudEnvironmentTokenStore } from '../storage/CloudStores';", 'const CloudEnvironmentTokenStore = Object;')
-    .replace("import { DpopSigner } from './Dpop';", 'const DpopSigner = Object;');
+    .replace("import { DpopSigner } from './Dpop';", 'const DpopSigner = Object;')
+    .replace("from '../protocol/PowerPolicy';", 'from ' + JSON.stringify(powerPolicyUrl) + ';');
   const module = await import(data(compile(source) + '\n//' + Math.random()));
   const proofs = [];
   const signer = { thumbprint: async () => 'thumb-a', prove: async (method, url, token) => {
@@ -200,4 +202,43 @@ test('host 403 without connect_approval_pending reports device denial instead of
     assert.match(err.message, /trace-deny/);
     return true;
   });
+});
+
+test('CloudEnvironmentTransport.renew skips redundant exchange while cached token is fresh and renews inside lead window', async () => {
+  const realNow = Date.now;
+  let fakeNow = 2000000;
+  Date.now = () => fakeNow;
+  try {
+    let exchanges = 0;
+    const ctx = await load(async (url) => {
+      if (url.endsWith('/oauth/token')) {
+        exchanges++;
+        return { value: { access_token: 'ENV_TOK_' + exchanges, token_type: 'DPoP', expires_in: 300 } };
+      }
+      throw Error('unexpected ' + url);
+    });
+
+    // Initial token acquisition (expires at fakeNow + 300_000)
+    const initial = await ctx.transport.accessToken();
+    assert.equal(exchanges, 1);
+    assert.equal(ctx.bootstrap(), 1);
+    assert.equal(initial.expiresAt, fakeNow + 300000);
+
+    // 60s later (240s remaining > 35s lead) -> renew() returns cached expiry with zero HTTP/relay calls
+    fakeNow += 60000;
+    const skippedExpiresAt = await ctx.transport.renew();
+    assert.equal(skippedExpiresAt, initial.expiresAt);
+    assert.equal(exchanges, 1);
+    assert.equal(ctx.bootstrap(), 1);
+
+    // 270s after initial (30s remaining <= 35s lead) -> renew() performs fresh bootstrap + /oauth/token exchange
+    fakeNow += 210000;
+    const renewedExpiresAt = await ctx.transport.renew();
+    assert.equal(exchanges, 2);
+    assert.equal(ctx.bootstrap(), 2);
+    assert.equal(renewedExpiresAt, fakeNow + 300000);
+    assert.equal(ctx.store().accessToken, 'ENV_TOK_2');
+  } finally {
+    Date.now = realNow;
+  }
 });

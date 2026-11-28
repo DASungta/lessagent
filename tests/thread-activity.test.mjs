@@ -15,7 +15,8 @@ const {
   formatWorkDuration, deriveCheckpointBadges, groupWorkByMessage,
   parseDiffPreviewLines, resolveExpandedActivityBody, isActivityInProgress,
   canForkAssistantItem, buildMessageFooterMap, formatMessageTimestamp,
-  deriveLiveThinkingRow, emptyLiveThinkingRow, providerDisplayName
+  deriveLiveThinkingRow, emptyLiveThinkingRow, providerDisplayName,
+  providerStartingPhaseLabel, resolveRunStartupPhase, runHasProviderOutput
 } = await import(data(compile(source)));
 
 test('command_execution summarizes first command line and exit tone', () => {
@@ -210,7 +211,7 @@ test('checkpoint turn item emitted after assistant_message does not duplicate in
   assert.equal(res.tail, undefined);
 });
 
-test('parseDiffPreviewLines classifies add, del, hunk and file headers', () => {
+test('parseDiffPreviewLines classifies add, del, hunk and file headers, preserving changed -- and ++ lines inside hunks', () => {
   assert.deepEqual(
     parseDiffPreviewLines('--- a.ts\n+++ a.ts\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx'),
     [
@@ -220,6 +221,51 @@ test('parseDiffPreviewLines classifies add, del, hunk and file headers', () => {
       { text: '-old', tone: 'del' },
       { text: '+new', tone: 'add' },
       { text: ' ctx', tone: 'plain' }
+    ]
+  );
+
+  // Inside a hunk, deleted --- and added +++ content lines stay del/add, while a new diff --git resets inHunk.
+  assert.deepEqual(
+    parseDiffPreviewLines([
+      'diff --git a/doc.md b/doc.md',
+      '--- a/doc.md',
+      '+++ b/doc.md',
+      '@@ -1,3 +1,3 @@',
+      '---',
+      '--- --old-flag',
+      '+++ ++new-counter',
+      '+++',
+      'diff --git a/other.ts b/other.ts',
+      '--- /dev/null',
+      '+++ b/other.ts',
+      '@@ -0,0 +1,1 @@',
+      '+++ added line'
+    ].join('\n')),
+    [
+      { text: 'diff --git a/doc.md b/doc.md', tone: 'plain' },
+      { text: '--- a/doc.md', tone: 'plain' },
+      { text: '+++ b/doc.md', tone: 'plain' },
+      { text: '@@ -1,3 +1,3 @@', tone: 'hunk' },
+      { text: '---', tone: 'del' },
+      { text: '--- --old-flag', tone: 'del' },
+      { text: '+++ ++new-counter', tone: 'add' },
+      { text: '+++', tone: 'add' },
+      { text: 'diff --git a/other.ts b/other.ts', tone: 'plain' },
+      { text: '--- /dev/null', tone: 'plain' },
+      { text: '+++ b/other.ts', tone: 'plain' },
+      { text: '@@ -0,0 +1,1 @@', tone: 'hunk' },
+      { text: '+++ added line', tone: 'add' }
+    ]
+  );
+
+  // Hunkless snippet with non-header --- or +++ lines treats them as changed lines, while lone git headers stay plain.
+  assert.deepEqual(
+    parseDiffPreviewLines('--- deleted comment\n+++i;\n--- a/x.ts\n+++ b/x.ts'),
+    [
+      { text: '--- deleted comment', tone: 'del' },
+      { text: '+++i;', tone: 'add' },
+      { text: '--- a/x.ts', tone: 'plain' },
+      { text: '+++ b/x.ts', tone: 'plain' }
     ]
   );
 });
@@ -598,25 +644,46 @@ test('deriveLiveThinkingRow immediately surfaces starting and thinking states an
 
   // 1. Brand-new thread right after send: status=starting, no providerSession yet, resolved from configProviders -> 正在启动 Antigravity…
   const startingNew = deriveLiveThinkingRow(base({
-    runs: [{ id: 'r1', ordinal: 1, status: 'starting', providerInstanceId: 'antigravity-default', activeAttemptId: 'att-1' }],
+    runs: [{ id: 'r1', ordinal: 1, status: 'starting', providerInstanceId: 'antigravity-default', activeAttemptId: 'att-1', modelSelection: { instanceId: 'antigravity-default', model: 'gemini-4-neon' } }],
     items: [{ id: 'tu1', type: 'user_message', messageId: 'u1', runId: 'r1', text: '为什么标题会变成英文？' }],
     configProviders: [{ instanceId: 'antigravity-default', driver: 'antigravity', displayName: 'Antigravity' }]
   }));
-  assert.deepEqual(startingNew, { visible: true, kind: 'starting', label: '正在启动 Antigravity…', runId: 'r1' });
+  assert.deepEqual(startingNew, {
+    visible: true,
+    kind: 'starting',
+    label: '正在启动 Antigravity…',
+    runId: 'r1',
+    providerDriver: 'antigravity',
+    providerModel: 'gemini-4-neon'
+  });
 
-  // 2. Run switches to running before providerTurn starts -> still 正在启动 Claude Code… (from providerSessions)
+  // 2. Run switches to running before providerTurn starts -> still 正在启动 Claude… (from providerSessions)
   const runningBeforeTurn = deriveLiveThinkingRow(base({
     runs: [{ id: 'r1', ordinal: 1, status: 'running', providerInstanceId: 'claude-1', activeAttemptId: 'att-1' }],
     providerSessions: [{ id: 'ps-1', providerInstanceId: 'claude-1', driver: 'claudeAgent', status: 'starting' }]
   }));
-  assert.deepEqual(runningBeforeTurn, { visible: true, kind: 'starting', label: '正在启动 Claude Code…', runId: 'r1' });
+  assert.deepEqual(runningBeforeTurn, {
+    visible: true,
+    kind: 'starting',
+    label: '正在启动 Claude…',
+    runId: 'r1',
+    providerDriver: 'claudeAgent',
+    providerModel: ''
+  });
 
   // 3. Provider turn started (pending/running), waiting for first reasoning token (TTFT) -> 正在思考…
   const ttftWaiting = deriveLiveThinkingRow(base({
     runs: [{ id: 'r1', ordinal: 1, status: 'running', providerInstanceId: 'antigravity-default', activeAttemptId: 'att-1' }],
     providerTurns: [{ id: 'pt-1', runAttemptId: 'att-1', ordinal: 1, status: 'running' }]
   }));
-  assert.deepEqual(ttftWaiting, { visible: true, kind: 'thinking', label: '正在思考…', runId: 'r1' });
+  assert.deepEqual(ttftWaiting, {
+    visible: true,
+    kind: 'thinking',
+    label: '正在思考…',
+    runId: 'r1',
+    providerDriver: 'antigravity-default',
+    providerModel: ''
+  });
 
   // 4. First reasoning item arrives (inProgress) -> tailGroup.summary.running is true -> placeholder hides seamlessly
   const liveReasoningItems = [
@@ -643,7 +710,14 @@ test('deriveLiveThinkingRow immediately surfaces starting and thinking states an
     items: completedToolItems,
     tailGroup: completedToolWork.tail
   }));
-  assert.deepEqual(betweenTools, { visible: true, kind: 'thinking', label: '正在思考…', runId: 'r1' });
+  assert.deepEqual(betweenTools, {
+    visible: true,
+    kind: 'thinking',
+    label: '正在思考…',
+    runId: 'r1',
+    providerDriver: '',
+    providerModel: ''
+  });
 
   // 6. Streaming assistant message hides thinking placeholder
   assert.equal(deriveLiveThinkingRow(base({
@@ -669,7 +743,14 @@ test('deriveLiveThinkingRow immediately surfaces starting and thinking states an
   assert.deepEqual(deriveLiveThinkingRow(base({
     runs: [{ id: 'r1', ordinal: 1, status: 'preparing' }],
     hasWorktreeSetupCard: false
-  })), { visible: true, kind: 'preparing', label: '正在准备工作区…', runId: 'r1' });
+  })), {
+    visible: true,
+    kind: 'preparing',
+    label: '正在准备工作区…',
+    runId: 'r1',
+    providerDriver: '',
+    providerModel: ''
+  });
   assert.equal(deriveLiveThinkingRow(base({
     runs: [{ id: 'r1', ordinal: 1, status: 'waiting' }],
     hasPendingBackgroundWork: true
@@ -685,14 +766,28 @@ test('deriveLiveThinkingRow immediately surfaces starting and thinking states an
     ],
     providerTurns: [{ id: 'pt-1', runAttemptId: 'att-1', ordinal: 1, status: 'running' }]
   }));
-  assert.deepEqual(waitingSubagents, { visible: true, kind: 'waiting-subagents', label: '等待 2 个子 Agent…', runId: 'r1' });
+  assert.deepEqual(waitingSubagents, {
+    visible: true,
+    kind: 'waiting-subagents',
+    label: '等待 2 个子 Agent…',
+    runId: 'r1',
+    providerDriver: '',
+    providerModel: ''
+  });
 
   // 9. Provider-native runless subagent thread with active root_turn node shows 正在思考…
   const runlessSubagent = deriveLiveThinkingRow(base({
     details: { id: 't1', creationSource: 'provider', lineage: { relationshipToParent: 'subagent' } },
     nodes: [{ id: 'n1', kind: 'root_turn', runId: null, status: 'running' }]
   }));
-  assert.deepEqual(runlessSubagent, { visible: true, kind: 'thinking', label: '正在思考…', runId: '' });
+  assert.deepEqual(runlessSubagent, {
+    visible: true,
+    kind: 'thinking',
+    label: '正在思考…',
+    runId: '',
+    providerDriver: '',
+    providerModel: ''
+  });
 
   // 10. Completed / idle / draft / unsynced thread hides placeholder
   assert.deepEqual(deriveLiveThinkingRow(base({ runs: [{ id: 'r1', ordinal: 1, status: 'completed' }] })), emptyLiveThinkingRow());
@@ -701,12 +796,146 @@ test('deriveLiveThinkingRow immediately surfaces starting and thinking states an
 
   // 11. Provider display name mapping + light/dark thinking icon SVGs exist
   assert.equal(providerDisplayName('antigravity'), 'Antigravity');
-  assert.equal(providerDisplayName('claudeAgent'), 'Claude Code');
+  assert.equal(providerDisplayName('claudeAgent'), 'Claude');
+  assert.equal(providerDisplayName('claude-agent'), 'Claude');
+  assert.equal(providerDisplayName('claude_agent'), 'Claude');
   assert.equal(providerDisplayName('codex'), 'Codex');
+  assert.equal(providerDisplayName('acpRegistry'), 'ACP Registry');
+  assert.equal(providerDisplayName('acp-registry'), 'ACP Registry');
+  assert.equal(providerDisplayName('acp_registry'), 'ACP Registry');
+  assert.equal(providerDisplayName('acp'), 'ACP Registry');
+  assert.equal(providerDisplayName('muse'), 'Muse Code');
+  assert.equal(providerDisplayName('muse-code'), 'Muse Code');
+  assert.equal(providerDisplayName('museCode'), 'Muse Code');
+  assert.equal(providerDisplayName('fx'), 'fx');
+  assert.equal(providerDisplayName('cursor'), 'Cursor');
+  assert.equal(providerDisplayName('grok'), 'Grok');
+  assert.equal(providerDisplayName('opencode'), 'OpenCode');
+  assert.equal(providerDisplayName('kiro'), 'Kiro');
+  assert.equal(providerDisplayName('pi'), 'Pi');
   for (const theme of ['base', 'dark']) {
     const svg = await readFile(new URL(`../entry/src/main/resources/${theme}/media/ui_thinking.svg`, import.meta.url), 'utf8');
     assert.ok(svg.includes('<svg') && svg.includes('viewBox="0 0 24 24"'), `${theme}/ui_thinking.svg`);
   }
+});
+
+test('#41928: startupPhase stays scoped per thread, supports resume phase, and stays visible after turn opens until first provider output', () => {
+  assert.equal(providerStartingPhaseLabel('resume', 'Claude'), '正在恢复 Claude 会话…');
+  assert.equal(providerStartingPhaseLabel('resume', ''), '正在恢复会话…');
+  assert.equal(providerStartingPhaseLabel('mcp', 'Codex'), '正在启动 Codex MCP 服务…');
+  assert.equal(providerStartingPhaseLabel('plugins', 'Claude'), '正在加载 Claude 插件…');
+  assert.equal(providerStartingPhaseLabel('hooks', 'Claude'), '正在加载 Claude 钩子…');
+  assert.equal(providerStartingPhaseLabel('skills', 'Claude'), '正在加载 Claude 规则与技能…');
+  assert.equal(providerStartingPhaseLabel('connecting', 'Antigravity'), '正在连接 Antigravity…');
+  assert.equal(providerStartingPhaseLabel('', 'Claude'), '正在启动 Claude…');
+  assert.equal(providerStartingPhaseLabel('', ''), '正在启动…');
+
+  // Strict thread match: never leaks another thread's startupPhase
+  assert.equal(
+    resolveRunStartupPhase('claude-1', 't1', [
+      { id: 'ps-1', providerInstanceId: 'claude-1', status: 'starting', startupPhase: 'mcp', startupPhaseThreadId: 't1' }
+    ]),
+    'mcp'
+  );
+  assert.equal(
+    resolveRunStartupPhase('claude-1', 't1', [
+      { id: 'ps-1', providerInstanceId: 'claude-1', status: 'starting', startupPhase: 'mcp', startupPhaseThreadId: 't2' }
+    ]),
+    ''
+  );
+
+  // Old-server fallback (startupPhaseThreadId omitted): unambiguous succeeds, ambiguous suppresses
+  assert.equal(
+    resolveRunStartupPhase('claude-1', 't1', [
+      { id: 'ps-1', providerInstanceId: 'claude-1', status: 'starting', startupPhase: 'plugins' }
+    ], [{ id: 'pt-1', providerSessionId: 'ps-1', appThreadId: 't1' }]),
+    'plugins'
+  );
+  // Multiple non-stopped sessions -> ambiguous
+  assert.equal(
+    resolveRunStartupPhase('claude-1', 't1', [
+      { id: 'ps-1', providerInstanceId: 'claude-1', status: 'running', startupPhase: 'plugins' },
+      { id: 'ps-2', providerInstanceId: 'claude-1', status: 'starting', startupPhase: 'mcp' }
+    ]),
+    ''
+  );
+  // Multiple distinct appThreadIds on providerThreads -> ambiguous
+  assert.equal(
+    resolveRunStartupPhase('claude-1', 't1', [
+      { id: 'ps-1', providerInstanceId: 'claude-1', status: 'starting', startupPhase: 'mcp' }
+    ], [
+      { id: 'pt-1', providerSessionId: 'ps-1', appThreadId: 't1' },
+      { id: 'pt-2', providerSessionId: 'ps-1', appThreadId: 't2' }
+    ]),
+    ''
+  );
+  // Single mismatched appThreadId -> ambiguous
+  assert.equal(
+    resolveRunStartupPhase('claude-1', 't1', [
+      { id: 'ps-1', providerInstanceId: 'claude-1', status: 'starting', startupPhase: 'mcp' }
+    ], [{ id: 'pt-1', providerSessionId: 'ps-1', appThreadId: 't2' }]),
+    ''
+  );
+
+  // runHasProviderOutput checks runId, non-empty providerTurnId, and excludes user_message
+  assert.equal(runHasProviderOutput([{ id: 'u1', runId: 'r1', providerTurnId: 'pt-1', type: 'user_message' }], 'r1'), false);
+  assert.equal(runHasProviderOutput([{ id: 'i1', runId: 'r1', type: 'reasoning' }], 'r1'), false);
+  assert.equal(runHasProviderOutput([{ id: 'i1', runId: 'r2', providerTurnId: 'pt-1', type: 'reasoning' }], 'r1'), false);
+  assert.equal(runHasProviderOutput([{ id: 'i1', runId: 'r1', providerTurnId: 'pt-1', type: 'reasoning' }], 'r1'), true);
+
+  // Turn already running, startupPhase='resume' for current thread, no provider output yet -> stays kind='starting'
+  const resuming = deriveLiveThinkingRow({
+    draftMode: false,
+    threadSynced: true,
+    threadId: 't1',
+    runs: [{ id: 'r1', ordinal: 1, status: 'running', providerInstanceId: 'claude-1', activeAttemptId: 'att-1', modelSelection: { instanceId: 'claude-1', model: 'claude-sonnet-4-6' } }],
+    items: [{ id: 'tu1', type: 'user_message', messageId: 'u1', runId: 'r1', providerTurnId: 'pt-1', text: 'hi' }],
+    messages: [{ id: 'u1', role: 'user', text: 'hi', streaming: false, runId: 'r1' }],
+    providerTurns: [{ id: 'pt-1', runAttemptId: 'att-1', ordinal: 1, status: 'running' }],
+    providerSessions: [{ id: 'ps-1', providerInstanceId: 'claude-1', driver: 'claudeAgent', status: 'starting', startupPhase: 'resume', startupPhaseThreadId: 't1' }],
+    nodes: [],
+    details: { id: 't1' },
+    tailGroup: undefined,
+    pendingActionCount: 0,
+    hasPendingBackgroundWork: false,
+    hasWorktreeSetupCard: false,
+    isCompacting: false,
+    isStopping: false
+  });
+  assert.deepEqual(resuming, {
+    visible: true,
+    kind: 'starting',
+    label: '正在恢复 Claude 会话…',
+    runId: 'r1',
+    providerDriver: 'claudeAgent',
+    providerModel: 'claude-sonnet-4-6'
+  });
+
+  // Once provider output item arrives, transitions to thinking even if startupPhase lingers
+  const afterOutput = deriveLiveThinkingRow({
+    draftMode: false,
+    threadSynced: true,
+    threadId: 't1',
+    runs: [{ id: 'r1', ordinal: 1, status: 'running', providerInstanceId: 'claude-1', activeAttemptId: 'att-1' }],
+    items: [
+      { id: 'tu1', type: 'user_message', messageId: 'u1', runId: 'r1', providerTurnId: 'pt-1', text: 'hi' },
+      { id: 'dt1', type: 'dynamic_tool', runId: 'r1', providerTurnId: 'pt-1', status: 'completed', title: 'Read a.ts' }
+    ],
+    messages: [{ id: 'u1', role: 'user', text: 'hi', streaming: false, runId: 'r1' }],
+    providerTurns: [{ id: 'pt-1', runAttemptId: 'att-1', ordinal: 1, status: 'running' }],
+    providerSessions: [{ id: 'ps-1', providerInstanceId: 'claude-1', driver: 'claudeAgent', status: 'running', startupPhase: 'resume', startupPhaseThreadId: 't1' }],
+    nodes: [],
+    details: { id: 't1' },
+    tailGroup: undefined,
+    pendingActionCount: 0,
+    hasPendingBackgroundWork: false,
+    hasWorktreeSetupCard: false,
+    isCompacting: false,
+    isStopping: false
+  });
+  assert.equal(afterOutput.kind, 'thinking');
+  assert.equal(afterOutput.label, '正在思考…');
+  assert.equal(afterOutput.providerDriver, 'claudeAgent');
 });
 
 test('U2: long user messages fold only at >= 2x folded height, avoid clipped-height feedback loop, and track expansion by message id', async () => {

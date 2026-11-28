@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {compile,data} from './load-core.mjs';
-import {DeviceMjpegParser,deviceScreen,devicePoint,deviceRotation,deviceTouch,deviceButton,deviceKey,deviceNextOrientation,DEVICE_FRAME_MAX,safeDeviceHubBase,deviceChoices} from '../entry/src/main/ets/protocol/DevicePreview.ts';
+import {DeviceMjpegParser,deviceScreen,devicePoint,deviceRotation,deviceTouch,deviceButton,deviceKey,deviceNextOrientation,DEVICE_FRAME_MAX,HOME_DOUBLE_TAP_MS,resolveHomeButtonTap,safeDeviceHubBase,deviceChoices} from '../entry/src/main/ets/protocol/DevicePreview.ts';
 const jpeg=Buffer.from([255,216,1,2,255,217]);
 const part=(length=true)=>Buffer.concat([Buffer.from('--frame\r\nContent-Type: image/jpeg\r\n'+(length?'Content-Length: 6\r\n':'')+'\r\n'),jpeg,Buffer.from('\r\n')]);
 const array=buffer=>Uint8Array.from(typeof buffer==='string'?Buffer.from(buffer):buffer).buffer;
@@ -110,4 +110,43 @@ test('device picker only opens ordinary iOS/Android simulators and isolates same
  assert.match(choices[2].reason,/H.264/); assert.equal(choices[1].hostLabel,'Remote Mac');
  assert.throws(()=>deviceChoices([{...base,hostId:'local'},{...base,hostId:'local'}],hosts));
  assert.equal(deviceChoices([{...base,hostId:'local',physical:undefined}],hosts)[0].supported,false);
+});
+
+test('#29459: double-tap Home within 400ms resolves to appSwitcher and resets cleanly',async()=>{
+ assert.equal(HOME_DOUBLE_TAP_MS,400);
+ assert.deepEqual(deviceButton('appSwitcher'),{button:'app_switcher'});
+
+ const first=resolveHomeButtonTap('home',-Infinity,1000);
+ assert.deepEqual(first,{button:'home',nextLastHomePressMs:1000});
+
+ const second=resolveHomeButtonTap('home',first.nextLastHomePressMs,1399);
+ assert.deepEqual(second,{button:'appSwitcher',nextLastHomePressMs:-Infinity});
+
+ // Immediate third tap does not re-trigger appSwitcher
+ const third=resolveHomeButtonTap('home',second.nextLastHomePressMs,1450);
+ assert.deepEqual(third,{button:'home',nextLastHomePressMs:1450});
+
+ // Exact 400ms boundary is a single tap
+ const boundary=resolveHomeButtonTap('home',1000,1400);
+ assert.deepEqual(boundary,{button:'home',nextLastHomePressMs:1400});
+
+ // Non-home tap clears pending double-tap state
+ const other=resolveHomeButtonTap('appSwitcher',1000,1100);
+ assert.deepEqual(other,{button:'appSwitcher',nextLastHomePressMs:-Infinity});
+
+ const body=(await readFile(new URL('../entry/src/main/ets/components/DevicePreviewPanel.ets',import.meta.url),'utf8')).split('  build() {')[0]+'}';
+ const clean=body.replace(/^import[\s\S]*?;\n/gm,'').replace(/@(?:Prop|State)\s+/g,'')
+  .replace(/@(?:StorageLink|Watch)\([^)]*\)\s*/g,'').replace('@Component\nexport struct DevicePreviewPanel','export class DevicePreviewPanel');
+ globalThis.__devicePreviewDoubleTap={deviceButton,resolveHomeButtonTap};
+ const mod=await import(data(compile('const {deviceButton,resolveHomeButtonTap}=globalThis.__devicePreviewDoubleTap;\n'+clean)));
+ const panel=new mod.DevicePreviewPanel();
+ const queued=[];
+ panel.enqueue=(tag,payload)=>queued.push({tag,payload});
+ panel.pressButton('home');
+ panel.pressButton('home');
+ assert.deepEqual(queued,[{tag:4,payload:{button:'home'}},{tag:4,payload:{button:'app_switcher'}}]);
+ panel.pressButton('home');
+ panel.disconnect();
+ assert.equal(panel.lastHomePressMs,-Infinity);
+ delete globalThis.__devicePreviewDoubleTap;
 });

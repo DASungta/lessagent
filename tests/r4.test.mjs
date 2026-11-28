@@ -161,3 +161,45 @@ test('subagents never mark idle or non-stoppable native subagents as stoppable',
  assert.equal(byId['wf-running'].canStop,true);
  assert.equal(byId['wf-idle'].canStop,false);
 });
+
+test('Slice 6 #43719: branchPageInput, branchesPage, and mergeBranchPages paginate local branches past 100 and filter legacy remote refs',()=>{
+ assert.deepEqual(r4.branchPageInput('/repo'),{cwd:'/repo',refKind:'local',limit:100});
+ assert.deepEqual(r4.branchPageInput('/repo','feat','local',100,100),{cwd:'/repo',refKind:'local',limit:100,query:'feat',cursor:100});
+ assert.deepEqual(r4.branchPageInput('/repo','','all',0,50),{cwd:'/repo',refKind:'all',limit:50,cursor:0,includeMatchingRemoteRefs:true});
+ assert.deepEqual(r4.branchListInput('/repo','main'),{cwd:'/repo',query:'main',limit:50,refKind:'all',includeMatchingRemoteRefs:true});
+
+ const legacyPage=r4.branchesPage({
+  isRepo:true,
+  nextCursor:100,
+  totalCount:120,
+  refs:[
+   {name:'main',isRemote:false,current:true,isDefault:true,worktreePath:null},
+   {name:'origin/main',isRemote:true,remoteName:'origin',current:false,isDefault:false,worktreePath:null}
+  ]
+ },true);
+ assert.equal(legacyPage.isRepo,true);
+ assert.equal(legacyPage.nextCursor,100);
+ assert.equal(legacyPage.totalCount,120);
+ assert.deepEqual(legacyPage.branches.map(b=>b.name),['main']);
+
+ const first100=Array.from({length:100},(_,i)=>({
+  name:'branch-'+String(i+1).padStart(3,'0'),isRemote:false,remoteName:'',current:i===0,isDefault:i===0,worktreePath:''
+ }));
+ const next20=Array.from({length:21},(_,i)=>({
+  name:'branch-'+String(i+100).padStart(3,'0'),isRemote:false,remoteName:'',current:false,isDefault:false,worktreePath:i===0?'/wt/100':''
+ }));
+ const merged=r4.mergeBranchPages(first100,next20);
+ assert.equal(merged.length,120);
+ assert.equal(merged[99].name,'branch-100');
+ assert.equal(merged[99].worktreePath,'/wt/100');
+ assert.equal(merged[119].name,'branch-120');
+});
+
+test('Slice 6 #43378: mentionContext preserves leading, trailing, and whitespace-only relative paths while rejecting empty or absolute paths',()=>{
+ assert.equal(r4.mentionContext(' leading.txt','m1').payload.path,' leading.txt');
+ assert.equal(r4.mentionContext('trailing.txt ','m2').payload.path,'trailing.txt ');
+ assert.equal(r4.mentionContext(' ','m3').payload.path,' ');
+ assert.equal(r4.mentionContext(' leading.txt','m1').label,' leading.txt');
+ assert.throws(()=>r4.mentionContext('','m4'));
+ assert.throws(()=>r4.mentionContext('/abs.txt','m5'));
+});

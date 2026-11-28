@@ -148,7 +148,7 @@ export function contextRecord(value: Object): ComposerContextRecord {
 }
 
 export function mentionContext(path: string, contextId: string): ComposerContextRecord {
-  if (!path.trim() || path.length > 2048 || path.startsWith('/') || /[\x00-\x1f]/.test(path)) {
+  if (!path.length || path.length > 2048 || path.startsWith('/') || /[\x00-\x1f]/.test(path)) {
     throw new Error('文件引用必须是工作区相对路径');
   }
   return { version: 1, kind: 'mention', contextId, label: path, payload: { path } };
@@ -309,6 +309,13 @@ export function draftWorkspaceForBranch(workspace: DraftWorkspace, ref: BranchVi
   };
 }
 
+export interface BranchPage {
+  branches: BranchView[];
+  nextCursor: number | null;
+  totalCount: number;
+  isRepo: boolean;
+}
+
 export function branches(value: Object): BranchView[] {
   const row = record(value);
   return compactArray(objects(row.refs), (item: Object): BranchView => {
@@ -324,6 +331,52 @@ export function branchListInput(cwd: string, query: string): Object {
   safeToken(cwd, '工作目录', 4096);
   const trimmed = query.trim().slice(0, 256);
   return { cwd, ...(trimmed ? { query: trimmed } : {}), limit: 50, refKind: 'all', includeMatchingRemoteRefs: true };
+}
+
+export function branchPageInput(
+  cwd: string,
+  query: string = '',
+  refKind: 'local' | 'all' | 'remote' = 'local',
+  cursor?: number,
+  limit: number = 100
+): Object {
+  safeToken(cwd, '工作目录', 4096);
+  const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+  const payload: Record<string, Object> = { cwd, refKind, limit: safeLimit };
+  const trimmed = query.trim().slice(0, 256);
+  if (trimmed) payload.query = trimmed;
+  if (cursor !== undefined && Number.isSafeInteger(cursor) && cursor >= 0) {
+    payload.cursor = cursor;
+  }
+  if (refKind === 'all') {
+    payload.includeMatchingRemoteRefs = true;
+  }
+  return payload;
+}
+
+export function branchesPage(value: Object, localOnlyFallback: boolean = false): BranchPage {
+  const row = record(value);
+  const allBranches = branches(value);
+  const filtered = localOnlyFallback
+    ? allBranches.filter((item: BranchView) => !item.isRemote)
+    : allBranches;
+  const nextCursor = typeof row.nextCursor === 'number' && Number.isSafeInteger(row.nextCursor) && row.nextCursor >= 0
+    ? row.nextCursor
+    : null;
+  const totalCount = typeof row.totalCount === 'number' && Number.isSafeInteger(row.totalCount) && row.totalCount >= 0
+    ? row.totalCount
+    : filtered.length;
+  const isRepo = row.isRepo === undefined ? allBranches.length > 0 : row.isRepo === true;
+  return { branches: filtered, nextCursor, totalCount, isRepo };
+}
+
+export function mergeBranchPages(existing: BranchView[], incoming: BranchView[]): BranchView[] {
+  const byName: Map<string, BranchView> = new Map();
+  for (const item of existing) byName.set(item.name, item);
+  for (const item of incoming) byName.set(item.name, item);
+  const result: BranchView[] = [];
+  byName.forEach((item: BranchView) => { result.push(item); });
+  return result;
 }
 
 export function requireCurrentBranch(refs: BranchView[]): string {

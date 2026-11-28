@@ -128,13 +128,22 @@ function findClosing(value: string, marker: string, from: number): number {
 }
 
 function parseLinkDestination(raw: string): string {
+  const leadingTrimmed = raw.replace(/^\s+/, '');
+  if (leadingTrimmed.startsWith('<')) {
+    let index = 1;
+    let url = '';
+    while (index < leadingTrimmed.length) {
+      const char = leadingTrimmed[index];
+      if (char === '\\' && leadingTrimmed[index + 1] === '>') { url += '>'; index += 2; continue; }
+      if (char === '>') return url;
+      if (char === '\n') break;
+      url += char;
+      index += 1;
+    }
+  }
   let trimmed = raw.trim();
   const withTitle = /^(.+?)\s+(?:"[^"]*"|'[^']*')\s*$/.exec(trimmed);
   if (withTitle) trimmed = withTitle[1].trim();
-  if (trimmed.startsWith('<')) {
-    const close = trimmed.indexOf('>');
-    if (close > 1) return trimmed.slice(1, close).trim();
-  }
   if (/^(?:https?:|mailto:|t3-thread:|t3-context:)/i.test(trimmed)) {
     const space = trimmed.search(/\s/);
     return space >= 0 ? trimmed.slice(0, space) : trimmed;
@@ -180,7 +189,7 @@ function scanLink(value: string, start: number, defs?: Record<string, string>): 
         index += 1;
       }
       if (depth !== 0) return undefined;
-      return { text: value.slice(start + 1, close), url: url.trim(), end: index + 1 };
+      return { text: value.slice(start + 1, close), url, end: index + 1 };
     }
     const isWindowsBackslash = /^[A-Za-z]:\\/.test(value.slice(index));
     let depth = 1;
@@ -290,7 +299,55 @@ function collectReferenceDefinitions(lines: string[]): Record<string, string> {
   return defs;
 }
 
+export function splitLeadingBom(source: string): [string, string] {
+  if (source.startsWith('\uFEFF')) {
+    return ['\uFEFF', source.slice(1)];
+  }
+  return ['', source];
+}
+
+export function stripLeadingBom(source: string): string {
+  return source.startsWith('\uFEFF') ? source.slice(1) : source;
+}
+
+export interface BomPreservingRewriteResult {
+  markdown: string;
+  bomLength: number;
+  sourceOffset: (offset: number) => number;
+}
+
+export function rewriteLeadingBomPreserving(
+  markdown: string,
+  rewrite: (body: string) => string
+): string {
+  const parts = splitLeadingBom(markdown);
+  return parts[0] + rewrite(parts[1]);
+}
+
+export function rewriteLeadingBomWithOffsets(
+  markdown: string,
+  rewrite: (body: string) => { markdown: string; sourceOffset?: (offset: number) => number }
+): BomPreservingRewriteResult {
+  const parts = splitLeadingBom(markdown);
+  const bom = parts[0];
+  const body = parts[1];
+  const result = rewrite(body);
+  const bomLen = bom.length;
+  const innerOffset = result.sourceOffset;
+  return {
+    markdown: bom + result.markdown,
+    bomLength: bomLen,
+    sourceOffset: (offset: number): number => {
+      if (bomLen === 0) return innerOffset ? innerOffset(offset) : offset;
+      if (offset < bomLen) return offset;
+      const bodyOffset = offset - bomLen;
+      return bomLen + (innerOffset ? innerOffset(bodyOffset) : bodyOffset);
+    }
+  };
+}
+
 export function inlineSpans(source: string, defs?: Record<string, string>): InlineSpan[] {
+  source = stripLeadingBom(source);
   const spans: InlineSpan[] = [];
   let buffer = '';
   const push = (kind: InlineKind, text: string, href?: string): void => {
@@ -518,7 +575,7 @@ function parseItems(lines: string[], start: number, defs?: Record<string, string
 
 export function markdownDocument(source: string): MarkdownBlock[] {
   const blocks: MarkdownBlock[] = [];
-  const lines = source.replace(/\r\n?/g, '\n').split('\n');
+  const lines = stripLeadingBom(source).replace(/\r\n?/g, '\n').split('\n');
   const defs = collectReferenceDefinitions(lines);
   let index = 0;
   while (index < lines.length) {
@@ -846,12 +903,25 @@ function blockedMedia(): MarkdownMediaSource {
   return { access: 'blocked', kind: 'image', uri: '', path: '', relative: false, displayPath: '' };
 }
 
+function classifyFileMediaKind(path: string): string {
+  if (AUDIO_EXT_PATTERN.test(path)) return 'audio';
+  return VIDEO_EXT_PATTERN.test(path) ? 'video' : 'image';
+}
+
 function classifyMediaKind(pathOrUrl: string): string {
   if (/^data:video\//i.test(pathOrUrl)) return 'video';
   if (/^data:image\//i.test(pathOrUrl)) return 'image';
   const clean = safeDecodeUriPart(stripQueryAndHash(pathOrUrl));
-  if (AUDIO_EXT_PATTERN.test(clean)) return 'audio';
-  return VIDEO_EXT_PATTERN.test(clean) ? 'video' : 'image';
+  return classifyFileMediaKind(clean);
+}
+
+export function viewedImageMarkdownSource(path: string): string {
+  if (/^file:/i.test(path)) return path;
+  return path.replace(/[%#?]/g, (ch: string) => encodeURIComponent(ch));
+}
+
+export function resolveLiteralMediaSource(path: string, workspaceRoot: string = ''): MarkdownMediaSource {
+  return classifyMarkdownMediaSource(viewedImageMarkdownSource(path), workspaceRoot);
 }
 
 /**
@@ -875,7 +945,7 @@ export function classifyMarkdownMediaSource(value: string, workspaceRoot: string
   if (/^file:/i.test(source)) {
     const filePath = parseLocalFileUrl(source);
     if (!filePath || filePath.length > 1024 || /[\x00-\x1f]/.test(filePath)) return blockedMedia();
-    const kind = classifyMediaKind(filePath);
+    const kind = classifyFileMediaKind(filePath);
     if (kind === 'audio') return blockedMedia();
     return { access: 'environment', kind, uri: '', path: filePath, relative: false, displayPath: filePath };
   }
@@ -883,7 +953,7 @@ export function classifyMarkdownMediaSource(value: string, workspaceRoot: string
   if (!hostPath || hostPath.length > 1024 || /[\x00-\x1f]/.test(hostPath)) return blockedMedia();
   if (hostPath.startsWith('/') || isWindowsDrivePath(hostPath)) {
     if (hostPath.startsWith('//') || hostPath.startsWith('\\\\')) return blockedMedia();
-    const kind = classifyMediaKind(hostPath);
+    const kind = classifyFileMediaKind(hostPath);
     if (kind === 'audio') return blockedMedia();
     return { access: 'environment', kind, uri: '', path: hostPath, relative: false, displayPath: hostPath };
   }
@@ -905,7 +975,7 @@ export function classifyMarkdownMediaSource(value: string, workspaceRoot: string
     return blockedMedia();
   }
   const relativeJoined = parts.join('/');
-  const kind = classifyMediaKind(relativeJoined);
+  const kind = classifyFileMediaKind(relativeJoined);
   if (kind === 'audio') return blockedMedia();
   const root = workspaceRoot.trim();
   if (!root) return blockedMedia();
@@ -926,12 +996,15 @@ export function resolveRelativeMarkdownPath(markdownFilePath: string, href: stri
   const trimmed = (href || '').trim();
   const raw = trimmed.startsWith('<') && trimmed.endsWith('>') ? trimmed.slice(1, -1).trim() : trimmed;
   if (!raw || raw.startsWith('/') || raw.startsWith('#') || raw.startsWith('?') ||
+    raw.startsWith('~/') || raw.startsWith('~\\') ||
     DIRECT_MEDIA_PATTERN.test(raw) || URI_SCHEME_PATTERN.test(raw) || isWindowsDrivePath(raw)) {
     return href;
   }
-  const docParts = markdownFilePath.replace(/\\/g, '/').split('/').filter((part: string) => part.length > 0);
+  const docParts = markdownFilePath.replace(/\\/g, '/').split('/')
+    .filter((part: string) => part.length > 0)
+    .map((part: string) => part.replace(/[%#?]/g, (ch: string) => encodeURIComponent(ch)));
   docParts.pop();
-  const clean = safeDecodeUriPart(stripQueryAndHash(raw)).replace(/\\/g, '/');
+  const clean = stripQueryAndHash(raw).replace(/\\/g, '/');
   const stack: string[] = docParts.slice();
   for (const part of clean.split('/')) {
     if (!part || part === '.') continue;
@@ -943,6 +1016,81 @@ export function resolveRelativeMarkdownPath(markdownFilePath: string, href: stri
     }
   }
   return stack.length ? stack.join('/') : href;
+}
+
+function isLinkUrlScheme(value: string): boolean {
+  if (isWindowsDrivePath(value)) return false;
+  const match = /^([A-Za-z][A-Za-z0-9+.-]*):(.*)$/.exec(value);
+  if (!match) return false;
+  const scheme = match[1].toLowerCase();
+  const rest = match[2] || '';
+  if (rest.startsWith('//') || scheme === 'mailto' || scheme === 'tel') return true;
+  return !/^\d+(?::\d+|-\d+)?$/.test(rest);
+}
+
+/**
+ * Resolves a relative Markdown link against the directory of `markdownFilePath`
+ * while preserving `:line(:col|-endLine)`, `?query`, `#fragment`, and trailing `/` directory hints.
+ */
+export function resolveRelativeMarkdownLink(markdownFilePath: string, href: string): string {
+  const input = href || '';
+  const trimmed = input.trim();
+  if (!trimmed) return '';
+  const isAngle = trimmed.startsWith('<') && trimmed.endsWith('>');
+  const raw = isAngle ? trimmed.slice(1, -1) : input;
+  if (!raw.trim()) return '';
+  if (raw.startsWith('#') || raw.startsWith('?') ||
+    raw.startsWith('~/') || raw.startsWith('~\\') ||
+    raw.startsWith('/') || raw.startsWith('\\') || isWindowsDrivePath(raw)) {
+    return isAngle ? trimmed : raw;
+  }
+  const hashIndex = raw.indexOf('#');
+  const fragment = hashIndex >= 0 ? raw.slice(hashIndex) : '';
+  const beforeHash = hashIndex >= 0 ? raw.slice(0, hashIndex) : raw;
+  const queryIndex = beforeHash.indexOf('?');
+  const query = queryIndex >= 0 ? beforeHash.slice(queryIndex) : '';
+  const beforeQuery = queryIndex >= 0 ? beforeHash.slice(0, queryIndex) : beforeHash;
+  if (!beforeQuery || isLinkUrlScheme(beforeQuery)) {
+    return isAngle ? trimmed : raw;
+  }
+  let pathPart = beforeQuery;
+  let positionSuffix = '';
+  const posMatch = /^(.*?)(:\d+(?::\d+|-\d+)?)$/.exec(beforeQuery);
+  if (posMatch && posMatch[1]) {
+    pathPart = posMatch[1];
+    positionSuffix = posMatch[2];
+  }
+  const hasTrailingSlash = /[\\/]$/.test(pathPart);
+  const normalizedDoc = (markdownFilePath || '').replace(/\\/g, '/');
+  const docIsPosixAbsolute = normalizedDoc.startsWith('/');
+  const docParts = normalizedDoc.split('/')
+    .filter((part: string) => part.length > 0)
+    .map((part: string) => part.replace(/[%#?]/g, (ch: string) => encodeURIComponent(ch)));
+  docParts.pop();
+  const stack: string[] = docParts.slice();
+  for (const part of pathPart.replace(/\\/g, '/').split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (stack.length > 0 && stack[stack.length - 1] !== '..') {
+        stack.pop();
+      } else if (!docIsPosixAbsolute) {
+        stack.push('..');
+      }
+    } else {
+      stack.push(part);
+    }
+  }
+  let resolvedPath = stack.join('/');
+  if (docIsPosixAbsolute) {
+    resolvedPath = '/' + resolvedPath;
+  } else if (!resolvedPath) {
+    resolvedPath = hasTrailingSlash ? './' : '.';
+  }
+  if (hasTrailingSlash && resolvedPath.length > 0 && !resolvedPath.endsWith('/')) {
+    resolvedPath += '/';
+  }
+  const resolved = resolvedPath + positionSuffix + query + fragment;
+  return isAngle ? '<' + resolved + '>' : resolved;
 }
 
 /** Builds an upstream `assets.createUrl` resource payload for a classified Markdown media source. */

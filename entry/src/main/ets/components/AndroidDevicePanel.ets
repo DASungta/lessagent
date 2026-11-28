@@ -1,6 +1,7 @@
 import { FontSize, Radius, Space } from '../common/Theme';
 import { AndroidDeviceStream } from '../services/AndroidDeviceStream';
 import { AndroidVideoSize, AndroidControlPoint, androidControlPoint, androidTouch, androidButton, androidKey, androidTextInputs } from '../protocol/AndroidVideo';
+import { resolveHomeButtonTap } from '../protocol/DevicePreview';
 import { DecoderStats } from 'libt3device.so';
 import { AppButton } from './ui/AppButton';
 import { TopBar } from './ui/TopBar';
@@ -37,13 +38,14 @@ export struct AndroidDevicePanel {
   private surface: XComponentController = new XComponentController();
   private stream: AndroidDeviceStream | undefined = undefined;
   private generation: number = 0;
+  private lastHomePressMs: number = -Infinity;
   private foregroundChanged(): void {
     if (this.foreground) return;
     this.disconnect();
     this.status = '应用进入后台，画面已断开；返回后请手动连接';
   }
   aboutToDisappear(): void { this.disconnect(); }
-  private disconnect(): void { this.generation++; this.stream?.stop(); this.stream = undefined; this.busy = false; this.inputReady = false; this.controlling = false; this.touching = false; this.controlBusy = false; this.input = ''; }
+  private disconnect(): void { this.generation++; this.stream?.stop(); this.stream = undefined; this.busy = false; this.inputReady = false; this.controlling = false; this.touching = false; this.controlBusy = false; this.input = ''; this.lastHomePressMs = -Infinity; }
   private async connect(): Promise<void> {
     if (!this.surfaceReady || this.busy || !this.foreground) return;
     this.disconnect(); this.busy = true; this.error = ''; this.frameCount = 0; this.dropped = 0;
@@ -58,11 +60,11 @@ export struct AndroidDevicePanel {
       stream.onInputReady = (ready: boolean): void => {
         if (generation !== this.generation) return;
         this.inputReady = ready;
-        if (!ready) { this.controlling = false; this.touching = false; }
+        if (!ready) { this.controlling = false; this.touching = false; this.lastHomePressMs = -Infinity; }
       };
       stream.onVideoReset = (): void => {
         if (generation !== this.generation) return;
-        this.inputReady = false; this.controlling = false; this.touching = false;
+        this.inputReady = false; this.controlling = false; this.touching = false; this.lastHomePressMs = -Infinity;
       };
       stream.onSize = (size: AndroidVideoSize): void => { if (generation !== this.generation) return; this.videoWidth = size.width; this.videoHeight = size.height; };
       stream.onStats = (stats: DecoderStats): void => {
@@ -113,10 +115,14 @@ export struct AndroidDevicePanel {
   private async press(button: string): Promise<void> {
     const stream = this.stream;
     if (!stream || !this.controlling || !this.inputReady || this.controlBusy) return;
+    const resolved = button === 'enter'
+      ? undefined
+      : resolveHomeButtonTap(button, this.lastHomePressMs, Date.now());
+    this.lastHomePressMs = resolved ? resolved.nextLastHomePressMs : -Infinity;
     const generation = this.generation; this.controlBusy = true; this.error = '';
     try {
       await stream.releaseTouch(); this.touching = false;
-      await stream.sendInput(button === 'enter' ? androidKey(66) : androidButton(button));
+      await stream.sendInput(resolved ? androidButton(resolved.button) : androidKey(66));
     } catch (reason) { if (generation === this.generation) this.error = (reason as Error).message; }
     finally { if (generation === this.generation) this.controlBusy = false; }
   }

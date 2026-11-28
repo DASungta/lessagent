@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { compile, data, markdownUrl, filesUrl, filePreviewUrl, r5Url } from './load-core.mjs';
+import { compile, data, markdownUrl, filesUrl, filePreviewUrl, r5Url, threadRepositoriesUrl } from './load-core.mjs';
 const md = await import(markdownUrl);
 const files = await import(filesUrl);
 const r5 = await import(r5Url);
@@ -706,4 +706,680 @@ test('F2: pullRequestDetail parses stack capabilities, parsePullRequestStack ext
   assert.equal(r5.pullRequestErrorDetail(new Error('plain error')), 'plain error');
   assert.equal(r5.pullRequestErrorDetail(undefined), '');
   assert.equal(r5.pullRequestErrorDetail({}), '');
+});
+
+test('Slice 3 #41809: pullRequestDetail parses autoMergeEnabled/autoMergeMethod, parsePullRequestStack parses base/isDraft/headBranch, and scope/gating helpers enforce precedence', () => {
+  const withAuto = r5.pullRequestDetail({
+    number: 7, title: 'Stacked', body: '', url: 'u', state: 'open', isDraft: false,
+    repository: 'o/r', projectId: 'p', headBranch: 'feat/2', baseBranch: 'feat/1',
+    additions: 1, deletions: 0, changedFiles: 1, mergeability: 'mergeable', headSha: 'sha7',
+    autoMergeEnabled: true, autoMergeMethod: 'squash',
+    capabilities: { stacks: true, stackActions: true, stackAutoMerge: true, mergeMethods: ['squash'], review: {} },
+    viewerPermissions: { actions: ['enable-auto-merge', 'disable-auto-merge'] }
+  });
+  assert.equal(withAuto.autoMergeEnabled, true);
+  assert.equal(withAuto.autoMergeMethod, 'squash');
+  assert.equal(withAuto.stackAutoMerge, true);
+  assert.equal(withAuto.capabilities.stackAutoMerge, true);
+
+  const legacyAuto = r5.pullRequestDetail({
+    number: 8, title: 'Legacy', body: '', url: 'u', state: 'open',
+    repository: 'o/r', projectId: 'p', headBranch: 'a', baseBranch: 'main',
+    additions: 1, deletions: 0, changedFiles: 1, mergeability: 'mergeable',
+    autoMerge: { enabledAt: '2026-11-20T00:00:00Z' },
+    capabilities: { review: {} }, viewerPermissions: {}
+  });
+  assert.equal(legacyAuto.autoMergeEnabled, true);
+  assert.equal(legacyAuto.autoMergeMethod, '');
+
+  const stack = r5.parsePullRequestStack({
+    stack: {
+      number: 3,
+      base: 'main',
+      layers: [
+        { number: 5, title: 'L1', state: 'merged', headSha: '', isDraft: false, headBranch: 'b1', position: 1 },
+        { number: 6, title: 'L2', state: 'open', headSha: ' sha6 ', isDraft: false, headBranch: 'b2', position: 2 },
+        { number: 7, title: 'L3', state: 'open', headSha: 'sha7', isDraft: false, headBranch: 'b3', position: 3 }
+      ]
+    }
+  });
+  assert.equal(stack.number, 3);
+  assert.equal(stack.base, 'main');
+  assert.equal(stack.layers[1].isDraft, false);
+  assert.equal(stack.layers[1].headBranch, 'b2');
+  assert.deepEqual(r5.parsePullRequestStack({ stack: null }), { number: undefined, layers: [] });
+  assert.equal('base' in r5.parsePullRequestStack({ stack: { number: 3, layers: [] } }), false);
+
+  // evaluatePullRequestStackScope precedence
+  const ok = r5.evaluatePullRequestStackScope(stack.layers, 7);
+  assert.equal(ok.position, 2);
+  assert.equal(ok.reason, '');
+  assert.deepEqual(ok.heads, [{ number: 6, headSha: 'sha6' }, { number: 7, headSha: 'sha7' }]);
+
+  assert.equal(r5.evaluatePullRequestStackScope(stack.layers, 999).reason, '此 PR 已不在该 Stack 中，请刷新后再操作。');
+  assert.equal(r5.evaluatePullRequestStackScope(stack.layers, 5).reason, '当前没有可合并的开放 Stack 层级。');
+  assert.equal(r5.evaluatePullRequestStackScope([
+    { number: 6, title: 'Closed', state: 'closed', headSha: '', mergeable: 'unknown', position: 1, isDraft: true },
+    { number: 7, title: 'Target', state: 'open', headSha: 'sha7', mergeable: 'mergeable', position: 2, isDraft: false }
+  ], 7).reason, '请先重新打开下层已关闭的 PR 再操作。');
+  assert.equal(r5.evaluatePullRequestStackScope([
+    { number: 6, title: 'Draft', state: 'open', headSha: '', mergeable: 'mergeable', position: 1, isDraft: true },
+    { number: 7, title: 'Target', state: 'open', headSha: 'sha7', mergeable: 'mergeable', position: 2, isDraft: false }
+  ], 7).reason, '请先将待合并的所有草稿 PR 标记为就绪。');
+  assert.equal(r5.evaluatePullRequestStackScope([
+    { number: 6, title: 'Missing SHA', state: 'open', headSha: '   ', mergeable: 'mergeable', position: 1, isDraft: false },
+    { number: 7, title: 'Target', state: 'open', headSha: 'sha7', mergeable: 'mergeable', position: 2, isDraft: false }
+  ], 7).reason, '请刷新 Stack 以获取所有层级的最新提交 SHA。');
+
+  // singlePullRequestMergeAllowed truth table
+  assert.equal(r5.singlePullRequestMergeAllowed(false, false, false), true);
+  assert.equal(r5.singlePullRequestMergeAllowed(false, true, false), true);
+  assert.equal(r5.singlePullRequestMergeAllowed(true, false, true), true);
+  assert.equal(r5.singlePullRequestMergeAllowed(true, false, false), false);
+  assert.equal(r5.singlePullRequestMergeAllowed(true, true, true), false);
+
+  // canEnableStackAutoMerge
+  const eligible = { ...withAuto, autoMergeEnabled: false };
+  assert.equal(r5.canEnableStackAutoMerge(eligible, 3, stack.layers, true), true);
+  assert.equal(r5.canEnableStackAutoMerge(withAuto, 3, stack.layers, true), false);
+  assert.equal(r5.canEnableStackAutoMerge(eligible, 3, stack.layers, false), false);
+  assert.equal(r5.canEnableStackAutoMerge({ ...eligible, stackAutoMerge: false, capabilities: { stacks: true, stackActions: true, stackAutoMerge: false } }, 3, stack.layers, true), false);
+  assert.equal(r5.canEnableStackAutoMerge(eligible, undefined, stack.layers, true), false);
+});
+
+test('Slice 6 #43942 & #43719: commit draft retention helpers, ref pagination helpers, and GitPanel commit preservation + >100 branch pagination', async () => {
+  assert.equal(r5.gitCommitSucceeded({ commit: { status: 'created' } }), true);
+  assert.equal(r5.gitCommitSucceeded({ commit: { status: 'skipped_no_changes' } }), false);
+  assert.equal(r5.gitCommitSucceeded(undefined), false);
+  assert.equal(r5.shouldClearCommitMessage('commit', { commit: { status: 'created' } }), true);
+  assert.equal(r5.shouldClearCommitMessage('commit_push', { commit: { status: 'created' } }), true);
+  assert.equal(r5.shouldClearCommitMessage('create_pr', { commit: { status: 'created' } }), false);
+  assert.equal(r5.shouldClearCommitMessage('commit', { commit: { status: 'skipped_no_changes' } }), false);
+  assert.equal(r5.shouldClearCommitMessage('push', { commit: { status: 'skipped_not_requested' } }), false);
+  assert.equal(r5.gitCommitDraftKey('env-1', '/repo'), 'env-1\u0000/repo');
+  assert.equal(r5.gitCommitDraftKey('env-1', '   '), '');
+
+  // listRefs backward compat + pagination options
+  assert.deepEqual(r5.listRefs('/repo'), { cwd: '/repo', refKind: 'all', limit: 100 });
+  assert.deepEqual(r5.listRefs('/repo', 'feat', 'local', 100, 100), { cwd: '/repo', refKind: 'local', limit: 100, query: 'feat', cursor: 100 });
+
+  const page1 = r5.refsPage({
+    isRepo: true,
+    nextCursor: 100,
+    totalCount: 105,
+    refs: [
+      ...Array.from({ length: 100 }, (_, i) => ({ name: 'local-' + (i + 1), isRemote: false, current: i === 0, isDefault: i === 0, worktreePath: null })),
+      { name: 'origin/main', isRemote: true, current: false, isDefault: false, worktreePath: null }
+    ]
+  }, true);
+  assert.equal(page1.refs.length, 100);
+  assert.equal(page1.nextCursor, 100);
+  assert.equal(page1.totalCount, 105);
+  assert.equal(page1.isRepo, true);
+
+  const page2 = r5.refsPage({
+    isRepo: true,
+    nextCursor: null,
+    totalCount: 105,
+    refs: [
+      { name: 'local-100', isRemote: false, current: false, isDefault: false, worktreePath: '/wt/100' },
+      ...Array.from({ length: 5 }, (_, i) => ({ name: 'local-' + (101 + i), isRemote: false, current: false, isDefault: false, worktreePath: null }))
+    ]
+  }, true);
+  const merged = r5.mergeRefPages(page1.refs, page2.refs);
+  assert.equal(merged.length, 105);
+  assert.equal(merged[99].worktreePath, '/wt/100');
+  assert.equal(merged[104].name, 'local-105');
+
+  // Harness test against GitPanel.ets methods
+  const wireUrl = new URL('../entry/src/main/ets/protocol/Wire.ts', import.meta.url).href;
+  const gitSource = await readFile(new URL('../entry/src/main/ets/components/GitPanel.ets', import.meta.url), 'utf8');
+  const retainedHelper = gitSource.slice(gitSource.indexOf('const MAX_RETAINED_COMMIT_MESSAGES'), gitSource.indexOf('@Component'));
+  const gitMethods = gitSource
+    .slice(gitSource.indexOf('  aboutToAppear(): void {'), gitSource.indexOf('  private async pickOtherRepository('))
+    .replace(/\bprivate\s+/g, '');
+  const { GitPanelHarness } = await import(data(compile(`
+    import { record, text } from ${JSON.stringify(wireUrl)};
+    import { emptyVcs, gitCommitDraftKey, mergeRefPages, pullRequestStateLabel, shouldClearCommitMessage } from ${JSON.stringify(r5Url)};
+    import { otherTaskFolderRepositories, pinThreadRepository, threadChangedRepositories, threadGitRepositories, threadRepositorySections, unpinThreadRepository } from ${JSON.stringify(threadRepositoriesUrl)};
+    ${retainedHelper}
+    export class GitPanelHarness {
+      connection = undefined;
+      cwd = '/repo';
+      threadId = 't1';
+      projectId = 'p1';
+      worktreePath = '';
+      project = undefined;
+      checkpointScopes = [];
+      checkpoints = [];
+      status = emptyVcs();
+      refs = [];
+      branchNextCursor = null;
+      branchTotalCount = 0;
+      branchesLoadingMore = false;
+      view = 'overview';
+      commitMessage = '';
+      featureBranch = false;
+      busy = false;
+      error = '';
+      notice = '';
+      branchQuery = '';
+      taskFolder = undefined;
+      folders = [];
+      pinnedRepos = [];
+      showAllRepos = false;
+      repoPickerOpen = false;
+      addingRepoName = '';
+      activeRepo = undefined;
+      repoStatuses = {};
+      repoStatusTick = 0;
+      rootStream = undefined;
+      repoStreams = new Map();
+      loadGeneration = 0;
+      branchReqSeq = 0;
+      branchSearchTimer = 0;
+      ${gitMethods}
+    }
+  `)));
+
+  const refCalls = [];
+  let gitActionResult = () => { throw new Error('pre-commit hook failed'); };
+  const connection = {
+    ready: true,
+    currentEnvironmentId: () => 'env-a',
+    canReadFiles: () => false,
+    watchVcsStatus: () => () => {},
+    stopRpcStream: () => {},
+    refreshVcs: async () => ({ ...r5.emptyVcs(), isRepo: true, refName: 'main', hasWorkingTreeChanges: true }),
+    gitAction: async () => gitActionResult(),
+    workspaceRefsPage: async (cwd, query, cursor, refKind) => {
+      refCalls.push({ cwd, query, cursor, refKind });
+      if (cursor === undefined) {
+        return {
+          refs: Array.from({ length: 100 }, (_, i) => ({ name: 'b-' + (i + 1), isRemote: false, current: i === 0, isDefault: i === 0, worktreePath: '' })),
+          nextCursor: 100,
+          totalCount: 105,
+          isRepo: true
+        };
+      }
+      return {
+        refs: Array.from({ length: 5 }, (_, i) => ({ name: 'b-' + (101 + i), isRemote: false, current: false, isDefault: false, worktreePath: '' })),
+        nextCursor: null,
+        totalCount: 105,
+        isRepo: true
+      };
+    }
+  };
+
+  const panel = new GitPanelHarness();
+  panel.connection = connection;
+  panel.aboutToAppear();
+  await new Promise(setImmediate);
+
+  // Branch picker fetches local refs page 1 and loads more past 100
+  assert.equal(panel.refs.length, 100);
+  assert.equal(panel.branchNextCursor, 100);
+  assert.equal(panel.branchTotalCount, 105);
+  assert.deepEqual(refCalls[0], { cwd: '/repo', query: '', cursor: undefined, refKind: 'local' });
+
+  await panel.loadMoreRefs();
+  assert.equal(panel.refs.length, 105);
+  assert.equal(panel.refs[104].name, 'b-105');
+  assert.equal(panel.branchNextCursor, null);
+  assert.deepEqual(refCalls[1], { cwd: '/repo', query: '', cursor: 100, refKind: 'local' });
+
+  // Commit failure preserves typed commit message across remount
+  panel.updateCommitMessage('fix: keep me after failure');
+  await panel.execute('commit');
+  assert.equal(panel.commitMessage, 'fix: keep me after failure');
+  assert.match(panel.error, /pre-commit hook failed/);
+
+  const remounted = new GitPanelHarness();
+  remounted.connection = connection;
+  remounted.aboutToAppear();
+  assert.equal(remounted.commitMessage, 'fix: keep me after failure');
+
+  // Non-created commit status also preserves commitMessage
+  gitActionResult = () => ({ commit: { status: 'skipped_no_changes' } });
+  await remounted.execute('commit');
+  assert.equal(remounted.commitMessage, 'fix: keep me after failure');
+
+  // Successful created commit clears commitMessage and retained entry
+  gitActionResult = () => ({ commit: { status: 'created' } });
+  await remounted.execute('commit');
+  assert.equal(remounted.commitMessage, '');
+
+  const afterClear = new GitPanelHarness();
+  afterClear.connection = connection;
+  afterClear.aboutToAppear();
+  assert.equal(afterClear.commitMessage, '');
+
+  // Stale branchReqSeq response is ignored when a newer branch search resolves first
+  let resolveSlow;
+  let seqCall = 0;
+  connection.workspaceRefsPage = async (cwd, query, cursor, refKind) => {
+    seqCall += 1;
+    if (seqCall === 1) {
+      return new Promise((resolve) => { resolveSlow = resolve; });
+    }
+    return {
+      refs: [{ name: 'feat-fast', isRemote: false, current: false, isDefault: false, worktreePath: '' }],
+      nextCursor: null,
+      totalCount: 1,
+      isRepo: true
+    };
+  };
+  panel.branchQuery = 'slow';
+  const slowLoad = panel.loadRefs();
+  panel.branchQuery = 'fast';
+  await panel.loadRefs();
+  assert.deepEqual(panel.refs.map(r => r.name), ['feat-fast']);
+  resolveSlow({
+    refs: [{ name: 'feat-stale', isRemote: false, current: false, isDefault: false, worktreePath: '' }],
+    nextCursor: 100,
+    totalCount: 200,
+    isRepo: true
+  });
+  await slowLoad;
+  assert.deepEqual(panel.refs.map(r => r.name), ['feat-fast']);
+  assert.equal(panel.branchNextCursor, null);
+
+  // Bounded retained commit message map caps at 50 entries
+  for (let i = 0; i < 60; i += 1) {
+    panel.cwd = '/repo-' + i;
+    panel.updateCommitMessage('msg-' + i);
+  }
+  panel.cwd = '/repo-0';
+  panel.hydrateCommitMessage('/repo-0');
+  assert.equal(panel.commitMessage, '');
+  panel.cwd = '/repo-59';
+  panel.hydrateCommitMessage('/repo-59');
+  assert.equal(panel.commitMessage, 'msg-59');
+
+  panel.aboutToDisappear();
+  remounted.aboutToDisappear();
+  afterClear.aboutToDisappear();
+
+  assert.match(gitSource, /加载更多/);
+  assert.match(gitSource, /workspaceRefsPage/);
+  assert.match(gitSource, /mergeRefPages/);
+  assert.match(gitSource, /shouldClearCommitMessage/);
+});
+
+test('Slice 6 #43867 & #43378: parseDiff preserves --/++ hunk lines without corrupting file.path and preserves leading/trailing whitespace in diff headers and review contexts', () => {
+  // 1. Deleted -- and added ++ lines inside hunk body are kept as diff rows, NOT treated as file headers
+  const sqlPatch = [
+    'diff --git a/query.sql b/query.sql',
+    '--- a/query.sql',
+    '+++ b/query.sql',
+    '@@ -1,4 +1,4 @@',
+    ' select 1;',
+    '--- note',
+    '--- /dev/null avoids disk writes',
+    '----',
+    '+-- new note',
+    '+++ counter',
+    '++++'
+  ].join('\n');
+  const [sqlFile] = r5.parseDiff(sqlPatch);
+  assert.equal(sqlFile.path, 'query.sql');
+  assert.equal(sqlFile.previousPath, 'query.sql');
+  assert.deepEqual(
+    sqlFile.hunks[0].rows.map(r => [r.kind, r.text]),
+    [
+      ['context', 'select 1;'],
+      ['del', '-- note'],
+      ['del', '-- /dev/null avoids disk writes'],
+      ['del', '---'],
+      ['add', '-- new note'],
+      ['add', '++ counter'],
+      ['add', '+++']
+    ]
+  );
+  const sel = r5.selectedDiff(sqlFile, sqlFile.hunks[0], 1, 5);
+  assert.equal(sel.filePath, 'query.sql');
+  assert.ok(sel.diff.includes('--- note'));
+  assert.ok(sel.diff.includes('+++ counter'));
+  const ctx = r5.reviewCommentContext(sel, 'keep comments', 'ctx_sql');
+  assert.equal(ctx.payload.filePath, 'query.sql');
+  assert.ok(ctx.payload.diff.includes('--- note'));
+  assert.ok(ctx.payload.diff.includes('+++ counter'));
+
+  // 2. Multi-file plain unified diff (no diff --git) still splits files on --- / +++ outside hunk body
+  const multiUnified = [
+    '--- a/first.ts',
+    '+++ b/first.ts',
+    '@@ -1,1 +1,1 @@',
+    '--- old comment',
+    '+++ new counter',
+    '--- a/second.ts',
+    '+++ b/second.ts',
+    '@@ -1,1 +1,1 @@',
+    '-x',
+    '+y'
+  ].join('\n');
+  const multiFiles = r5.parseDiff(multiUnified);
+  assert.equal(multiFiles.length, 2);
+  assert.equal(multiFiles[0].path, 'first.ts');
+  assert.deepEqual(multiFiles[0].hunks[0].rows.map(r => [r.kind, r.text]), [['del', '-- old comment'], ['add', '++ new counter']]);
+  assert.equal(multiFiles[1].path, 'second.ts');
+  assert.deepEqual(multiFiles[1].hunks[0].rows.map(r => [r.kind, r.text]), [['del', 'x'], ['add', 'y']]);
+
+  // 3. headerPath and parseDiff preserve leading/trailing whitespace and unquote git paths
+  assert.equal(r5.headerPath('a/foo.txt '), 'foo.txt ');
+  assert.equal(r5.headerPath('b/ leading.txt'), ' leading.txt');
+  assert.equal(r5.headerPath('a/foo.txt \t2026-01-01 00:00:00 +0000'), 'foo.txt ');
+  assert.equal(r5.headerPath('"a/foo.txt "'), 'foo.txt ');
+  assert.equal(r5.headerPath('"b/caf\\303\\251.ts"'), 'café.ts');
+
+  const wsPatch = [
+    'diff --git a/foo.txt  b/foo.txt ',
+    '--- a/foo.txt ',
+    '+++ b/foo.txt ',
+    '@@ -1,1 +1,1 @@',
+    '-old',
+    '+new'
+  ].join('\n');
+  const [wsFile] = r5.parseDiff(wsPatch);
+  assert.equal(wsFile.path, 'foo.txt ');
+  assert.equal(wsFile.previousPath, 'foo.txt ');
+
+  const wsSel = r5.selectedDiff(wsFile, wsFile.hunks[0], 0, 1);
+  assert.equal(wsSel.filePath, 'foo.txt ');
+  const wsReview = r5.reviewCommentContext(wsSel, 'note', 'ctx_ws1');
+  assert.equal(wsReview.payload.filePath, 'foo.txt ');
+  assert.equal(r5.fileSelectionContext(' leading.txt', 0, 0, 'x', 'ctx_ws2').payload.filePath, ' leading.txt');
+  assert.equal(r5.fileCommentContext('trailing.txt ', 'note', 'ctx_ws3').payload.filePath, 'trailing.txt ');
+  assert.equal(r5.fileCommentContext(' ', 'note', 'ctx_ws4').payload.filePath, ' ');
+  assert.throws(() => r5.fileCommentContext('', 'note', 'ctx_empty'));
+  assert.throws(() => r5.fileSelectionContext('', 0, 0, 'x', 'ctx_empty2'));
+});
+
+test('Finding #2: confirmed stack cache, membership helpers, optional stack metadata parsing, and resolveDisableAutoMergeTarget prevent narrowed cancellation', () => {
+  // 1. pullRequestRows / tagPullRequestRows parse optional stack.number & stack.base without breaking rows lacking them
+  const rowsRes = r5.pullRequestRows({
+    entries: [
+      {
+        provider: 'github', projectId: 'p', projectTitle: 'P', repository: 'o/r', number: 10,
+        title: 'Stacked', url: 'u', author: { login: 'me' }, headBranch: 'b2', baseBranch: 'b1',
+        state: 'open', isDraft: false, labels: [],
+        stack: { number: 42, position: 2, size: 3, base: ' main ' }
+      },
+      {
+        provider: 'github', projectId: 'p', projectTitle: 'P', repository: 'o/r', number: 11,
+        title: 'Legacy stacked', url: 'u', author: { login: 'me' }, headBranch: 'b3', baseBranch: 'b2',
+        state: 'open', isDraft: false, labels: [],
+        stack: { position: 3, size: 3 }
+      }
+    ],
+    errors: [],
+    providers: [],
+    truncated: false
+  });
+  assert.equal(rowsRes.rows[0].stackNumber, 42);
+  assert.equal(rowsRes.rows[0].stackBase, 'main');
+  assert.equal('stackNumber' in rowsRes.rows[1], false);
+  const tagged = r5.tagPullRequestRows(rowsRes.rows, 'mac', 'iMac');
+  assert.equal(tagged[0].stackNumber, 42);
+  assert.equal(tagged[0].stackBase, 'main');
+  assert.equal('stackNumber' in tagged[1], false);
+
+  // 2. pullRequestDetail parses optional stack & autoMergePlan metadata
+  const withPlan = r5.pullRequestDetail({
+    number: 10, title: 'Stacked', body: '', url: 'u', state: 'open',
+    repository: 'o/r', projectId: 'p', headBranch: 'b2', baseBranch: 'b1',
+    additions: 1, deletions: 0, changedFiles: 1, mergeability: 'mergeable',
+    stack: { number: 42, position: 2, size: 3, base: 'main' },
+    autoMergeEnabled: true,
+    autoMergePlan: { scope: 'stack', stackNumber: 42 },
+    capabilities: { stacks: true, stackActions: true, stackAutoMerge: true, review: {} },
+    viewerPermissions: { actions: ['disable-auto-merge'] }
+  });
+  assert.equal(withPlan.stackNumber, 42);
+  assert.equal(withPlan.stackSize, 3);
+  assert.equal(withPlan.stackPosition, 2);
+  assert.equal(withPlan.stackBase, 'main');
+  assert.deepEqual(withPlan.autoMergePlan, { scope: 'stack', stackNumber: 42 });
+
+  // 3. Confirmed Stack cache keys by (envId, prKey), isolates across envs/PRs, clones layers, clears on non-stack, and bounds size
+  const cache = new Map();
+  const stack42 = {
+    number: 42,
+    base: 'main',
+    layers: [
+      { number: 9, title: 'Base', state: 'open', headSha: 'sha-9', mergeable: 'mergeable', position: 1 },
+      { number: 10, title: 'Top', state: 'open', headSha: 'sha-10', mergeable: 'mergeable', position: 2 }
+    ]
+  };
+  r5.updateConfirmedPullRequestStackCache(cache, 'env-1', 'p:o/r:10', stack42, 2);
+  const read1 = r5.readConfirmedPullRequestStack(cache, 'env-1', 'p:o/r:10');
+  assert.equal(read1.number, 42);
+  assert.equal(read1.base, 'main');
+  read1.layers[0].headSha = 'mutated';
+  assert.equal(r5.readConfirmedPullRequestStack(cache, 'env-1', 'p:o/r:10').layers[0].headSha, 'sha-9');
+  // Cross-PR and cross-env isolation
+  assert.equal(r5.readConfirmedPullRequestStack(cache, 'env-1', 'p:o/r:11'), undefined);
+  assert.equal(r5.readConfirmedPullRequestStack(cache, 'env-2', 'p:o/r:10'), undefined);
+  // Eviction when maxEntries exceeded
+  r5.updateConfirmedPullRequestStackCache(cache, 'env-1', 'p:o/r:11', { number: 43, layers: [] }, 2);
+  r5.updateConfirmedPullRequestStackCache(cache, 'env-1', 'p:o/r:12', { number: 44, layers: [] }, 2);
+  assert.equal(r5.readConfirmedPullRequestStack(cache, 'env-1', 'p:o/r:10'), undefined);
+  assert.equal(r5.readConfirmedPullRequestStack(cache, 'env-1', 'p:o/r:11').number, 43);
+  assert.equal(r5.readConfirmedPullRequestStack(cache, 'env-1', 'p:o/r:12').number, 44);
+  // Confirmed non-stack deletes stale entry
+  r5.updateConfirmedPullRequestStackCache(cache, 'env-1', 'p:o/r:11', { number: undefined, layers: [] }, 2);
+  assert.equal(r5.readConfirmedPullRequestStack(cache, 'env-1', 'p:o/r:11'), undefined);
+
+  // 4. pullRequestKnownStackNumber & pullRequestKnownInStack
+  assert.equal(r5.pullRequestKnownStackNumber({ row: tagged[1], detail: withPlan }), 42);
+  assert.equal(r5.pullRequestKnownInStack({ row: tagged[1] }), true);
+  assert.equal(r5.pullRequestKnownInStack({ detail: { stacks: true, stackActions: true, stackAutoMerge: true } }), false);
+  assert.equal(r5.pullRequestKnownInStack({ detail: { autoMergePlan: { scope: 'stack' } } }), true);
+
+  // 5. resolveDisableAutoMergeTarget truth table
+  // Case A: retained confirmed stackNumber after failed refresh -> allowed for whole Stack #42
+  assert.deepEqual(r5.resolveDisableAutoMergeTarget({
+    supportsStackActions: true,
+    supportsStackAutoMerge: true,
+    stackNumber: 42,
+    knownInStack: true,
+    stackFresh: false,
+    stackCheckFailed: true
+  }), { allowed: true, stackNumber: 42, isStackCancel: true, reason: '' });
+
+  // Case B: membership known but stackNumber unavailable after failed lookup -> BLOCKED
+  const blockedFailed = r5.resolveDisableAutoMergeTarget({
+    supportsStackActions: true,
+    supportsStackAutoMerge: true,
+    stackNumber: undefined,
+    knownInStack: true,
+    stackFresh: false,
+    stackCheckFailed: true
+  });
+  assert.equal(blockedFailed.allowed, false);
+  assert.equal(blockedFailed.stackNumber, undefined);
+  assert.equal(blockedFailed.isStackCancel, false);
+  assert.match(blockedFailed.reason, /Stack 信息查询失败.*Stack 编号/);
+
+  // Case B (pending): membership known but lookup not settled yet -> BLOCKED
+  const blockedPending = r5.resolveDisableAutoMergeTarget({
+    supportsStackActions: true,
+    supportsStackAutoMerge: true,
+    stackNumber: undefined,
+    knownInStack: true,
+    stackFresh: false,
+    stackCheckFailed: false
+  });
+  assert.equal(blockedPending.allowed, false);
+  assert.match(blockedPending.reason, /正在查询所属 Stack 信息/);
+
+  // Case C: freshly confirmed non-stack overrides stale membership hint -> allowed single-PR
+  assert.deepEqual(r5.resolveDisableAutoMergeTarget({
+    supportsStackActions: true,
+    supportsStackAutoMerge: true,
+    stackNumber: undefined,
+    knownInStack: true,
+    stackFresh: true,
+    stackCheckFailed: false
+  }), { allowed: true, stackNumber: undefined, isStackCancel: false, reason: '' });
+
+  // Case D: not known in stack -> allowed single-PR
+  assert.deepEqual(r5.resolveDisableAutoMergeTarget({
+    supportsStackActions: true,
+    supportsStackAutoMerge: true,
+    stackNumber: undefined,
+    knownInStack: false,
+    stackFresh: false,
+    stackCheckFailed: true
+  }), { allowed: true, stackNumber: undefined, isStackCancel: false, reason: '' });
+
+  // Host without stackAutoMerge always resolves to single-PR cancel
+  assert.deepEqual(r5.resolveDisableAutoMergeTarget({
+    supportsStackActions: true,
+    supportsStackAutoMerge: false,
+    stackNumber: 42,
+    knownInStack: true,
+    stackFresh: true,
+    stackCheckFailed: false
+  }), { allowed: true, stackNumber: undefined, isStackCancel: false, reason: '' });
+});
+
+test('Finding #2 Round 2: conflicting stack numbers block cancel, incomplete stack replies never clear cache or allow single-PR cancel', () => {
+  // 1. Conflicting stack numbers when !stackFresh ALWAYS reject with conflict reason
+  const conflictCachedVsPlan = r5.resolveDisableAutoMergeTarget({
+    supportsStackActions: true,
+    supportsStackAutoMerge: true,
+    cachedStackNumber: 42,
+    planStackNumber: 88,
+    knownInStack: true,
+    stackFresh: false,
+    stackCheckFailed: true
+  });
+  assert.equal(conflictCachedVsPlan.allowed, false);
+  assert.equal(conflictCachedVsPlan.stackNumber, undefined);
+  assert.equal(conflictCachedVsPlan.isStackCancel, false);
+  assert.equal(conflictCachedVsPlan.reason, 'Stack 编号与最新 PR 详情不一致，请先刷新确认 Stack 后再取消自动合并。');
+
+  const conflictDetailVsPlan = r5.resolveDisableAutoMergeTarget({
+    supportsStackActions: true,
+    supportsStackAutoMerge: true,
+    detailStackNumber: 42,
+    planStackNumber: 88,
+    knownInStack: true,
+    stackFresh: false,
+    stackCheckFailed: true
+  });
+  assert.equal(conflictDetailVsPlan.allowed, false);
+  assert.equal(conflictDetailVsPlan.stackNumber, undefined);
+  assert.match(conflictDetailVsPlan.reason, /不一致/);
+
+  const conflictCachedVsRow = r5.resolveDisableAutoMergeTarget({
+    supportsStackActions: true,
+    supportsStackAutoMerge: true,
+    cachedStackNumber: 42,
+    rowStackNumber: 88,
+    knownInStack: true,
+    stackFresh: false,
+    stackCheckFailed: true
+  });
+  assert.equal(conflictCachedVsRow.allowed, false);
+  assert.equal(conflictCachedVsRow.stackNumber, undefined);
+  assert.match(conflictCachedVsRow.reason, /不一致/);
+
+  const conflictDetailNestedStack = r5.resolveDisableAutoMergeTarget({
+    supportsStackActions: true,
+    supportsStackAutoMerge: true,
+    confirmedStack: { number: 42, layers: [] },
+    detail: { stack: { stackNumber: 88 } },
+    knownInStack: true,
+    stackFresh: false,
+    stackCheckFailed: true
+  });
+  assert.equal(conflictDetailNestedStack.allowed, false);
+  assert.equal(conflictDetailNestedStack.stackNumber, undefined);
+  assert.match(conflictDetailNestedStack.reason, /不一致/);
+
+  // collectPullRequestStackNumbers / pullRequestHasConflictingStackNumbers / pullRequestKnownStackNumber
+  const conflictMembership = {
+    confirmedStack: { number: 42, layers: [] },
+    detail: { autoMergePlan: { scope: 'stack', stackNumber: 88 } }
+  };
+  assert.deepEqual(r5.collectPullRequestStackNumbers(conflictMembership), [42, 88]);
+  assert.equal(r5.pullRequestHasConflictingStackNumbers(conflictMembership), true);
+  assert.equal(r5.pullRequestKnownStackNumber(conflictMembership), undefined);
+  assert.equal(r5.pullRequestKnownInStack(conflictMembership), true);
+
+  // Fresh pullRequestStack result overrides older conflicting hints
+  assert.deepEqual(r5.resolveDisableAutoMergeTarget({
+    supportsStackActions: true,
+    supportsStackAutoMerge: true,
+    freshStackNumber: 88,
+    cachedStackNumber: 42,
+    rowStackNumber: 42,
+    knownInStack: true,
+    stackFresh: true,
+    stackCheckFailed: false
+  }), { allowed: true, stackNumber: 88, isStackCancel: true, reason: '' });
+
+  // 2. Incomplete Stack replies (layers without stackNumber, stackSize > 1 without number, non-null stack object without valid number)
+  const layersNoNum = r5.parsePullRequestStack({
+    layers: [
+      { number: 9, title: 'Base', state: 'open', headSha: 'sha-9', position: 1 },
+      { number: 10, title: 'Top', state: 'open', headSha: 'sha-10', position: 2 }
+    ],
+    stackNumber: undefined
+  });
+  assert.equal(layersNoNum.number, undefined);
+  assert.equal(layersNoNum.layers.length, 2);
+  assert.equal(r5.isIncompletePullRequestStack(layersNoNum), true);
+
+  const nestedLayersNoNum = r5.parsePullRequestStack({
+    stack: {
+      layers: [{ number: 9, title: 'Base', state: 'open', headSha: 'sha-9', position: 1 }]
+    }
+  });
+  assert.equal(r5.isIncompletePullRequestStack(nestedLayersNoNum), true);
+
+  const sizeOnlyNoNum = r5.parsePullRequestStack({ stack: { size: 2, layers: [] } });
+  assert.equal(r5.isIncompletePullRequestStack(sizeOnlyNoNum), true);
+
+  const explicitNonStack = r5.parsePullRequestStack({ stack: null });
+  assert.deepEqual(explicitNonStack, { number: undefined, layers: [] });
+  assert.equal(r5.isIncompletePullRequestStack(explicitNonStack), false);
+
+  // Cache MUST NOT clear confirmed Stack #42 on incomplete reply, ONLY on explicit non-Stack
+  const cache = new Map();
+  r5.updateConfirmedPullRequestStackCache(cache, 'env-1', 'p:o/r:10', { number: 42, layers: [] });
+  r5.updateConfirmedPullRequestStackCache(cache, 'env-1', 'p:o/r:10', layersNoNum);
+  assert.equal(r5.readConfirmedPullRequestStack(cache, 'env-1', 'p:o/r:10').number, 42);
+  r5.updateConfirmedPullRequestStackCache(cache, 'env-1', 'p:o/r:10', sizeOnlyNoNum);
+  assert.equal(r5.readConfirmedPullRequestStack(cache, 'env-1', 'p:o/r:10').number, 42);
+  r5.updateConfirmedPullRequestStackCache(cache, 'env-1', 'p:o/r:10', explicitNonStack);
+  assert.equal(r5.readConfirmedPullRequestStack(cache, 'env-1', 'p:o/r:10'), undefined);
+
+  // resolveDisableAutoMergeTarget blocks single-PR cancel for incomplete stack reply even if stackFresh were true
+  const blockedIncomplete = r5.resolveDisableAutoMergeTarget({
+    supportsStackActions: true,
+    supportsStackAutoMerge: true,
+    stackNumber: undefined,
+    stackLayers: layersNoNum.layers,
+    knownInStack: true,
+    stackFresh: true,
+    stackCheckFailed: false
+  });
+  assert.equal(blockedIncomplete.allowed, false);
+  assert.equal(blockedIncomplete.stackNumber, undefined);
+  assert.match(blockedIncomplete.reason, /缺少编号/);
+
+  const blockedIncompleteFlag = r5.resolveDisableAutoMergeTarget({
+    supportsStackActions: true,
+    supportsStackAutoMerge: true,
+    stackNumber: undefined,
+    knownInStack: false,
+    stackFresh: false,
+    stackCheckFailed: true,
+    incompleteStackReply: true
+  });
+  assert.equal(blockedIncompleteFlag.allowed, false);
+  assert.match(blockedIncompleteFlag.reason, /缺少编号/);
 });

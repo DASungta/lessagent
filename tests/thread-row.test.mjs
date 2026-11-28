@@ -42,6 +42,8 @@ test('provider glyph never exposes model names',()=>{
 test('providerLogoKind resolves official driver logos and model-name fallbacks cleanly',()=>{
  assert.equal(providerLogoKind('antigravity'),'antigravity');
  assert.equal(providerLogoKind('claudeAgent'),'claude');
+ assert.equal(providerLogoKind('claude_agent'),'claude');
+ assert.equal(providerLogoKind('claude-agent'),'claude');
  assert.equal(providerLogoKind('anthropic'),'claude');
  assert.equal(providerLogoKind('codex'),'openai');
  assert.equal(providerLogoKind('openai'),'openai');
@@ -50,11 +52,15 @@ test('providerLogoKind resolves official driver logos and model-name fallbacks c
  assert.equal(providerLogoKind('opencode'),'opencode');
  assert.equal(providerLogoKind('kiro'),'kiro');
  assert.equal(providerLogoKind('muse'),'muse');
+ assert.equal(providerLogoKind('muse_code'),'muse');
+ assert.equal(providerLogoKind('muse-code'),'muse');
  assert.equal(providerLogoKind('pi'),'pi');
  assert.equal(providerLogoKind('pi-coding'),'pi');
  assert.equal(providerLogoKind('fx'),'fx');
  assert.equal(providerLogoKind('openrouter'),'openrouter');
  assert.equal(providerLogoKind('acpRegistry'),'acp');
+ assert.equal(providerLogoKind('acp_registry'),'acp');
+ assert.equal(providerLogoKind('acp-registry'),'acp');
  assert.equal(providerLogoKind('google-gemini'),'gemini');
  assert.equal(providerLogoKind('custom-api'),'generic');
  assert.equal(providerLogoKind('custom-api','claude-opus-4-8'),'claude');

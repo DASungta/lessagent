@@ -63,7 +63,7 @@ export function providerLogoKind(driverOrInstanceId: string, model: string = '')
     if (primary === 'pi' || primary.startsWith('pi-') || primary.startsWith('pi_') || primary.startsWith('pi/')) return 'pi';
     if (primary === 'fx' || primary.startsWith('fx-') || primary.startsWith('fx_')) return 'fx';
     if (primary.includes('openrouter')) return 'openrouter';
-    if (primary === 'acp' || primary.includes('acpregistry') || primary.startsWith('acp-')) return 'acp';
+    if (primary === 'acp' || primary.includes('acpregistry') || primary.startsWith('acp-') || primary.startsWith('acp_')) return 'acp';
     if (primary.includes('gemini') || primary.includes('google')) return 'gemini';
   }
   const m = model.trim().toLowerCase();

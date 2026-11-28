@@ -4,7 +4,8 @@ import { AppButton } from './ui/AppButton';
 import { StatusBadge } from './ui/StatusBadge';
 import { FontSize, LineHeight, Radius, Sizes, Space, Weight } from '../common/Theme';
 import { T3Client } from '../services/T3Client';
-import { RefView, VcsChange, VcsView, emptyVcs, pullRequestStateLabel } from '../protocol/R5';
+import { RefPage, RefView, VcsChange, VcsView, emptyVcs, gitCommitDraftKey, mergeRefPages,
+  pullRequestStateLabel, shouldClearCommitMessage } from '../protocol/R5';
 import { ProjectView } from '../protocol/Projects';
 import {
   PinnedThreadRepository,
@@ -19,6 +20,26 @@ import {
   unpinThreadRepository
 } from '../protocol/ThreadRepositories';
 import { record, text } from '../protocol/Wire';
+
+const MAX_RETAINED_COMMIT_MESSAGES = 50;
+const retainedCommitMessages: Map<string, string> = new Map<string, string>();
+
+function saveRetainedCommitMessage(key: string, value: string): void {
+  if (!key) return;
+  if (!value) {
+    retainedCommitMessages.delete(key);
+    return;
+  }
+  if (retainedCommitMessages.has(key)) {
+    retainedCommitMessages.delete(key);
+  }
+  retainedCommitMessages.set(key, value);
+  while (retainedCommitMessages.size > MAX_RETAINED_COMMIT_MESSAGES) {
+    const oldest = retainedCommitMessages.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    retainedCommitMessages.delete(oldest);
+  }
+}
 
 @Component
 export struct GitPanel {
@@ -35,6 +56,9 @@ export struct GitPanel {
 
   @State status: VcsView = emptyVcs();
   @State refs: RefView[] = [];
+  @State branchNextCursor: number | null = null;
+  @State branchTotalCount: number = 0;
+  @State branchesLoadingMore: boolean = false;
   @State view: string = 'overview';
   @State commitMessage: string = '';
   @State featureBranch: boolean = false;
@@ -57,9 +81,12 @@ export struct GitPanel {
   private rootStream: ((value: Object) => void) | undefined = undefined;
   private repoStreams: Map<string, (value: Object) => void> = new Map();
   private loadGeneration: number = 0;
+  private branchReqSeq: number = 0;
+  private branchSearchTimer: number = 0;
 
   aboutToAppear(): void {
     const connection = this.connection;
+    if (this.cwd) this.hydrateCommitMessage(this.targetCwd());
     if (!connection || !this.cwd) return;
     this.rootStream = connection.watchVcsStatus(this.cwd, (value: VcsView) => {
       this.status = value;
@@ -71,6 +98,8 @@ export struct GitPanel {
 
   aboutToDisappear(): void {
     this.loadGeneration += 1;
+    this.branchReqSeq += 1;
+    this.clearBranchSearchTimer();
     this.stopAllStreams();
   }
 
@@ -236,12 +265,75 @@ export struct GitPanel {
     return '工作区状态';
   }
 
+  private commitDraftKeyFor(cwd: string): string {
+    return gitCommitDraftKey(this.connection ? this.connection.currentEnvironmentId() : '', cwd);
+  }
+
+  private hydrateCommitMessage(cwd?: string): void {
+    const key = this.commitDraftKeyFor(cwd !== undefined ? cwd : this.targetCwd());
+    this.commitMessage = key ? (retainedCommitMessages.get(key) || '') : '';
+  }
+
+  private updateCommitMessage(value: string): void {
+    this.commitMessage = value;
+    saveRetainedCommitMessage(this.commitDraftKeyFor(this.targetCwd()), value);
+  }
+
+  private clearBranchSearchTimer(): void {
+    if (this.branchSearchTimer) {
+      clearTimeout(this.branchSearchTimer);
+      this.branchSearchTimer = 0;
+    }
+  }
+
+  private scheduleBranchSearch(): void {
+    this.clearBranchSearchTimer();
+    this.branchSearchTimer = setTimeout(() => {
+      this.branchSearchTimer = 0;
+      void this.loadRefs();
+    }, 200) as number;
+  }
+
   private async loadRefs(): Promise<void> {
+    this.clearBranchSearchTimer();
     const connection = this.connection;
     const cwd = this.targetCwd();
     if (!connection || !cwd) return;
-    try { this.refs = await connection.workspaceRefs(cwd, this.branchQuery); }
-    catch (reason) { this.error = (reason as Error).message; }
+    const seq = ++this.branchReqSeq;
+    const query = this.branchQuery;
+    this.branchesLoadingMore = false;
+    try {
+      const page: RefPage = await connection.workspaceRefsPage(cwd, query, undefined, 'local');
+      if (seq !== this.branchReqSeq || cwd !== this.targetCwd()) return;
+      this.refs = page.refs;
+      this.branchNextCursor = page.nextCursor;
+      this.branchTotalCount = page.totalCount;
+    } catch (reason) {
+      if (seq !== this.branchReqSeq || cwd !== this.targetCwd()) return;
+      this.error = (reason as Error).message;
+    }
+  }
+
+  private async loadMoreRefs(): Promise<void> {
+    const connection = this.connection;
+    const cwd = this.targetCwd();
+    const cursor = this.branchNextCursor;
+    if (!connection || !cwd || cursor === null || this.branchesLoadingMore) return;
+    const seq = ++this.branchReqSeq;
+    const query = this.branchQuery;
+    this.branchesLoadingMore = true;
+    try {
+      const page: RefPage = await connection.workspaceRefsPage(cwd, query, cursor, 'local');
+      if (seq !== this.branchReqSeq || cwd !== this.targetCwd() || query !== this.branchQuery) return;
+      this.refs = mergeRefPages(this.refs, page.refs);
+      this.branchNextCursor = page.nextCursor;
+      this.branchTotalCount = page.totalCount;
+    } catch (reason) {
+      if (seq !== this.branchReqSeq || cwd !== this.targetCwd()) return;
+      this.error = (reason as Error).message;
+    } finally {
+      if (seq === this.branchReqSeq) this.branchesLoadingMore = false;
+    }
   }
 
   private summaryFor(vcs: VcsView): string {
@@ -296,12 +388,22 @@ export struct GitPanel {
     const connection = this.connection;
     const cwd = this.targetCwd();
     if (!connection || !cwd) return;
+    const submittedKey = this.commitDraftKeyFor(cwd);
+    const submittedMessage = this.commitMessage;
+    saveRetainedCommitMessage(submittedKey, submittedMessage);
     this.busy = true; this.error = ''; this.notice = '正在执行 ' + action + '…';
     try {
-      const value = record(await connection.gitAction(cwd, action, this.commitMessage, this.featureBranch,
+      const value = record(await connection.gitAction(cwd, action, submittedMessage, this.featureBranch,
         [], (label: string) => { this.notice = label; }));
       this.notice = this.result(value);
-      if (action !== 'create_pr') this.commitMessage = '';
+      if (shouldClearCommitMessage(action, value)) {
+        if (submittedKey && retainedCommitMessages.get(submittedKey) === submittedMessage) {
+          retainedCommitMessages.delete(submittedKey);
+        }
+        if (this.commitDraftKeyFor(this.targetCwd()) === submittedKey && this.commitMessage === submittedMessage) {
+          this.commitMessage = '';
+        }
+      }
       try {
         const refreshed = await connection.refreshVcs(cwd);
         this.applyRefreshedStatus(cwd, refreshed);
@@ -402,6 +504,11 @@ export struct GitPanel {
     this.error = '';
     this.notice = '';
     this.refs = [];
+    this.branchQuery = '';
+    this.branchNextCursor = null;
+    this.branchTotalCount = 0;
+    this.branchesLoadingMore = false;
+    this.hydrateCommitMessage(section.cwd);
     void this.loadRefs();
     void this.refreshStatus(false);
   }
@@ -445,7 +552,19 @@ export struct GitPanel {
       backLabel: this.view !== 'overview' ? '返回仓库概览' : this.activeRepo ? '返回仓库列表' : '关闭 Git',
       onBack: () => {
         if (this.view !== 'overview') { this.view = 'overview'; return; }
-        if (this.activeRepo) { this.activeRepo = undefined; this.error = ''; this.notice = ''; return; }
+        if (this.activeRepo) {
+          this.activeRepo = undefined;
+          this.error = '';
+          this.notice = '';
+          this.refs = [];
+          this.branchQuery = '';
+          this.branchNextCursor = null;
+          this.branchTotalCount = 0;
+          this.branchesLoadingMore = false;
+          this.hydrateCommitMessage(this.cwd);
+          void this.loadRefs();
+          return;
+        }
         this.onBack();
       }
     }) {
@@ -621,6 +740,7 @@ export struct GitPanel {
             onTap: () => {
               this.pinnedRepos = unpinThreadRepository(this.pinnedRepos, this.activeRepo!.key);
               this.activeRepo = undefined;
+              this.hydrateCommitMessage(this.cwd);
               this.syncRepoStreams();
             }
           })
@@ -689,7 +809,7 @@ export struct GitPanel {
             .constraintSize({ minHeight: 110 }).width('100%').enabled(!this.busy)
             .fontSize(FontSize.body).fontColor($r('app.color.ink')).placeholderColor($r('app.color.placeholder'))
             .backgroundColor(Color.Transparent).padding(0)
-            .onChange((value: string) => { this.commitMessage = value; })
+            .onChange((value: string) => { this.updateCommitMessage(value); })
         }.width('100%').padding({ left: 14, right: 14, top: Space.xs, bottom: Space.xs })
         Row({ space: Space.sm }) {
           Text('创建新功能分支').fontSize(FontSize.body).fontColor($r('app.color.ink')).layoutWeight(1)
@@ -728,10 +848,19 @@ export struct GitPanel {
         TextInput({ placeholder: '搜索分支', text: this.branchQuery })
           .layoutWeight(1).height(40).fontSize(FontSize.body).fontColor($r('app.color.ink'))
           .placeholderColor($r('app.color.placeholder')).backgroundColor(Color.Transparent).padding(0)
-          .onChange((value: string) => { this.branchQuery = value; })
+          .onChange((value: string) => {
+            this.branchQuery = value;
+            this.scheduleBranchSearch();
+          })
           .onSubmit(() => { void this.loadRefs(); })
       }.width('100%').padding({ left: Space.sm, right: Space.sm }).backgroundColor($r('app.color.card'))
         .borderRadius(Radius.button).alignItems(VerticalAlign.Center)
+
+      if (this.branchTotalCount > this.refs.length) {
+        Text('已加载 ' + this.refs.length + ' / ' + this.branchTotalCount + ' 个本地分支')
+          .fontSize(FontSize.caption).fontColor($r('app.color.muted')).width('100%')
+          .padding({ left: Space.xxs, right: Space.xxs })
+      }
 
       List({ space: 0 }) {
         ForEach(this.refs, (ref: RefView) => {
@@ -759,6 +888,20 @@ export struct GitPanel {
               })
           }
         }, (ref: RefView) => ref.name)
+        if (this.branchNextCursor !== null) {
+          ListItem() {
+            Column() {
+              AppButton({
+                label: this.branchesLoadingMore ? '正在加载…' : '加载更多',
+                kind: 'secondary',
+                compact: true,
+                fill: true,
+                disabled: this.branchesLoadingMore,
+                onTap: () => { void this.loadMoreRefs(); }
+              })
+            }.padding(12).width('100%')
+          }
+        }
       }.width('100%').layoutWeight(1)
         .backgroundColor($r('app.color.card')).borderRadius(Radius.card).clip(true)
         .divider({ strokeWidth: Sizes.hairline, color: $r('app.color.separator') })

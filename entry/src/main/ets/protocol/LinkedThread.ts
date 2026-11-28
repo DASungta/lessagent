@@ -457,3 +457,96 @@ export function peerLinkRemoveMessage(label: string, result: PeerLinkRemoveResul
   if (result.endedThere === false) return '已解除本地与「' + name + '」的互链（对端暂不可达，未确认远程会话注销）';
   return '已解除与「' + name + '」的互链';
 }
+
+export function missingPeerLinkEnvironmentIds(
+  known: PeerLinkName[],
+  wanted: string[],
+  ignoreIds: string[] = []
+): string[] {
+  const knownSet: Set<string> = new Set();
+  for (const entry of known) {
+    const id = entry.environmentId.trim();
+    if (id) knownSet.add(id);
+  }
+  for (const ignored of ignoreIds) {
+    const id = ignored.trim();
+    if (id) knownSet.add(id);
+  }
+  const missing: string[] = [];
+  const seen: Set<string> = new Set();
+  for (const raw of wanted) {
+    const id = raw.trim();
+    if (!id || knownSet.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    missing.push(id);
+  }
+  return missing;
+}
+
+const THREAD_LINK_HREF_RE = /(?:t3-thread:\/\/[^\s)<>"'\]`]+|https:\/\/app\.t3\.codes\/threads\/[^\s)<>"'\]`]+)/gi;
+
+function collectEnvironmentIdsFromText(source: Object | undefined, seen: Set<string>, out: string[]): void {
+  if (typeof source !== 'string' || !source) return;
+  if (!source.includes('t3-thread://') && !source.includes('app.t3.codes/threads/')) return;
+  const re = new RegExp(THREAD_LINK_HREF_RE.source, 'gi');
+  let match: RegExpExecArray | null = null;
+  while ((match = re.exec(source)) !== null) {
+    const candidate = match[0].replace(/[.,;:!?]+$/, '');
+    const parsed = parseThreadLinkHref(candidate);
+    if (!parsed || !parsed.environmentId) continue;
+    if (!seen.has(parsed.environmentId)) {
+      seen.add(parsed.environmentId);
+      out.push(parsed.environmentId);
+    }
+  }
+}
+
+function collectRemoteChildEnvironmentId(row: Record<string, Object>, seen: Set<string>, out: string[]): void {
+  const remote = row.remoteChild;
+  if (remote !== undefined && remote !== null && typeof remote === 'object' && !Array.isArray(remote)) {
+    const envId = (remote as Record<string, Object>).environmentId;
+    if (typeof envId === 'string') {
+      const trimmed = envId.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        out.push(trimmed);
+      }
+    }
+  }
+  if (typeof row.remoteEnvironmentId === 'string') {
+    const trimmed = row.remoteEnvironmentId.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+}
+
+export function extractLinkedEnvironmentIdsFromThread(
+  messages: Record<string, Object>[],
+  items: Record<string, Object>[],
+  subagents: Record<string, Object>[] = []
+): string[] {
+  const seen: Set<string> = new Set();
+  const out: string[] = [];
+  for (const msg of messages) {
+    collectEnvironmentIdsFromText(msg.text, seen, out);
+  }
+  for (const item of items) {
+    collectEnvironmentIdsFromText(item.text, seen, out);
+    collectEnvironmentIdsFromText(item.markdown, seen, out);
+    collectEnvironmentIdsFromText(item.output, seen, out);
+    collectEnvironmentIdsFromText(item.input, seen, out);
+    collectEnvironmentIdsFromText(item.summary, seen, out);
+    collectEnvironmentIdsFromText(item.message, seen, out);
+    collectEnvironmentIdsFromText(item.prompt, seen, out);
+    collectEnvironmentIdsFromText(item.result, seen, out);
+    collectRemoteChildEnvironmentId(item, seen, out);
+  }
+  for (const subagent of subagents) {
+    collectRemoteChildEnvironmentId(subagent, seen, out);
+    collectEnvironmentIdsFromText(subagent.prompt, seen, out);
+    collectEnvironmentIdsFromText(subagent.result, seen, out);
+  }
+  return out;
+}

@@ -24,6 +24,8 @@ export struct ComposerCommandPanel {
   @Prop mentionFileItems: MentionItem[] = [];
   @Prop mentionLoading: boolean = false;
   @Prop branches: BranchView[] = [];
+  @Prop branchesHasMore: boolean = false;
+  @Prop branchesLoadingMore: boolean = false;
   @Prop environments: string[] = [];
   @Prop repoChoices: WorktreeRepositoryChoice[] = [];
   @Prop repoChoicesLoaded: boolean = true;
@@ -35,6 +37,7 @@ export struct ComposerCommandPanel {
   onFile: (value: string) => void = () => {};
   onMentionSelect: (item: MentionItem) => void = () => {};
   onBranch: (value: BranchView) => void = () => {};
+  onLoadMoreBranches: () => void = () => {};
   onEnvironment: (value: string) => void = () => {};
   onWorktree: (value: boolean) => void = () => {};
   onStartFromOrigin: (value: boolean) => void = () => {};
@@ -337,6 +340,15 @@ export struct ComposerCommandPanel {
               ForEach(this.branches.filter((ref: BranchView) => this.match(ref.name)), (ref: BranchView) =>
                 this.row(ref.name, (ref.current ? '当前 · ' : '') + (ref.isRemote ? '远端 · ' : '') +
                   (ref.worktreePath ? '已有工作树' : ref.isDefault ? '默认分支' : '本地分支'), () => this.onBranch(ref)))
+              if (this.branchesHasMore) {
+                AppButton({
+                  label: this.branchesLoadingMore ? '正在加载更多分支…' : '加载更多本地分支',
+                  kind: 'secondary',
+                  fill: true,
+                  disabled: this.busy || this.branchesLoadingMore,
+                  onTap: () => { this.onLoadMoreBranches(); }
+                })
+              }
               if (!this.worktree && this.query.trim()) {
                 AppButton({
                   label: '将当前 checkout 切换到 “' + this.query.trim() + '”',

@@ -7,8 +7,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
-import { compile, data, r4Url, threadItemsUrl } from './load-core.mjs';
-const { emptyWorkMap } = await import(threadItemsUrl);
+import { compile, data, floatingStatusUrl, r4Url, threadItemsUrl } from './load-core.mjs';
+const { emptyLiveThinkingRow, emptyWorkMap } = await import(threadItemsUrl);
+const { runStopRequested } = await import(floatingStatusUrl);
+globalThis.__uiRunStopRequested = runStopRequested;
 const { contextRecord, emptyWorkspace, R4_MAX_CONTEXT_RECORDS } = await import(r4Url);
 const wireUrl = new URL('../entry/src/main/ets/protocol/Wire.ts', import.meta.url).href;
 const worktreeSettingsSource = (await readFile(new URL('../entry/src/main/ets/protocol/WorktreeSettings.ts', import.meta.url), 'utf8'))
@@ -22,11 +24,11 @@ const { pairingFormTarget, pairingOriginOf, parsePairingLink } = await import(da
 const ts=createRequire(import.meta.url)((process.env.DEVECO_HOME || '/Applications/DevEco-Studio.app/Contents')+'/sdk/default/openharmony/ets/build-tools/ets-loader/node_modules/typescript');
 const source=await readFile(new URL('../entry/src/main/ets/pages/Index.ets',import.meta.url),'utf8');
 const method=source.slice(source.indexOf('  private async send()'),source.indexOf('  private async stop()'));
-const code=ts.transpileModule("const followUpDelivery=globalThis.__uiFollowUpDelivery; const formatWorktreeLayoutError=globalThis.__uiFormatWorktreeLayoutError; const workspacePrefs={followUpBehavior:'steer'}; return class { "+method+' }',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+const code=ts.transpileModule("const followUpDelivery=globalThis.__uiFollowUpDelivery; const runStopRequested=globalThis.__uiRunStopRequested; const formatWorktreeLayoutError=globalThis.__uiFormatWorktreeLayoutError; const workspacePrefs={followUpBehavior:'steer'}; return class { "+method+' }',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
 test('send acknowledgement clears only the submitted draft, preserving text typed while waiting',async()=>{
  for(const newer of ['', 'next task']) {
   let resolve;
-  const client={attachments:[],send:()=>new Promise(r=>resolve=r)};
+  const client={attachments:[],unconfirmedStopRunId:()=>'',send:()=>new Promise(r=>resolve=r)};
   const Page=new Function('client',code)(client);
   const page=new Page();Object.assign(page,{incomingPairing:()=>{},prompt:'original',draftMode:false,activeDraftId:'',threadId:'thread',draftContext:[],sendMode:'auto',textDrafts:new Map([['a\nT:thread','original']]),contextDrafts:new Map(),selectedLocalId:'a',draftKey:()=> 'a\nT:thread'});
   const pending=page.send();
@@ -37,7 +39,7 @@ test('send acknowledgement clears only the submitted draft, preserving text type
  }
 });
 test('failed send retains the draft and exposes the error',async()=>{
- const Page=new Function('client',code)({attachments:[],send:async()=>{throw Error('offline');}});
+ const Page=new Function('client',code)({attachments:[],unconfirmedStopRunId:()=>'',send:async()=>{throw Error('offline');}});
  const page=new Page();Object.assign(page,{incomingPairing:()=>{},prompt:'original',draftKey:()=> 'thread',drafts:new Map()});
  await page.send();assert.equal(page.prompt,'original');assert.equal(page.status,'offline');assert.equal(page.busy,false);
 });
@@ -100,7 +102,7 @@ test('environment binding scopes colliding thread drafts and clears displayed da
  const registry={directory:{entries,selectedLocalId:'b'},clients:new Map([['a',a],['b',b]]),entryVisible:()=>true};
  let bound;
  class Picker {constructor(owner){this.owner=owner}belongsTo(owner){return this.owner===owner}canRetry(){return false}}
- const Page=new Function('bindClient','AttachmentPicker','client','attachPendingSubagentRequests','buildProjectGroups','workspacePrefs','projectGroupRefs','emptyWorkMap',compiled)(v=>bound=v,Picker,b,attachPendingSubagentRequests,()=>[],{projectGroupingMode:'repository'},projectGroupRefs,emptyWorkMap);
+ const Page=new Function('bindClient','AttachmentPicker','client','attachPendingSubagentRequests','buildProjectGroups','workspacePrefs','projectGroupRefs','emptyWorkMap','emptyLiveThinkingRow',compiled)(v=>bound=v,Picker,b,attachPendingSubagentRequests,()=>[],{projectGroupingMode:'repository'},projectGroupRefs,emptyWorkMap,emptyLiveThinkingRow);
  const page=new Page();Object.assign(page,{registry:()=>registry,selectedLocalId:'a',prompt:'draft A',threadId:'same',draftMode:false,activeDraftId:'',
    textDrafts:new Map(),settingsDrafts:new Map(),contextDrafts:new Map(),draftRecords:[],draftContext:[{contextId:'ctx-a'}],attachments:[],drafts:new Map(),pickers:new Map(),messages:['private A'],source:{update:()=>{}},panel:'server'});
  page.bindEnvironment();assert.equal(bound,b);assert.equal(page.prompt,'');assert.deepEqual(page.messages,[]);
@@ -317,7 +319,7 @@ test('locked startup retries on foreground without concurrent reconnect or lost 
  const Page=new Function(compiled)();const page=new Page();let attempts=0,reconnects=0,release;
  const registry={initialized:false,directory:{entries:[{localId:'saved',enabled:true}]},entryVisible:()=>true,onUpdate(){},
   async initialize(){if(++attempts===1)throw Error('locked');await new Promise(r=>release=r);this.initialized=true},async reconnect(){reconnects++}};
- Object.assign(page,{alive:true,loaded:false,restoringEnvironments:false,appForeground:true,registry:()=>registry,openShortcut:async()=>{},refreshLinkedWhenChanged(){},ensureBrowserPreviewWatch(){}});
+ Object.assign(page,{alive:true,loaded:false,restoringEnvironments:false,appForeground:true,registry:()=>registry,openShortcut:async()=>{},startClockTimer(){},stopClockTimer(){},rebuildWorkspace(){},refreshFloatingCapsule(){},ensureDeviceWatch(){},drainNewConnectDeviceAlerts(){},refreshLinkedWhenChanged(){},ensureBrowserPreviewWatch(){}});
  await page.restoreAddress();assert.equal(page.loaded,false);assert.equal(page.status,'locked');assert.equal(reconnects,0);
  page.refreshLinkedOnForeground();page.refreshLinkedOnForeground();assert.equal(attempts,2);release();await new Promise(setImmediate);
  assert.equal(page.loaded,true);assert.equal(reconnects,1);assert.equal(registry.directory.entries[0].localId,'saved');
@@ -760,7 +762,7 @@ test('sendMcpAppMessage uses text-only client.sendMcpAppMessage, enforces pinned
   source.indexOf('  private async startPrAgentTask(')
  );
  const compiled = ts.transpileModule(
-  "const followUpDelivery=globalThis.__uiFollowUpDelivery; const workspacePrefs={followUpBehavior:'steer'}; return class { " + mcpMethod + ' }',
+  "const followUpDelivery=globalThis.__uiFollowUpDelivery; const runStopRequested=globalThis.__uiRunStopRequested; const workspacePrefs={followUpBehavior:'steer'}; return class { " + mcpMethod + ' }',
   { compilerOptions: { target: ts.ScriptTarget.ES2022 } }
  ).outputText;
  const sentMcp = [];
@@ -768,7 +770,8 @@ test('sendMcpAppMessage uses text-only client.sendMcpAppMessage, enforces pinned
  const mockClient = {
   ready: true,
   attachments: stagedAttachments.slice(),
-  thread: { threadId: 'thread-1', runs: [] },
+  thread: { threadId: 'thread-1', runs: [], items: [] },
+  unconfirmedStopRunId() { return ''; },
   async send() {
    throw new Error('MCP App message must not call client.send');
   },

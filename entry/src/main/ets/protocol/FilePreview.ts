@@ -1,4 +1,6 @@
+export const FILE_TEXT_PREVIEW_MAX_BYTES = 1024 * 1024;
 export const MOBILE_FULL_FILE_MAX_BYTES = 8 * 1024 * 1024;
+export const ZIP_PREVIEW_MAX_BYTES = 50 * 1024 * 1024;
 export const LARGE_MARKDOWN_CHUNK_MAX_CHARS = 128 * 1024;
 const CHUNK_TARGET_CHARS = 4 * 1024;
 const FRONTMATTER_MAX_LINES = 1000;
@@ -6,6 +8,228 @@ const SHARED_DEFINITIONS_MAX_CHARS = 16 * 1024;
 const MAX_DELIMITED_ROWS = 400;
 const MAX_DELIMITED_COLS = 64;
 const MAX_ZIP_ENTRIES = 5000;
+
+export type TextEncodingOverride = 'auto' | 'utf-8' | 'gb18030';
+export type DetectedTextEncoding = 'utf-8' | 'utf-8-bom' | 'gb18030';
+
+export interface DecodedTextPreview {
+  text: string;
+  encoding: DetectedTextEncoding;
+  hadBom: boolean;
+  truncated: boolean;
+}
+
+export type StrictByteDecoder = (
+  encoding: 'utf-8' | 'gb18030',
+  bytes: Uint8Array,
+  stream: boolean
+) => string;
+
+export interface DecodeTextPreviewOptions {
+  maxBytes?: number;
+  truncated?: boolean;
+  encoding?: TextEncodingOverride;
+  decode?: StrictByteDecoder;
+}
+
+interface GlobalTextDecoderOptions {
+  fatal?: boolean;
+  ignoreBOM?: boolean;
+}
+
+interface GlobalTextDecodeOptions {
+  stream?: boolean;
+}
+
+interface GlobalTextDecoderInstance {
+  decode(input: Uint8Array, options?: GlobalTextDecodeOptions): string;
+}
+
+interface GlobalTextDecoderConstructor {
+  new (label: string, options?: GlobalTextDecoderOptions): GlobalTextDecoderInstance;
+}
+
+declare const TextDecoder: GlobalTextDecoderConstructor | undefined;
+
+export function defaultStrictByteDecoder(
+  encoding: 'utf-8' | 'gb18030',
+  bytes: Uint8Array,
+  stream: boolean
+): string {
+  if (typeof TextDecoder !== 'function') {
+    throw new Error('当前环境缺少文本字节解码器');
+  }
+  const decoder = new TextDecoder(encoding, { fatal: true, ignoreBOM: true });
+  return decoder.decode(bytes, { stream });
+}
+
+function hasLeadingUtf8BomBytes(bytes: Uint8Array): boolean {
+  return bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+}
+
+function stripSingleDefensiveBom(text: string, strippedBom: boolean, payload: Uint8Array): string {
+  if (strippedBom && text.startsWith('\uFEFF') && !hasLeadingUtf8BomBytes(payload)) {
+    return text.slice(1);
+  }
+  return text;
+}
+
+export function decodeTextPreviewBytes(
+  bytes: Uint8Array,
+  options?: DecodeTextPreviewOptions
+): DecodedTextPreview {
+  const maxBytes = options !== undefined && options.maxBytes !== undefined &&
+    Number.isSafeInteger(options.maxBytes) && options.maxBytes >= 0
+    ? options.maxBytes
+    : FILE_TEXT_PREVIEW_MAX_BYTES;
+  const bounded = bytes.byteLength > maxBytes ? bytes.subarray(0, maxBytes) : bytes;
+  const isTruncated = (options !== undefined && options.truncated === true) || bytes.byteLength > bounded.byteLength;
+
+  for (let i = 0; i < bounded.length; i += 1) {
+    if (bounded[i] === 0) {
+      throw new Error('二进制文件不支持文本预览');
+    }
+  }
+
+  const hasUtf8Bom = hasLeadingUtf8BomBytes(bounded);
+  const withoutBom = hasUtf8Bom ? bounded.subarray(3) : bounded;
+  const mode: TextEncodingOverride = options !== undefined && options.encoding !== undefined
+    ? options.encoding
+    : 'auto';
+  const decode: StrictByteDecoder = options !== undefined && options.decode !== undefined
+    ? options.decode
+    : defaultStrictByteDecoder;
+
+  if (mode === 'utf-8') {
+    try {
+      const decoded = decode('utf-8', withoutBom, isTruncated);
+      return {
+        text: stripSingleDefensiveBom(decoded, hasUtf8Bom, withoutBom),
+        encoding: hasUtf8Bom ? 'utf-8-bom' : 'utf-8',
+        hadBom: hasUtf8Bom,
+        truncated: isTruncated
+      };
+    } catch (_) {
+      throw new Error('无法按 UTF-8 解码此文件，请切换编码或保存后查看');
+    }
+  }
+
+  if (mode === 'gb18030') {
+    try {
+      const decoded = decode('gb18030', bounded, isTruncated);
+      return {
+        text: decoded,
+        encoding: 'gb18030',
+        hadBom: false,
+        truncated: isTruncated
+      };
+    } catch (_) {
+      throw new Error('无法按 GB18030 解码此文件，请切换编码或保存后查看');
+    }
+  }
+
+  if (hasUtf8Bom) {
+    try {
+      const decoded = decode('utf-8', withoutBom, isTruncated);
+      return {
+        text: stripSingleDefensiveBom(decoded, true, withoutBom),
+        encoding: 'utf-8-bom',
+        hadBom: true,
+        truncated: isTruncated
+      };
+    } catch (_) {
+      // Fall through to GB18030 in case raw bytes coincidentally began with EF BB BF.
+    }
+  } else {
+    try {
+      const decoded = decode('utf-8', bounded, isTruncated);
+      return {
+        text: decoded,
+        encoding: 'utf-8',
+        hadBom: false,
+        truncated: isTruncated
+      };
+    } catch (_) {
+      // Fall through to strict GB18030 detection.
+    }
+  }
+
+  try {
+    const decoded = decode('gb18030', bounded, isTruncated);
+    return {
+      text: decoded,
+      encoding: 'gb18030',
+      hadBom: false,
+      truncated: isTruncated
+    };
+  } catch (_) {
+    throw new Error('二进制文件或不支持的文本编码，暂不支持文本预览');
+  }
+}
+
+export class ZipPreviewTooLargeError extends Error {
+  readonly maxBytes: number;
+  readonly actualBytes: number | undefined;
+  constructor(actualBytes?: number, maxBytes: number = ZIP_PREVIEW_MAX_BYTES) {
+    const limitMb = Math.round(maxBytes / (1024 * 1024));
+    super('ZIP 压缩包超过 ' + limitMb + ' MB，暂不支持直接展开预览，可保存到文件查看。');
+    this.name = 'ZipPreviewTooLargeError';
+    this.maxBytes = maxBytes;
+    this.actualBytes = actualBytes;
+  }
+}
+
+export function isZipPreviewTooLargeError(error: Object | undefined): boolean {
+  if (error === undefined || error === null || typeof error !== 'object') return false;
+  if (error instanceof ZipPreviewTooLargeError) return true;
+  const row = error as Record<string, Object>;
+  return row.name === 'ZipPreviewTooLargeError';
+}
+
+export function parseContentLengthHeader(headers: Object | undefined): number | undefined {
+  if (headers === undefined || headers === null || typeof headers !== 'object' || Array.isArray(headers)) {
+    return undefined;
+  }
+  const map = headers as Record<string, Object>;
+  let resolved: number | undefined = undefined;
+  for (const key of Object.keys(map)) {
+    if (key.toLowerCase() !== 'content-length') continue;
+    const rawValue = map[key];
+    let parsed: number | undefined = undefined;
+    if (typeof rawValue === 'string') {
+      const trimmed = rawValue.trim();
+      if (/^\d+$/.test(trimmed)) {
+        const num = Number(trimmed);
+        if (Number.isSafeInteger(num) && num >= 0) parsed = num;
+      }
+    } else if (typeof rawValue === 'number') {
+      if (Number.isSafeInteger(rawValue) && rawValue >= 0) parsed = rawValue;
+    } else if (Array.isArray(rawValue)) {
+      const arr = rawValue as Object[];
+      if (arr.length === 1 && typeof arr[0] === 'string') {
+        const trimmed = (arr[0] as string).trim();
+        if (/^\d+$/.test(trimmed)) {
+          const num = Number(trimmed);
+          if (Number.isSafeInteger(num) && num >= 0) parsed = num;
+        }
+      }
+    }
+    if (parsed === undefined) return undefined;
+    if (resolved !== undefined && resolved !== parsed) return undefined;
+    resolved = parsed;
+  }
+  return resolved;
+}
+
+export function checkZipPreviewByteLength(
+  byteLength: number | undefined,
+  maxBytes: number = ZIP_PREVIEW_MAX_BYTES
+): void {
+  if (byteLength === undefined || !Number.isFinite(byteLength)) return;
+  if (byteLength > maxBytes) {
+    throw new ZipPreviewTooLargeError(byteLength, maxBytes);
+  }
+}
 
 export interface MarkdownChunk {
   text: string;
@@ -84,7 +308,8 @@ export function splitMarkdown(source: string, targetChars: number = CHUNK_TARGET
     chars = 0;
   };
 
-  for (const line of source.split('\n')) {
+  const normalizedSource = source.startsWith('\uFEFF') ? source.slice(1) : source;
+  for (const line of normalizedSource.split('\n')) {
     if (closes !== undefined) {
       if (closes(line)) closes = undefined;
     } else if (first && FRONTMATTER_OPEN.test(line)) {
@@ -425,6 +650,9 @@ function decodeUtf8Bytes(bytes: Uint8Array): string {
 }
 
 export function parseZipEntries(buffer: ArrayBuffer): ZipEntry[] {
+  if (buffer.byteLength > ZIP_PREVIEW_MAX_BYTES) {
+    throw new ZipPreviewTooLargeError(buffer.byteLength, ZIP_PREVIEW_MAX_BYTES);
+  }
   const bytes = new Uint8Array(buffer);
   if (bytes.length < 22) throw new Error('ZIP 文件不完整或格式无效');
   const minPos = Math.max(0, bytes.length - 65557);

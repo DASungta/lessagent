@@ -46,12 +46,17 @@ test('appearance persists, restores and retains prior mode after a failed flush'
   delete globalThis.__r7prefs;
 });
 
-test('follow-up preference only changes automatic delivery while running',()=>{
+test('follow-up preference only changes automatic delivery while running and queues while stop is pending',()=>{
  assert.equal(settings.followUpDelivery('auto',false,'queue'),'auto');
  assert.equal(settings.followUpDelivery('auto',true,'queue'),'queue');
  assert.equal(settings.followUpDelivery('auto',true,'steer'),'steer');
  assert.equal(settings.followUpDelivery('queue',true,'steer'),'queue');
  assert.equal(settings.followUpDelivery('steer',false,'queue'),'steer');
+ assert.equal(settings.followUpDelivery('auto',true,'steer',true),'queue');
+ assert.equal(settings.followUpDelivery('steer',true,'steer',true),'queue');
+ assert.equal(settings.followUpDelivery('queue',true,'steer',true),'queue');
+ assert.equal(settings.followUpDelivery('auto',false,'steer',true),'auto');
+ assert.equal(settings.followUpDelivery('steer',false,'queue',true),'steer');
  assert.throws(()=>settings.followUpDelivery('auto',true,'invalid'));
 });
 

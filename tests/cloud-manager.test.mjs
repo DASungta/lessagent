@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { cloudUrl } from './load-cloud.mjs';
 import { compile, data } from './load-core.mjs';
 const cloud = await import(cloudUrl);
+const powerPolicyUrl = data(compile(await readFile(new URL('../entry/src/main/ets/protocol/PowerPolicy.ts', import.meta.url), 'utf8')));
 
 const officialKey = 'pk_live_Y2xlcmsudDMuY29kZXMk';
 const customKey = 'pk_test_' + Buffer.from('clerk.custom.test$').toString('base64');
@@ -18,6 +19,8 @@ async function loadManager(options = {}) {
   let relayCleared = 0;
   let envTokensCleared = [];
   let signOutCalls = 0;
+  let listCalls = 0;
+  let statusCalls = 0;
   let relayEnvList = options.environments || [{
     environmentId: 'env-1',
     label: 'Mac Studio',
@@ -106,10 +109,12 @@ async function loadManager(options = {}) {
   class FakeRelay {
     constructor(cfg, accountId, readToken) { this.relayUrl = cfg.relay.url; this.accountId = accountId; this.readToken = readToken; }
     async listEnvironments() {
+      listCalls++;
       if (refreshError) throw refreshError;
       return relayEnvList;
     }
     async status(env) {
+      statusCalls++;
       return { environmentId: env.environmentId, endpoint: env.endpoint, status: 'online', checkedAt: Date.now(), error: '', traceId: '', offlineReason: '', descriptorEnvironmentId: env.environmentId };
     }
   }
@@ -166,6 +171,7 @@ async function loadManager(options = {}) {
     .replace("import { url, util } from '@kit.ArkTS';", 'const { url, util } = globalThis.__cloudMgr;')
     .replace("from '../protocol/Cloud';", 'from ' + JSON.stringify(cloudUrl) + ';')
     .replace("import { EnvironmentEntry } from '../protocol/Environment';", '')
+    .replace("from '../protocol/PowerPolicy';", 'from ' + JSON.stringify(powerPolicyUrl) + ';')
     .replace("import { environments } from './EnvironmentRegistry';", 'const { environments } = globalThis.__cloudMgr;')
     .replace("import { CloudEnvironmentTokenStore, RelayTokenStore } from '../storage/CloudStores';",
       'const { CloudEnvironmentTokenStore, RelayTokenStore } = globalThis.__cloudMgr;')
@@ -185,6 +191,8 @@ async function loadManager(options = {}) {
     getRelayCleared: () => relayCleared,
     getEnvTokensCleared: () => envTokensCleared,
     getSignOutCalls: () => signOutCalls,
+    getListCalls: () => listCalls,
+    getStatusCalls: () => statusCalls,
     setRefreshError: (err) => { refreshError = err; }
   };
 }
@@ -247,4 +255,53 @@ test('CloudManager deactivates session cleanly when refresh receives CloudSessio
   assert.equal(ctx.manager.signedIn, false);
   assert.equal(ctx.getActiveAccount(), '');
   assert.match(ctx.manager.error, /登录已过期/);
+});
+
+test('CloudManager onForeground respects 60s refresh cooldown across brief background switches and refreshes after cooldown expires', async () => {
+  const realNow = Date.now;
+  let fakeNow = 1000000;
+  Date.now = () => fakeNow;
+  try {
+    const ctx = await loadManager({ directComplete: true });
+    await ctx.manager.initialize();
+    await ctx.manager.startEmailSignIn('alice@example.test');
+    assert.equal(ctx.getListCalls(), 1);
+    assert.equal(ctx.getStatusCalls(), 1);
+
+    // Brief 2s background switch within 60s cooldown -> skipped
+    ctx.manager.onBackground();
+    fakeNow += 2000;
+    await ctx.manager.onForeground();
+    assert.equal(ctx.getListCalls(), 1);
+    assert.equal(ctx.getStatusCalls(), 1);
+
+    // Another switch at +59s -> still within 60s cooldown, skipped
+    ctx.manager.onBackground();
+    fakeNow += 57000;
+    await ctx.manager.onForeground();
+    assert.equal(ctx.getListCalls(), 1);
+
+    // At +60s -> cooldown expired, refreshes again
+    ctx.manager.onBackground();
+    fakeNow += 1000;
+    await ctx.manager.onForeground();
+    assert.equal(ctx.getListCalls(), 2);
+    assert.equal(ctx.getStatusCalls(), 2);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('CloudManager onForeground retries immediately when initial refresh failed (lastRefreshAt === 0)', async () => {
+  const ctx = await loadManager({ directComplete: true, refreshError: new Error('network offline') });
+  await ctx.manager.initialize();
+  await ctx.manager.startEmailSignIn('alice@example.test');
+  assert.equal(ctx.getListCalls(), 1);
+  assert.equal(ctx.manager.environments.length, 0);
+
+  ctx.setRefreshError(undefined);
+  ctx.manager.onBackground();
+  await ctx.manager.onForeground();
+  assert.equal(ctx.getListCalls(), 2);
+  assert.equal(ctx.manager.environments.length, 1);
 });

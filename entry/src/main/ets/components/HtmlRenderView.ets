@@ -1,15 +1,21 @@
 import { webview } from '@kit.ArkWeb';
 import {
   harmonyHtmlRenderTheme,
+  HTML_RENDER_IMAGE_TAP_MAX_DURATION_MS,
+  HTML_RENDER_IMAGE_TAP_MAX_TRAVEL_VP,
   HtmlRenderEntry,
+  HtmlRenderImageRequest,
   htmlRenderFallbackCssScript,
   htmlRenderFrameHeight,
+  htmlRenderInspectTappedImageScript,
   htmlRenderNestedScrollPolicy,
   htmlRenderOverScrollPolicy,
   htmlRenderThemeFragment,
   htmlRenderThemeMessageJson,
   isSafeExternalHttpUrl,
+  isSafeHtmlRenderImageSrc,
   readHtmlRenderOverflow,
+  resolveNativeHtmlRenderImageTap,
   shouldAllowHtmlRenderNavigation,
   shouldOpenHtmlExternalLink,
   stripUrlFragment
@@ -52,6 +58,7 @@ export struct HtmlRenderWebView {
   @StorageProp('t3SystemColorMode') @Watch('onDarkModeChange') systemColorMode: number = -1;
   @StorageProp('t3AppearanceMode') @Watch('onDarkModeChange') appearanceMode: string = '';
   onOpenExternalLink: (url: string) => void = () => {};
+  onOpenImage: (request: HtmlRenderImageRequest) => void = () => {};
   onLoadError: () => void = () => {};
   onMeasuredContent: (height: number, overflowY: boolean) => void = () => {};
 
@@ -62,6 +69,12 @@ export struct HtmlRenderWebView {
   private appliedDarkMode: boolean = false;
   private probeTimer: number = 0;
   private alive: boolean = false;
+  private generation: number = 0;
+  private tapSeq: number = 0;
+  private tapActive: boolean = false;
+  private tapStartX: number = 0;
+  private tapStartY: number = 0;
+  private tapStartAt: number = 0;
   @State loaded: boolean = false;
   @State overflowY: boolean = false;
   @State renderKey: number = 0;
@@ -73,14 +86,146 @@ export struct HtmlRenderWebView {
     return this.systemColorMode === 0;
   }
 
+  private resetDocumentSession(): void {
+    this.generation += 1;
+    this.tapSeq += 1;
+    this.tapActive = false;
+    this.tapStartAt = 0;
+  }
+
+  private handlePageBegin(): void {
+    this.resetDocumentSession();
+  }
+
+  private handleTouchEvent(event: TouchEvent): void {
+    if (!event) return;
+    const touches = event.touches || [];
+    const maxTravelSq = HTML_RENDER_IMAGE_TAP_MAX_TRAVEL_VP * HTML_RENDER_IMAGE_TAP_MAX_TRAVEL_VP;
+    if (event.type === TouchType.Down) {
+      this.tapSeq += 1;
+      if (touches.length === 1) {
+        this.tapActive = true;
+        this.tapStartX = touches[0].x;
+        this.tapStartY = touches[0].y;
+        this.tapStartAt = Date.now();
+      } else {
+        this.tapActive = false;
+        this.tapStartAt = 0;
+      }
+      return;
+    }
+    if (event.type === TouchType.Move) {
+      if (!this.tapActive) return;
+      if (touches.length !== 1) {
+        this.tapActive = false;
+        this.tapStartAt = 0;
+        return;
+      }
+      const dx = touches[0].x - this.tapStartX;
+      const dy = touches[0].y - this.tapStartY;
+      if (dx * dx + dy * dy > maxTravelSq) {
+        this.tapActive = false;
+        this.tapStartAt = 0;
+      }
+      return;
+    }
+    if (event.type === TouchType.Cancel) {
+      this.tapSeq += 1;
+      this.tapActive = false;
+      this.tapStartAt = 0;
+      return;
+    }
+    if (event.type === TouchType.Up) {
+      this.tapSeq += 1;
+      const changed = event.changedTouches || [];
+      let qualified = false;
+      let tapX = 0;
+      let tapY = 0;
+      if (this.tapActive && touches.length <= 1 && changed.length === 1) {
+        const pt = changed[0];
+        const dx = pt.x - this.tapStartX;
+        const dy = pt.y - this.tapStartY;
+        const duration = Date.now() - this.tapStartAt;
+        if (
+          Number.isFinite(pt.x) &&
+          Number.isFinite(pt.y) &&
+          dx * dx + dy * dy <= maxTravelSq &&
+          duration >= 0 &&
+          duration <= HTML_RENDER_IMAGE_TAP_MAX_DURATION_MS
+        ) {
+          qualified = true;
+          tapX = pt.x;
+          tapY = pt.y;
+        }
+      }
+      this.tapActive = false;
+      this.tapStartAt = 0;
+      if (qualified) {
+        this.inspectNativeImageTap(tapX, tapY);
+      }
+      if (this.nested && this.loaded) {
+        this.scheduleProbe(180);
+      }
+    }
+  }
+
+  private inspectNativeImageTap(tapX: number, tapY: number): void {
+    const seq = ++this.tapSeq;
+    if (!this.isHtmlRender || !this.alive || !this.loaded || !this.onOpenImage) {
+      return;
+    }
+    let hit: webview.HitTestValue | undefined = undefined;
+    try {
+      hit = this.controller.getLastHitTest();
+    } catch (_) {
+      return;
+    }
+    if (!hit || hit.type !== webview.WebHitTestType.Img) {
+      return;
+    }
+    const hitType: number = hit.type as number;
+    const nativeExtra = typeof hit.extra === 'string' ? hit.extra.trim() : '';
+    if (nativeExtra.length === 0 || !isSafeHtmlRenderImageSrc(nativeExtra)) {
+      return;
+    }
+    const tapGen = this.generation;
+    const script = htmlRenderInspectTappedImageScript(tapX, tapY, nativeExtra);
+    try {
+      void this.controller.runJavaScript(script).then((raw: string) => {
+        if (!this.alive || !this.loaded || !this.isHtmlRender || tapGen !== this.generation || seq !== this.tapSeq) {
+          return;
+        }
+        const req = resolveNativeHtmlRenderImageTap(hitType, nativeExtra, raw);
+        if (!req) return;
+        this.onOpenImage(req);
+      }).catch(() => {
+        if (!this.alive || !this.loaded || !this.isHtmlRender || tapGen !== this.generation || seq !== this.tapSeq) {
+          return;
+        }
+        const req = resolveNativeHtmlRenderImageTap(hitType, nativeExtra, '');
+        if (!req) return;
+        this.onOpenImage(req);
+      });
+    } catch (_) {
+      if (!this.alive || !this.loaded || !this.isHtmlRender || tapGen !== this.generation || seq !== this.tapSeq) {
+        return;
+      }
+      const req = resolveNativeHtmlRenderImageTap(hitType, nativeExtra, '');
+      if (!req) return;
+      this.onOpenImage(req);
+    }
+  }
+
   aboutToAppear(): void {
     this.alive = true;
+    this.resetDocumentSession();
     this.appliedDarkMode = this.isDarkTheme();
     this.initialLoadedUrl = this.buildLoadUrl();
   }
 
   aboutToDisappear(): void {
     this.alive = false;
+    this.resetDocumentSession();
     if (this.probeTimer) {
       clearTimeout(this.probeTimer);
       this.probeTimer = 0;
@@ -97,6 +242,7 @@ export struct HtmlRenderWebView {
     this.crashes = 0;
     this.loaded = false;
     this.overflowY = false;
+    this.resetDocumentSession();
     this.appliedDarkMode = this.isDarkTheme();
     this.initialLoadedUrl = this.buildLoadUrl();
     if (this.controllerAttached && this.initialLoadedUrl) {
@@ -174,6 +320,7 @@ export struct HtmlRenderWebView {
     this.loaded = false;
     this.overflowY = false;
     this.controllerAttached = false;
+    this.resetDocumentSession();
     this.controller = new webview.WebviewController();
     this.initialLoadedUrl = this.buildLoadUrl();
     this.renderKey += 1;
@@ -260,9 +407,13 @@ export struct HtmlRenderWebView {
               const gesture = req ? req.isRequestGesture() : false;
               if (this.isHtmlRender) {
                 if (shouldAllowHtmlRenderNavigation(reqUrl, this.uri, mainFrame)) {
+                  if (mainFrame) {
+                    this.resetDocumentSession();
+                  }
                   return false;
                 }
                 if (shouldOpenHtmlExternalLink(reqUrl, gesture, mainFrame)) {
+                  this.tapSeq += 1;
                   this.onOpenExternalLink(reqUrl);
                 }
                 return true;
@@ -271,9 +422,11 @@ export struct HtmlRenderWebView {
                 return !shouldAllowHtmlRenderNavigation(reqUrl, this.uri, false);
               }
               if (this.allowWorkspaceFileNavigation(reqUrl)) {
+                this.resetDocumentSession();
                 return false;
               }
               if (shouldOpenHtmlExternalLink(reqUrl, gesture, mainFrame)) {
+                this.tapSeq += 1;
                 this.onOpenExternalLink(reqUrl);
               }
               return true;
@@ -282,8 +435,12 @@ export struct HtmlRenderWebView {
               event.handler.setWebController(null);
               const targetUrl = event.targetUrl || '';
               if (shouldOpenHtmlExternalLink(targetUrl, event.isUserTrigger === true, true)) {
+                this.tapSeq += 1;
                 this.onOpenExternalLink(targetUrl);
               }
+            })
+            .onPageBegin(() => {
+              this.handlePageBegin();
             })
             .onPageEnd(() => {
               this.loaded = true;
@@ -303,9 +460,7 @@ export struct HtmlRenderWebView {
               }
             })
             .onTouch((event: TouchEvent) => {
-              if (this.nested && this.loaded && event.type === TouchType.Up) {
-                this.scheduleProbe(180);
-              }
+              this.handleTouchEvent(event);
             })
             .onErrorReceive((event: OnErrorReceiveEvent) => {
               if (event && event.request && !event.request.isMainFrame()) return;
@@ -352,6 +507,7 @@ export struct ThreadHtmlRenderCard {
   @Prop @Watch('onScopeChange') scopeKey: string = '';
   onOpenFullscreen: (entry: HtmlRenderEntry, uri: string) => void = () => {};
   onOpenExternalLink: (url: string) => void = () => {};
+  onOpenImage: (request: HtmlRenderImageRequest) => void = () => {};
 
   @State uri: string = '';
   @State loading: boolean = false;
@@ -467,6 +623,7 @@ export struct ThreadHtmlRenderCard {
               nested: true,
               isHtmlRender: true,
               onOpenExternalLink: this.onOpenExternalLink,
+              onOpenImage: this.onOpenImage,
               onLoadError: () => this.handleLoadError(),
               onMeasuredContent: (height: number, _overflowY: boolean) => {
                 if (height > 0 && height <= 2000 && Math.abs(height - this.measuredHeight) > 8) {

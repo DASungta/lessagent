@@ -17,9 +17,15 @@ export function diagnosticSummary(version: string, environments: number, project
   return `简码 (LessAgent)\n客户端版本: ${version}\n环境数: ${environments}\n项目数: ${projects}\n归档会话数: ${archived}\n平台: HarmonyOS\n不包含地址、账号、凭据或消息内容。`;
 }
 
-export function followUpDelivery(selected: string, running: boolean, preference: string): string {
+export function followUpDelivery(
+  selected: string,
+  running: boolean,
+  preference: string,
+  stopPending: boolean = false
+): string {
   if (!['queue', 'steer'].includes(preference) || !['auto', 'queue', 'steer'].includes(selected)) {
     throw new Error('消息发送方式无效');
   }
+  if (running && stopPending) return 'queue';
   return selected === 'auto' && running ? preference : selected;
 }

@@ -2,9 +2,11 @@ import { webSocket } from '@kit.NetworkKit';
 import { image } from '@kit.ImageKit';
 import { record, text } from '../protocol/Wire';
 import { shouldBypassSystemProxy } from '../protocol/Hosts';
-import { PreviewViewport, PreviewControl, previewStreamViewport, previewControl, previewCanSend,
+import { PreviewViewport, PreviewControl, PreviewSelectMenu, previewStreamViewport, previewControl, previewCanSend,
   previewJpeg, previewSourceOversized, previewDecodeSize, previewOutputSize,
-  PREVIEW_MAX_MESSAGE_CHARS, PREVIEW_MAX_CONSECUTIVE_OVERSIZE_FRAMES } from '../protocol/Preview';
+  parsePreviewSelectMenuSafe, previewJsonMessageType, previewSelectMenuClosedId,
+  PREVIEW_MAX_MESSAGE_CHARS, PREVIEW_MAX_SELECT_MESSAGE_CHARS,
+  PREVIEW_MAX_CONSECUTIVE_OVERSIZE_FRAMES, PREVIEW_SELECT_MENU_OVERSIZED_NOTICE } from '../protocol/Preview';
 
 interface PreviewFramePacket { bytes: ArrayBuffer; viewportRevision: number; }
 
@@ -13,10 +15,13 @@ export class PreviewStream {
   onFrameSkipped: () => void = () => {};
   onViewport: (viewport: PreviewViewport) => void = () => {};
   onControl: (control: PreviewControl) => void = () => {};
+  onSelectMenu: (menu: PreviewSelectMenu | undefined) => void = () => {};
   onStatus: (status: string) => void = () => {};
+  onNotice: (notice: string) => void = () => {};
   onFailure: (message: string) => void = () => {};
   private socket: webSocket.WebSocket | undefined = undefined;
   private control: PreviewControl | undefined = undefined;
+  private activeSelectMenuId: string = '';
   private generation: number = 0;
   private decoding: boolean = false;
   private viewportRevision: number = 0;
@@ -66,18 +71,57 @@ export class PreviewStream {
   stop(): void {
     this.generation++;
     const socket = this.socket; this.socket = undefined; this.control = undefined;
+    this.activeSelectMenuId = '';
     this.pending = undefined; this.decoding = false; this.consecutiveOversized = 0;
     if (socket) void socket.close().catch(() => {});
   }
   private fail(message: string): void { this.stop(); this.onFailure(message); }
   private message(data: string): void {
-    if (data.length > PREVIEW_MAX_MESSAGE_CHARS) throw new Error('预览控制消息超过限额');
+    if (data.length > PREVIEW_MAX_SELECT_MESSAGE_CHARS) {
+      if (previewJsonMessageType(data) === 'selectMenu') {
+        if (!previewCanSend(this.control, 'selectMenu')) return;
+        this.activeSelectMenuId = '';
+        this.onSelectMenu(undefined);
+        this.onNotice(PREVIEW_SELECT_MENU_OVERSIZED_NOTICE);
+        return;
+      }
+      throw new Error('预览控制消息超过限额');
+    }
     const value = record(JSON.parse(data)); const type = text(value.type);
+    if (type !== 'selectMenu' && data.length > PREVIEW_MAX_MESSAGE_CHARS) throw new Error('预览控制消息超过限额');
     if (type === 'viewport') {
       this.viewportRevision++;
       this.onViewport(previewStreamViewport(value.width, value.height));
     }
-    else if (type === 'control') { this.control = previewControl(value); this.onControl(this.control); }
+    else if (type === 'control') {
+      this.control = previewControl(value);
+      if (this.control.controller !== 'you' && this.activeSelectMenuId) {
+        this.activeSelectMenuId = '';
+        this.onSelectMenu(undefined);
+      }
+      this.onControl(this.control);
+    }
+    else if (type === 'selectMenu') {
+      if (!previewCanSend(this.control, 'selectMenu')) return;
+      const parsed = parsePreviewSelectMenuSafe(value, data.length);
+      if (parsed.ok && parsed.menu) {
+        this.activeSelectMenuId = parsed.menu.id;
+        this.onSelectMenu(parsed.menu);
+      } else if (parsed.oversized) {
+        this.activeSelectMenuId = '';
+        this.onSelectMenu(undefined);
+        this.onNotice(parsed.reason);
+      } else {
+        throw new Error(parsed.reason);
+      }
+    }
+    else if (type === 'selectMenuClosed') {
+      const id = previewSelectMenuClosedId(value);
+      if (id && id === this.activeSelectMenuId) {
+        this.activeSelectMenuId = '';
+        this.onSelectMenu(undefined);
+      }
+    }
     else if (type === 'fileChooser') this.onStatus('远端要求上传文件；当前请在桌面端处理');
     else if (type === 'download') this.onStatus('远端已产生下载；当前请在桌面端处理');
   }
@@ -145,7 +189,12 @@ export class PreviewStream {
     if (!this.alive() || !this.socket) { this.stop(); throw new Error('预览连接已失效'); }
     const payload = record(input);
     if (!previewCanSend(this.control, text(payload.type))) throw new Error('请先取得远端控制权');
-    const data = JSON.stringify(input);
+    let data = '';
+    try {
+      data = JSON.stringify(input);
+    } catch (_) {
+      throw new Error('预览输入格式无效');
+    }
     if (data.length > 16384) throw new Error('预览输入超过限额');
     const generation = this.generation;
     try {

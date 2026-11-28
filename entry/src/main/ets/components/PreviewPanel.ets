@@ -1,10 +1,12 @@
 import { image } from '@kit.ImageKit';
-import { FontSize, LineHeight, Radius, Sizes, Space, Weight } from '../common/Theme';
+import { FontSize, LineHeight, Opacity, Radius, Sizes, Space, Weight } from '../common/Theme';
 import { AppButton } from './ui/AppButton';
 import { TopBar } from './ui/TopBar';
 import { PreviewStream } from '../services/PreviewStream';
-import { PreviewViewport, PreviewControl, PreviewTab, PreviewResizeViewport, PreviewResizeChoice, PreviewZoomResult,
+import { PreviewViewport, PreviewControl, PreviewDialog, PreviewSelectMenu, PreviewSelectOption,
+  PreviewTab, PreviewResizeViewport, PreviewResizeChoice, PreviewZoomResult,
   DEFAULT_PREVIEW_ZOOM_FACTOR, PREVIEW_RESIZE_CHOICES, PREVIEW_ZOOM_LEVELS, previewFrameMatchesViewport,
+  previewDialogDraftReset, previewDialogResponse, previewSelectMenuResponse,
   previewHistory, previewPoint, previewMouse, previewKey, previewNavigation } from '../protocol/Preview';
 
 interface PreviewAction { type: string; text?: string; delta?: number; url?: string; }
@@ -59,6 +61,11 @@ export struct PreviewPanel {
   @State resizeChoice: number = 0;
   @State viewportLabel: string = '';
   @State toolsOpen: boolean = false;
+  @State dialog: PreviewDialog | null = null;
+  @State dialogPromptText: string = '';
+  @State authUsername: string = '';
+  @State authPassword: string = '';
+  @State selectMenu: PreviewSelectMenu | undefined = undefined;
   private stopWatching: (() => void) | undefined = undefined;
   private listing: boolean = false;
   private listAgain: boolean = false;
@@ -90,8 +97,16 @@ export struct PreviewPanel {
       void this.refreshTabs();
     }
   }
+  private clearInteractiveOverlays(): void {
+    this.dialog = null;
+    this.dialogPromptText = '';
+    this.authUsername = '';
+    this.authPassword = '';
+    this.selectMenu = undefined;
+  }
   private foregroundChanged(): void {
     if (this.foreground) return;
+    this.clearInteractiveOverlays();
     this.disconnect();
     this.status = '应用进入后台，画面已断开；返回后请手动连接';
   }
@@ -105,9 +120,27 @@ export struct PreviewPanel {
     if (this.firstFrameTimer) clearTimeout(this.firstFrameTimer);
     this.firstFrameTimer = 0; this.waitingForFrame = false; this.firstFrameTimedOut = false;
   }
+  private startFirstFrameWait(generation: number): void {
+    if (this.firstFrameTimer) {
+      clearTimeout(this.firstFrameTimer);
+      this.firstFrameTimer = 0;
+    }
+    this.waitingForFrame = true;
+    this.firstFrameTimedOut = false;
+    this.firstFrameTimer = setTimeout(() => {
+      this.firstFrameTimer = 0;
+      if (generation === this.generation && this.waitingForFrame) {
+        this.firstFrameTimedOut = true;
+        if (this.repairBlocked()) {
+          this.pendingAdjustment = ''; this.expectedViewport = undefined;
+        }
+      }
+    }, 12000) as number;
+  }
   private disconnect(keepFrame: boolean = false): void {
     this.generation++; this.busy = false;
     this.finishFirstFrameWait();
+    this.clearInteractiveOverlays();
     this.stopWatching?.(); this.stopWatching = undefined; this.listing = false; this.listAgain = false;
     this.stream?.stop(); this.stream = undefined;
     this.canOperate = false; this.controlling = false; this.serverControlGeneration = -1; this.hasTouch = false;
@@ -148,16 +181,7 @@ export struct PreviewPanel {
       if (generation !== this.generation || !this.foreground || !this.isCurrent()) return;
       const stream = new PreviewStream((): boolean => generation === this.generation && this.foreground && this.isCurrent());
       this.stream = stream;
-      this.waitingForFrame = true;
-      this.firstFrameTimer = setTimeout(() => {
-        this.firstFrameTimer = 0;
-        if (generation === this.generation && this.waitingForFrame) {
-          this.firstFrameTimedOut = true;
-          if (this.repairBlocked()) {
-            this.pendingAdjustment = ''; this.expectedViewport = undefined;
-          }
-        }
-      }, 12000) as number;
+      this.startFirstFrameWait(generation);
       if (createdTabId) {
         this.firstFrameRetryTimer = setTimeout(() => {
           this.firstFrameRetryTimer = 0;
@@ -198,6 +222,7 @@ export struct PreviewPanel {
       };
       stream.onControl = (control: PreviewControl): void => {
         if (generation !== this.generation) return;
+        const previousDialog = this.dialog;
         if (control.controller === 'agent' || control.controller === 'another-viewer') this.cancelFirstFrameRetry();
         if (this.serverControlGeneration !== control.generation || this.canOperate !== control.canOperate ||
           this.controlling !== (control.controller === 'you')) {
@@ -207,12 +232,55 @@ export struct PreviewPanel {
         this.canOperate = control.canOperate; this.controlling = control.controller === 'you';
         this.serverControlGeneration = control.generation;
         this.controller = control.controller;
-        if (control.dialog) this.error = '远端网页有对话框待处理，请在桌面端处理';
+        const nextDraft = previewDialogDraftReset(this.dialog, control.dialog, {
+          promptText: this.dialogPromptText,
+          username: this.authUsername,
+          password: this.authPassword
+        });
+        this.dialogPromptText = nextDraft.promptText;
+        this.authUsername = nextDraft.username;
+        this.authPassword = nextDraft.password;
+        this.dialog = control.dialog;
+        if (control.dialog !== null) {
+          this.hasTouch = false;
+          this.selectMenu = undefined;
+        }
+        if (control.dialog !== null && control.dialog.type === 'auth') {
+          this.cancelFirstFrameRetry();
+          if (this.firstFrameTimer) {
+            clearTimeout(this.firstFrameTimer);
+            this.firstFrameTimer = 0;
+          }
+          this.firstFrameTimedOut = false;
+          this.status = '等待登录验证';
+        } else if (previousDialog !== null && control.dialog === null && (!this.frame || this.waitingForFrame)) {
+          this.startFirstFrameWait(generation);
+          this.status = '已连接，等待画面';
+        }
+        if (control.controller !== 'you') {
+          this.selectMenu = undefined;
+          this.authPassword = '';
+        }
+      };
+      stream.onSelectMenu = (menu: PreviewSelectMenu | undefined): void => {
+        if (generation !== this.generation || !this.foreground || !this.isCurrent()) return;
+        if (!menu || !this.controlling) {
+          this.selectMenu = undefined;
+          return;
+        }
+        this.hasTouch = false;
+        this.selectMenu = menu;
       };
       stream.onStatus = (status: string): void => { if (generation !== this.generation) return; this.status = status; };
+      stream.onNotice = (notice: string): void => {
+        if (generation !== this.generation || !this.foreground || !this.isCurrent()) return;
+        this.selectMenu = undefined;
+        this.status = notice;
+      };
       stream.onFailure = (message: string): void => {
         if (generation !== this.generation) return;
         this.finishFirstFrameWait();
+        this.clearInteractiveOverlays();
         this.pendingAdjustment = ''; this.error = message; this.canOperate = false; this.controlling = false; this.status = '画面已停止';
         this.controller = ''; this.hasTouch = false;
       };
@@ -262,6 +330,7 @@ export struct PreviewPanel {
     if (this.busy || !this.foreground || !this.isCurrent() || tabId === this.tabId) return;
     const tab = this.tabs.find((item: PreviewTab): boolean => item.tabId === tabId);
     if (!tab) return;
+    this.clearInteractiveOverlays();
     this.disconnect(); this.tabId = tab.tabId; this.address = tab.url; this.input = '';
     this.addressDirty = false; this.addressEditing = false;
     this.frameCount = 0; this.error = ''; this.onTab(tab.tabId);
@@ -269,6 +338,7 @@ export struct PreviewPanel {
   }
   private newTab(): void {
     if (this.busy || !this.foreground || !this.isCurrent()) return;
+    this.clearInteractiveOverlays();
     this.disconnect(); this.tabId = ''; this.address = ''; this.input = '';
     this.addressDirty = false; this.addressEditing = false;
     this.frameCount = 0; this.error = ''; this.onTab('');
@@ -404,9 +474,13 @@ export struct PreviewPanel {
       tab.tabId === tabId ? { tabId: tab.tabId, url: tab.url, title: tab.title, viewport: tab.viewport, zoomFactor } : tab);
   }
   private inputSuspended(): boolean { return !!this.pendingAdjustment || this.frameSkipped || this.repairBlocked(); }
+  private canTakeControlDuringAdjustment(type: string): boolean {
+    return type === 'takeControl' && this.dialog !== null;
+  }
   private async send(input: PreviewAction): Promise<void> {
     const stream = this.stream;
-    if (!stream || this.busy || this.pendingAdjustment ||
+    if (!stream || this.busy ||
+      (this.pendingAdjustment && !this.canTakeControlDuringAdjustment(input.type)) ||
       (this.inputSuspended() && input.type !== 'takeControl' && input.type !== 'releaseControl')) return;
     this.cancelFirstFrameRetry();
     this.busy = true; this.error = '';
@@ -434,6 +508,10 @@ export struct PreviewPanel {
   private async touch(event: TouchEvent): Promise<void> {
     const stream = this.stream;
     const generation = this.generation; const revision = this.controlRevision;
+    if (this.dialog !== null || this.selectMenu !== undefined) {
+      this.hasTouch = false;
+      return;
+    }
     if (!stream || !this.hasInputLease(stream, generation, revision) || this.busy || this.inputSuspended() ||
       !this.frame || this.viewportPending || this.viewport.width <= 0) return;
     if (event.type === TouchType.Down && event.touches.length === 1) {
@@ -480,160 +558,449 @@ export struct PreviewPanel {
     return this.foreground && !this.busy && !this.inputSuspended() &&
       (this.tabId ? this.controlling : !!this.address.trim());
   }
+  private dialogTitle(dialog: PreviewDialog): string {
+    if (dialog.type === 'auth') return '需要登录验证';
+    if (dialog.type === 'prompt') return '网页输入提示';
+    if (dialog.type === 'confirm') return '网页确认';
+    if (dialog.type === 'beforeunload') return '离开此页面？';
+    return '网页提示';
+  }
+  private dialogAcceptLabel(dialog: PreviewDialog): string {
+    if (dialog.type === 'auth') return '登录';
+    if (dialog.type === 'beforeunload') return '离开';
+    return '确定';
+  }
+  private dialogCancelLabel(dialog: PreviewDialog): string {
+    if (dialog.type === 'beforeunload') return '留在此页';
+    return '取消';
+  }
+  private async submitDialog(accept: boolean): Promise<void> {
+    const activeDialog = this.dialog;
+    const stream = this.stream;
+    if (!activeDialog || !stream || !this.controlling || this.busy ||
+      !this.foreground || !this.isCurrent()) return;
+    const generation = this.generation;
+    const promptText = this.dialogPromptText;
+    const username = this.authUsername;
+    const password = this.authPassword;
+    // Wipe credential draft from reactive state before awaiting network I/O.
+    this.authPassword = '';
+    let payload: Record<string, Object>;
+    try {
+      payload = previewDialogResponse(activeDialog, accept, { promptText, username, password });
+    } catch (reason) {
+      this.error = (reason as Error).message;
+      return;
+    }
+    this.cancelFirstFrameRetry();
+    this.busy = true;
+    this.error = '';
+    try {
+      await stream.send(payload);
+    } catch (reason) {
+      if (generation === this.generation) this.error = (reason as Error).message;
+    } finally {
+      if (generation === this.generation) this.busy = false;
+    }
+  }
+  private async chooseSelectOption(index: number): Promise<void> {
+    const menu = this.selectMenu;
+    const stream = this.stream;
+    if (!menu || !stream || !this.controlling || this.busy || this.pendingAdjustment ||
+      !this.foreground || !this.isCurrent()) return;
+    const generation = this.generation;
+    let payload: Record<string, Object>;
+    try {
+      payload = previewSelectMenuResponse(menu, index);
+    } catch (reason) {
+      this.error = (reason as Error).message;
+      return;
+    }
+    this.selectMenu = undefined;
+    this.busy = true;
+    this.error = '';
+    try {
+      await stream.send(payload);
+    } catch (reason) {
+      if (generation === this.generation) this.error = (reason as Error).message;
+    } finally {
+      if (generation === this.generation) this.busy = false;
+    }
+  }
+  private dismissSelectMenu(): void {
+    this.selectMenu = undefined;
+  }
   build() {
-    Column() {
-      TopBar({
-        title: '浏览器预览',
-        showBack: true,
-        onBack: () => { this.cancelFirstFrameRetry(); this.onBack(); }
-      }) {
-        AppButton({
-          label: this.waitingForFrame || this.frame || this.error ? '重新连接' : '连接',
-          kind: 'primary',
-          compact: true,
-          disabled: !(this.foreground && !this.busy && !!this.tabId),
-          onTap: () => { void this.connect(); }
-        })
-      }
-
-      Column({ space: Space.xs }) {
-        Row({ space: Space.xs }) {
-          Select(this.tabs.map((tab: PreviewTab): SelectOption => ({ value: tab.title })))
-            .value(this.tabs.find((tab: PreviewTab): boolean => tab.tabId === this.tabId)?.title || '选择页面')
-            .layoutWeight(1).constraintSize({ minHeight: 40 }).enabled(!this.busy && this.foreground && this.tabs.length > 0)
-            .onSelect((index: number) => { if (this.tabs[index]) this.selectTab(this.tabs[index].tabId); })
-          Button('更多', { type: ButtonType.Normal }).constraintSize({ minWidth: 56, minHeight: 40 })
-            .padding({ left: Space.sm, right: Space.sm })
-            .fontSize(FontSize.callout).fontWeight(Weight.medium).borderRadius(Radius.button)
-            .backgroundColor($r('app.color.card')).fontColor($r('app.color.ink')).accessibilityText('更多页面操作')
-            .bindMenu([
-              { value: '更新标签列表', enabled: !this.busy && this.foreground, action: () => { void this.refreshTabs(); } },
-              { value: '新建标签', enabled: !this.busy && this.foreground, action: () => this.newTab() },
-              { value: '关闭远端页面', enabled: !!this.tabId && !this.busy, action: () => this.confirmCloseTab() }
-            ])
-        }.width('100%').alignItems(VerticalAlign.Center)
-
-        Row({ space: Space.xs }) {
-          TextInput({ placeholder: '远端网页地址，例如 http://localhost:3000', text: this.address })
-            .layoutWeight(1).constraintSize({ minHeight: 40 })
-            .fontSize(FontSize.body).fontColor($r('app.color.ink')).placeholderColor($r('app.color.placeholder'))
-            .backgroundColor(Color.Transparent).padding({ left: Space.xs, right: Space.xxs })
-            .onChange((value: string) => { if (value !== this.address) { this.address = value; this.addressDirty = true; } })
-            .onFocus(() => { this.addressEditing = true; })
-            .onBlur(() => { this.addressEditing = false; this.syncAddress(); })
+    Stack() {
+      Column() {
+        TopBar({
+          title: '浏览器预览',
+          showBack: true,
+          onBack: () => { this.cancelFirstFrameRetry(); this.onBack(); }
+        }) {
           AppButton({
-            label: '前往',
-            kind: 'secondary',
+            label: this.waitingForFrame || this.frame || this.error ? '重新连接' : '连接',
+            kind: 'primary',
             compact: true,
-            disabled: !this.canNavigate(),
-            onTap: () => this.navigate()
+            disabled: !(this.foreground && !this.busy && !!this.tabId),
+            onTap: () => { void this.connect(); }
           })
         }
-        .width('100%')
-        .padding({ left: Space.xs, right: 6, top: Space.xxs, bottom: Space.xxs })
-        .backgroundColor($r('app.color.card'))
-        .borderRadius(Radius.card)
-        .alignItems(VerticalAlign.Center)
 
-        Text((this.pendingAdjustment ? '等待' + this.pendingAdjustment + '后的画面' : this.status) +
-          (this.controller ? ' · ' + this.controlStatus() : '') +
-          (this.viewportLabel ? ' · ' + this.viewportLabel : '') + (this.frameCount ? ' · ' + this.frameCount + ' 帧' : ''))
-          .fontSize(FontSize.caption).lineHeight(LineHeight.caption)
-          .fontColor($r('app.color.muted')).width('100%')
-        if (this.error) {
-          Text(this.error).fontSize(FontSize.callout).lineHeight(LineHeight.callout).fontColor($r('app.color.danger')).width('100%')
-        }
-        if (this.frameSkipped) {
-          Text((this.frame ? '已跳过超限画面，当前显示上一帧。' : '已跳过超限画面。') +
-            (this.canZoom() ? '可换一个缩放比例。' : '等待可用画面。'))
-            .fontSize(FontSize.callout).lineHeight(LineHeight.callout).fontColor($r('app.color.muted')).width('100%')
-        }
-        if (this.repairBlocked() && !this.busy && !this.pendingAdjustment && !this.error) {
-          Text('恢复未确认，请选择不同的固定尺寸并应用。')
-            .fontSize(FontSize.callout).lineHeight(LineHeight.callout).fontColor($r('app.color.danger')).width('100%')
-        }
-        Stack() {
-          if (this.frame) Image(this.frame).objectFit(ImageFit.Contain).width('100%').height('100%')
-          else Text(this.firstFrameTimedOut ? '暂未收到可显示的画面，请点击重新连接' :
-            this.waitingForFrame ? '正在等待远端页面的首帧…' :
-            this.tabId ? '连接后显示所选页面' : '输入地址并前往，打开远端页面')
-            .fontSize(FontSize.body).lineHeight(LineHeight.body).fontColor($r('app.color.muted')).padding(Space.lg)
-        }.width('100%').layoutWeight(1).backgroundColor($r('app.color.card')).borderRadius(Radius.card).clip(true)
-          .onAreaChange((_, area: Area) => { this.displayWidth = Number(area.width); this.displayHeight = Number(area.height); })
-          .onTouch((event: TouchEvent) => { void this.touch(event); })
-        Flex({ wrap: FlexWrap.Wrap }) {
-          Button(this.controller === 'another-viewer' ? '等待释放' : this.controlling ? '释放控制' : '取得控制')
-            .constraintSize({ minWidth: Sizes.iconHit, minHeight: 40 }).flexGrow(1).fontSize(FontSize.callout).borderRadius(Radius.button)
-            .margin({ right: 6, bottom: Space.xxs })
+        Column({ space: Space.xs }) {
+          Row({ space: Space.xs }) {
+            Select(this.tabs.map((tab: PreviewTab): SelectOption => ({ value: tab.title })))
+              .value(this.tabs.find((tab: PreviewTab): boolean => tab.tabId === this.tabId)?.title || '选择页面')
+              .layoutWeight(1).constraintSize({ minHeight: 40 }).enabled(!this.busy && this.foreground && this.tabs.length > 0)
+              .onSelect((index: number) => { if (this.tabs[index]) this.selectTab(this.tabs[index].tabId); })
+            Button('更多', { type: ButtonType.Normal }).constraintSize({ minWidth: 56, minHeight: 40 })
+              .padding({ left: Space.sm, right: Space.sm })
+              .fontSize(FontSize.callout).fontWeight(Weight.medium).borderRadius(Radius.button)
+              .backgroundColor($r('app.color.card')).fontColor($r('app.color.ink')).accessibilityText('更多页面操作')
+              .bindMenu([
+                { value: '更新标签列表', enabled: !this.busy && this.foreground, action: () => { void this.refreshTabs(); } },
+                { value: '新建标签', enabled: !this.busy && this.foreground, action: () => this.newTab() },
+                { value: '关闭远端页面', enabled: !!this.tabId && !this.busy, action: () => this.confirmCloseTab() }
+              ])
+          }.width('100%').alignItems(VerticalAlign.Center)
+
+          Row({ space: Space.xs }) {
+            TextInput({ placeholder: '远端网页地址，例如 http://localhost:3000', text: this.address })
+              .layoutWeight(1).constraintSize({ minHeight: 40 })
+              .fontSize(FontSize.body).fontColor($r('app.color.ink')).placeholderColor($r('app.color.placeholder'))
+              .backgroundColor(Color.Transparent).padding({ left: Space.xs, right: Space.xxs })
+              .onChange((value: string) => { if (value !== this.address) { this.address = value; this.addressDirty = true; } })
+              .onFocus(() => { this.addressEditing = true; })
+              .onBlur(() => { this.addressEditing = false; this.syncAddress(); })
+            AppButton({
+              label: '前往',
+              kind: 'secondary',
+              compact: true,
+              disabled: !this.canNavigate(),
+              onTap: () => this.navigate()
+            })
+          }
+          .width('100%')
+          .padding({ left: Space.xs, right: 6, top: Space.xxs, bottom: Space.xxs })
+          .backgroundColor($r('app.color.card'))
+          .borderRadius(Radius.card)
+          .alignItems(VerticalAlign.Center)
+
+          Text((this.pendingAdjustment ? '等待' + this.pendingAdjustment + '后的画面' : this.status) +
+            (this.controller ? ' · ' + this.controlStatus() : '') +
+            (this.viewportLabel ? ' · ' + this.viewportLabel : '') + (this.frameCount ? ' · ' + this.frameCount + ' 帧' : ''))
+            .fontSize(FontSize.caption).lineHeight(LineHeight.caption)
+            .fontColor($r('app.color.muted')).width('100%')
+          if (this.error) {
+            Text(this.error).fontSize(FontSize.callout).lineHeight(LineHeight.callout).fontColor($r('app.color.danger')).width('100%')
+          }
+          if (this.frameSkipped) {
+            Text((this.frame ? '已跳过超限画面，当前显示上一帧。' : '已跳过超限画面。') +
+              (this.canZoom() ? '可换一个缩放比例。' : '等待可用画面。'))
+              .fontSize(FontSize.callout).lineHeight(LineHeight.callout).fontColor($r('app.color.muted')).width('100%')
+          }
+          if (this.repairBlocked() && !this.busy && !this.pendingAdjustment && !this.error) {
+            Text('恢复未确认，请选择不同的固定尺寸并应用。')
+              .fontSize(FontSize.callout).lineHeight(LineHeight.callout).fontColor($r('app.color.danger')).width('100%')
+          }
+          Stack() {
+            if (this.frame) Image(this.frame).objectFit(ImageFit.Contain).width('100%').height('100%')
+            else Text(this.dialog !== null && this.dialog.type === 'auth' ? '等待登录验证…' :
+              this.firstFrameTimedOut ? '暂未收到可显示的画面，请点击重新连接' :
+              this.waitingForFrame ? '正在等待远端页面的首帧…' :
+              this.tabId ? '连接后显示所选页面' : '输入地址并前往，打开远端页面')
+              .fontSize(FontSize.body).lineHeight(LineHeight.body).fontColor($r('app.color.muted')).padding(Space.lg)
+          }.width('100%').layoutWeight(1).backgroundColor($r('app.color.card')).borderRadius(Radius.card).clip(true)
+            .onAreaChange((_, area: Area) => { this.displayWidth = Number(area.width); this.displayHeight = Number(area.height); })
+            .onTouch((event: TouchEvent) => { void this.touch(event); })
+          Flex({ wrap: FlexWrap.Wrap }) {
+            Button(this.controller === 'another-viewer' ? '等待释放' : this.controlling ? '释放控制' : '取得控制')
+              .constraintSize({ minWidth: Sizes.iconHit, minHeight: 40 }).flexGrow(1).fontSize(FontSize.callout).borderRadius(Radius.button)
+              .margin({ right: 6, bottom: Space.xxs })
+              .backgroundColor($r('app.color.card')).fontColor($r('app.color.ink'))
+              .enabled(this.canOperate && this.controller !== 'another-viewer' && !this.busy &&
+                (!this.pendingAdjustment || (!this.controlling && this.dialog !== null)))
+              .onClick(() => { void this.send({ type: this.controlling ? 'releaseControl' : 'takeControl' }); })
+            Button('后退').constraintSize({ minWidth: Sizes.iconHit, minHeight: 40 }).flexGrow(1).fontSize(FontSize.callout).borderRadius(Radius.button)
+              .backgroundColor($r('app.color.card')).fontColor($r('app.color.ink'))
+              .margin({ right: 6, bottom: Space.xxs })
+              .enabled(this.controlling && !this.busy && !this.inputSuspended()).onClick(() => { void this.send(previewHistory(-1) as PreviewAction); })
+            Button('前进').constraintSize({ minWidth: Sizes.iconHit, minHeight: 40 }).flexGrow(1).fontSize(FontSize.callout).borderRadius(Radius.button)
+              .backgroundColor($r('app.color.card')).fontColor($r('app.color.ink'))
+              .margin({ right: 6, bottom: Space.xxs })
+              .enabled(this.controlling && !this.busy && !this.inputSuspended()).onClick(() => { void this.send(previewHistory(1) as PreviewAction); })
+            Button('刷新').constraintSize({ minWidth: Sizes.iconHit, minHeight: 40 }).flexGrow(1).fontSize(FontSize.callout).borderRadius(Radius.button)
+              .backgroundColor($r('app.color.card')).fontColor($r('app.color.ink'))
+              .margin({ bottom: Space.xxs })
+              .enabled(this.controlling && !this.busy && !this.inputSuspended()).onClick(() => { void this.send({ type: 'reload' }); })
+          }.width('100%')
+          Button(this.toolsOpen ? '收起工具' : '工具 · 尺寸、缩放与文字输入', { type: ButtonType.Normal }).width('100%')
+            .constraintSize({ minHeight: 40 }).fontSize(FontSize.callout).fontWeight(Weight.medium).borderRadius(Radius.button)
             .backgroundColor($r('app.color.card')).fontColor($r('app.color.ink'))
-            .enabled(this.canOperate && this.controller !== 'another-viewer' && !this.busy && !this.pendingAdjustment)
-            .onClick(() => { void this.send({ type: this.controlling ? 'releaseControl' : 'takeControl' }); })
-          Button('后退').constraintSize({ minWidth: Sizes.iconHit, minHeight: 40 }).flexGrow(1).fontSize(FontSize.callout).borderRadius(Radius.button)
-            .backgroundColor($r('app.color.card')).fontColor($r('app.color.ink'))
-            .margin({ right: 6, bottom: Space.xxs })
-            .enabled(this.controlling && !this.busy && !this.inputSuspended()).onClick(() => { void this.send(previewHistory(-1) as PreviewAction); })
-          Button('前进').constraintSize({ minWidth: Sizes.iconHit, minHeight: 40 }).flexGrow(1).fontSize(FontSize.callout).borderRadius(Radius.button)
-            .backgroundColor($r('app.color.card')).fontColor($r('app.color.ink'))
-            .margin({ right: 6, bottom: Space.xxs })
-            .enabled(this.controlling && !this.busy && !this.inputSuspended()).onClick(() => { void this.send(previewHistory(1) as PreviewAction); })
-          Button('刷新').constraintSize({ minWidth: Sizes.iconHit, minHeight: 40 }).flexGrow(1).fontSize(FontSize.callout).borderRadius(Radius.button)
-            .backgroundColor($r('app.color.card')).fontColor($r('app.color.ink'))
-            .margin({ bottom: Space.xxs })
-            .enabled(this.controlling && !this.busy && !this.inputSuspended()).onClick(() => { void this.send({ type: 'reload' }); })
-        }.width('100%')
-        Button(this.toolsOpen ? '收起工具' : '工具 · 尺寸、缩放与文字输入', { type: ButtonType.Normal }).width('100%')
-          .constraintSize({ minHeight: 40 }).fontSize(FontSize.callout).fontWeight(Weight.medium).borderRadius(Radius.button)
-          .backgroundColor($r('app.color.card')).fontColor($r('app.color.ink'))
-          .onClick(() => { this.toolsOpen = !this.toolsOpen; })
-        if (this.toolsOpen) {
-          Scroll() {
-            Column({ space: Space.xs }) {
+            .onClick(() => { this.toolsOpen = !this.toolsOpen; })
+          if (this.toolsOpen) {
+            Scroll() {
               Column({ space: Space.xs }) {
-                Select(PREVIEW_RESIZE_CHOICES.map((choice: PreviewResizeChoice): SelectOption => ({ value: choice.label })))
-                  .selected(this.resizeChoice).value(PREVIEW_RESIZE_CHOICES[this.resizeChoice].label)
-                  .width('100%').constraintSize({ minHeight: 42 }).enabled(this.canResize()).accessibilityText('浏览器尺寸')
-                  .onSelect((index: number) => { if (PREVIEW_RESIZE_CHOICES[index]) this.resizeChoice = index; })
-                Flex({ wrap: FlexWrap.Wrap }) {
-                  Button('应用尺寸', { type: ButtonType.Normal }).flexGrow(1).constraintSize({ minWidth: Sizes.iconHit, minHeight: 40 })
-                    .fontSize(FontSize.callout).borderRadius(Radius.button).margin({ right: 6 })
-                    .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).enabled(this.canResize())
-                    .onClick(() => { void this.applyResize(); })
-                  Button(this.zoomLabel(), { type: ButtonType.Normal }).flexGrow(1).constraintSize({ minWidth: Sizes.iconHit, minHeight: 40 })
-                    .fontSize(FontSize.callout).borderRadius(Radius.button)
-                    .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).enabled(this.canZoom())
-                    .bindMenu(this.zoomMenu(this.tabId, this.generation, this.controlRevision))
+                Column({ space: Space.xs }) {
+                  Select(PREVIEW_RESIZE_CHOICES.map((choice: PreviewResizeChoice): SelectOption => ({ value: choice.label })))
+                    .selected(this.resizeChoice).value(PREVIEW_RESIZE_CHOICES[this.resizeChoice].label)
+                    .width('100%').constraintSize({ minHeight: 42 }).enabled(this.canResize()).accessibilityText('浏览器尺寸')
+                    .onSelect((index: number) => { if (PREVIEW_RESIZE_CHOICES[index]) this.resizeChoice = index; })
+                  Flex({ wrap: FlexWrap.Wrap }) {
+                    Button('应用尺寸', { type: ButtonType.Normal }).flexGrow(1).constraintSize({ minWidth: Sizes.iconHit, minHeight: 40 })
+                      .fontSize(FontSize.callout).borderRadius(Radius.button).margin({ right: 6 })
+                      .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).enabled(this.canResize())
+                      .onClick(() => { void this.applyResize(); })
+                    Button(this.zoomLabel(), { type: ButtonType.Normal }).flexGrow(1).constraintSize({ minWidth: Sizes.iconHit, minHeight: 40 })
+                      .fontSize(FontSize.callout).borderRadius(Radius.button)
+                      .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).enabled(this.canZoom())
+                      .bindMenu(this.zoomMenu(this.tabId, this.generation, this.controlRevision))
+                  }.width('100%')
                 }.width('100%')
-              }.width('100%')
-              TextInput({ placeholder: '点选网页输入框后输入文字', text: this.input }).width('100%')
-                .fontSize(FontSize.body).fontColor($r('app.color.ink')).placeholderColor($r('app.color.placeholder'))
-                .backgroundColor($r('app.color.group')).borderRadius(Radius.button).padding({ left: Space.sm, right: Space.sm })
-                .constraintSize({ minHeight: 40 }).onChange((value: string) => { this.input = value; })
+                TextInput({ placeholder: '点选网页输入框后输入文字', text: this.input }).width('100%')
+                  .fontSize(FontSize.body).fontColor($r('app.color.ink')).placeholderColor($r('app.color.placeholder'))
+                  .backgroundColor($r('app.color.group')).borderRadius(Radius.button).padding({ left: Space.sm, right: Space.sm })
+                  .constraintSize({ minHeight: 40 }).onChange((value: string) => { this.input = value; })
+                Row({ space: Space.xs }) {
+                  Row() {
+                    AppButton({
+                      label: '输入文字',
+                      kind: 'primary',
+                      compact: true,
+                      fill: true,
+                      disabled: !(this.controlling && !this.busy && !this.inputSuspended()),
+                      onTap: () => { void this.typeText(); }
+                    })
+                  }.layoutWeight(1)
+                  Row() {
+                    AppButton({
+                      label: '回车',
+                      kind: 'secondary',
+                      compact: true,
+                      fill: true,
+                      disabled: !(this.controlling && !this.busy && !this.inputSuspended()),
+                      onTap: () => { void this.sendKey('Enter'); }
+                    })
+                  }.layoutWeight(1)
+                }.width('100%')
+              }.width('100%').padding(Space.sm).backgroundColor($r('app.color.card')).borderRadius(Radius.card)
+            }.width('100%').constraintSize({ maxHeight: 190 })
+          }
+        }.layoutWeight(1).width('100%').padding({ left: Space.page, right: Space.page, top: Space.xxs, bottom: Space.md })
+      }.width('100%').height('100%').backgroundColor($r('app.color.group')).foregroundColor($r('app.color.ink'))
+
+      if (this.selectMenu !== undefined && this.dialog === null) {
+        Stack({ alignContent: Alignment.Bottom }) {
+          Column()
+            .width('100%')
+            .height('100%')
+            .backgroundColor($r('app.color.backdrop'))
+            .onClick(() => { this.dismissSelectMenu(); })
+          Column({ space: Space.xs }) {
+            Row({ space: Space.xs }) {
+              Text('选择选项')
+                .fontSize(FontSize.headline)
+                .lineHeight(LineHeight.headline)
+                .fontWeight(Weight.semibold)
+                .fontColor($r('app.color.ink'))
+                .layoutWeight(1)
+              Text(this.selectMenu.options.length + ' 项')
+                .fontSize(FontSize.caption)
+                .lineHeight(LineHeight.caption)
+                .fontColor($r('app.color.muted'))
+            }.width('100%').alignItems(VerticalAlign.Center)
+            if (this.selectMenu.options.length === 0) {
+              Text('无可选项')
+                .fontSize(FontSize.body)
+                .lineHeight(LineHeight.body)
+                .fontColor($r('app.color.muted'))
+                .width('100%')
+                .padding({ top: Space.sm, bottom: Space.sm })
+            } else {
+              List({ space: 2 }) {
+                ForEach(this.selectMenu.options, (option: PreviewSelectOption, idx: number) => {
+                  ListItem() {
+                    Button({ type: ButtonType.Normal, stateEffect: !option.disabled }) {
+                      Row({ space: Space.xs }) {
+                        Text(option.label || ' ')
+                          .fontSize(FontSize.body)
+                          .lineHeight(LineHeight.body)
+                          .fontWeight(idx === this.selectMenu!.selectedIndex ? Weight.semibold : Weight.regular)
+                          .fontColor(option.disabled ? $r('app.color.muted') :
+                            idx === this.selectMenu!.selectedIndex ? $r('app.color.primary_text') : $r('app.color.ink'))
+                          .maxLines(2)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .layoutWeight(1)
+                        if (idx === this.selectMenu!.selectedIndex) {
+                          Text('✓')
+                            .fontSize(FontSize.body)
+                            .fontWeight(Weight.semibold)
+                            .fontColor($r('app.color.primary_text'))
+                        }
+                      }
+                      .width('100%')
+                      .alignItems(VerticalAlign.Center)
+                    }
+                    .width('100%')
+                    .constraintSize({ minHeight: 44 })
+                    .padding({ left: Space.sm, right: Space.sm, top: Space.xs, bottom: Space.xs })
+                    .borderRadius(Radius.button)
+                    .backgroundColor(idx === this.selectMenu!.selectedIndex ? $r('app.color.info_bg') : Color.Transparent)
+                    .opacity(option.disabled ? Opacity.disabled : 1)
+                    .enabled(!option.disabled && this.controlling && !this.busy && !this.pendingAdjustment)
+                    .onClick(() => { void this.chooseSelectOption(idx); })
+                  }
+                }, (option: PreviewSelectOption, idx: number) => idx + ':' + (option.disabled ? '1' : '0') + ':' + option.label)
+              }
+              .width('100%')
+              .constraintSize({ maxHeight: 320 })
+            }
+            AppButton({
+              label: '取消',
+              kind: 'secondary',
+              compact: true,
+              fill: true,
+              onTap: () => { this.dismissSelectMenu(); }
+            })
+          }
+          .width('100%')
+          .constraintSize({ maxHeight: '65%' })
+          .padding({ left: Space.page, right: Space.page, top: Space.md, bottom: Space.md })
+          .backgroundColor($r('app.color.card'))
+          .borderRadius({ topLeft: Radius.card, topRight: Radius.card })
+          .border({ width: { top: Sizes.hairline }, color: $r('app.color.border') })
+          .alignItems(HorizontalAlign.Start)
+        }
+        .width('100%')
+        .height('100%')
+      }
+
+      if (this.dialog !== null) {
+        Column() {
+          Column({ space: Space.sm }) {
+            Text(this.dialogTitle(this.dialog))
+              .fontSize(FontSize.headline)
+              .lineHeight(LineHeight.headline)
+              .fontWeight(Weight.semibold)
+              .fontColor($r('app.color.ink'))
+              .width('100%')
+            if (this.dialog.message) {
+              Scroll() {
+                Text(this.dialog.message)
+                  .fontSize(FontSize.body)
+                  .lineHeight(LineHeight.body)
+                  .fontColor($r('app.color.ink'))
+                  .width('100%')
+              }
+              .width('100%')
+              .constraintSize({ maxHeight: 160 })
+              .scrollable(ScrollDirection.Vertical)
+              .align(Alignment.TopStart)
+            }
+            if (this.controlling) {
+              if (this.dialog.type === 'auth') {
+                TextInput({ placeholder: '用户名', text: this.authUsername })
+                  .width('100%')
+                  .constraintSize({ minHeight: 42 })
+                  .fontSize(FontSize.body)
+                  .fontColor($r('app.color.ink'))
+                  .placeholderColor($r('app.color.placeholder'))
+                  .backgroundColor($r('app.color.group'))
+                  .borderRadius(Radius.button)
+                  .padding({ left: Space.sm, right: Space.sm })
+                  .enableAutoFill(false)
+                  .enabled(!this.busy)
+                  .accessibilityText('用户名')
+                  .onChange((value: string) => { this.authUsername = value; })
+                TextInput({ placeholder: '密码', text: this.authPassword })
+                  .type(InputType.Password)
+                  .width('100%')
+                  .constraintSize({ minHeight: 42 })
+                  .fontSize(FontSize.body)
+                  .fontColor($r('app.color.ink'))
+                  .placeholderColor($r('app.color.placeholder'))
+                  .backgroundColor($r('app.color.group'))
+                  .borderRadius(Radius.button)
+                  .padding({ left: Space.sm, right: Space.sm })
+                  .enableAutoFill(false)
+                  .enabled(!this.busy)
+                  .accessibilityText('密码')
+                  .onChange((value: string) => { this.authPassword = value; })
+                  .onSubmit(() => { void this.submitDialog(true); })
+              } else if (this.dialog.type === 'prompt') {
+                TextInput({ placeholder: '输入内容', text: this.dialogPromptText })
+                  .width('100%')
+                  .constraintSize({ minHeight: 42 })
+                  .fontSize(FontSize.body)
+                  .fontColor($r('app.color.ink'))
+                  .placeholderColor($r('app.color.placeholder'))
+                  .backgroundColor($r('app.color.group'))
+                  .borderRadius(Radius.button)
+                  .padding({ left: Space.sm, right: Space.sm })
+                  .enabled(!this.busy)
+                  .accessibilityText('输入内容')
+                  .onChange((value: string) => { this.dialogPromptText = value; })
+                  .onSubmit(() => { void this.submitDialog(true); })
+              }
               Row({ space: Space.xs }) {
-                Row() {
+                if (this.dialog.type !== 'alert') {
+                  Column() {
+                    AppButton({
+                      label: this.dialogCancelLabel(this.dialog),
+                      kind: 'secondary',
+                      compact: true,
+                      fill: true,
+                      disabled: this.busy,
+                      onTap: () => { void this.submitDialog(false); }
+                    })
+                  }.layoutWeight(1)
+                }
+                Column() {
                   AppButton({
-                    label: '输入文字',
+                    label: this.dialogAcceptLabel(this.dialog),
                     kind: 'primary',
                     compact: true,
                     fill: true,
-                    disabled: !(this.controlling && !this.busy && !this.inputSuspended()),
-                    onTap: () => { void this.typeText(); }
+                    disabled: this.busy,
+                    onTap: () => { void this.submitDialog(true); }
                   })
                 }.layoutWeight(1)
-                Row() {
-                  AppButton({
-                    label: '回车',
-                    kind: 'secondary',
-                    compact: true,
-                    fill: true,
-                    disabled: !(this.controlling && !this.busy && !this.inputSuspended()),
-                    onTap: () => { void this.sendKey('Enter'); }
-                  })
-                }.layoutWeight(1)
-              }.width('100%')
-            }.width('100%').padding(Space.sm).backgroundColor($r('app.color.card')).borderRadius(Radius.card)
-          }.width('100%').constraintSize({ maxHeight: 190 })
+              }
+              .width('100%')
+              .padding({ top: Space.xxs })
+            } else {
+              Text('请先取得控制权后回应')
+                .fontSize(FontSize.callout)
+                .lineHeight(LineHeight.callout)
+                .fontColor($r('app.color.muted'))
+                .width('100%')
+              if (this.canOperate && this.controller !== 'another-viewer') {
+                AppButton({
+                  label: '取得控制',
+                  kind: 'primary',
+                  compact: true,
+                  fill: true,
+                  disabled: this.busy,
+                  onTap: () => { void this.send({ type: 'takeControl' }); }
+                })
+              }
+            }
+          }
+          .width('100%')
+          .constraintSize({ maxWidth: 400 })
+          .padding(Space.md)
+          .backgroundColor($r('app.color.card'))
+          .borderRadius(Radius.card)
+          .border({ width: Sizes.hairline, color: $r('app.color.border') })
+          .alignItems(HorizontalAlign.Start)
         }
-      }.layoutWeight(1).width('100%').padding({ left: Space.page, right: Space.page, top: Space.xxs, bottom: Space.md })
-    }.width('100%').height('100%').backgroundColor($r('app.color.group')).foregroundColor($r('app.color.ink'))
+        .width('100%')
+        .height('100%')
+        .padding(Space.page)
+        .backgroundColor($r('app.color.backdrop'))
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+      }
+    }.width('100%').height('100%')
   }
 }

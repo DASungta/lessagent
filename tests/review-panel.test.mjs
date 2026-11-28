@@ -69,7 +69,7 @@ async function mountedPanel(options = {}) {
     })
   };
   await panel.load();
-  panel.selectedPath = 'src/a.ts';
+  panel.selectedPath = options.selectedPath || 'src/a.ts';
   const hunk = panel.hunks()[0];
   panel.selectedHunk = hunk.header;
   panel.start = 0;
@@ -397,4 +397,45 @@ test('FilesPanel awaits onCompose, preserves fileComment and stable id on failur
   assert.ok(reviewSource.includes('private pickRow(hunk: DiffHunk, index: number): void {\n    if (this.savingComment) return;'));
   assert.ok(reviewSource.includes('this.start === submittedStart && this.end === submittedEnd &&'));
   assert.ok(reviewSource.includes('this.selectedHunk === submittedHunk'));
+});
+
+test('Slice 6 #43867 & #43378: ReviewPanel preserves deleted -- and added ++ diff lines and whitespace file paths in review comments', async () => {
+  const specialDiff = [
+    'diff --git a/src/query.sql  b/src/query.sql ',
+    '--- a/src/query.sql ',
+    '+++ b/src/query.sql ',
+    '@@ -1,3 +1,3 @@',
+    ' select 1;',
+    '--- old comment',
+    '----',
+    '+-- new comment',
+    '+++ counter'
+  ].join('\n');
+  const { panel, composeCalls } = await mountedPanel({
+    selectedPath: 'src/query.sql ',
+    sources: [{ id: 'working', title: 'Working Tree', diff: specialDiff }]
+  });
+  assert.deepEqual(panel.files.map(f => f.path), ['src/query.sql ']);
+  panel.selectedPath = 'src/query.sql ';
+  const hunk = panel.hunks()[0];
+  assert.deepEqual(
+    hunk.rows.map(r => [r.kind, r.text]),
+    [
+      ['context', 'select 1;'],
+      ['del', '-- old comment'],
+      ['del', '---'],
+      ['add', '-- new comment'],
+      ['add', '++ counter']
+    ]
+  );
+  panel.selectedHunk = hunk.header;
+  panel.start = 1;
+  panel.end = 4;
+  panel.openCommentEditor();
+  panel.comment = '检查注释和自增行';
+  await panel.submitComment(hunk);
+  assert.equal(composeCalls.length, 1);
+  assert.equal(composeCalls[0].ctx.payload.filePath, 'src/query.sql ');
+  assert.ok(composeCalls[0].ctx.payload.diff.includes('--- old comment'));
+  assert.ok(composeCalls[0].ctx.payload.diff.includes('+++ counter'));
 });

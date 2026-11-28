@@ -15,7 +15,9 @@ const {
   parseLinkedThreadHistoryPage,
   parsePeerLinkClientPairingResult,
   prepareLinkedEnvironmentConnection,
-  linkedManualReasonMessage
+  linkedManualReasonMessage,
+  missingPeerLinkEnvironmentIds,
+  extractLinkedEnvironmentIdsFromThread
 } = await import(linkedThreadUrl);
 
 test('parseThreadLinkHref handles v1, v2, app.t3.codes links and rejects invalid targets', () => {
@@ -244,4 +246,28 @@ test('L2: prepareLinkedEnvironmentConnection switches directly if already connec
   assert.equal(noPermission.type, 'prefill');
   assert.equal(noPermission.prefill.host, '');
   assert.equal(noPermission.prefill.credential, '');
+});
+
+test('#41722: missingPeerLinkEnvironmentIds and extractLinkedEnvironmentIdsFromThread discover uncached peer links', () => {
+  const known = [{ environmentId: 'env-a', label: 'Mac A' }];
+  assert.deepEqual(
+    missingPeerLinkEnvironmentIds(known, ['env-a', 'env-b', ' ', 'env-b', 'env-self', 'env-c'], ['env-self']),
+    ['env-b', 'env-c']
+  );
+
+  const extracted = extractLinkedEnvironmentIdsFromThread(
+    [
+      { id: 'm1', text: 'See [run](t3-thread://v2/env-b/thr-1) and local t3-thread://v1/thr-local.' },
+      { id: 'm2', text: 'Also https://app.t3.codes/threads/env%2Dc/thr-2 and duplicate t3-thread://v2/env-b/thr-3' }
+    ],
+    [
+      { id: 'i1', type: 'assistant_message', text: 'Check t3-thread://v2/env-d/thr-4.' },
+      { id: 'i2', type: 'subagent', remoteChild: { environmentId: 'env-e', threadId: 'thr-5' } }
+    ],
+    [
+      { id: 's1', remoteChild: { environmentId: 'env-f', threadId: 'thr-6' } },
+      { id: 's2', remoteChild: { environmentId: 'env-e', threadId: 'thr-7' } }
+    ]
+  );
+  assert.deepEqual(extracted, ['env-b', 'env-c', 'env-d', 'env-e', 'env-f']);
 });

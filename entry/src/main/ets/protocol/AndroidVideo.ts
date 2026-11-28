@@ -123,6 +123,7 @@ export function androidTouch(action: string, point: AndroidControlPoint): Androi
   return { type: 'touch', action, x: point.x, y: point.y };
 }
 export function androidButton(type: string): AndroidControlInput {
+  if (type === 'appSwitcher') return { type: 'recents' };
   if (!['home', 'back', 'recents'].includes(type)) throw new Error('Android 按键无效');
   return { type };
 }

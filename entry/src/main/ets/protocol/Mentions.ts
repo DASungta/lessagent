@@ -576,8 +576,8 @@ export function mentionFileItems(
   const result: MentionItem[] = [];
   const seen: Set<string> = new Set();
   for (const entry of entries) {
-    const path = (entry.path || '').trim();
-    if (!path || seen.has(path)) continue;
+    const path = typeof entry.path === 'string' ? entry.path : '';
+    if (path.length === 0 || /[\x00-\x1f]/.test(path) || seen.has(path)) continue;
     seen.add(path);
     const parts = path.split('/');
     const base = parts[parts.length - 1] || path;

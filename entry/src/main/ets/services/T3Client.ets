@@ -1,9 +1,10 @@
 import { DeviceStreamAccess, safeDeviceHubBase } from '../protocol/DevicePreview';
 import { composeMessageWithContexts, MentionFileEntry } from '../protocol/Mentions';
-import { ModelFavoriteEntry, modelFavoriteUpdatePatch, ModelSelection, TaskSettings, launchTask, validateTaskSettings, queueCommand } from '../protocol/Composer';
+import { ModelFavoriteEntry, modelFavoriteUpdatePatch, ModelSelection, parseProviderRuntimeModeLimits,
+  ProviderRuntimeModeLimit, sameModelSelection, TaskSettings, launchTask, validateTaskSettings, queueCommand } from '../protocol/Composer';
 import { AgentFeedbackAnswer, agentFeedbackAnswerPayload } from '../protocol/AgentFeedback';
 import { clearServerClock, observeServerIsoTime, recordServerClock, serverClockOffset } from '../protocol/ServerClock';
-import { BranchView, branches, branchListInput, ComposerContextRecord, ComposerDraft, contextPayload,
+import { BranchPage, branchPageInput, branchesPage, BranchView, branches, branchListInput, ComposerContextRecord, ComposerDraft, contextPayload,
   DraftAttachment, DraftWorkspace, draftSettings, emptyWorkspace, forceStopCommand, forkThreadCommand,
   guestShare, GuestShareView, launchWorkspace, promoteCommand, refreshStatusInput, switchBranchInput,
   SubagentView, subagents, BackgroundTaskView, tokenUsage, TokenUsage, attachmentLimitError,
@@ -18,10 +19,19 @@ import {
   presentPendingBackgroundWork,
   ThreadTurnSubagentsView
 } from '../protocol/FloatingStatus';
+import {
+  cloudRenewalDelayMs,
+  createHeartbeatState,
+  HEARTBEAT_INTERVAL_MS,
+  HeartbeatState,
+  recordHeartbeatInbound,
+  RETRY_BACKOFF_MAX_MS,
+  stepHeartbeat
+} from '../protocol/PowerPolicy';
 import { http, webSocket } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { bootstrapForm, createThread, DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS, objects, record, RpcClient,
+import { bootstrapForm, createThread, DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS, objects, parseModelSelection, record, RpcClient,
   RpcFailure, RpcSender, sendMessage, serverBase, socketUrl, text, ThreadState, tokenRenewalForm,
   validateDescriptor, validateServerConfig } from '../protocol/Wire';
 import { dpopSigner } from './Dpop';
@@ -32,9 +42,20 @@ import { CachedShellEntry, ShellState, ModelChoice, models, SavedSession, Sessio
   secretReferenceAnswer, dismissInputCommand, respondCommand, RecoveryState, RecoveryStorage,
   recoveryState, Attachment, PeerLinkView, peerAccessGranted, peerLinkViews,
   LinkAnswer, linkAnswerPayload, peerPairingScopes } from '../protocol/Core';
-import { contentMatches, ContentMatch, contentSearchInput, fullFileTextAssetResource, hostOrWorkspaceAssetResource, listEntriesInput, readFileInput,
+import { contentMatches, ContentMatch, contentSearchInput, fileMetadataInput, fullFileTextAssetResource,
+  hostOrWorkspaceAssetResource, listEntriesInput, readFileInput,
   WorkspaceEntry, workspaceAssetResource, workspaceEntries, workspaceFile, WorkspaceFile } from '../protocol/Files';
-import { MOBILE_FULL_FILE_MAX_BYTES } from '../protocol/FilePreview';
+import {
+  checkZipPreviewByteLength,
+  DecodedTextPreview,
+  decodeTextPreviewBytes,
+  FILE_TEXT_PREVIEW_MAX_BYTES,
+  MOBILE_FULL_FILE_MAX_BYTES,
+  parseContentLengthHeader,
+  TextEncodingOverride,
+  ZIP_PREVIEW_MAX_BYTES,
+  ZipPreviewTooLargeError
+} from '../protocol/FilePreview';
 import {
   McpAppCallToolResult,
   McpAppReference,
@@ -60,7 +81,7 @@ import { actionInput, applyVcsStatus, commentInput, emptyVcs, firstPullRequestCu
   PullRequestActionExtra, pullRequestDetail, PullRequestDetailView, PullRequestFilesViewedResult, PullRequestFileViewedWrite,
   PullRequestListFilterOptions, PullRequestStackLayer,
   pullRequestChecks, PullRequestChecksView, pullRequestGuide, PullRequestGuideView,
-  pullRequestListInput, pullRequestRef, pullRequestRows, PullRequestPage, PullRequestRow, refs, RefView,
+  pullRequestListInput, pullRequestRef, pullRequestRows, PullRequestPage, PullRequestRow, RefPage, refs, refsPage, RefView,
   ReviewerSelection, LinkedPullRequestView, linkedPullRequests, linkedPullRequestCommand,
   reviewPreview, reviewPreviewInput, ReviewPreview, reviewSubmitInput, setPullRequestFilesViewedInput, switchRefInput, VcsView,
   vcsWatchInput } from '../protocol/R5';
@@ -78,6 +99,7 @@ import {
 } from '../protocol/ThreadRepositories';
 import {
   LinkedThreadHistoryPage,
+  missingPeerLinkEnvironmentIds,
   parseLinkedThreadHistoryPage,
   parsePeerLinkClientPairingResult,
   parsePeerLinkNames,
@@ -121,6 +143,12 @@ class ServerConfigUpdateError extends Error {
   }
 }
 
+class PreSendMutationError extends Error {
+  constructor(message: string) {
+    super(message);
+  }
+}
+
 interface PeerLinkLinkRpcPayload {
   url: string;
   alternateUrls?: string[];
@@ -148,7 +176,8 @@ interface PeerLinkPairClientRpcPayload {
 }
 interface SideThreadSubscribePayload {
   threadId: string;
-  initialTurnItemLimit: number;
+  initialTurnItemLimit?: number;
+  afterSequence?: number;
 }
 
 function withDirectProxyPolicy(target: string, options: http.HttpRequestOptions): http.HttpRequestOptions {
@@ -267,12 +296,59 @@ const REMOTE_PROBE_TIMEOUT_MS = 15000;
 const LONG_BACKGROUND_PROBE_TIMEOUT_MS = 1500;
 const SILENT_SOCKET_HTTP_DELAY_MS = 500;
 const REMOTE_SILENT_SOCKET_AFTER_MS = 2500;
-const HEARTBEAT_INTERVAL_MS = 5000;
-const HEARTBEAT_TIMEOUT_MS = 15000;
-const HEARTBEAT_FREEZE_GAP_MS = 12000;
-const HEARTBEAT_RESUME_GRACE_MS = 5000;
 const MAX_LOST_TRANSPORT_RESENDS = 2;
 const MESSAGE_DISPATCH_TIMEOUT_MS = 60000;
+const RUNTIME_MODE_LIMITS_TTL_MS = 5000;
+
+export interface WorkspaceFileMetadata {
+  kind: string;
+  byteLength?: number;
+  mimeType?: string;
+}
+
+export interface BoundedBytesResult {
+  bytes: Uint8Array;
+  truncated: boolean;
+}
+
+export interface DecodedWorkspaceTextResult {
+  decoded: DecodedTextPreview;
+  rawBytes: Uint8Array;
+  rawTruncated: boolean;
+}
+
+interface RuntimeModeLimitsCacheEntry {
+  at: number;
+  limits: ProviderRuntimeModeLimit[];
+}
+
+export function harmonyStrictByteDecoder(
+  encoding: 'utf-8' | 'gb18030',
+  bytes: Uint8Array,
+  stream: boolean
+): string {
+  const decoder = util.TextDecoder.create(encoding, { fatal: true, ignoreBOM: true });
+  return decoder.decodeToString(bytes, { stream });
+}
+
+function concatUint8Chunks(chunks: Uint8Array[], totalBytes: number): Uint8Array {
+  const out = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (let i = 0; i < chunks.length; i += 1) {
+    out.set(chunks[i], offset);
+    offset += chunks[i].byteLength;
+  }
+  return out;
+}
+
+function joinHostWorkspacePath(cwd: string, path: string): string {
+  if (!path) return '';
+  if (path.startsWith('/') || path.startsWith('~') || /^[A-Za-z]:[\\/]/.test(path)) return path;
+  const base = cwd.replace(/[\\/]+$/, '');
+  if (!base) return path;
+  const rel = path.replace(/^\/+/, '');
+  return base + '/' + rel;
+}
 
 export interface DirectDpopSigner {
   prove(method: string, target: string, accessToken?: string): Promise<string>;
@@ -325,18 +401,21 @@ export class T3Client {
   private peerAccessState: Object | undefined = undefined;
   private offersPeerLinks: boolean = false;
   private peerLinkNamesCache: PeerLinkName[] = [];
+  private peerLinkNamesPromise: Promise<PeerLinkName[]> | undefined = undefined;
+  private peerLinkNamesFetched: boolean = false;
   private peerAccessGeneration: number = 0;
   private sessionAccessRevision: number = 0;
   cloud: CloudTransport | undefined = undefined;
   private cloudBase: string = '';
   private cloudEnvironmentId: string = '';
   private cloudRenewal: number = 0;
+  private cloudRenewalFailures: number = 0;
   private directDpopRenewal: number = 0;
   private directDpopLocks: Map<string, Promise<void>> = new Map();
   requireDeviceApproval: boolean = false;
   approvalPendingCode: string = '';
   approvalPendingHost: string = '';
-  authAccess: AuthAccess = { pairingLinks: [], devices: [] };
+  authAccess: AuthAccess = { pairingLinks: [], devices: [], devicesKnown: false };
   authAccessLoaded: boolean = false;
   private accessChunk: ((value: Object) => void) | undefined = undefined;
   private accessListener: (() => void) | undefined = undefined;
@@ -348,10 +427,14 @@ export class T3Client {
   private socket: webSocket.WebSocket | undefined = undefined;
   private rpc: RpcClient | undefined = undefined;
   private timer: number = 0;
-  private lastInbound: number = 0;
-  private lastHeartbeatTick: number = 0;
+  private heartbeat: HeartbeatState = createHeartbeatState(0);
   private inboundFrames: number = 0;
   private probeInboundNotify: (() => void) | undefined = undefined;
+  private stopRequestedThreadId: string = '';
+  private stopRequestedRunId: string = '';
+  private stopRequestedToken: number = 0;
+  private stopRequestSeq: number = 0;
+  private runtimeModeLimitsCache: Map<string, RuntimeModeLimitsCacheEntry> = new Map();
   private generation: number = 0;
   private mediaCache: MarkdownMediaCache = new MarkdownMediaCache();
   private threadChunk: ((value: Object) => void) | undefined = undefined;
@@ -393,6 +476,7 @@ export class T3Client {
   private awaitingResend: boolean = false;
   private deferredResumeThreadId: string = '';
   private sessionWaiters: Set<() => void> = new Set();
+  private threadSequenceWaiters: Set<() => void> = new Set();
   get mutationPending(): boolean { return this.launching || this.mutating || !!this.recovery?.pendingId; }
   get submitting(): boolean { return this.mutating || this.launching; }
   private reconciled: boolean = false;
@@ -633,32 +717,22 @@ export class T3Client {
 
   private startHeartbeat(rpc: RpcClient, generation: number): void {
     clearInterval(this.timer);
-    const now = Date.now();
-    this.lastInbound = now;
-    this.lastHeartbeatTick = now;
+    this.heartbeat = createHeartbeatState(Date.now());
     this.timer = setInterval(() => {
       if (generation !== this.generation || this.rpc !== rpc) {
         clearInterval(this.timer); this.timer = 0; return;
       }
       try {
-        const tickNow = Date.now();
-        const tickGap = tickNow - this.lastHeartbeatTick;
-        this.lastHeartbeatTick = tickNow;
-        if (tickGap > HEARTBEAT_FREEZE_GAP_MS) {
-          // Timer was frozen by OS power/sleep policy; grant a short grace window and ping first.
-          const minInbound = tickNow - (HEARTBEAT_TIMEOUT_MS - HEARTBEAT_RESUME_GRACE_MS);
-          if (this.lastInbound < minInbound) this.lastInbound = minInbound;
-          rpc.ping();
-          return;
-        }
-        if (tickNow - this.lastInbound > HEARTBEAT_TIMEOUT_MS) {
+        const step = stepHeartbeat(this.heartbeat, Date.now());
+        this.heartbeat = step.state;
+        if (step.action === 'timeout') {
           try { rpc.fail('服务端响应超时；请重连并核对任务状态'); }
           catch (_) {
             if (generation === this.generation && this.rpc === rpc) {
               this.disconnect('服务端响应超时；请重连并核对任务状态', true, false);
             }
           }
-        } else {
+        } else if (step.action === 'ping') {
           rpc.ping();
         }
       } catch (_) {
@@ -765,6 +839,7 @@ export class T3Client {
     this.inBackground = true;
     clearInterval(this.timer); this.timer = 0;
     clearTimeout(this.retryTimer); this.retryTimer = 0;
+    clearTimeout(this.cloudRenewal); this.cloudRenewal = 0;
     clearTimeout(this.directDpopRenewal); this.directDpopRenewal = 0;
     clearTimeout(this.shellRetryTimer); this.shellRetryTimer = 0;
     clearTimeout(this.threadRetryTimer); this.threadRetryTimer = 0;
@@ -878,7 +953,7 @@ export class T3Client {
 
   async resume(backgroundDurationMs: number = 0): Promise<void> {
     this.inBackground = false;
-    this.retryFailureCount = 0;
+    this.retryFailureCount = backgroundDurationMs < 10000 && this.retryFailureCount >= 3 ? 2 : 0;
     this.retryDelay = 1000;
     try {
       await this.reconnectAttempt(backgroundDurationMs);
@@ -911,7 +986,8 @@ export class T3Client {
         if (this.thread && !this.threadChunk && !this.mutating && !this.launching) {
           void this.watch(this.thread.threadId).catch(() => {});
         }
-        if (!this.cloud && this.saved?.kind === 'dpop') this.scheduleDirectDpopRenewal(this.generation);
+        if (this.cloud) this.scheduleCloudRenewal(this.generation);
+        else if (this.saved?.kind === 'dpop') this.scheduleDirectDpopRenewal(this.generation);
         this.emitUpdate();
         return;
       }
@@ -950,7 +1026,7 @@ export class T3Client {
       return Math.max(100, Math.round(SESSION_LOSS_RETRY_DELAY_MS * (0.5 + Math.random() * 0.5)));
     }
     const expStep = Math.max(0, this.retryFailureCount - 1);
-    const baseDelay = Math.min(1000 * Math.pow(2, Math.min(expStep, 5)), 30000);
+    const baseDelay = Math.min(1000 * Math.pow(2, Math.min(expStep, 7)), RETRY_BACKOFF_MAX_MS);
     return Math.max(250, Math.round(baseDelay * (0.5 + Math.random() * 0.5)));
   }
 
@@ -985,6 +1061,70 @@ export class T3Client {
     for (const wake of waiters) {
       try { wake(); } catch (_) {}
     }
+  }
+
+  private notifyThreadSequenceWaiters(): void {
+    if (this.threadSequenceWaiters.size === 0) return;
+    const waiters = Array.from(this.threadSequenceWaiters);
+    this.threadSequenceWaiters.clear();
+    for (const wake of waiters) {
+      try { wake(); } catch (_) {}
+    }
+  }
+
+  private hasQueuedRunRecord(threadId: string, runId: string): boolean {
+    if (!this.thread || this.thread.threadId !== threadId || this.thread.cursor < 0) return false;
+    return this.thread.runs.some((run: Record<string, Object>) => run.id === runId);
+  }
+
+  private queuedRunMatchesModelSelection(threadId: string, runId: string, expected: ModelSelection): boolean {
+    if (!this.thread || this.thread.threadId !== threadId || this.thread.cursor < 0) return false;
+    const updatedRun = this.thread.runs.find((run: Record<string, Object>) => run.id === runId);
+    if (!updatedRun) return false;
+    const msgId = typeof updatedRun.userMessageId === 'string' ? updatedRun.userMessageId : '';
+    const updatedMsg = msgId
+      ? this.thread.messageRecords.find((msg: Record<string, Object>) => msg.id === msgId)
+      : undefined;
+    if (updatedMsg !== undefined && updatedMsg.followsThreadSelection === true) return false;
+    return sameModelSelection(parseModelSelection(updatedRun.modelSelection), expected);
+  }
+
+  private waitForQueuedEditVerification(
+    threadId: string,
+    runId: string,
+    expected: ModelSelection,
+    minSequence: number,
+    timeoutMs: number
+  ): Promise<void> {
+    const settled = (): boolean => {
+      if (!this.ready) return true;
+      if (!this.thread || this.thread.threadId !== threadId) return false;
+      if (this.thread.cursor < 0) return false;
+      if (this.queuedRunMatchesModelSelection(threadId, runId, expected)) return true;
+      if (minSequence > 0 && this.thread.cursor >= minSequence) return true;
+      return false;
+    };
+    if (settled()) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      let done = false;
+      let timer: number = 0;
+      const finish = (): void => {
+        if (done) return;
+        done = true;
+        if (timer) { clearTimeout(timer); timer = 0; }
+        this.threadSequenceWaiters.delete(check);
+        resolve();
+      };
+      const check = (): void => {
+        if (settled()) {
+          finish();
+          return;
+        }
+        this.threadSequenceWaiters.add(check);
+      };
+      timer = setTimeout(finish, timeoutMs) as number;
+      this.threadSequenceWaiters.add(check);
+    });
   }
 
   private waitForReplacementSession(previousRpc: RpcClient, expectedEnvironmentId: string): Promise<RpcClient | undefined> {
@@ -1024,18 +1164,36 @@ export class T3Client {
   }
 
   private async mutate(method: string, payload: Object, id: string, kind: string, launchOwned: boolean = false,
-    resendOnSocketLoss: boolean = false): Promise<void> {
-    let rpc = this.requireRpc();
-    if (this.launching && !launchOwned) throw new Error('新任务正在提交，请稍候');
-    if (this.mutating || this.recovery?.pendingId) throw new Error('上次提交结果未知，请同步原会话并核对结果');
-    if (!this.recovery) throw new Error('请先选择会话');
+    resendOnSocketLoss: boolean = false): Promise<Record<string, Object>> {
+    let rpc: RpcClient;
+    try {
+      rpc = this.requireRpc();
+    } catch (error) {
+      throw new PreSendMutationError((error as Error).message);
+    }
+    if (this.launching && !launchOwned) throw new PreSendMutationError('新任务正在提交，请稍候');
+    if (this.mutating || this.recovery?.pendingId) throw new PreSendMutationError('上次提交结果未知，请同步原会话并核对结果');
+    if (!this.recovery) throw new PreSendMutationError('请先选择会话');
     const expectedEnvironmentId = this.recovery.environmentId || this.activeEnvironmentId();
-    const previous = this.recovery;
+    const previous: RecoveryState = {
+      base: this.recovery.base,
+      environmentId: this.recovery.environmentId,
+      threadId: this.recovery.threadId,
+      pendingId: this.recovery.pendingId,
+      pendingKind: this.recovery.pendingKind
+    };
     this.mutating = true;
     this.awaitingResend = false;
     this.reconciled = false;
-    this.recovery.pendingId = id; this.recovery.pendingKind = kind;
+    this.recovery = {
+      base: previous.base,
+      environmentId: previous.environmentId,
+      threadId: previous.threadId,
+      pendingId: id,
+      pendingKind: kind
+    };
     let sent = false;
+    let response: Object = {} as EmptyPayload;
     const timeoutMs = resendOnSocketLoss ? MESSAGE_DISPATCH_TIMEOUT_MS : 30000;
     try {
       try {
@@ -1047,14 +1205,19 @@ export class T3Client {
           if (this.recoveryStore) {
             try { await this.recoveryStore.clear(); } catch (_) {}
           }
-        } else this.recovery = previous;
-        throw new Error('无法保存提交保护记录，未发送任何请求：' + (error as Error).message);
+        } else {
+          this.recovery = previous;
+        }
+        throw new PreSendMutationError('无法保存提交保护记录，未发送任何请求：' + (error as Error).message);
       }
-      sent = true;
-      let response: Object = {} as EmptyPayload;
       for (let resends = 0; ; resends += 1) {
         if (rpc !== this.rpc) {
           if (!resendOnSocketLoss || resends >= MAX_LOST_TRANSPORT_RESENDS) {
+            if (!sent) {
+              this.recovery = previous;
+              try { await this.saveRecovery(); } catch (_) {}
+              throw new PreSendMutationError('连接已变更，未发送请求，请重新操作');
+            }
             throw new Error('连接已变更，请同步原会话核对');
           }
           this.awaitingResend = true;
@@ -1062,10 +1225,18 @@ export class T3Client {
           this.onUpdate();
           const replacement = await this.waitForReplacementSession(rpc, expectedEnvironmentId);
           this.awaitingResend = false;
-          if (!replacement) throw new Error('连接已变更，请同步原会话核对');
+          if (!replacement) {
+            if (!sent) {
+              this.recovery = previous;
+              try { await this.saveRecovery(); } catch (_) {}
+              throw new PreSendMutationError('连接已变更，未发送请求，请重新操作');
+            }
+            throw new Error('连接已变更，请同步原会话核对');
+          }
           rpc = replacement;
         }
         try {
+          sent = true;
           response = await rpc.request(method, payload, undefined, timeoutMs, false);
           if (rpc !== this.rpc) throw new Error('连接已变更，请核对原会话');
           break;
@@ -1088,6 +1259,7 @@ export class T3Client {
       const pending = this.recovery;
       this.recovery = { base: pending.base, environmentId: pending.environmentId, threadId: pending.threadId, pendingId: '', pendingKind: '' };
       try { await this.saveRecovery(); } catch (error) { this.recovery = pending; throw error as Error; }
+      return record(response);
     } catch (error) {
       // An explicit launch or secret-answer refusal proves the server did not accept the request;
       // keep transport failures and ambiguous post-write `record_failed` errors pending for reconciliation.
@@ -1408,6 +1580,10 @@ export class T3Client {
     if (!this.thread || !item || item.linkStatus !== 'pending' || item.threadId !== this.thread.threadId) throw new Error('链接请求已结束或不属于当前会话');
     await this.mutate('peerLinks.answerRequest', linkAnswerPayload(this.thread.threadId, id, answer),
       util.generateRandomUUID(), 'response');
+    this.peerLinkNamesFetched = false;
+    if (this.ready && this.offersPeerLinks) {
+      void this.refreshPeerLinkNamesLacking([]).catch(() => {});
+    }
   }
   async linkedEnvironments(): Promise<PeerLinkView[]> {
     const rpc = this.requireRpc();
@@ -1424,6 +1600,8 @@ export class T3Client {
     const payload: PeerLinkPairClientRpcPayload = { environmentId: envId };
     const value = await rpc.request('peerLinks.remove', payload, undefined, 20000, false);
     if (rpc !== this.rpc) throw new Error('连接已变更');
+    this.peerLinkNamesCache = this.peerLinkNamesCache.filter((item: PeerLinkName) => item.environmentId !== envId);
+    this.peerLinkNamesFetched = false;
     return parsePeerLinkRemoveResult(value);
   }
   async answerAgentFeedback(
@@ -1474,6 +1652,10 @@ export class T3Client {
       payload.alternateUrls = input.alternateUrls;
     }
     await rpc.request('peerLinks.link', payload, undefined, 20000, false);
+    if (rpc === this.rpc) {
+      this.peerLinkNamesFetched = false;
+      void this.refreshPeerLinkNamesLacking([input.expectedEnvironmentId]).catch(() => {});
+    }
   }
   linkedEnvironmentsEnabled(): boolean {
     return this.offersPeerLinks;
@@ -1500,7 +1682,52 @@ export class T3Client {
     if (rpc !== this.rpc) throw new Error('连接已变更');
     const links = parsePeerLinkNames(value);
     this.peerLinkNamesCache = links;
+    this.peerLinkNamesFetched = true;
     return links;
+  }
+  async refreshPeerLinkNamesLacking(wanted: string[] = []): Promise<PeerLinkName[]> {
+    if (!this.ready || !this.rpc) return [];
+    const rpc = this.rpc;
+    const generation = this.generation;
+    if (!this.offersPeerLinks && this.capabilities.peerLinks === true) {
+      try {
+        const empty: EmptyPayload = {};
+        const nextConfig = record(await rpc.request('server.getConfig', empty, undefined, 10000, false));
+        if (rpc !== this.rpc || generation !== this.generation) return [];
+        const envId = this.activeEnvironmentId();
+        if (!envId || text(record(nextConfig.environment).environmentId) === envId) {
+          this.applyConfig(nextConfig);
+          this.emitUpdate();
+        }
+      } catch (_) {}
+    }
+    if (!this.offersPeerLinks || rpc !== this.rpc || generation !== this.generation) {
+      return [];
+    }
+    const ignoreIds = this.activeEnvironmentId() ? [this.activeEnvironmentId()] : [];
+    const missing = missingPeerLinkEnvironmentIds(this.peerLinkNamesCache, wanted, ignoreIds);
+    if (this.peerLinkNamesFetched && wanted.length > 0 && missing.length === 0) {
+      return this.peerLinkNamesCache.slice();
+    }
+    if (this.peerLinkNamesPromise) {
+      return this.peerLinkNamesPromise;
+    }
+    let run: Promise<PeerLinkName[]> | undefined = undefined;
+    run = (async (): Promise<PeerLinkName[]> => {
+      try {
+        const value = await rpc.request('peerLinks.names', {}, undefined, 15000, false);
+        if (rpc !== this.rpc || generation !== this.generation) return [];
+        const links = parsePeerLinkNames(value);
+        this.peerLinkNamesCache = links;
+        this.peerLinkNamesFetched = true;
+        this.emitUpdate();
+        return links;
+      } finally {
+        if (this.peerLinkNamesPromise === run) this.peerLinkNamesPromise = undefined;
+      }
+    })();
+    this.peerLinkNamesPromise = run;
+    return run;
   }
   subscribeLinkedThread(
     environmentId: string,
@@ -1576,7 +1803,8 @@ export class T3Client {
     threadId: string,
     onItem: (value: Object) => void,
     onEnd: () => void,
-    onError: (error: Error) => void
+    onError: (error: Error) => void,
+    afterSequence?: number
   ): () => void {
     const tid = threadId.trim();
     if (!tid) {
@@ -1584,7 +1812,10 @@ export class T3Client {
       return () => {};
     }
     const rpc = this.requireRpc();
-    const payload: SideThreadSubscribePayload = { threadId: tid, initialTurnItemLimit: 60 };
+    const payload: SideThreadSubscribePayload =
+      typeof afterSequence === 'number' && Number.isFinite(afterSequence) && afterSequence >= 0
+        ? { threadId: tid, afterSequence }
+        : { threadId: tid, initialTurnItemLimit: 60 };
     let active = true;
     const chunk = (value: Object): void => {
       if (!active || rpc !== this.rpc) return;
@@ -1640,7 +1871,6 @@ export class T3Client {
   }
   watchAuthAccess(onUpdate: () => void): void {
     const rpc = this.requireRpc();
-    if (!this.requireDeviceApproval) throw new Error('此环境未启用 T3 Connect 设备批准');
     if (!this.canManagePeerAccess()) throw new Error('无权管理此环境的 T3 Connect 设备');
     this.accessListener = onUpdate;
     this.stopAuthAccess();
@@ -1693,7 +1923,7 @@ export class T3Client {
   }
   private refreshAuthAccess(): void {
     const listener = this.accessListener;
-    if (!listener || !this.ready || !this.requireDeviceApproval) return;
+    if (!listener || !this.ready || !this.canManagePeerAccess()) return;
     try { this.watchAuthAccess(listener); } catch (_) {}
   }
   private frameDeviceIdentity(pairingLinkId: string): boolean {
@@ -2121,7 +2351,7 @@ export class T3Client {
     const rpc = new RpcClient(new NativeSender(socket));
     this.socket = socket;
     this.rpc = rpc;
-    this.lastInbound = Date.now();
+    this.heartbeat = createHeartbeatState(Date.now());
     this.inboundFrames = 0;
     rpc.onFailure = (message: string) => {
       if (generation !== this.generation) return;
@@ -2164,7 +2394,7 @@ export class T3Client {
         rpc.fail(msg);
         return;
       }
-      this.lastInbound = Date.now();
+      this.heartbeat = recordHeartbeatInbound(this.heartbeat, Date.now());
       settleOpen();
     });
     socket.on('message', (error: BusinessError, data: string | ArrayBuffer) => {
@@ -2174,7 +2404,7 @@ export class T3Client {
         rpc.fail('收到无效 WebSocket 消息');
         return;
       }
-      this.lastInbound = Date.now();
+      this.heartbeat = recordHeartbeatInbound(this.heartbeat, Date.now());
       this.inboundFrames++;
       if (this.probeInboundNotify) this.probeInboundNotify();
       rpc.receive(data);
@@ -2328,32 +2558,38 @@ export class T3Client {
   }
 
   private scheduleCloudRenewal(generation: number): void {
-    if (!this.cloud) return;
     clearTimeout(this.cloudRenewal); this.cloudRenewal = 0;
+    if (!this.cloud || this.inBackground) return;
     const transport = this.cloud;
+    this.cloudRenewalFailures = 0;
     const renew = (): void => {
-      if (generation !== this.generation || this.cloud !== transport) return;
-      try {
-        void transport.renew().then((next: number) => {
-          if (generation !== this.generation || this.cloud !== transport) return;
-          this.cloudRenewal = setTimeout(renew, Math.max(5000, next - Date.now() - 30000));
-        }).catch(() => {
-          if (generation !== this.generation || this.cloud !== transport) return;
-          this.status = 'T3 Connect 凭证续期失败，正在重试';
-          this.emitUpdate();
-          this.cloudRenewal = setTimeout(renew, 30000);
-        });
-      } catch (_) {
-        if (generation !== this.generation || this.cloud !== transport) return;
+      this.cloudRenewal = 0;
+      if (generation !== this.generation || this.cloud !== transport || this.inBackground) return;
+      const scheduleFailure = (): void => {
+        if (generation !== this.generation || this.cloud !== transport || this.inBackground) return;
+        this.cloudRenewalFailures += 1;
         this.status = 'T3 Connect 凭证续期失败，正在重试';
         this.emitUpdate();
-        this.cloudRenewal = setTimeout(renew, 30000);
+        const delay = cloudRenewalDelayMs(0, Date.now(), this.cloudRenewalFailures, this.inBackground);
+        if (delay > 0) this.cloudRenewal = setTimeout(renew, delay) as number;
+      };
+      try {
+        void transport.renew().then((next: number) => {
+          if (generation !== this.generation || this.cloud !== transport || this.inBackground) return;
+          this.cloudRenewalFailures = 0;
+          const delay = cloudRenewalDelayMs(next, Date.now(), 0, this.inBackground);
+          if (delay > 0) this.cloudRenewal = setTimeout(renew, delay) as number;
+        }).catch(() => {
+          scheduleFailure();
+        });
+      } catch (_) {
+        scheduleFailure();
       }
     };
     let knownExpiresAt = 0;
     try { knownExpiresAt = transport.tokenExpiresAt ? transport.tokenExpiresAt() : 0; } catch (_) {}
-    const initialDelay = knownExpiresAt > 0 ? Math.max(5000, knownExpiresAt - Date.now() - 30000) : 30000;
-    this.cloudRenewal = setTimeout(renew, initialDelay);
+    const initialDelay = cloudRenewalDelayMs(knownExpiresAt, Date.now(), 0, this.inBackground);
+    if (initialDelay > 0) this.cloudRenewal = setTimeout(renew, initialDelay) as number;
   }
 
   disconnect(message: string = '已断开；提交中的请求结果未知，请重连并同步会话', recover: boolean = false,
@@ -2383,19 +2619,27 @@ export class T3Client {
     clearTimeout(this.retryTimer); this.retryTimer = 0;
     clearTimeout(this.notifyTimer); this.notifyTimer = 0;
     clearTimeout(this.cloudRenewal); this.cloudRenewal = 0;
+    this.cloudRenewalFailures = 0;
     clearTimeout(this.directDpopRenewal); this.directDpopRenewal = 0;
     clearTimeout(this.shellRetryTimer); this.shellRetryTimer = 0;
     clearTimeout(this.threadRetryTimer); this.threadRetryTimer = 0;
     this.generation++;
+    this.heartbeat = createHeartbeatState(0);
     this.mediaCache.clear();
+    this.runtimeModeLimitsCache.clear();
+    this.stopRequestedToken = 0;
+    this.stopRequestedThreadId = '';
+    this.stopRequestedRunId = '';
+    this.notifyThreadSequenceWaiters();
     this.probing = undefined;
     this.probeInboundNotify = undefined;
-    this.ready = false; this.peerAccessState = undefined; this.offersPeerLinks = false; this.peerLinkNamesCache = [];
+    this.ready = false; this.peerAccessState = undefined; this.offersPeerLinks = false;
+    this.peerLinkNamesCache = []; this.peerLinkNamesPromise = undefined; this.peerLinkNamesFetched = false;
     this.requireDeviceApproval = false;
     this.authAccessLoaded = false;
     this.accessChunk = undefined;
     this.accessListener = undefined;
-    this.authAccess = { pairingLinks: [], devices: [] };
+    this.authAccess = { pairingLinks: [], devices: [], devicesKnown: false };
     this.threadChunk = undefined;
     this.shellChunk = undefined;
     this.configChunk = undefined;
@@ -2534,7 +2778,43 @@ export class T3Client {
     if (this.thread === state) { if (interaction) state.details.interactionMode = mode; else state.details.runtimeMode = mode; }
   }
 
-  async queue(action: string, runId: string = '', beforeRunId: string | null = null, prompt: string = ''): Promise<void> {
+  async providerRuntimeModeLimits(instanceId: string, cwd: string): Promise<ProviderRuntimeModeLimit[]> {
+    const cleanInstance = (instanceId || '').trim();
+    const cleanCwd = (cwd || '').trim();
+    if (!this.ready || !this.rpc || !cleanInstance || !cleanCwd) return [];
+    const rpc = this.rpc;
+    const generation = this.generation;
+    const key = String(generation) + ':' + cleanInstance + '\0' + cleanCwd;
+    const cached = this.runtimeModeLimitsCache.get(key);
+    if (cached && (Date.now() - cached.at) < RUNTIME_MODE_LIMITS_TTL_MS) {
+      return cached.limits.slice();
+    }
+    try {
+      const payload: Record<string, Object> = {};
+      payload['instanceId'] = cleanInstance;
+      payload['cwd'] = cleanCwd;
+      const value = await rpc.request('server.getProviderRuntimeModeLimits', payload, undefined, 10000, false);
+      if (rpc !== this.rpc || generation !== this.generation) return [];
+      const limits = parseProviderRuntimeModeLimits(value);
+      if (this.runtimeModeLimitsCache.size >= 32) {
+        const first = this.runtimeModeLimitsCache.keys().next();
+        if (!first.done) this.runtimeModeLimitsCache.delete(first.value);
+      }
+      this.runtimeModeLimitsCache.set(key, { at: Date.now(), limits: limits.slice() });
+      return limits;
+    } catch (_) {
+      // Older servers without server.getProviderRuntimeModeLimits degrade silently.
+      return [];
+    }
+  }
+
+  async queue(
+    action: string,
+    runId: string = '',
+    beforeRunId: string | null = null,
+    prompt: string = '',
+    modelSelection?: ModelSelection
+  ): Promise<void> {
     if (!this.thread || this.thread.cursor < 0) throw new Error('请先同步会话');
     if (action === 'start' && this.thread.runs.some((run: Record<string, Object>) =>
       ['preparing', 'starting', 'running', 'waiting'].includes(String(run.status)))) {
@@ -2543,9 +2823,38 @@ export class T3Client {
     if (action !== 'resume' && !this.thread.runs.some((run: Record<string, Object>) => run.id === runId && run.status === 'queued')) {
       throw new Error('队列任务状态已变化，请同步后再操作');
     }
+    const threadId = this.thread.threadId;
     const id = util.generateRandomUUID();
-    const resend = action === 'start' || action === 'resume';
-    await this.mutate('orchestration.dispatchCommand', queueCommand(id, this.thread.threadId, action, runId, beforeRunId, prompt), id, 'response', false, resend);
+    const resend = action === 'start' || action === 'resume' || action === 'edit';
+    const command = queueCommand(id, threadId, action, runId, beforeRunId, prompt, modelSelection);
+    let result: Record<string, Object> = {};
+    try {
+      result = await this.mutate('orchestration.dispatchCommand', command, id, 'response', false, resend);
+    } catch (error) {
+      if (action === 'edit' && modelSelection !== undefined && error instanceof RpcFailure && error.known) {
+        const lower = ((error.errorMessage || '') + ' ' + (error.message || '')).toLowerCase();
+        if (lower.includes('modelselection') || lower.includes('unexpected') || lower.includes('schema') || lower.includes('decode') || lower.includes('invalid')) {
+          throw new Error('当前服务端版本不支持修改排队消息的模型或选项，仅支持编辑文本');
+        }
+      }
+      throw error as Error;
+    }
+    if (action === 'edit' && modelSelection !== undefined) {
+      const resultSeq = typeof result.sequence === 'number' && Number.isFinite(result.sequence)
+        ? (result.sequence as number)
+        : -1;
+      const waitMs = resultSeq > 0 ? 1500 : 350;
+      await this.waitForQueuedEditVerification(threadId, runId, modelSelection, resultSeq, waitMs);
+      if (!this.thread || this.thread.threadId !== threadId || this.thread.cursor < 0) {
+        throw new Error('文本已提交，但未能确认排队消息的模型修改已生效，请同步会话后核对');
+      }
+      if (!this.queuedRunMatchesModelSelection(threadId, runId, modelSelection)) {
+        if (resultSeq > 0 && this.thread.cursor >= resultSeq && this.hasQueuedRunRecord(threadId, runId)) {
+          throw new Error('文本已更新，但当前服务端版本不支持修改排队消息的模型或选项，该任务仍保留原模型');
+        }
+        throw new Error('文本已提交，但未能确认排队消息的模型修改已生效，请同步会话后核对');
+      }
+    }
   }
 
   async newThread(projectId: string, instanceId: string, model: string): Promise<string> {
@@ -2648,6 +2957,7 @@ export class T3Client {
       if (rpc !== this.rpc || generation !== this.generation || this.threadChunk !== chunk) return;
       try {
         state.apply(value);
+        this.notifyThreadSequenceWaiters();
       } catch (_) {
         this.threadChunk = undefined;
         rpc.cancelStream(chunk);
@@ -2795,6 +3105,18 @@ export class T3Client {
     if (rpc !== this.rpc) throw new Error('连接已变更，请重新加载分支');
     return branches(value);
   }
+  async listBranchesPage(
+    cwd: string,
+    query: string = '',
+    cursor?: number,
+    refKind: 'local' | 'all' | 'remote' = 'local',
+    limit: number = 100
+  ): Promise<BranchPage> {
+    const rpc = this.requireRpc();
+    const value = await rpc.request('vcs.listRefs', branchPageInput(cwd, query, refKind, cursor, limit), undefined, 15000, false);
+    if (rpc !== this.rpc) throw new Error('连接已变更，请重新加载分支');
+    return branchesPage(value, refKind === 'local');
+  }
   async refreshVcs(cwd: string): Promise<VcsView> {
     const rpc = this.requireRpc();
     const value = await rpc.request('vcs.refreshStatus', refreshStatusInput(cwd), undefined, 15000, false);
@@ -2903,22 +3225,32 @@ export class T3Client {
     if (rpc !== this.rpc) throw new Error('连接已变更');
     return this.parseSignedAssetUrl(value, '文件链接已过期').url;
   }
-  async fileMetadataKind(path: string): Promise<string> {
-    const trimmed = (path || '').trim();
-    if (!trimmed || trimmed.length > 512) return '';
+  async fileMetadata(path: string): Promise<WorkspaceFileMetadata | undefined> {
+    if (!path || path.length > 512) return undefined;
     try {
       const rpc = this.requireRpc();
-      const payload: Record<string, Object> = {};
-      payload.paths = [trimmed];
+      const payload = fileMetadataInput(path);
       const value = record(await rpc.request('filesystem.getMetadata', payload, undefined, 5000, false));
-      if (rpc !== this.rpc || !Array.isArray(value.entries) || (value.entries as Object[]).length === 0) return '';
+      if (rpc !== this.rpc || !Array.isArray(value.entries) || (value.entries as Object[]).length === 0) return undefined;
       const first = (value.entries as Object[])[0];
-      if (first === null || first === undefined || typeof first !== 'object' || Array.isArray(first)) return '';
-      const kind = (first as Record<string, Object>).kind;
-      return typeof kind === 'string' ? kind : '';
+      if (first === null || first === undefined || typeof first !== 'object' || Array.isArray(first)) return undefined;
+      const row = first as Record<string, Object>;
+      const kind = typeof row.kind === 'string' ? row.kind : '';
+      const meta: WorkspaceFileMetadata = { kind };
+      if (typeof row.byteLength === 'number' && Number.isSafeInteger(row.byteLength) && row.byteLength >= 0) {
+        meta.byteLength = row.byteLength;
+      }
+      if (typeof row.mimeType === 'string') {
+        meta.mimeType = row.mimeType;
+      }
+      return meta;
     } catch (_) {
-      return '';
+      return undefined;
     }
+  }
+  async fileMetadataKind(path: string): Promise<string> {
+    const meta = await this.fileMetadata(path);
+    return meta ? meta.kind : '';
   }
   async markdownMediaUrl(source: string, cwd: string = '', refresh: boolean = false): Promise<ResolvedMarkdownMedia> {
     const threadId = !this.draftScope && this.thread ? this.thread.threadId : '';
@@ -3009,34 +3341,247 @@ export class T3Client {
       throw new Error('文件响应不是二进制数据');
     } finally { request.destroy(); }
   }
-  async downloadFullWorkspaceText(
+  private parseContentRangeHeader(headers: Object | undefined): string {
+    if (!headers || typeof headers !== 'object') return '';
+    const map = headers as Record<string, Object>;
+    const keys = Object.keys(map);
+    for (let i = 0; i < keys.length; i += 1) {
+      if (keys[i].toLowerCase() !== 'content-range') continue;
+      const raw = map[keys[i]];
+      if (typeof raw === 'string') return raw.trim();
+      if (Array.isArray(raw) && raw.length === 1 && typeof raw[0] === 'string') return raw[0].trim();
+    }
+    return '';
+  }
+
+  private parseContentRangeTotal(headers: Object | undefined): number | undefined {
+    const value = this.parseContentRangeHeader(headers);
+    if (!value) return undefined;
+    const match = /^bytes\s+(?:\*|\d+-\d+)\/(\d+)$/i.exec(value);
+    if (!match || !match[1]) return undefined;
+    const parsed = Number(match[1]);
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+  }
+
+  private isEmptyContentRangeHeader(headers: Object | undefined): boolean {
+    const value = this.parseContentRangeHeader(headers);
+    return /^bytes\s+\*\/0$/i.test(value);
+  }
+
+  async downloadBoundedAssetBytes(
+    url: string,
+    maxBytes: number,
+    truncateAtLimit: boolean = false
+  ): Promise<BoundedBytesResult> {
+    const request = http.createHttp();
+    if (typeof request.requestInStream !== 'function') {
+      try {
+        const options: http.HttpRequestOptions = withDirectProxyPolicy(url, {
+          method: http.RequestMethod.GET, usingCache: false,
+          maxRedirects: 0, connectTimeout: 10000, readTimeout: 120000,
+          maxLimit: Math.min(100 * 1024 * 1024, truncateAtLimit ? Math.max(ZIP_PREVIEW_MAX_BYTES, maxBytes + 1024) : (maxBytes + 1024)),
+          expectDataType: http.HttpDataType.ARRAY_BUFFER
+        });
+        if (truncateAtLimit) {
+          const rangeHeaders: Record<string, string> = {};
+          rangeHeaders['Range'] = 'bytes=0-' + maxBytes;
+          options.header = rangeHeaders;
+        }
+        const response = await request.request(url, options);
+        const rangeTotal = truncateAtLimit ? this.parseContentRangeTotal(response.header) : undefined;
+        if (truncateAtLimit && response.responseCode === 416 && this.isEmptyContentRangeHeader(response.header)) {
+          return { bytes: new Uint8Array(0), truncated: false };
+        }
+        const statusOk = response.responseCode === 200 || (truncateAtLimit && response.responseCode === 206);
+        if (!statusOk) throw new Error('文件下载失败（' + response.responseCode + '）');
+        if (!(response.result instanceof ArrayBuffer)) throw new Error('文件响应不是二进制数据');
+        const full = new Uint8Array(response.result);
+        if (full.byteLength > maxBytes) {
+          if (!truncateAtLimit) throw new ZipPreviewTooLargeError(full.byteLength, maxBytes);
+          return { bytes: full.slice(0, maxBytes), truncated: true };
+        }
+        const wasTruncated = rangeTotal !== undefined && rangeTotal > full.byteLength;
+        return { bytes: full, truncated: wasTruncated };
+      } finally {
+        request.destroy();
+      }
+    }
+    return new Promise<BoundedBytesResult>((resolve, reject) => {
+      let settled = false;
+      let exceeded = false;
+      let truncated = false;
+      let received = 0;
+      let discardedExcess = 0;
+      let contentRangeTotal: number | undefined = undefined;
+      let emptyContentRange = false;
+      const maxDiscardBytes = Math.max(ZIP_PREVIEW_MAX_BYTES, maxBytes);
+      let chunks: Uint8Array[] = [];
+      const cleanup = (): void => {
+        try { request.off('headersReceive'); } catch (_) {}
+        try { request.off('dataReceive'); } catch (_) {}
+        try { request.off('dataEnd'); } catch (_) {}
+        try { request.destroy(); } catch (_) {}
+      };
+      const finishResolve = (result: BoundedBytesResult): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(result);
+      };
+      const finishReject = (error: Error | ZipPreviewTooLargeError): void => {
+        if (settled) return;
+        settled = true;
+        chunks = [];
+        cleanup();
+        reject(error);
+      };
+      request.on('headersReceive', (headers: Object) => {
+        if (settled || exceeded) return;
+        const contentLength = parseContentLengthHeader(headers);
+        if (!truncateAtLimit && contentLength !== undefined && contentLength > maxBytes) {
+          exceeded = true;
+          finishReject(new ZipPreviewTooLargeError(contentLength, maxBytes));
+          return;
+        }
+        if (truncateAtLimit) {
+          const total = this.parseContentRangeTotal(headers);
+          if (total !== undefined) contentRangeTotal = total;
+          if (this.isEmptyContentRangeHeader(headers)) emptyContentRange = true;
+        }
+      });
+      request.on('dataReceive', (data: ArrayBuffer) => {
+        if (settled || exceeded) return;
+        if (!(data instanceof ArrayBuffer) || data.byteLength === 0) return;
+        if (!truncateAtLimit) {
+          if (received + data.byteLength > maxBytes) {
+            exceeded = true;
+            finishReject(new ZipPreviewTooLargeError(received + data.byteLength, maxBytes));
+            return;
+          }
+          chunks.push(new Uint8Array(data.slice(0)));
+          received += data.byteLength;
+          return;
+        }
+        const remaining = maxBytes - received;
+        if (data.byteLength > remaining) {
+          if (remaining > 0) {
+            chunks.push(new Uint8Array(data.slice(0, remaining)));
+            received += remaining;
+          }
+          truncated = true;
+          discardedExcess += data.byteLength - Math.max(0, remaining);
+          if (discardedExcess > maxDiscardBytes) {
+            exceeded = true;
+            finishReject(new Error('文件体积过大且服务端忽略分段预览请求，已中止下载'));
+          }
+          return;
+        }
+        chunks.push(new Uint8Array(data.slice(0)));
+        received += data.byteLength;
+      });
+      const options: http.HttpRequestOptions = withDirectProxyPolicy(url, {
+        method: http.RequestMethod.GET, usingCache: false,
+        maxRedirects: 0, connectTimeout: 10000, readTimeout: 120000
+      });
+      if (truncateAtLimit) {
+        const rangeHeaders: Record<string, string> = {};
+        rangeHeaders['Range'] = 'bytes=0-' + maxBytes;
+        options.header = rangeHeaders;
+      }
+      void request.requestInStream(url, options).then((responseCode: number) => {
+        if (settled) return;
+        if (truncateAtLimit && responseCode === 416 && emptyContentRange) {
+          chunks = [];
+          finishResolve({ bytes: new Uint8Array(0), truncated: false });
+          return;
+        }
+        const statusOk = responseCode === 200 || (truncateAtLimit && responseCode === 206);
+        if (!statusOk) {
+          finishReject(new Error('文件下载失败（' + responseCode + '）'));
+          return;
+        }
+        const combined = concatUint8Chunks(chunks, received);
+        chunks = [];
+        const wasTruncated = truncated || (contentRangeTotal !== undefined && contentRangeTotal > received);
+        finishResolve({ bytes: combined, truncated: wasTruncated });
+      }).catch((error: Error) => {
+        if (settled) return;
+        finishReject(error instanceof Error ? error : new Error('文件下载失败'));
+      });
+    });
+  }
+  async downloadWorkspaceZipPreview(cwd: string, path: string, knownByteLength?: number): Promise<ArrayBuffer> {
+    checkZipPreviewByteLength(knownByteLength, ZIP_PREVIEW_MAX_BYTES);
+    if (knownByteLength === undefined) {
+      const absPath = joinHostWorkspacePath(cwd, path);
+      if (absPath) {
+        const meta = await this.fileMetadata(absPath);
+        if (meta && meta.byteLength !== undefined) {
+          checkZipPreviewByteLength(meta.byteLength, ZIP_PREVIEW_MAX_BYTES);
+        }
+      }
+    }
+    const url = await this.filePreviewUrl(cwd, path, false);
+    const bounded = await this.downloadBoundedAssetBytes(url, ZIP_PREVIEW_MAX_BYTES, false);
+    return bounded.bytes.buffer.slice(bounded.bytes.byteOffset, bounded.bytes.byteOffset + bounded.bytes.byteLength);
+  }
+  async downloadWorkspaceTextBytes(
     cwd: string,
     path: string,
     maxBytes: number = MOBILE_FULL_FILE_MAX_BYTES
-  ): Promise<string | undefined> {
+  ): Promise<BoundedBytesResult | undefined> {
     const rpc = this.requireRpc();
-    const tid = this.thread ? this.thread.threadId : '';
+    const tid = !this.draftScope && this.thread ? this.thread.threadId : '';
     const resource = fullFileTextAssetResource(tid, cwd, path);
     const body: Record<string, Object> = {};
     body['resource'] = resource;
     const result = record(await rpc.request('assets.createUrl', body, undefined, 15000, false));
     if (rpc !== this.rpc) return undefined;
     const url = this.parseSignedAssetUrl(result, '文件链接已过期').url;
-    const request = http.createHttp();
+    return this.downloadBoundedAssetBytes(url, maxBytes, true);
+  }
+  async downloadFullWorkspaceTextDecoded(
+    cwd: string,
+    path: string,
+    maxBytes: number = MOBILE_FULL_FILE_MAX_BYTES,
+    encoding: TextEncodingOverride = 'auto'
+  ): Promise<DecodedWorkspaceTextResult | undefined> {
+    const raw = await this.downloadWorkspaceTextBytes(cwd, path, maxBytes);
+    if (!raw) return undefined;
+    const decoded = decodeTextPreviewBytes(raw.bytes, {
+      maxBytes,
+      truncated: raw.truncated,
+      encoding,
+      decode: harmonyStrictByteDecoder
+    });
+    return { decoded, rawBytes: raw.bytes, rawTruncated: raw.truncated };
+  }
+  async downloadFullWorkspaceText(
+    cwd: string,
+    path: string,
+    maxBytes: number = MOBILE_FULL_FILE_MAX_BYTES,
+    encoding: TextEncodingOverride = 'auto'
+  ): Promise<string | undefined> {
+    const rpc = this.requireRpc();
+    const tid = !this.draftScope && this.thread ? this.thread.threadId : '';
+    const resource = fullFileTextAssetResource(tid, cwd, path);
+    const body: Record<string, Object> = {};
+    body['resource'] = resource;
+    const result = record(await rpc.request('assets.createUrl', body, undefined, 15000, false));
+    if (rpc !== this.rpc) return undefined;
+    const url = this.parseSignedAssetUrl(result, '文件链接已过期').url;
     try {
-      const options: http.HttpRequestOptions = withDirectProxyPolicy(url, {
-        method: http.RequestMethod.GET, usingCache: false,
-        maxRedirects: 0, connectTimeout: 10000, readTimeout: 60000, maxLimit: maxBytes + 1024,
-        expectDataType: http.HttpDataType.ARRAY_BUFFER
-      });
-      const response = await request.request(url, options);
-      if (response.responseCode !== 200 || !(response.result instanceof ArrayBuffer)) return undefined;
-      if (response.result.byteLength > maxBytes) return undefined;
-      const decoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
-      return decoder.decodeToString(new Uint8Array(response.result));
+      const raw = await this.downloadBoundedAssetBytes(url, maxBytes, true);
+      if (raw.truncated) return undefined;
+      return decodeTextPreviewBytes(raw.bytes, {
+        maxBytes,
+        truncated: false,
+        encoding,
+        decode: harmonyStrictByteDecoder
+      }).text;
     } catch (_) {
       return undefined;
-    } finally { request.destroy(); }
+    }
   }
   async reviewDiffPreview(cwd: string, baseRef: string = '', sourceKind: string = '',
     trackedOnly: boolean = false, ignoreWhitespace: boolean = false): Promise<ReviewPreview> {
@@ -3092,6 +3637,18 @@ export class T3Client {
     const value = await rpc.request('vcs.listRefs', listRefs(cwd, query), undefined, 20000, false);
     if (rpc !== this.rpc) throw new Error('连接已变更，请重新加载分支');
     return refs(value);
+  }
+  async workspaceRefsPage(
+    cwd: string,
+    query: string = '',
+    cursor?: number,
+    refKind: 'local' | 'all' | 'remote' = 'local',
+    limit: number = 100
+  ): Promise<RefPage> {
+    const rpc = this.requireRpc();
+    const value = await rpc.request('vcs.listRefs', listRefs(cwd, query, refKind, cursor, limit), undefined, 20000, false);
+    if (rpc !== this.rpc) throw new Error('连接已变更，请重新加载分支');
+    return refsPage(value, refKind === 'local');
   }
   async checkoutRef(cwd: string, refName: string): Promise<void> {
     if (!this.canWriteSourceControl()) throw new Error('此连接不能切换 checkout 分支');
@@ -3785,10 +4342,53 @@ export class T3Client {
     if (this.store) await this.store.clear();
   }
 
+  unconfirmedStopRunId(): string {
+    if (!this.thread || !this.stopRequestedThreadId || this.stopRequestedThreadId !== this.thread.threadId) {
+      return '';
+    }
+    const active = this.thread.runs.find((run: Record<string, Object>) =>
+      ['preparing', 'starting', 'running', 'waiting'].includes(String(run.status)));
+    const activeId = active && typeof active.id === 'string' ? active.id : '';
+    if (!activeId) {
+      this.stopRequestedThreadId = '';
+      this.stopRequestedRunId = '';
+      return '';
+    }
+    if (this.stopRequestedRunId && this.stopRequestedRunId !== activeId) {
+      this.stopRequestedThreadId = '';
+      this.stopRequestedRunId = '';
+      return '';
+    }
+    return activeId;
+  }
+
   async stop(): Promise<void> {
     if (!this.thread) throw new Error('请先选择会话');
+    const threadId = this.thread.threadId;
+    const active = this.thread.runs.find((run: Record<string, Object>) =>
+      ['preparing', 'starting', 'running', 'waiting'].includes(String(run.status)));
+    const activeRunId = active && typeof active.id === 'string' ? active.id : '';
+    const alreadyMarked = this.stopRequestedThreadId === threadId && this.stopRequestedRunId === activeRunId;
+    const myToken = alreadyMarked ? 0 : (++this.stopRequestSeq);
+    if (!alreadyMarked) {
+      this.stopRequestedToken = myToken;
+      this.stopRequestedThreadId = threadId;
+      this.stopRequestedRunId = activeRunId;
+    }
     const id = util.generateRandomUUID();
-    await this.mutate('orchestration.dispatchCommand', stopCommand(id, this.thread.threadId), id, 'stop');
+    try {
+      await this.mutate('orchestration.dispatchCommand', stopCommand(id, threadId), id, 'stop');
+    } catch (error) {
+      const provenNotSent = error instanceof PreSendMutationError;
+      const knownRefusal = error instanceof RpcFailure && error.known;
+      if ((provenNotSent || knownRefusal) && myToken > 0 && this.stopRequestedToken === myToken &&
+        this.stopRequestedThreadId === threadId && this.stopRequestedRunId === activeRunId) {
+        this.stopRequestedToken = 0;
+        this.stopRequestedThreadId = '';
+        this.stopRequestedRunId = '';
+      }
+      throw error as Error;
+    }
   }
 
   async respond(requestId: string, decision: string, answers: Record<string, Object>,

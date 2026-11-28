@@ -2,8 +2,27 @@ export interface DeviceStreamAccess { mjpegUrl: string; inputUrl: string; }
 export interface DeviceScreen { width: number; height: number; orientation: string; inputUnavailable: boolean; }
 export interface DevicePoint { x: number; y: number; }
 export const DEVICE_FRAME_MAX = 4 * 1024 * 1024;
+export const HOME_DOUBLE_TAP_MS = 400;
 const HEADER_MAX = 8192;
 export const DEVICE_ORIENTATIONS: string[] = ['portrait', 'landscape_left', 'portrait_upside_down', 'landscape_right'];
+
+export interface HomeTapResolution {
+  button: string;
+  nextLastHomePressMs: number;
+}
+
+export function resolveHomeButtonTap(
+  pressed: string,
+  lastHomePressMs: number,
+  nowMs: number
+): HomeTapResolution {
+  const doubleHome = pressed === 'home' && (nowMs - lastHomePressMs) < HOME_DOUBLE_TAP_MS;
+  const nextLastHomePressMs = pressed === 'home' && !doubleHome ? nowMs : -Infinity;
+  return {
+    button: doubleHome ? 'appSwitcher' : pressed,
+    nextLastHomePressMs
+  };
+}
 
 function ascii(value: string): Uint8Array {
   const bytes = new Uint8Array(value.length);
@@ -111,8 +130,9 @@ export function deviceTouch(phase: string, point: DevicePoint): Object {
   return { type: phase, x: point.x, y: point.y };
 }
 export function deviceButton(button: string): Object {
-  if (!['home', 'app_switcher'].includes(button)) throw new Error('不支持的设备按键');
-  return { button };
+  if (button === 'appSwitcher' || button === 'app_switcher') return { button: 'app_switcher' };
+  if (button === 'home') return { button: 'home' };
+  throw new Error('不支持的设备按键');
 }
 export function deviceNextOrientation(screen: DeviceScreen): Object {
   const index = DEVICE_ORIENTATIONS.indexOf(screen.orientation);

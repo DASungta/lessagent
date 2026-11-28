@@ -10,6 +10,17 @@ export interface PendingBackgroundTaskView {
   label: string;
   childThreadId: string;
   awaited: boolean;
+  itemId?: string;
+  nativeItemId?: string;
+  remoteEnvironmentId?: string;
+  remoteThreadId?: string;
+  remoteLabel?: string;
+}
+
+export interface BackgroundTaskOpenTarget {
+  threadId: string;
+  remoteEnvironmentId: string;
+  remoteLabel: string;
 }
 
 export interface PendingBackgroundWorkView {
@@ -299,6 +310,40 @@ function pullRequestWatchTasks(details: Record<string, Object>): PendingBackgrou
   return tasks;
 }
 
+interface RemoteChildMeta {
+  environmentId: string;
+  threadId: string;
+  label: string;
+}
+
+function parseRemoteChild(value: Object | undefined): RemoteChildMeta | undefined {
+  if (value === undefined || value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined;
+  }
+  const row = value as Record<string, Object>;
+  const environmentId = str(row.environmentId).trim();
+  const threadId = str(row.threadId).trim();
+  const label = str(row.label).trim();
+  if (!environmentId && !threadId && !label) return undefined;
+  return { environmentId, threadId, label };
+}
+
+function applyRemoteChildMeta(target: PendingBackgroundTaskView, remote: RemoteChildMeta | undefined): void {
+  if (!remote) return;
+  if (!target.remoteEnvironmentId && remote.environmentId) target.remoteEnvironmentId = remote.environmentId;
+  if (!target.remoteThreadId && remote.threadId) target.remoteThreadId = remote.threadId;
+  if (!target.remoteLabel && remote.label) target.remoteLabel = remote.label;
+}
+
+function mergePendingTaskMetadata(existing: PendingBackgroundTaskView, incoming: PendingBackgroundTaskView): void {
+  if (!existing.childThreadId && incoming.childThreadId) existing.childThreadId = incoming.childThreadId;
+  if (!existing.itemId && incoming.itemId) existing.itemId = incoming.itemId;
+  if (!existing.nativeItemId && incoming.nativeItemId) existing.nativeItemId = incoming.nativeItemId;
+  if (!existing.remoteEnvironmentId && incoming.remoteEnvironmentId) existing.remoteEnvironmentId = incoming.remoteEnvironmentId;
+  if (!existing.remoteThreadId && incoming.remoteThreadId) existing.remoteThreadId = incoming.remoteThreadId;
+  if (!existing.remoteLabel && incoming.remoteLabel) existing.remoteLabel = incoming.remoteLabel;
+}
+
 function normalizeBackgroundTask(raw: Record<string, Object>): PendingBackgroundTaskView | undefined {
   const taskId = str(raw.taskId) || str(raw.id);
   if (!taskId) return undefined;
@@ -310,13 +355,27 @@ function normalizeBackgroundTask(raw: Record<string, Object>): PendingBackground
     else if (kind === 'command' || kind === 'monitor') label = compactCommandLabel(rawDesc);
     else label = rawDesc;
   }
-  return {
+  const task: PendingBackgroundTaskView = {
     taskId,
     kind,
     label: label || backgroundKindSingular(kind),
     childThreadId: kind === 'subagent' ? str(raw.childThreadId) : '',
     awaited: raw.awaited === true
   };
+  const itemId = str(raw.itemId).trim();
+  const nativeItemId = str(raw.nativeItemId).trim();
+  if (itemId) task.itemId = itemId;
+  if (nativeItemId) task.nativeItemId = nativeItemId;
+  if (kind === 'subagent') {
+    applyRemoteChildMeta(task, parseRemoteChild(raw.remoteChild));
+    const directRemoteEnv = str(raw.remoteEnvironmentId).trim();
+    const directRemoteThread = str(raw.remoteThreadId).trim();
+    const directRemoteLabel = str(raw.remoteLabel).trim();
+    if (!task.remoteEnvironmentId && directRemoteEnv) task.remoteEnvironmentId = directRemoteEnv;
+    if (!task.remoteThreadId && directRemoteThread) task.remoteThreadId = directRemoteThread;
+    if (!task.remoteLabel && directRemoteLabel) task.remoteLabel = directRemoteLabel;
+  }
+  return task;
 }
 
 function backgroundKindSingular(kind: string): string {
@@ -342,39 +401,90 @@ function isPersistentDynamicTool(item: Record<string, Object>): boolean {
   return input.isDaemon === true || input.IsDaemon === true;
 }
 
+function turnItemNativeId(item: Record<string, Object>): string {
+  if (item.nativeItemRef === undefined || item.nativeItemRef === null || typeof item.nativeItemRef !== 'object' || Array.isArray(item.nativeItemRef)) {
+    return '';
+  }
+  return str((item.nativeItemRef as Record<string, Object>).nativeId).trim();
+}
+
 function taskFromTurnItem(taskId: string, item: Record<string, Object>): PendingBackgroundTaskView {
   const type = str(item.type);
+  const itemId = str(item.id).trim();
+  const nativeItemId = turnItemNativeId(item);
   if (type === 'subagent') {
     const rawDesc = str(item.title).trim() || str(item.prompt).trim();
     const label = rawDesc ? formatSubagentDisplayTitle(rawDesc).trim() : '';
-    return {
+    const task: PendingBackgroundTaskView = {
       taskId,
       kind: 'subagent',
       label: label || backgroundKindSingular('subagent'),
       childThreadId: str(item.childThreadId),
       awaited: false
     };
+    if (itemId) task.itemId = itemId;
+    if (nativeItemId) task.nativeItemId = nativeItemId;
+    applyRemoteChildMeta(task, parseRemoteChild(item.remoteChild));
+    return task;
   }
   if (type === 'command_execution') {
     const kind = item.monitor === true ? 'monitor' : 'command';
     const rawDesc = str(item.command).trim() || str(item.input).trim();
     const label = rawDesc ? compactCommandLabel(rawDesc) : '';
-    return {
+    const task: PendingBackgroundTaskView = {
       taskId,
       kind,
       label: label || backgroundKindSingular(kind),
       childThreadId: '',
       awaited: false
     };
+    if (itemId) task.itemId = itemId;
+    if (nativeItemId) task.nativeItemId = nativeItemId;
+    return task;
   }
   const toolDesc = str(item.title).trim() || str(item.toolName).trim();
-  return {
+  const task: PendingBackgroundTaskView = {
     taskId,
     kind: 'background_task',
     label: toolDesc || backgroundKindSingular('background_task'),
     childThreadId: '',
     awaited: false
   };
+  if (itemId) task.itemId = itemId;
+  if (nativeItemId) task.nativeItemId = nativeItemId;
+  return task;
+}
+
+export function backgroundTaskEnvironmentLabel(
+  task: PendingBackgroundTaskView,
+  currentEnvironmentLabel: string
+): string {
+  const remoteLabel = (task.remoteLabel || '').trim();
+  const remoteEnv = (task.remoteEnvironmentId || '').trim();
+  if (remoteLabel || remoteEnv) return remoteLabel || remoteEnv;
+  if (task.kind === 'subagent') return currentEnvironmentLabel.trim();
+  return '';
+}
+
+export function backgroundTaskOpenTarget(task: PendingBackgroundTaskView): BackgroundTaskOpenTarget | undefined {
+  const remoteThreadId = (task.remoteThreadId || '').trim();
+  const remoteEnvironmentId = (task.remoteEnvironmentId || '').trim();
+  if (remoteThreadId && remoteEnvironmentId) {
+    return {
+      threadId: remoteThreadId,
+      remoteEnvironmentId,
+      remoteLabel: (task.remoteLabel || '').trim() || remoteEnvironmentId
+    };
+  }
+  const localThreadId = (task.childThreadId || '').trim();
+  if (localThreadId) {
+    return {
+      threadId: localThreadId,
+      remoteEnvironmentId: '',
+      remoteLabel: ''
+    };
+  }
+  return undefined;
 }
 
 export function backgroundWorkHoldsCompletion(tasks: PendingBackgroundTaskView[]): boolean {
@@ -405,6 +515,13 @@ export function derivePendingBackgroundWork(
   }
 
   const byTaskId = new Map<string, PendingBackgroundTaskView>();
+  const addOrMerge = (task: PendingBackgroundTaskView | undefined): void => {
+    if (!task) return;
+    const existing = byTaskId.get(task.taskId);
+    if (!existing) byTaskId.set(task.taskId, task);
+    else mergePendingTaskMetadata(existing, task);
+  };
+
   const activeProviderThreadId = str(details.activeProviderThreadId);
   const matchingProviderThreads = activeProviderThreadId
     ? providerThreads.filter((pt: Record<string, Object>) => str(pt.id) === activeProviderThreadId)
@@ -412,19 +529,16 @@ export function derivePendingBackgroundWork(
 
   for (const pt of matchingProviderThreads) {
     for (const rawTask of compactObjects(pt.pendingBackgroundTasks)) {
-      const task = normalizeBackgroundTask(rawTask);
-      if (task && !byTaskId.has(task.taskId)) byTaskId.set(task.taskId, task);
+      addOrMerge(normalizeBackgroundTask(rawTask));
     }
   }
 
   for (const rawTask of compactObjects(details.pendingBackgroundTasks)) {
-    const task = normalizeBackgroundTask(rawTask);
-    if (task && !byTaskId.has(task.taskId)) byTaskId.set(task.taskId, task);
+    addOrMerge(normalizeBackgroundTask(rawTask));
   }
 
   for (const rawTask of shellPendingTasks) {
-    const task = normalizeBackgroundTask(rawTask);
-    if (task && !byTaskId.has(task.taskId)) byTaskId.set(task.taskId, task);
+    addOrMerge(normalizeBackgroundTask(rawTask));
   }
 
   const rolledBackIds = new Set<string>(
@@ -433,6 +547,25 @@ export function derivePendingBackgroundWork(
       .filter((id: string) => id !== '')
   );
 
+  const findExistingForTurnItem = (
+    itemId: string,
+    nativeKey: string,
+    type: string,
+    childThreadId: string
+  ): PendingBackgroundTaskView | undefined => {
+    const direct = byTaskId.get(nativeKey);
+    if (direct) return direct;
+    for (const existing of byTaskId.values()) {
+      if (existing.itemId && itemId && existing.itemId === itemId) return existing;
+      if (existing.nativeItemId && nativeKey && existing.nativeItemId === nativeKey) return existing;
+      if (type === 'subagent' && existing.kind === 'subagent' &&
+        existing.childThreadId && childThreadId && existing.childThreadId === childThreadId) {
+        return existing;
+      }
+    }
+    return undefined;
+  };
+
   for (const item of turnItems) {
     const type = str(item.type);
     if (type !== 'command_execution' && type !== 'dynamic_tool' && type !== 'subagent') continue;
@@ -440,10 +573,43 @@ export function derivePendingBackgroundWork(
     if (isPersistentDynamicTool(item)) continue;
     const runId = str(item.runId);
     if (runId && rolledBackIds.has(runId)) continue;
-    const nativeRef = item.nativeItemRef !== undefined && item.nativeItemRef !== null ? record(item.nativeItemRef) : undefined;
-    const taskId = nativeRef && str(nativeRef.nativeId) ? str(nativeRef.nativeId) : str(item.id);
-    if (!taskId || byTaskId.has(taskId)) continue;
-    byTaskId.set(taskId, taskFromTurnItem(taskId, item));
+    const itemId = str(item.id).trim();
+    const nativeId = turnItemNativeId(item);
+    const taskId = nativeId || itemId;
+    if (!taskId) continue;
+    const existing = findExistingForTurnItem(itemId, taskId, type, str(item.childThreadId).trim());
+    if (existing) {
+      mergePendingTaskMetadata(existing, taskFromTurnItem(existing.taskId, item));
+    } else {
+      addOrMerge(taskFromTurnItem(taskId, item));
+    }
+  }
+
+  // Always enrich existing subagent tasks with remoteChild / childThreadId metadata from turnItems.
+  for (const task of byTaskId.values()) {
+    if (task.kind !== 'subagent') continue;
+    const targetItemId = (task.itemId || '').trim();
+    const targetKey = (task.nativeItemId || '').trim() || task.taskId;
+    const targetChildThreadId = (task.childThreadId || '').trim();
+    for (let i = turnItems.length - 1; i >= 0; i -= 1) {
+      const item = turnItems[i];
+      if (str(item.type) !== 'subagent') continue;
+      const runId = str(item.runId);
+      if (runId && rolledBackIds.has(runId)) continue;
+      const itemId = str(item.id).trim();
+      const itemKey = turnItemNativeId(item) || itemId;
+      const itemChildThreadId = str(item.childThreadId).trim();
+      const matched =
+        (targetItemId !== '' && itemId === targetItemId) ||
+        (targetKey !== '' && itemKey === targetKey) ||
+        (targetChildThreadId !== '' && itemChildThreadId === targetChildThreadId);
+      if (!matched) continue;
+      applyRemoteChildMeta(task, parseRemoteChild(item.remoteChild));
+      if (!task.childThreadId && itemChildThreadId) task.childThreadId = itemChildThreadId;
+      if (!task.itemId && itemId) task.itemId = itemId;
+      if (!task.nativeItemId && turnItemNativeId(item)) task.nativeItemId = turnItemNativeId(item);
+      break;
+    }
   }
 
   for (const task of prTasks) {
@@ -600,6 +766,27 @@ export function resolveSubagentPillSegment(turn: ThreadTurnSubagentsView | undef
     totalCount: total,
     accessibilityLabel: turn.settledCount + ' 个子 Agent 已完成'
   };
+}
+
+export function runStopRequested(
+  runs: Record<string, Object>[],
+  turnItems: Record<string, Object>[],
+  localStopRunId: string = ''
+): boolean {
+  let activeRun: Record<string, Object> | undefined = undefined;
+  for (const run of runs) {
+    const status = str(run.status);
+    if (['preparing', 'starting', 'running', 'waiting'].includes(status)) {
+      if (!activeRun || num(run.ordinal) > num(activeRun.ordinal)) activeRun = run;
+    }
+  }
+  if (!activeRun) return false;
+  const activeRunId = str(activeRun.id);
+  if (!activeRunId) return false;
+  if (localStopRunId !== '' && localStopRunId === activeRunId) return true;
+  return turnItems.some((item: Record<string, Object>) =>
+    str(item.runId) === activeRunId && str(item.type) === 'run_interrupt_request'
+  );
 }
 
 export function presentRunStop(runs: Record<string, Object>[], turnItems: Record<string, Object>[]): RunStopView | undefined {

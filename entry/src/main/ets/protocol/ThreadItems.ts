@@ -1233,16 +1233,51 @@ export function groupWorkByMessage(items: Record<string, Object>[],
   };
 }
 
+// Git's a/, b/ (maybe quoted) or /dev/null paths, or a `diff -u` timestamp after a tab.
+const LONE_FILE_HEADER =
+  /^(--- "?a\/|\+\+\+ "?b\/|(---|\+\+\+) (\/dev\/null(\t|$)|[^\t]+\t\d{4}-\d\d-\d\d \d\d:\d\d:\d\d))/;
+
 export function parseDiffPreviewLines(value: string): ColoredDiffLine[] {
   if (!value) return [];
-  const rawLines = value.split('\n');
+  const rawLines = value.replace(/\r\n/g, '\n').split('\n');
   const rows: ColoredDiffLine[] = [];
-  for (const line of rawLines) {
-    if (line.startsWith('@@')) {
-      rows.push({ text: line, tone: 'hunk' });
-    } else if (line.startsWith('+++') || line.startsWith('---')) {
+  let inHunk = false;
+  let expectPairedNewHeader = false;
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const line = rawLines[i];
+    if (line.startsWith('diff --git ')) {
+      inHunk = false;
+      expectPairedNewHeader = false;
       rows.push({ text: line, tone: 'plain' });
-    } else if (line.startsWith('+')) {
+      continue;
+    }
+    if (line.startsWith('@@')) {
+      if (line.startsWith('@@ ')) inHunk = true;
+      expectPairedNewHeader = false;
+      rows.push({ text: line, tone: 'hunk' });
+      continue;
+    }
+    if (!inHunk) {
+      if (expectPairedNewHeader && line.startsWith('+++ ')) {
+        expectPairedNewHeader = false;
+        rows.push({ text: line, tone: 'plain' });
+        continue;
+      }
+      expectPairedNewHeader = false;
+      const nextLine = i + 1 < rawLines.length ? rawLines[i + 1] : '';
+      if (line.startsWith('--- ') && nextLine.startsWith('+++ ')) {
+        expectPairedNewHeader = true;
+        rows.push({ text: line, tone: 'plain' });
+        continue;
+      }
+      if (LONE_FILE_HEADER.test(line)) {
+        rows.push({ text: line, tone: 'plain' });
+        continue;
+      }
+    } else {
+      expectPairedNewHeader = false;
+    }
+    if (line.startsWith('+')) {
       rows.push({ text: line, tone: 'add' });
     } else if (line.startsWith('-')) {
       rows.push({ text: line, tone: 'del' });
@@ -1447,6 +1482,8 @@ export interface LiveThinkingRow {
   kind: LiveThinkingKind;
   label: string;
   runId: string;
+  providerDriver: string;
+  providerModel: string;
 }
 
 export interface LiveThinkingInput {
@@ -1467,10 +1504,12 @@ export interface LiveThinkingInput {
   isStopping: boolean;
   fallbackProviderDriver?: string;
   configProviders?: Object[];
+  threadId?: string;
+  providerThreads?: Record<string, Object>[];
 }
 
 export function emptyLiveThinkingRow(): LiveThinkingRow {
-  return { visible: false, kind: 'thinking', label: '', runId: '' };
+  return { visible: false, kind: 'thinking', label: '', runId: '', providerDriver: '', providerModel: '' };
 }
 
 function numericField(value: Object | undefined): number {
@@ -1480,21 +1519,95 @@ function numericField(value: Object | undefined): number {
 export function providerDisplayName(driver: string): string {
   const normalized = driver.trim().toLowerCase();
   if (!normalized) return '';
-  if (normalized === 'claude' || normalized === 'claudeagent' || normalized === 'claude_agent' || normalized === 'claude-code') {
-    return 'Claude Code';
+  if (
+    normalized === 'claude' ||
+    normalized === 'claudeagent' ||
+    normalized === 'claude-agent' ||
+    normalized === 'claude_agent' ||
+    normalized === 'claude-code' ||
+    normalized === 'claude_code'
+  ) {
+    return 'Claude';
   }
   if (normalized === 'codex') return 'Codex';
+  if (
+    normalized === 'acp' ||
+    normalized === 'acpregistry' ||
+    normalized === 'acp-registry' ||
+    normalized === 'acp_registry'
+  ) {
+    return 'ACP Registry';
+  }
+  if (
+    normalized === 'muse' ||
+    normalized === 'muse-code' ||
+    normalized === 'muse_code' ||
+    normalized === 'musecode'
+  ) {
+    return 'Muse Code';
+  }
+  if (normalized === 'fx') return 'fx';
   if (normalized === 'antigravity') return 'Antigravity';
   if (normalized === 'cursor') return 'Cursor';
   if (normalized === 'gemini') return 'Gemini';
   if (normalized === 'grok') return 'Grok';
   if (normalized === 'opencode' || normalized === 'opencode2') return 'OpenCode';
-  if (normalized === 'pi') return 'Pi';
-  if (normalized === 'muse') return 'Muse';
   if (normalized === 'kiro') return 'Kiro';
-  if (normalized === 'fx') return 'Fx';
-  if (normalized === 'acp') return 'ACP';
+  if (normalized === 'pi') return 'Pi';
   return '';
+}
+
+function resolveRunProviderDriver(
+  providerInstanceId: string,
+  providerSessions: Record<string, Object>[],
+  configProviders: Object[] | undefined,
+  fallbackDriver: string | undefined
+): string {
+  if (providerInstanceId) {
+    for (let i = providerSessions.length - 1; i >= 0; i -= 1) {
+      const session = providerSessions[i];
+      if (optional(session.providerInstanceId) !== providerInstanceId) continue;
+      const driver = optional(session.driver).trim();
+      if (driver) return driver;
+    }
+    if (Array.isArray(configProviders)) {
+      for (const raw of configProviders) {
+        if (raw === null || raw === undefined || typeof raw !== 'object' || Array.isArray(raw)) continue;
+        const row = raw as Record<string, Object>;
+        if (optional(row.instanceId) !== providerInstanceId) continue;
+        const driver = optional(row.driver).trim();
+        if (driver) return driver;
+      }
+    }
+  }
+  if (fallbackDriver && fallbackDriver.trim()) {
+    return fallbackDriver.trim();
+  }
+  if (providerInstanceId) {
+    return providerInstanceId;
+  }
+  return '';
+}
+
+function resolveRunProviderModel(
+  activeRun: Record<string, Object> | undefined,
+  details: Record<string, Object>
+): string {
+  if (activeRun) {
+    const runSel = activeRun.modelSelection;
+    if (runSel !== undefined && runSel !== null && typeof runSel === 'object' && !Array.isArray(runSel)) {
+      const model = optional((runSel as Record<string, Object>).model).trim();
+      if (model) return model;
+    }
+    const runModel = optional(activeRun.model).trim();
+    if (runModel) return runModel;
+  }
+  const detailSel = details.modelSelection;
+  if (detailSel !== undefined && detailSel !== null && typeof detailSel === 'object' && !Array.isArray(detailSel)) {
+    const model = optional((detailSel as Record<string, Object>).model).trim();
+    if (model) return model;
+  }
+  return optional(details.model).trim();
 }
 
 function resolveRunProviderName(
@@ -1588,34 +1701,103 @@ function runHasObservedProviderWork(items: Record<string, Object>[], runId: stri
   return false;
 }
 
-export function providerStartingPhaseLabel(phase: string, providerName: string): string {
-  const name = providerName.trim();
-  if (!name) return '正在启动…';
-  if (phase === 'plugins') return '正在加载 ' + name + ' 插件…';
-  if (phase === 'mcp') return '正在启动 ' + name + ' MCP 服务…';
-  if (phase === 'hooks') return '正在加载 ' + name + ' 钩子…';
-  if (phase === 'skills') return '正在加载 ' + name + ' 规则与技能…';
-  if (phase === 'connecting') return '正在连接 ' + name + '…';
-  return '正在启动 ' + name + '…';
+export function runHasProviderOutput(items: Record<string, Object>[], runId: string): boolean {
+  if (!runId) return false;
+  return items.some((item: Record<string, Object>) =>
+    optional(item.runId) === runId &&
+    optional(item.providerTurnId) !== '' &&
+    optional(item.type) !== 'user_message'
+  );
 }
 
-function resolveRunStartupPhase(
+export function providerStartingPhaseLabel(phase: string, providerName: string): string {
+  const name = providerName.trim();
+  const normalized = phase.trim().toLowerCase();
+  switch (normalized) {
+    case 'plugins':
+      return name ? '正在加载 ' + name + ' 插件…' : '正在加载插件…';
+    case 'mcp':
+      return name ? '正在启动 ' + name + ' MCP 服务…' : '正在启动 MCP 服务…';
+    case 'hooks':
+      return name ? '正在加载 ' + name + ' 钩子…' : '正在加载钩子…';
+    case 'skills':
+      return name ? '正在加载 ' + name + ' 规则与技能…' : '正在加载规则与技能…';
+    case 'resume':
+      return name ? '正在恢复 ' + name + ' 会话…' : '正在恢复会话…';
+    case 'connecting':
+      return name ? '正在连接 ' + name + '…' : '正在连接…';
+    default:
+      return name ? '正在启动 ' + name + '…' : '正在启动…';
+  }
+}
+
+export function resolveRunStartupPhase(
   providerInstanceId: string,
-  providerSessions: Record<string, Object>[]
+  currentThreadId: string,
+  providerSessions: Record<string, Object>[],
+  providerThreads?: Record<string, Object>[]
 ): string {
   if (!providerInstanceId) return '';
-  for (let i = providerSessions.length - 1; i >= 0; i -= 1) {
-    const session = providerSessions[i];
-    if (optional(session.providerInstanceId) !== providerInstanceId) continue;
-    return optional(session.startupPhase).trim();
+  const matching: Record<string, Object>[] = [];
+  for (const session of providerSessions) {
+    if (optional(session.providerInstanceId) === providerInstanceId) {
+      matching.push(session);
+    }
   }
-  return '';
+  if (matching.length === 0) return '';
+
+  const nonStopped = matching.filter((session: Record<string, Object>) =>
+    optional(session.status).trim().toLowerCase() !== 'stopped'
+  );
+  if (nonStopped.length === 0) return '';
+
+  const trimmedThreadId = currentThreadId.trim();
+  if (trimmedThreadId) {
+    for (let i = nonStopped.length - 1; i >= 0; i -= 1) {
+      const candidate = nonStopped[i];
+      const taggedThreadId = optional(candidate.startupPhaseThreadId).trim();
+      if (taggedThreadId && taggedThreadId === trimmedThreadId) {
+        return optional(candidate.startupPhase).trim();
+      }
+    }
+  }
+
+  const latest = nonStopped[nonStopped.length - 1];
+  const latestTaggedThreadId = optional(latest.startupPhaseThreadId).trim();
+  if (latestTaggedThreadId) {
+    return trimmedThreadId && latestTaggedThreadId === trimmedThreadId
+      ? optional(latest.startupPhase).trim()
+      : '';
+  }
+
+  // Legacy server omitted startupPhaseThreadId: suppress phase when session ownership is ambiguous.
+  if (nonStopped.length > 1) return '';
+
+  if (Array.isArray(providerThreads) && providerThreads.length > 0) {
+    const latestSessionId = optional(latest.id).trim();
+    const appThreadIds: Set<string> = new Set();
+    for (const pt of providerThreads) {
+      const ptSessionId = optional(pt.providerSessionId).trim();
+      const ptInstanceId = optional(pt.providerInstanceId).trim();
+      const belongs =
+        (latestSessionId !== '' && ptSessionId !== '' && ptSessionId === latestSessionId) ||
+        (ptInstanceId !== '' && ptInstanceId === providerInstanceId);
+      if (!belongs) continue;
+      const appThreadId = optional(pt.appThreadId).trim();
+      if (appThreadId) appThreadIds.add(appThreadId);
+    }
+    if (appThreadIds.size > 1) return '';
+    if (trimmedThreadId && appThreadIds.size === 1 && !appThreadIds.has(trimmedThreadId)) return '';
+  }
+
+  return optional(latest.startupPhase).trim();
 }
 
 /**
  * 推导消息流尾部的实时占位思考行（对齐上游 ThreadThinkingRow）：
  * - 在 run 已创建、但尚未产生任何进行中的 turn_item 或流式 assistant_message 时立即提示；
- * - Provider 尚未开启 turn 时显示「正在启动 <Provider>…」，turn 开启后显示「正在思考…」。
+ * - Provider 尚未开启 turn，或在 turn 开启后首条输出到达前仍上报 startupPhase 时显示真实启动步骤与图标；
+ * - 首条输出到达或无启动步骤时显示「正在思考…」。
  */
 export function deriveLiveThinkingRow(input: LiveThinkingInput): LiveThinkingRow {
   if (input.draftMode || !input.threadSynced) return emptyLiveThinkingRow();
@@ -1645,7 +1827,22 @@ export function deriveLiveThinkingRow(input: LiveThinkingInput): LiveThinkingRow
         const node = input.nodes[i];
         if (optional(node.kind) === 'root_turn' && optional(node.runId) === '') {
           if (isActiveItemStatus(optional(node.status))) {
-            return { visible: true, kind: 'thinking', label: '正在思考…', runId: '' };
+            const detailInstanceId = optional(input.details.providerInstanceId).trim();
+            const providerDriver = resolveRunProviderDriver(
+              detailInstanceId,
+              input.providerSessions,
+              input.configProviders,
+              input.fallbackProviderDriver
+            );
+            const providerModel = resolveRunProviderModel(undefined, input.details);
+            return {
+              visible: true,
+              kind: 'thinking',
+              label: '正在思考…',
+              runId: '',
+              providerDriver,
+              providerModel
+            };
           }
           break;
         }
@@ -1656,10 +1853,18 @@ export function deriveLiveThinkingRow(input: LiveThinkingInput): LiveThinkingRow
 
   const runId = optional(activeRun.id);
   const runStatus = optional(activeRun.status);
+  const instanceId = optional(activeRun.providerInstanceId);
+  const providerDriver = resolveRunProviderDriver(
+    instanceId,
+    input.providerSessions,
+    input.configProviders,
+    input.fallbackProviderDriver
+  );
+  const providerModel = resolveRunProviderModel(activeRun, input.details);
 
   if (runStatus === 'preparing') {
     if (input.hasWorktreeSetupCard) return emptyLiveThinkingRow();
-    return { visible: true, kind: 'preparing', label: '正在准备工作区…', runId };
+    return { visible: true, kind: 'preparing', label: '正在准备工作区…', runId, providerDriver, providerModel };
   }
 
   const attemptId = optional(activeRun.activeAttemptId);
@@ -1675,29 +1880,40 @@ export function deriveLiveThinkingRow(input: LiveThinkingInput): LiveThinkingRow
       visible: true,
       kind: 'waiting-subagents',
       label: '等待 ' + waitingSubagents + ' 个子 Agent…',
-      runId
+      runId,
+      providerDriver,
+      providerModel
     };
   }
 
-  const providerStarting = turnStatus === '' &&
-    (runStatus === 'starting' || (runStatus === 'running' && !runHasObservedProviderWork(input.items, runId)));
+  const currentThreadId = (input.threadId || '').trim() || optional(input.details.id).trim();
+  const startupPhase = resolveRunStartupPhase(
+    instanceId,
+    currentThreadId,
+    input.providerSessions,
+    input.providerThreads
+  );
+  const providerStarting = (runStatus === 'starting' || runStatus === 'running') && (
+    (turnStatus === '' && (runStatus === 'starting' || !runHasObservedProviderWork(input.items, runId))) ||
+    (turnStatus !== '' && startupPhase !== '' && !runHasProviderOutput(input.items, runId))
+  );
   if (providerStarting) {
-    const instanceId = optional(activeRun.providerInstanceId);
     const providerName = resolveRunProviderName(
       instanceId,
       input.providerSessions,
       input.configProviders,
       input.fallbackProviderDriver
     );
-    const phase = resolveRunStartupPhase(instanceId, input.providerSessions);
     return {
       visible: true,
       kind: 'starting',
-      label: providerStartingPhaseLabel(phase, providerName),
-      runId
+      label: providerStartingPhaseLabel(startupPhase, providerName),
+      runId,
+      providerDriver,
+      providerModel
     };
   }
 
-  return { visible: true, kind: 'thinking', label: '正在思考…', runId };
+  return { visible: true, kind: 'thinking', label: '正在思考…', runId, providerDriver, providerModel };
 }
 

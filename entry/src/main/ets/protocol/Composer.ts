@@ -1,4 +1,4 @@
-import { compactArray, compactObjects, record, text, objects } from './Wire';
+import { compactArray, compactObjects, parseModelSelection, record, text, objects } from './Wire';
 import type { ModelSelection, OptionSelection } from './Wire';
 
 export type { OptionSelection, ModelSelection };
@@ -9,9 +9,119 @@ export interface TaskSettings {
   runtimeMode: string;
   interactionMode: string;
 }
-export interface QueuedRun { id: string; messageId: string; text: string; position: number; held: boolean;
-  attachmentNames: string[]; }
+export type ProviderRuntimeModeLimitReason = 'managed-settings' | 'user-settings' | 'project-settings' | 'settings';
+export interface ProviderRuntimeModeLimit {
+  mode: string;
+  reason: ProviderRuntimeModeLimitReason;
+}
+export interface RuntimeModeChoice {
+  mode: string;
+  label: string;
+  selectable: boolean;
+  disabledReason: string;
+}
+export interface QueuedRun {
+  id: string;
+  messageId: string;
+  text: string;
+  position: number;
+  held: boolean;
+  attachmentNames: string[];
+  modelSelection?: ModelSelection;
+  followsThreadSelection?: boolean;
+}
 export const runtimeModes: string[] = ['approval-required', 'auto-accept-edits', 'auto', 'full-access'];
+
+const RUNTIME_MODE_LIMIT_REASONS: string[] = [
+  'managed-settings', 'user-settings', 'project-settings', 'settings'
+];
+
+export function parseProviderRuntimeModeLimits(value: Object | undefined): ProviderRuntimeModeLimit[] {
+  if (value === undefined || value === null) return [];
+  let entries: Object[] = [];
+  if (Array.isArray(value)) {
+    entries = value as Object[];
+  } else if (typeof value === 'object') {
+    const rawLimits = (value as Record<string, Object>).limits;
+    if (Array.isArray(rawLimits)) entries = rawLimits as Object[];
+  }
+  const seen: Set<string> = new Set();
+  const result: ProviderRuntimeModeLimit[] = [];
+  for (const item of entries) {
+    if (item === null || item === undefined || typeof item !== 'object' || Array.isArray(item)) continue;
+    const row = item as Record<string, Object>;
+    const mode = typeof row.mode === 'string' ? row.mode.trim() : '';
+    const reason = typeof row.reason === 'string' ? row.reason.trim() : '';
+    if (!runtimeModes.includes(mode) || !RUNTIME_MODE_LIMIT_REASONS.includes(reason)) continue;
+    if (seen.has(mode)) continue;
+    seen.add(mode);
+    result.push({ mode, reason: reason as ProviderRuntimeModeLimitReason });
+  }
+  return result;
+}
+
+export function runtimeModeLimitReasonText(reason: string): string {
+  if (reason === 'managed-settings') return '你所在组织的 Claude 设置关闭了自动模式。';
+  if (reason === 'user-settings') return '你的 Claude 设置关闭了自动模式。';
+  if (reason === 'project-settings') return '此项目的 Claude 设置关闭了自动模式。';
+  if (reason === 'settings') return 'Claude 的设置关闭了自动模式。';
+  return '';
+}
+
+function runtimeModeLabel(mode: string): string {
+  if (mode === 'approval-required') return '操作前审批';
+  if (mode === 'auto-accept-edits') return '自动接受编辑';
+  if (mode === 'auto') return '自动';
+  if (mode === 'full-access') return '完全访问';
+  return mode;
+}
+
+function managedRuntimeModeDenialText(organizationName: string, maxRuntimeMode: string): string {
+  const org = organizationName.trim();
+  const maxLabel = runtimeModeLabel(maxRuntimeMode);
+  if (org) return org + ' 将会话权限限制为' + maxLabel + '。';
+  return '组织策略将会话权限限制为' + maxLabel + '。';
+}
+
+function cloneModelSelection(selection: ModelSelection | undefined): ModelSelection | undefined {
+  if (!selection) return undefined;
+  if (selection.options && selection.options.length > 0) {
+    const options: OptionSelection[] = selection.options.map((opt: OptionSelection): OptionSelection => {
+      return { id: opt.id, value: opt.value };
+    });
+    return { instanceId: selection.instanceId, model: selection.model, options };
+  }
+  return { instanceId: selection.instanceId, model: selection.model };
+}
+
+export function sameModelSelection(a?: ModelSelection, b?: ModelSelection): boolean {
+  if (a === undefined && b === undefined) return true;
+  if (a === undefined || b === undefined) return false;
+  if (a.instanceId !== b.instanceId || a.model !== b.model) return false;
+  const optsA = a.options || [];
+  const optsB = b.options || [];
+  if (optsA.length !== optsB.length) return false;
+  for (const opt of optsA) {
+    const match = optsB.find((candidate: OptionSelection) => candidate.id === opt.id);
+    if (!match || match.value !== opt.value) return false;
+  }
+  for (const opt of optsB) {
+    const match = optsA.find((candidate: OptionSelection) => candidate.id === opt.id);
+    if (!match || match.value !== opt.value) return false;
+  }
+  return true;
+}
+
+export function queuedEditModelSelection(
+  run: QueuedRun,
+  draftSelection?: ModelSelection
+): ModelSelection | undefined {
+  if (!draftSelection || !draftSelection.instanceId || !draftSelection.model) return undefined;
+  if (run.followsThreadSelection !== true && sameModelSelection(run.modelSelection, draftSelection)) {
+    return undefined;
+  }
+  return cloneModelSelection(draftSelection);
+}
 
 function optionalRecord(value: Object | undefined): Record<string, Object> {
   return value === undefined || value === null ? {} : record(value);
@@ -191,11 +301,79 @@ export function supportedModes(config: Object, selection: ModelSelection): strin
   return runtimeModes.filter((mode: string, index: number) => index <= ceiling &&
     (!Array.isArray(provider?.supportedRuntimeModes) || (provider.supportedRuntimeModes as Object[]).includes(mode)));
 }
+
+export function runtimeModeChoices(
+  config: Object,
+  selection: ModelSelection,
+  limits: ProviderRuntimeModeLimit[] = [],
+  currentMode: string = ''
+): RuntimeModeChoice[] {
+  const row = optionalRecord(config);
+  const provider = compactObjects(row.providers).find((p: Record<string, Object>) => p.instanceId === selection.instanceId);
+  const managed = optionalRecord(row.managedPolicy);
+  const policy = optionalRecord(managed.limits);
+  const maxMode = typeof policy.maxRuntimeMode === 'string' && runtimeModes.includes(policy.maxRuntimeMode)
+    ? policy.maxRuntimeMode : '';
+  const ceiling = maxMode ? runtimeModes.indexOf(maxMode) : runtimeModes.length - 1;
+  const orgName = typeof managed.organizationName === 'string' ? managed.organizationName : '';
+  const offered = runtimeModes.filter((mode: string) =>
+    !Array.isArray(provider?.supportedRuntimeModes) || (provider.supportedRuntimeModes as Object[]).includes(mode)
+  );
+  const choices: RuntimeModeChoice[] = [];
+  for (const mode of offered) {
+    const index = runtimeModes.indexOf(mode);
+    if (index > ceiling) {
+      choices.push({
+        mode,
+        label: runtimeModeLabel(mode),
+        selectable: false,
+        disabledReason: managedRuntimeModeDenialText(orgName, maxMode)
+      });
+      continue;
+    }
+    const limit = limits.find((entry: ProviderRuntimeModeLimit) => entry.mode === mode);
+    if (limit !== undefined) {
+      choices.push({
+        mode,
+        label: runtimeModeLabel(mode),
+        selectable: false,
+        disabledReason: runtimeModeLimitReasonText(limit.reason) || '当前设置不允许此权限模式。'
+      });
+      continue;
+    }
+    choices.push({
+      mode,
+      label: runtimeModeLabel(mode),
+      selectable: true,
+      disabledReason: ''
+    });
+  }
+  // Ensure currentMode stays visible if it is a known mode disabled by a provider limit even if omitted.
+  if (currentMode && runtimeModes.includes(currentMode) && !choices.some((c: RuntimeModeChoice) => c.mode === currentMode)) {
+    const limit = limits.find((entry: ProviderRuntimeModeLimit) => entry.mode === currentMode);
+    if (limit !== undefined) {
+      choices.push({
+        mode: currentMode,
+        label: runtimeModeLabel(currentMode),
+        selectable: false,
+        disabledReason: runtimeModeLimitReasonText(limit.reason) || '当前设置不允许此权限模式。'
+      });
+    }
+  }
+  return choices;
+}
+
 export function interactionModes(config: Object, selection: ModelSelection): string[] {
   const provider = compactObjects(record(config).providers).find((p: Record<string, Object>) => p.instanceId === selection.instanceId);
   return provider?.showInteractionModeToggle === false ? ['default'] : ['default', 'plan'];
 }
-export function validateTaskSettings(config: Object, projectId: string, settings: TaskSettings): TaskSettings {
+export function validateTaskSettings(
+  config: Object,
+  projectId: string,
+  settings: TaskSettings,
+  limits: ProviderRuntimeModeLimit[] = [],
+  previousRuntimeMode: string = ''
+): TaskSettings {
   const row = record(config);
   const selection = settings.modelSelection;
   const provider = compactObjects(row.providers).find((p: Record<string, Object>) => p.instanceId === selection.instanceId);
@@ -208,6 +386,12 @@ export function validateTaskSettings(config: Object, projectId: string, settings
     throw new Error('模型在当前项目不可用，请重新选择');
   }
   if (!supportedModes(config, selection).includes(settings.runtimeMode)) throw new Error('当前 Provider 或组织策略不允许此权限模式');
+  if (settings.runtimeMode !== previousRuntimeMode) {
+    const limit = limits.find((entry: ProviderRuntimeModeLimit) => entry.mode === settings.runtimeMode);
+    if (limit !== undefined) {
+      throw new Error(runtimeModeLimitReasonText(limit.reason) || '当前设置不允许此权限模式');
+    }
+  }
   if (!interactionModes(config, selection).includes(settings.interactionMode)) throw new Error('此 Provider 不支持所选交互模式');
   const controls = optionControls(config, selection);
   const seen: string[] = [];
@@ -241,20 +425,48 @@ export function queuedRuns(runs: Record<string, Object>[], messages: Record<stri
       const message = messages.find((row: Record<string, Object>) => row.id === messageId);
       const attachments = message && message.attachments !== undefined ? compactArray(message.attachments, (value: Object) =>
         text(record(value).name)) : [];
-      return { id: text(run.id), messageId, text: message && typeof message.text === 'string' ? message.text : '',
+      const parsedModel = parseModelSelection(run.modelSelection);
+      const item: QueuedRun = {
+        id: text(run.id),
+        messageId,
+        text: message && typeof message.text === 'string' ? message.text : '',
         position: typeof run.queuePosition === 'number' ? run.queuePosition : Number.MAX_SAFE_INTEGER,
-        held: run.queueHeld === true, attachmentNames: attachments };
+        held: run.queueHeld === true,
+        attachmentNames: attachments
+      };
+      if (parsedModel !== undefined) {
+        item.modelSelection = cloneModelSelection(parsedModel);
+      }
+      if (message && message.followsThreadSelection === true) {
+        item.followsThreadSelection = true;
+      }
+      return item;
     }
   ).sort((a: QueuedRun, b: QueuedRun) => a.position - b.position);
 }
-export function queueCommand(commandId: string, threadId: string, action: string, runId: string,
-  beforeRunId: string | null = null, prompt: string = ''): Object {
+export function queueCommand(
+  commandId: string,
+  threadId: string,
+  action: string,
+  runId: string,
+  beforeRunId: string | null = null,
+  prompt: string = '',
+  modelSelection?: ModelSelection
+): Object {
   if (action === 'resume') return { type: 'queue.resume', commandId, threadId };
   if (!['start', 'cancel', 'edit', 'reorder'].includes(action) || !runId) throw new Error('队列操作无效');
   if (action === 'reorder' && beforeRunId === runId) throw new Error('不能将任务排在自身之前');
   if (action === 'edit' && !prompt.trim()) throw new Error('请输入待发送内容');
-  return { type: 'queued-run.' + action, commandId, threadId, runId,
-    ...(action === 'edit' ? { text: prompt } : {}), ...(action === 'reorder' ? { beforeRunId } : {}) };
+  if (action === 'edit') {
+    if (modelSelection !== undefined) {
+      return { type: 'queued-run.edit', commandId, threadId, runId, text: prompt, modelSelection };
+    }
+    return { type: 'queued-run.edit', commandId, threadId, runId, text: prompt };
+  }
+  if (action === 'reorder') {
+    return { type: 'queued-run.reorder', commandId, threadId, runId, beforeRunId };
+  }
+  return { type: 'queued-run.' + action, commandId, threadId, runId };
 }
 
 export interface ComposerExpandInput {

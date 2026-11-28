@@ -8,6 +8,7 @@ import {
   linkedThreadFailure,
   LinkedThreadTarget
 } from '../protocol/LinkedThread';
+import { shouldHoldForegroundStream } from '../protocol/PowerPolicy';
 import {
   activityLines,
   ActivityLine,
@@ -27,6 +28,7 @@ import { TopBar } from './ui/TopBar';
 
 @Component
 export struct LinkedThreadPanel {
+  @StorageLink('t3Foreground') @Watch('foregroundChanged') foreground: boolean = true;
   @Prop @Watch('onTargetChanged') target: LinkedThreadTarget | undefined = undefined;
   viaClient: T3Client | undefined = undefined;
   @Prop @Watch('onTargetChanged') viaReady: boolean = false;
@@ -64,22 +66,42 @@ export struct LinkedThreadPanel {
   private cancelStream: (() => void) | undefined = undefined;
   private retryTimer: number = 0;
   private streamSeq: number = 0;
+  private loadOlderSeq: number = 0;
+  private alive: boolean = false;
   private scroller: Scroller = new Scroller();
 
   aboutToAppear(): void {
+    this.alive = true;
     this.startSubscription();
   }
 
   aboutToDisappear(): void {
+    this.alive = false;
     this.stopSubscription();
   }
 
+  private foregroundChanged(): void {
+    if (!this.foreground) {
+      this.stopSubscription();
+      return;
+    }
+    if (this.alive) {
+      const sameThread = !!this.target && this.state?.threadId === this.target.threadId && this.messages.length > 0;
+      this.startSubscription(sameThread);
+    }
+  }
+
   private onTargetChanged(): void {
-    this.startSubscription();
+    if (!this.alive) return;
+    const sameThread = !!this.target && this.state?.threadId === this.target.threadId && this.messages.length > 0;
+    this.startSubscription(sameThread);
   }
 
   private stopSubscription(): void {
     this.streamSeq += 1;
+    this.loadOlderSeq += 1;
+    this.loadingOlder = false;
+    this.itemLoading = {};
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
       this.retryTimer = 0;
@@ -115,9 +137,10 @@ export struct LinkedThreadPanel {
       clearTimeout(this.retryTimer);
       this.retryTimer = 0;
     }
+    if (!this.foreground || !this.alive) return;
     this.retryTimer = setTimeout(() => {
       this.retryTimer = 0;
-      if (seq !== this.streamSeq) return;
+      if (seq !== this.streamSeq || !this.foreground || !this.alive) return;
       this.startSubscription(true);
     }, LINKED_THREAD_RETRY_MS) as number;
   }
@@ -141,6 +164,10 @@ export struct LinkedThreadPanel {
     }
     this.failure = undefined;
     this.working = false;
+    if (!this.foreground) {
+      this.loading = false;
+      return;
+    }
     if (!target || !owner) {
       this.loading = false;
       this.failure = {
@@ -152,16 +179,18 @@ export struct LinkedThreadPanel {
       };
       return;
     }
-    if (!this.viaReady || !owner.ready) {
+    if (!shouldHoldForegroundStream(this.foreground, this.alive, this.viaReady && owner.ready)) {
       this.loading = false;
-      this.failure = {
-        reason: 'unreachable',
-        retryable: true,
-        title: '中转环境未连接',
-        detail: '等待「' + (target.viaLabel || '当前环境') + '」恢复连接后将自动重试。',
-        label: this.displayEnvLabel()
-      };
-      this.scheduleRetry(seq);
+      if (!this.viaReady || !owner.ready) {
+        this.failure = {
+          reason: 'unreachable',
+          retryable: true,
+          title: '中转环境未连接',
+          detail: '等待「' + (target.viaLabel || '当前环境') + '」恢复连接后将自动重试。',
+          label: this.displayEnvLabel()
+        };
+        this.scheduleRetry(seq);
+      }
       return;
     }
     this.loading = !preserveMessages || this.messages.length === 0;
@@ -169,13 +198,17 @@ export struct LinkedThreadPanel {
       this.state = new ThreadState(target.threadId);
     }
     const localState = this.state;
-    this.cancelStream = owner.subscribeLinkedThread(
+    const cancel = owner.subscribeLinkedThread(
       target.environmentId,
       target.threadId,
       (frame: Object) => {
         if (seq !== this.streamSeq) return;
         try {
-          localState.apply(frame);
+          if (preserveMessages) {
+            localState.applyPreservingHistory(frame);
+          } else {
+            localState.apply(frame);
+          }
           this.failure = undefined;
           this.loading = false;
           this.syncViewFromState();
@@ -211,6 +244,11 @@ export struct LinkedThreadPanel {
         }
       }
     );
+    if (seq === this.streamSeq) {
+      this.cancelStream = cancel;
+    } else {
+      cancel();
+    }
   }
 
   private async loadOlder(): Promise<void> {
@@ -221,19 +259,21 @@ export struct LinkedThreadPanel {
     this.loadingOlder = true;
     this.historyError = '';
     const seq = this.streamSeq;
+    const olderSeq = ++this.loadOlderSeq;
+    const startEpoch = state.historyEpoch;
     try {
       const page = await owner.linkedThreadHistoryPage(target.environmentId, target.threadId, state.historyCursor);
-      if (seq !== this.streamSeq || this.state !== state) return;
+      if (seq !== this.streamSeq || olderSeq !== this.loadOlderSeq || this.state !== state || state.historyEpoch !== startEpoch) return;
       state.prependHistory(page.items);
       state.historyCursor = page.nextCursor;
       state.hasMoreHistory = page.hasMoreHistory;
       this.syncViewFromState();
     } catch (error) {
-      if (seq !== this.streamSeq) return;
+      if (seq !== this.streamSeq || olderSeq !== this.loadOlderSeq || this.state !== state || state.historyEpoch !== startEpoch) return;
       const parsed = linkedThreadFailure(error as Object, this.displayEnvLabel());
       this.historyError = parsed.detail || parsed.title || '无法加载更早的消息记录';
     } finally {
-      if (seq === this.streamSeq) this.loadingOlder = false;
+      if (olderSeq === this.loadOlderSeq) this.loadingOlder = false;
     }
   }
 

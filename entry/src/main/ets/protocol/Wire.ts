@@ -187,8 +187,9 @@ export class RpcFailure extends Error {
   errorMessage: string;
   errorLabel: string;
   answeredAs: string;
+  errorFailure: string;
   constructor(message: string, known: boolean, errorTag: string = '', errorReason: string = '',
-    errorMessage: string = '', errorLabel: string = '', answeredAs: string = '') {
+    errorMessage: string = '', errorLabel: string = '', answeredAs: string = '', errorFailure: string = '') {
     super(message);
     this.known = known;
     this.errorTag = errorTag;
@@ -196,6 +197,7 @@ export class RpcFailure extends Error {
     this.errorMessage = errorMessage;
     this.errorLabel = errorLabel;
     this.answeredAs = answeredAs;
+    this.errorFailure = errorFailure;
   }
 }
 
@@ -205,10 +207,11 @@ export interface FailureCode {
   message: string;
   label: string;
   answeredAs: string;
+  failure: string;
 }
 
 function emptyFailureCode(): FailureCode {
-  return { tag: '', reason: '', message: '', label: '', answeredAs: '' };
+  return { tag: '', reason: '', message: '', label: '', answeredAs: '', failure: '' };
 }
 
 export function inspectFailureReason(entry: Object | undefined): FailureCode {
@@ -224,13 +227,14 @@ export function inspectFailureReason(entry: Object | undefined): FailureCode {
   const errObj = err as Record<string, Object>;
   const tag = typeof errObj._tag === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(errObj._tag) ? errObj._tag : '';
   const reason = typeof errObj.reason === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(errObj.reason) ? errObj.reason : '';
+  const failure = typeof errObj.failure === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(errObj.failure) ? errObj.failure : '';
   const rawMessage = typeof errObj.message === 'string' ? errObj.message : '';
   const message = rawMessage.trim()
     ? rawMessage.slice(0, 512)
     : (typeof errObj.detail === 'string' ? errObj.detail.trim().slice(0, 512) : '');
   const label = typeof errObj.label === 'string' ? errObj.label.slice(0, 256) : '';
   const answeredAs = typeof errObj.answeredAs === 'string' ? errObj.answeredAs.slice(0, 256) : '';
-  return { tag, reason, message, label, answeredAs };
+  return { tag, reason, message, label, answeredAs, failure };
 }
 
 function extractFailureCode(cause: Object | undefined): FailureCode {
@@ -238,7 +242,7 @@ function extractFailureCode(cause: Object | undefined): FailureCode {
   if (Array.isArray(cause)) {
     for (const item of cause as Object[]) {
       const found = inspectFailureReason(item);
-      if (found.tag || found.reason) return found;
+      if (found.tag || found.reason || found.failure) return found;
     }
     return emptyFailureCode();
   }
@@ -247,7 +251,7 @@ function extractFailureCode(cause: Object | undefined): FailureCode {
     if (Array.isArray(obj.reasons)) {
       for (const item of obj.reasons as Object[]) {
         const found = inspectFailureReason(item);
-        if (found.tag || found.reason) return found;
+        if (found.tag || found.reason || found.failure) return found;
       }
       return emptyFailureCode();
     }
@@ -355,7 +359,8 @@ export class RpcClient {
         code.reason,
         code.message,
         code.label,
-        code.answeredAs
+        code.answeredAs,
+        code.failure
       ));
     }
   }
@@ -440,12 +445,80 @@ export class ThreadState {
   nodes: Record<string, Object>[] = [];
   historyCursor: string = '';
   hasMoreHistory: boolean = false;
+  hasLoadedOlderHistory: boolean = false;
+  historyEpoch: number = 0;
 
   constructor(threadId: string) { this.threadId = threadId; }
 
   resetForReconnect(): void {
     if (this.cursor >= 0) this.resumeCursor = this.cursor;
     this.cursor = -1;
+  }
+
+  applyPreservingHistory(value: Object): void {
+    const item = record(value);
+    const kind = text(item.kind);
+    if (kind !== 'snapshot' || !this.hasLoadedOlderHistory) {
+      this.apply(value);
+      return;
+    }
+    const snapshotSeq = sequence(item.snapshotSequence);
+    if (snapshotSeq < this.cursor) return;
+    const prevItems = this.items.slice();
+    const prevMessageRecords = this.messageRecords.slice();
+    const prevMessages = this.messages.slice();
+    const prevHistoryCursor = this.historyCursor;
+    const prevHasMoreHistory = this.hasMoreHistory;
+    this.apply(value);
+    const snapshotItemIds = new Set<string>();
+    for (const row of this.items) {
+      if (typeof row.id === 'string' && row.id) snapshotItemIds.add(row.id);
+    }
+    const snapshotRecordIds = new Set<string>();
+    for (const row of this.messageRecords) {
+      if (typeof row.id === 'string' && row.id) snapshotRecordIds.add(row.id);
+    }
+    const snapshotMessageIds = new Set<string>();
+    for (const msg of this.messages) {
+      if (msg.id) snapshotMessageIds.add(msg.id);
+    }
+    const overlaps =
+      prevItems.some((row: Record<string, Object>) => typeof row.id === 'string' && !!row.id && snapshotItemIds.has(row.id)) ||
+      prevMessageRecords.some((row: Record<string, Object>) => typeof row.id === 'string' && !!row.id && snapshotRecordIds.has(row.id)) ||
+      prevMessages.some((msg: ChatMessage) => !!msg.id && snapshotMessageIds.has(msg.id));
+    if (!overlaps && (this.hasMoreHistory || !!this.historyCursor)) {
+      return;
+    }
+    const earlierItems: Record<string, Object>[] = [];
+    for (const row of prevItems) {
+      if (typeof row.id === 'string' && row.id && !snapshotItemIds.has(row.id)) {
+        earlierItems.push(row);
+      }
+    }
+    if (earlierItems.length > 0) {
+      this.items = earlierItems.concat(this.items);
+    }
+    const earlierRecords: Record<string, Object>[] = [];
+    for (const row of prevMessageRecords) {
+      if (typeof row.id === 'string' && row.id && !snapshotRecordIds.has(row.id)) {
+        earlierRecords.push(row);
+      }
+    }
+    if (earlierRecords.length > 0) {
+      this.messageRecords = earlierRecords.concat(this.messageRecords);
+    }
+    const earlierMessages: ChatMessage[] = [];
+    for (const msg of prevMessages) {
+      if (msg.id && !snapshotMessageIds.has(msg.id)) {
+        earlierMessages.push(msg);
+      }
+    }
+    if (earlierMessages.length > 0) {
+      this.messages = earlierMessages.concat(this.messages);
+    }
+    this.historyCursor = prevHistoryCursor;
+    this.hasMoreHistory = prevHasMoreHistory;
+    this.hasLoadedOlderHistory = true;
   }
 
   apply(value: Object): void {
@@ -495,6 +568,8 @@ export class ThreadState {
       }
       this.historyCursor = typeof item.historyCursor === 'string' ? item.historyCursor : '';
       this.hasMoreHistory = item.hasMoreHistory === true;
+      this.hasLoadedOlderHistory = false;
+      this.historyEpoch += 1;
       this.cursor = cursor;
       this.resumeCursor = cursor;
       return;
@@ -837,6 +912,7 @@ export class ThreadState {
     if (unseenItems.length) this.items = unseenItems.concat(this.items);
     const existing = new Set<string>(this.messages.map((message: ChatMessage) => message.id));
     this.messages = older.filter((message: ChatMessage) => !existing.has(message.id)).concat(this.messages);
+    this.hasLoadedOlderHistory = true;
   }
 
   private merge(rows: Record<string, Object>[], row: Record<string, Object>): void {

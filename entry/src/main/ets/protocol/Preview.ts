@@ -1,9 +1,76 @@
 export interface PreviewViewport { width: number; height: number; }
 export interface PreviewPoint { x: number; y: number; }
-export interface PreviewControl { canOperate: boolean; controller: string; generation: number; dialog: boolean; }
+export type PreviewDialogType = 'alert' | 'confirm' | 'prompt' | 'beforeunload' | 'auth';
+export interface PreviewDialog {
+  type: PreviewDialogType;
+  message: string;
+  defaultValue: string;
+  authChallengeId?: string;
+}
+export interface PreviewDialogDraft {
+  promptText: string;
+  username: string;
+  password: string;
+}
+export interface PreviewDialogReplyDraft {
+  promptText?: string;
+  username?: string;
+  password?: string;
+}
+export interface PreviewSelectOption {
+  label: string;
+  disabled: boolean;
+}
+export interface PreviewSelectMenu {
+  id: string;
+  options: PreviewSelectOption[];
+  selectedIndex: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+export interface PreviewControl {
+  canOperate: boolean;
+  controller: string;
+  generation: number;
+  dialog: PreviewDialog | null;
+}
 export const PREVIEW_MAX_FRAME_BYTES = 2 * 1024 * 1024;
 export const PREVIEW_MAX_MESSAGE_CHARS = 65536;
+export const PREVIEW_MAX_SELECT_MESSAGE_CHARS = 512 * 1024;
+export const PREVIEW_MAX_SELECT_OPTIONS = 2000;
+export const PREVIEW_MAX_SELECT_LABEL_CHARS = 150;
+export const PREVIEW_MAX_DIALOG_TEXT_CHARS = 4000;
 export const PREVIEW_MAX_CONSECUTIVE_OVERSIZE_FRAMES = 3;
+export const PREVIEW_SELECT_MENU_OVERSIZED_NOTICE = '下拉选项过多，暂不支持移动端展开，请在桌面端选择';
+
+export interface PreviewSelectMenuParseResult {
+  ok: boolean;
+  menu?: PreviewSelectMenu;
+  oversized: boolean;
+  reason: string;
+}
+
+interface PreviewJsonStringToken {
+  value: string;
+  next: number;
+}
+
+const PREVIEW_DIALOG_TYPES: string[] = ['alert', 'confirm', 'prompt', 'beforeunload', 'auth'];
+const PREVIEW_MAX_ID_CHARS = 256;
+
+function clampPreviewText(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return value;
+  const last = value.charCodeAt(maxChars - 1);
+  const end = maxChars - (last >= 0xd800 && last <= 0xdbff ? 1 : 0);
+  return value.slice(0, end);
+}
+
+function isValidPreviewTokenId(value: Object | undefined): boolean {
+  return typeof value === 'string' && value.length > 0 && value.trim().length > 0 &&
+    value.length <= PREVIEW_MAX_ID_CHARS && !/[\u0000-\u001f\u007f]/.test(value);
+}
 
 const PREVIEW_SOURCE_EDGE = 4096;
 const PREVIEW_SOURCE_PIXELS = 8294400;
@@ -57,14 +124,314 @@ export function previewPoint(x: number, y: number, width: number, height: number
   if (px < 0 || py < 0 || px >= viewport.width || py >= viewport.height) return undefined;
   return { x: px, y: py };
 }
+export function previewDialog(value: Object | undefined | null): PreviewDialog | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'object' || Array.isArray(value)) throw new Error('预览控制状态无效');
+  const raw = value as Record<string, Object>;
+  if (typeof raw.type !== 'string' || !PREVIEW_DIALOG_TYPES.includes(raw.type) ||
+    typeof raw.message !== 'string' || typeof raw.defaultValue !== 'string') {
+    throw new Error('预览控制状态无效');
+  }
+  const dialogType = raw.type as PreviewDialogType;
+  let authChallengeId: string | undefined = undefined;
+  if (raw.authChallengeId !== undefined) {
+    if (!isValidPreviewTokenId(raw.authChallengeId)) throw new Error('预览控制状态无效');
+    authChallengeId = raw.authChallengeId as string;
+  }
+  if (dialogType === 'auth' && !authChallengeId) {
+    throw new Error('预览控制状态无效');
+  }
+  const dialog: PreviewDialog = {
+    type: dialogType,
+    message: clampPreviewText(raw.message, PREVIEW_MAX_DIALOG_TEXT_CHARS),
+    defaultValue: clampPreviewText(raw.defaultValue, PREVIEW_MAX_DIALOG_TEXT_CHARS)
+  };
+  if (authChallengeId !== undefined) dialog.authChallengeId = authChallengeId;
+  return dialog;
+}
 export function previewControl(value: Record<string, Object>): PreviewControl {
   if (typeof value.canOperate !== 'boolean' || typeof value.controller !== 'string' ||
     !['you', 'agent', 'another-viewer', 'unclaimed'].includes(value.controller) ||
     typeof value.generation !== 'number' || !Number.isSafeInteger(value.generation) || value.generation < 0) {
     throw new Error('预览控制状态无效');
   }
-  return { canOperate: value.canOperate, controller: value.controller, generation: value.generation,
-    dialog: value.dialog !== null && value.dialog !== undefined };
+  return {
+    canOperate: value.canOperate,
+    controller: value.controller,
+    generation: value.generation,
+    dialog: previewDialog(value.dialog)
+  };
+}
+export function previewDialogChanged(
+  previous: PreviewDialog | null | undefined,
+  next: PreviewDialog | null | undefined
+): boolean {
+  if (!previous && !next) return false;
+  if (!previous || !next) return true;
+  return previous.type !== next.type ||
+    previous.authChallengeId !== next.authChallengeId ||
+    previous.message !== next.message ||
+    previous.defaultValue !== next.defaultValue;
+}
+export function previewDialogDraftReset(
+  previous: PreviewDialog | null | undefined,
+  next: PreviewDialog | null | undefined,
+  draft: PreviewDialogDraft
+): PreviewDialogDraft {
+  if (!next) {
+    return { promptText: '', username: '', password: '' };
+  }
+  if (previewDialogChanged(previous, next)) {
+    return {
+      promptText: next.type === 'prompt' ? next.defaultValue : '',
+      username: next.type === 'auth' ? next.defaultValue : '',
+      password: ''
+    };
+  }
+  return {
+    promptText: next.type === 'prompt' ? draft.promptText : '',
+    username: next.type === 'auth' ? draft.username : '',
+    password: next.type === 'auth' ? draft.password : ''
+  };
+}
+export function previewDialogResponse(
+  dialog: PreviewDialog,
+  accept: boolean,
+  draft?: PreviewDialogReplyDraft
+): Record<string, Object> {
+  if (!dialog || !PREVIEW_DIALOG_TYPES.includes(dialog.type)) {
+    throw new Error('预览对话框状态无效');
+  }
+  const accepted = accept === true;
+  if (dialog.type === 'auth') {
+    if (!isValidPreviewTokenId(dialog.authChallengeId)) {
+      throw new Error('登录对话框标识无效');
+    }
+    const payload: Record<string, Object> = {};
+    payload['type'] = 'dialog';
+    payload['accept'] = accepted;
+    payload['authChallengeId'] = dialog.authChallengeId as string;
+    if (accepted) {
+      const username = draft && typeof draft.username === 'string' ? draft.username : '';
+      const password = draft && typeof draft.password === 'string' ? draft.password : '';
+      if (username.length > PREVIEW_MAX_DIALOG_TEXT_CHARS || password.length > PREVIEW_MAX_DIALOG_TEXT_CHARS) {
+        throw new Error('登录凭据超过长度上限');
+      }
+      payload['username'] = username;
+      payload['password'] = password;
+    }
+    return payload;
+  }
+  if (dialog.type === 'prompt') {
+    const payload: Record<string, Object> = {};
+    payload['type'] = 'dialog';
+    payload['accept'] = accepted;
+    if (accepted) {
+      const promptText = draft && typeof draft.promptText === 'string' ? draft.promptText : '';
+      if (promptText.length > PREVIEW_MAX_DIALOG_TEXT_CHARS) {
+        throw new Error('输入内容超过长度上限');
+      }
+      payload['promptText'] = promptText;
+    }
+    return payload;
+  }
+  const payload: Record<string, Object> = {};
+  payload['type'] = 'dialog';
+  payload['accept'] = accepted;
+  return payload;
+}
+export function previewSelectMenu(value: Record<string, Object>): PreviewSelectMenu {
+  if (!isValidPreviewTokenId(value.id) || !Array.isArray(value.options) ||
+    value.options.length > PREVIEW_MAX_SELECT_OPTIONS ||
+    typeof value.selectedIndex !== 'number' || !Number.isSafeInteger(value.selectedIndex) ||
+    typeof value.x !== 'number' || !Number.isFinite(value.x) ||
+    typeof value.y !== 'number' || !Number.isFinite(value.y) ||
+    typeof value.width !== 'number' || !Number.isFinite(value.width) || value.width < 0 ||
+    typeof value.height !== 'number' || !Number.isFinite(value.height) || value.height < 0) {
+    throw new Error('预览下拉菜单数据无效');
+  }
+  const options: PreviewSelectOption[] = [];
+  for (const item of value.options as Object[]) {
+    if (item === null || item === undefined || typeof item !== 'object' || Array.isArray(item)) {
+      throw new Error('预览下拉菜单数据无效');
+    }
+    const row = item as Record<string, Object>;
+    if (typeof row.label !== 'string' || typeof row.disabled !== 'boolean') {
+      throw new Error('预览下拉菜单数据无效');
+    }
+    options.push({
+      label: clampPreviewText(row.label, PREVIEW_MAX_SELECT_LABEL_CHARS),
+      disabled: row.disabled
+    });
+  }
+  const selectedIndex = value.selectedIndex as number;
+  if (selectedIndex < -1 || selectedIndex >= options.length) {
+    throw new Error('预览下拉菜单数据无效');
+  }
+  return {
+    id: value.id as string,
+    options,
+    selectedIndex,
+    x: value.x as number,
+    y: value.y as number,
+    width: value.width as number,
+    height: value.height as number
+  };
+}
+export function parsePreviewSelectMenuSafe(raw: Object, rawChars?: number): PreviewSelectMenuParseResult {
+  if (raw === null || raw === undefined || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, oversized: false, reason: '预览下拉菜单数据无效' };
+  }
+  if (rawChars !== undefined && Number.isFinite(rawChars) && rawChars > PREVIEW_MAX_SELECT_MESSAGE_CHARS) {
+    return { ok: false, oversized: true, reason: PREVIEW_SELECT_MENU_OVERSIZED_NOTICE };
+  }
+  const value = raw as Record<string, Object>;
+  if (!isValidPreviewTokenId(value.id) || !Array.isArray(value.options) ||
+    typeof value.selectedIndex !== 'number' || !Number.isSafeInteger(value.selectedIndex) ||
+    typeof value.x !== 'number' || !Number.isFinite(value.x) ||
+    typeof value.y !== 'number' || !Number.isFinite(value.y) ||
+    typeof value.width !== 'number' || !Number.isFinite(value.width) || value.width < 0 ||
+    typeof value.height !== 'number' || !Number.isFinite(value.height) || value.height < 0) {
+    return { ok: false, oversized: false, reason: '预览下拉菜单数据无效' };
+  }
+  const selectedIndex = value.selectedIndex as number;
+  if (selectedIndex < -1 || selectedIndex >= value.options.length) {
+    return { ok: false, oversized: false, reason: '预览下拉菜单数据无效' };
+  }
+  if (value.options.length > PREVIEW_MAX_SELECT_OPTIONS) {
+    return { ok: false, oversized: true, reason: PREVIEW_SELECT_MENU_OVERSIZED_NOTICE };
+  }
+  try {
+    return { ok: true, menu: previewSelectMenu(value), oversized: false, reason: '' };
+  } catch (reason) {
+    return { ok: false, oversized: false, reason: (reason as Error).message || '预览下拉菜单数据无效' };
+  }
+}
+function skipPreviewJsonWhitespace(data: string, start: number): number {
+  let index = start;
+  while (index < data.length) {
+    const ch = data.charCodeAt(index);
+    if (ch !== 32 && ch !== 9 && ch !== 10 && ch !== 13) break;
+    index += 1;
+  }
+  return index;
+}
+function readPreviewJsonString(data: string, start: number): PreviewJsonStringToken | undefined {
+  if (start >= data.length || data.charCodeAt(start) !== 34) return undefined;
+  let index = start + 1;
+  let hasEscape = false;
+  while (index < data.length) {
+    const ch = data.charCodeAt(index);
+    if (ch === 92) {
+      hasEscape = true;
+      index += 2;
+      continue;
+    }
+    if (ch === 34) {
+      if (!hasEscape) return { value: data.slice(start + 1, index), next: index + 1 };
+      try {
+        const parsed = JSON.parse(data.slice(start, index + 1)) as Object;
+        return typeof parsed === 'string' ? { value: parsed, next: index + 1 } : undefined;
+      } catch (_) {
+        return undefined;
+      }
+    }
+    if (ch < 32) return undefined;
+    index += 1;
+  }
+  return undefined;
+}
+function skipPreviewJsonValue(data: string, start: number): number {
+  const index = skipPreviewJsonWhitespace(data, start);
+  if (index >= data.length) return -1;
+  const ch = data.charCodeAt(index);
+  if (ch === 34) {
+    let pos = index + 1;
+    while (pos < data.length) {
+      const code = data.charCodeAt(pos);
+      if (code === 92) { pos += 2; continue; }
+      if (code === 34) return pos + 1;
+      pos += 1;
+    }
+    return -1;
+  }
+  if (ch === 123 || ch === 91) {
+    let depth = 1;
+    let pos = index + 1;
+    while (pos < data.length && depth > 0) {
+      const code = data.charCodeAt(pos);
+      if (code === 34) {
+        pos += 1;
+        while (pos < data.length) {
+          const sc = data.charCodeAt(pos);
+          if (sc === 92) { pos += 2; continue; }
+          if (sc === 34) { pos += 1; break; }
+          pos += 1;
+        }
+        continue;
+      }
+      if (code === 123 || code === 91) depth += 1;
+      else if (code === 125 || code === 93) depth -= 1;
+      pos += 1;
+    }
+    return depth === 0 ? pos : -1;
+  }
+  let pos = index;
+  while (pos < data.length) {
+    const code = data.charCodeAt(pos);
+    if (code === 44 || code === 125 || code === 93 || code === 32 || code === 9 || code === 10 || code === 13) break;
+    pos += 1;
+  }
+  return pos > index ? pos : -1;
+}
+export function previewJsonMessageType(data: string): string {
+  let index = skipPreviewJsonWhitespace(data, 0);
+  if (index >= data.length || data.charCodeAt(index) !== 123) return '';
+  let end = data.length - 1;
+  while (end >= index) {
+    const ch = data.charCodeAt(end);
+    if (ch !== 32 && ch !== 9 && ch !== 10 && ch !== 13) break;
+    end -= 1;
+  }
+  if (end <= index || data.charCodeAt(end) !== 125) return '';
+  index += 1;
+  while (index < end) {
+    index = skipPreviewJsonWhitespace(data, index);
+    if (index >= end || data.charCodeAt(index) === 125) break;
+    const key = readPreviewJsonString(data, index);
+    if (!key) return '';
+    index = skipPreviewJsonWhitespace(data, key.next);
+    if (index >= end || data.charCodeAt(index) !== 58) return '';
+    index = skipPreviewJsonWhitespace(data, index + 1);
+    if (key.value === 'type') {
+      const val = readPreviewJsonString(data, index);
+      return val ? val.value : '';
+    }
+    const next = skipPreviewJsonValue(data, index);
+    if (next < 0) return '';
+    index = skipPreviewJsonWhitespace(data, next);
+    if (index < end && data.charCodeAt(index) === 44) index += 1;
+    else if (index < end && data.charCodeAt(index) === 125) break;
+    else return '';
+  }
+  return '';
+}
+export function previewSelectMenuClosedId(value: Record<string, Object>): string {
+  return isValidPreviewTokenId(value.id) ? (value.id as string) : '';
+}
+export function previewSelectMenuResponse(menu: PreviewSelectMenu, index: number): Record<string, Object> {
+  if (!menu || !isValidPreviewTokenId(menu.id) || !Array.isArray(menu.options) ||
+    typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0 || index >= menu.options.length) {
+    throw new Error('预览下拉选项索引无效');
+  }
+  if (menu.options[index].disabled) {
+    throw new Error('该下拉选项不可选择');
+  }
+  const payload: Record<string, Object> = {};
+  payload['type'] = 'selectMenu';
+  payload['id'] = menu.id;
+  payload['index'] = index;
+  return payload;
 }
 export function previewCanSend(control: PreviewControl | undefined, type: string): boolean {
   return !!control && control.canOperate && (control.controller === 'you' || (type === 'takeControl' && control.controller !== 'another-viewer'));

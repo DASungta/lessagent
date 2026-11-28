@@ -9,6 +9,7 @@ import { CloudHttpFailure, CloudHttpResult, cloudHttp } from './CloudHttp';
 import { CloudRelay } from './CloudRelay';
 import { CloudEnvironmentTokenStore } from '../storage/CloudStores';
 import { DpopSigner } from './Dpop';
+import { shouldRenewCachedToken } from '../protocol/PowerPolicy';
 
 function refreshSkew(): number { return 5000; }
 
@@ -241,6 +242,11 @@ export class CloudEnvironmentTransport {
   }
 
   async renew(): Promise<number> {
+    this.assertActive();
+    const cached = await this.cachedToken();
+    if (cached && !shouldRenewCachedToken(cached.expiresAt, Date.now())) {
+      return cached.expiresAt;
+    }
     this.bootstrap = undefined;
     const token = await this.accessToken(true);
     return token.expiresAt;

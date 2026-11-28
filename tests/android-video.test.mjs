@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {compile,data} from './load-core.mjs';
 import {androidVideoPacket,androidSpsSize,androidKeyframe,ANDROID_VIDEO_MAX_PACKET,androidControlPoint,androidTouch,androidButton,androidKey,androidTextInputs,androidControlJson} from '../entry/src/main/ets/protocol/AndroidVideo.ts';
+import {resolveHomeButtonTap} from '../entry/src/main/ets/protocol/DevicePreview.ts';
 const baseline=await readFile(new URL('./fixtures/android-video/baseline-320x240.h264',import.meta.url));
 const high=await readFile(new URL('./fixtures/android-video/high-640x360.h264',import.meta.url));
 const raw=b=>Uint8Array.from(b).buffer;
@@ -173,4 +174,25 @@ test('Android panel maps overlay-local Down/Up against overlay area and ignores 
  assert.deepEqual(sent,[{type:'touch',action:'down',x:0.5,y:0.1},{type:'touch',action:'up',x:0.5,y:0.1}]);
  panel.touch({type:0,touches:[{x:10,y:60}],changedTouches:[{x:10,y:60}]});
  assert.equal(sent.length,2);assert.equal(panel.touching,false);
+});
+
+test('#29459: Android panel double-tap Home within 400ms sends recents and resets on disconnect',async()=>{
+ assert.deepEqual(androidButton('appSwitcher'),{type:'recents'});
+ const body=(await readFile(new URL('../entry/src/main/ets/components/AndroidDevicePanel.ets',import.meta.url),'utf8')).split('  build() {')[0]+'}';
+ const clean=body.replace(/^import[\s\S]*?;\n/gm,'').replace(/@(?:Prop|State)\s+/g,'')
+  .replace(/@(?:StorageLink|Watch)\([^)]*\)\s*/g,'').replace('@Component\nexport struct AndroidDevicePanel','export class AndroidDevicePanel');
+ globalThis.__androidHomeHelpers={androidButton,androidKey,resolveHomeButtonTap};
+ const mod=await import(data(compile('const XComponentController=class {}; const {androidButton,androidKey,resolveHomeButtonTap}=globalThis.__androidHomeHelpers;\n'+clean)));
+ const panel=new mod.AndroidDevicePanel();
+ const sent=[];
+ panel.controlling=true;panel.inputReady=true;panel.foreground=true;
+ panel.stream={stop(){},async releaseTouch(){},async sendInput(v){sent.push(v);}};
+ await panel.press('home');
+ await panel.press('home');
+ await panel.press('back');
+ assert.deepEqual(sent,[{type:'home'},{type:'recents'},{type:'back'}]);
+ await panel.press('home');
+ panel.disconnect();
+ assert.equal(panel.lastHomePressMs,-Infinity);
+ delete globalThis.__androidHomeHelpers;
 });

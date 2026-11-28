@@ -4,13 +4,18 @@ import { GroupCard } from './ui/GroupCard';
 import { AppButton } from './ui/AppButton';
 import { StatusBadge } from './ui/StatusBadge';
 import { FontSize, LineHeight, Radius, Sizes, Space, Weight } from '../common/Theme';
-import { T3Client } from '../services/T3Client';
+import { harmonyStrictByteDecoder, T3Client } from '../services/T3Client';
 import { ContentMatch, directEntries, fileLines, FileLine, isAudio, isDelimited, isHtml, isImage, isMarkdown,
-  matchesContentSearchLine, isPdf, isRtf, isVideo, isZip, WorkspaceEntry, WorkspaceFile } from '../protocol/Files';
+  isProjectReadFileBinaryError, matchesContentSearchLine, isPdf, isRtf, isVideo, isZip, WorkspaceEntry,
+  WorkspaceFile } from '../protocol/Files';
 import {
+  decodeTextPreviewBytes,
   DelimitedTable,
+  DetectedTextEncoding,
   detectCodeLanguage,
+  FILE_TEXT_PREVIEW_MAX_BYTES,
   hasOversizedMarkdownChunk,
+  isZipPreviewTooLargeError,
   listZipDirectory,
   MarkdownChunk,
   MOBILE_FULL_FILE_MAX_BYTES,
@@ -18,16 +23,18 @@ import {
   parseRtfToText,
   parseZipEntries,
   splitMarkdown,
+  TextEncodingOverride,
   withMarkdownDefinitions,
   ZipBrowserItem,
   ZipEntry
 } from '../protocol/FilePreview';
 import { AudioPlayerView } from './AudioPlayerView';
+import { PdfPreviewView } from './PdfPreviewView';
 import { canSaveToPhotoGallery, mediaFileName } from '../protocol/MediaTransfer';
 import { saveBytesToDocumentPicker, saveBytesToPhotoGallery, shareBytesWithSystemSheet } from '../services/MediaActions';
 import { HtmlRenderWebView } from './HtmlRenderView';
 import { MarkdownView } from './MarkdownView';
-import { ResolvedMarkdownMedia, resolveRelativeMarkdownPath } from '../protocol/Markdown';
+import { ResolvedMarkdownMedia, resolveRelativeMarkdownLink, resolveRelativeMarkdownPath } from '../protocol/Markdown';
 import { CodeLine } from './CodeLine';
 import { DiffLineNumber } from './DiffLineNumber';
 import { fileCommentContext, fileSelectionContext } from '../protocol/R5';
@@ -44,6 +51,7 @@ export struct FilesPanel {
   @Prop initialPath: string = '';
   @Prop initialDir: string = '';
   @Prop initialLine: number = 0;
+  @Prop @Watch('onInitialTargetChanged') openRequestNonce: number = 0;
   @Prop directFileOnly: boolean = false;
   onBack: () => void = () => {};
   onCompose: (context: Object, label: string) => boolean | Promise<boolean> = () => true;
@@ -71,6 +79,13 @@ export struct FilesPanel {
   @State htmlMode: 'preview' | 'source' = 'preview';
   @State richMode: 'preview' | 'source' = 'preview';
   @State fullTextLoading: boolean = false;
+  @State textEncodingOverride: TextEncodingOverride = 'auto';
+  @State detectedEncoding: DetectedTextEncoding | '' = '';
+  @State binaryFallbackFailed: boolean = false;
+  @State pdfNativeUnlockMode: boolean = false;
+  @State pdfPromptPasswordOnOpen: boolean = false;
+  private rawTextBytes: Uint8Array | undefined = undefined;
+  private rawTextTruncated: boolean = false;
   @State markdownChunks: MarkdownChunk[] = [];
   @State markdownDefinitions: string = '';
   @State markdownFallbackSource: boolean = false;
@@ -135,12 +150,29 @@ export struct FilesPanel {
     };
   }
 
+  private onInitialTargetChanged(): void {
+    if (!this.alive) return;
+    if (this.initialPath) {
+      void this.openFile(this.initialPath, undefined, this.initialLine > 0 ? 'source' : 'preview', this.initialLine);
+      return;
+    }
+    this.closeFile();
+    const nextDir = this.initialDir || '';
+    this.currentDir = nextDir;
+    void this.loadDirectory(nextDir);
+  }
+
   private workspaceChanged(): void {
     if (!this.alive) return;
+    if (this.initialPath) {
+      void this.openFile(this.initialPath, undefined, this.initialLine > 0 ? 'source' : 'preview', this.initialLine);
+      return;
+    }
     this.closeFile();
-    this.currentDir = ''; this.entries = []; this.clearSearchResults();
+    const nextDir = this.initialDir || '';
+    this.currentDir = nextDir; this.entries = []; this.clearSearchResults();
     this.query = ''; this.error = '';
-    void this.loadDirectory('');
+    void this.loadDirectory(nextDir);
   }
 
   private reportStatus(value: string): void { this.actionStatus = value; this.onStatus(value); }
@@ -287,21 +319,119 @@ export struct FilesPanel {
   ): Promise<void> {
     this.fullTextLoading = true;
     try {
-      const fullContents = await connection.downloadFullWorkspaceText(this.cwd, path, MOBILE_FULL_FILE_MAX_BYTES);
-      if (!current() || fullContents === undefined) return;
+      const result = await connection.downloadFullWorkspaceTextDecoded(
+        this.cwd,
+        path,
+        MOBILE_FULL_FILE_MAX_BYTES,
+        this.textEncodingOverride
+      );
+      if (!current() || result === undefined) return;
+      this.rawTextBytes = result.rawBytes;
+      this.rawTextTruncated = result.rawTruncated;
+      this.detectedEncoding = result.decoded.encoding;
       const prev = this.file;
       this.file = {
         relativePath: prev ? prev.relativePath : path,
-        contents: fullContents,
-        truncated: false,
-        byteLength: prev ? prev.byteLength : fullContents.length,
+        contents: result.decoded.text,
+        truncated: result.decoded.truncated,
+        byteLength: prev ? prev.byteLength : result.rawBytes.byteLength,
         exists: true
       };
-      this.applyTextContents(path, fullContents, false, match, jumpLine, query);
+      this.applyTextContents(path, result.decoded.text, result.decoded.truncated, match, jumpLine, query);
     } catch (_) {
       // Keep the already loaded RPC preview slice on failure.
     } finally {
       if (current()) this.fullTextLoading = false;
+    }
+  }
+
+  private textEncodingBadgeLabel(): string {
+    if (this.detectedEncoding === 'gb18030') return 'GB18030 / GBK';
+    if (this.detectedEncoding === 'utf-8-bom') return 'UTF-8 BOM';
+    if (this.textEncodingOverride === 'utf-8') return 'UTF-8';
+    if (this.textEncodingOverride === 'gb18030') return 'GB18030 / GBK';
+    return '';
+  }
+
+  private canSwitchTextEncoding(): boolean {
+    if (!this.selectedPath) return false;
+    if (isZip(this.selectedPath) || isPdf(this.selectedPath) || isImage(this.selectedPath) ||
+      isVideo(this.selectedPath) || isAudio(this.selectedPath)) return false;
+    if (isHtml(this.selectedPath) && this.htmlMode === 'preview') return false;
+    return !!this.file || this.binaryFallbackFailed;
+  }
+
+  private async switchTextEncoding(mode: TextEncodingOverride): Promise<void> {
+    if (!this.selectedPath || !this.connection) return;
+    this.textEncodingOverride = mode;
+    const path = this.selectedPath;
+    const connection = this.connection;
+    if (this.rawTextBytes) {
+      this.beginRead(connection);
+      this.fullTextLoading = false;
+      this.loading = false;
+      try {
+        const decoded = decodeTextPreviewBytes(this.rawTextBytes, {
+          maxBytes: Math.max(FILE_TEXT_PREVIEW_MAX_BYTES, this.rawTextBytes.byteLength),
+          truncated: this.rawTextTruncated,
+          encoding: mode,
+          decode: harmonyStrictByteDecoder
+        });
+        this.detectedEncoding = decoded.encoding;
+        this.binaryFallbackFailed = false;
+        this.fileError = '';
+        this.file = {
+          relativePath: path,
+          contents: decoded.text,
+          truncated: decoded.truncated,
+          byteLength: this.rawTextBytes.byteLength,
+          exists: true
+        };
+        this.applyTextContents(path, decoded.text, decoded.truncated, this.selectedMatch, 0, this.matchQuery);
+      } catch (reason) {
+        this.binaryFallbackFailed = true;
+        this.file = undefined;
+        this.lines = [];
+        this.sourceLines = [];
+        this.fileError = (reason as Error).message || '无法按所选编码解码此文件';
+      }
+      return;
+    }
+    const current = this.beginRead(connection);
+    this.fullTextLoading = false;
+    this.loading = true;
+    this.fileError = '';
+    try {
+      const raw = await connection.downloadWorkspaceTextBytes(this.cwd, path, MOBILE_FULL_FILE_MAX_BYTES);
+      if (!current() || !raw) return;
+      this.rawTextBytes = raw.bytes;
+      this.rawTextTruncated = raw.truncated;
+      const decoded = decodeTextPreviewBytes(raw.bytes, {
+        maxBytes: MOBILE_FULL_FILE_MAX_BYTES,
+        truncated: raw.truncated,
+        encoding: mode,
+        decode: harmonyStrictByteDecoder
+      });
+      this.detectedEncoding = decoded.encoding;
+      this.binaryFallbackFailed = false;
+      this.file = {
+        relativePath: path,
+        contents: decoded.text,
+        truncated: decoded.truncated,
+        byteLength: raw.bytes.byteLength,
+        exists: true
+      };
+      this.applyTextContents(path, decoded.text, decoded.truncated, this.selectedMatch, 0, this.matchQuery);
+    } catch (reason) {
+      if (current()) {
+        this.binaryFallbackFailed = true;
+        this.file = undefined;
+        this.lines = [];
+        this.sourceLines = [];
+        this.fileError = (reason as Error).message || '无法按所选编码解码此文件';
+      }
+    } finally {
+      if (current()) this.loading = false;
     }
   }
 
@@ -351,6 +481,13 @@ export struct FilesPanel {
     this.htmlMode = useHtmlPreview ? 'preview' : 'source';
     this.richMode = jumpLine > 0 || !!match ? 'source' : 'preview';
     this.fullTextLoading = false;
+    this.textEncodingOverride = 'auto';
+    this.detectedEncoding = '';
+    this.binaryFallbackFailed = false;
+    this.pdfNativeUnlockMode = false;
+    this.pdfPromptPasswordOnOpen = false;
+    this.rawTextBytes = undefined;
+    this.rawTextTruncated = false;
     this.markdownChunks = []; this.markdownDefinitions = ''; this.markdownFallbackSource = false;
     this.delimitedTable = undefined; this.rtfText = '';
     this.zipEntries = []; this.zipDir = ''; this.zipError = '';
@@ -359,23 +496,61 @@ export struct FilesPanel {
     this.loading = true;
     try {
       if (isZip(path)) {
-        const bytes = await connection.downloadWorkspaceFile(this.cwd, path);
-        if (!current()) return;
-        if (bytes.byteLength > 50 * 1024 * 1024) {
-          this.zipError = 'ZIP 压缩包超过 50 MB，暂不支持直接展开预览，可保存到文件查看。';
-        } else {
+        try {
+          const bytes = await connection.downloadWorkspaceZipPreview(this.cwd, path);
+          if (!current()) return;
           this.zipEntries = parseZipEntries(bytes);
+        } catch (zipReason) {
+          if (!current()) return;
+          if (isZipPreviewTooLargeError(zipReason as Object)) {
+            this.zipError = (zipReason as Error).message;
+          } else {
+            throw zipReason as Error;
+          }
         }
       } else if (isImage(path) || isVideo(path) || isAudio(path) || isPdf(path) || useHtmlPreview) {
         const url = await connection.filePreviewUrl(this.cwd, path, true);
         if (current()) this.imageUrl = url;
       } else {
-        const file = await connection.readWorkspaceFile(this.cwd, path);
-        if (!current()) return;
-        this.file = file;
-        this.applyTextContents(path, file.contents, file.truncated, match, jumpLine, query);
-        if (file.truncated && file.byteLength > 0 && file.byteLength <= MOBILE_FULL_FILE_MAX_BYTES) {
-          void this.loadFullTextInBackground(connection, path, current, match, jumpLine, query);
+        try {
+          const file = await connection.readWorkspaceFile(this.cwd, path);
+          if (!current()) return;
+          this.detectedEncoding = file.contents.startsWith('\uFEFF') ? 'utf-8-bom' : 'utf-8';
+          this.file = file;
+          this.applyTextContents(path, file.contents, file.truncated, match, jumpLine, query);
+          if (file.truncated && file.byteLength > 0 && file.byteLength <= MOBILE_FULL_FILE_MAX_BYTES) {
+            void this.loadFullTextInBackground(connection, path, current, match, jumpLine, query);
+          }
+        } catch (readReason) {
+          if (!current()) return;
+          if (!isProjectReadFileBinaryError(readReason as Object)) {
+            throw readReason as Error;
+          }
+          const raw = await connection.downloadWorkspaceTextBytes(this.cwd, path, FILE_TEXT_PREVIEW_MAX_BYTES);
+          if (!current() || !raw) return;
+          this.rawTextBytes = raw.bytes;
+          this.rawTextTruncated = raw.truncated;
+          try {
+            const decoded = decodeTextPreviewBytes(raw.bytes, {
+              maxBytes: FILE_TEXT_PREVIEW_MAX_BYTES,
+              truncated: raw.truncated,
+              encoding: this.textEncodingOverride,
+              decode: harmonyStrictByteDecoder
+            });
+            this.detectedEncoding = decoded.encoding;
+            this.file = {
+              relativePath: path,
+              contents: decoded.text,
+              truncated: decoded.truncated,
+              byteLength: raw.bytes.byteLength,
+              exists: true
+            };
+            this.applyTextContents(path, decoded.text, decoded.truncated, match, jumpLine, query);
+          } catch (decodeReason) {
+            if (!current()) return;
+            this.binaryFallbackFailed = true;
+            this.fileError = (decodeReason as Error).message || '此文件为二进制文件，无法以文本预览';
+          }
         }
       }
     } catch (reason) { if (current()) this.fileError = (reason as Error).message; }
@@ -390,6 +565,13 @@ export struct FilesPanel {
     this.fileCommentError = ''; this.pendingFileCommentId = ''; this.savingContext = false;
     this.contextSaveGeneration = (this.contextSaveGeneration || 0) + 1;
     this.fullTextLoading = false;
+    this.textEncodingOverride = 'auto';
+    this.detectedEncoding = '';
+    this.binaryFallbackFailed = false;
+    this.pdfNativeUnlockMode = false;
+    this.pdfPromptPasswordOnOpen = false;
+    this.rawTextBytes = undefined;
+    this.rawTextTruncated = false;
     this.markdownChunks = []; this.markdownDefinitions = ''; this.markdownFallbackSource = false;
     this.delimitedTable = undefined; this.rtfText = '';
     this.zipEntries = []; this.zipDir = ''; this.zipError = '';
@@ -610,6 +792,27 @@ export struct FilesPanel {
             this.openFileCommentEditor();
           }
         })
+      if (isPdf(this.selectedPath)) {
+        if (this.pdfNativeUnlockMode) {
+          MenuItem({ content: '返回网页预览' }).onClick(() => {
+            this.pdfNativeUnlockMode = false;
+            this.pdfPromptPasswordOnOpen = false;
+          })
+        } else {
+          MenuItem({ content: '使用密码打开' }).onClick(() => {
+            this.pdfPromptPasswordOnOpen = true;
+            this.pdfNativeUnlockMode = true;
+          })
+        }
+      }
+      if (this.canSwitchTextEncoding()) {
+        MenuItem({ content: (this.textEncodingOverride === 'auto' ? '✓ ' : '') + '编码：自动检测' })
+          .onClick(() => { void this.switchTextEncoding('auto'); })
+        MenuItem({ content: (this.textEncodingOverride === 'utf-8' ? '✓ ' : '') + '编码：UTF-8' })
+          .onClick(() => { void this.switchTextEncoding('utf-8'); })
+        MenuItem({ content: (this.textEncodingOverride === 'gb18030' ? '✓ ' : '') + '编码：GB18030 / GBK' })
+          .onClick(() => { void this.switchTextEncoding('gb18030'); })
+      }
       if (canSaveToPhotoGallery(this.selectedPath, '', this.selectedMediaKind())) {
         MenuItem({ content: '保存到相册' }).onClick(() => { void this.saveMediaToGallery(false); })
       }
@@ -945,15 +1148,29 @@ export struct FilesPanel {
       if (this.loading) {
         Text('正在打开…').fontSize(FontSize.callout).fontColor($r('app.color.muted')).padding(Space.md)
       } else if (this.fileError) {
-        GroupCard() {
-          Column({ space: Space.xs }) {
-            Text(this.fileError).fontSize(FontSize.callout).fontColor($r('app.color.danger')).width('100%')
-            AppButton({
-              label: '重试', kind: 'secondary', compact: true,
-              onTap: () => { void this.openFile(this.selectedPath, this.selectedMatch, this.htmlMode); }
-            })
-          }.width('100%').padding(14).alignItems(HorizontalAlign.Start)
-        }
+        Column({ space: Space.sm }) {
+          GroupCard() {
+            Column({ space: Space.xs }) {
+              Text(this.fileError).fontSize(FontSize.callout).fontColor($r('app.color.danger')).width('100%')
+              Row({ space: Space.xs }) {
+                AppButton({
+                  label: '重试', kind: 'secondary', compact: true,
+                  onTap: () => { void this.openFile(this.selectedPath, this.selectedMatch, this.htmlMode); }
+                })
+                if (this.binaryFallbackFailed) {
+                  AppButton({
+                    label: '按 GB18030 尝试', kind: 'secondary', compact: true,
+                    onTap: () => { void this.switchTextEncoding('gb18030'); }
+                  })
+                }
+              }
+            }.width('100%').padding(14).alignItems(HorizontalAlign.Start)
+          }
+          if (this.binaryFallbackFailed) {
+            Blank().layoutWeight(1)
+            this.mediaActionBar()
+          }
+        }.width('100%').layoutWeight(this.binaryFallbackFailed ? 1 : 0)
       } else if (isZip(this.selectedPath)) {
         Column({ space: Space.xs }) {
           if (this.zipError) {
@@ -1021,20 +1238,56 @@ export struct FilesPanel {
           Blank().layoutWeight(1)
           this.mediaActionBar()
         }.width('100%').layoutWeight(1)
-      } else if (this.imageUrl && isPdf(this.selectedPath)) {
+      } else if (isPdf(this.selectedPath) && (this.pdfNativeUnlockMode || this.imageUrl)) {
         Column({ space: Space.sm }) {
-          Column() {
-            HtmlRenderWebView({
-              uri: this.imageUrl,
-              title: this.selectedPath.split('/').pop() || 'PDF',
-              nested: false,
-              isHtmlRender: false,
-              onOpenExternalLink: this.onOpenExternalLink,
-              onLoadError: () => { this.fileError = 'PDF 在线预览不可用，请点击下方保存到文件或系统分享查看'; }
-            })
+          if (this.pdfNativeUnlockMode) {
+            Column() {
+              PdfPreviewView({
+                connection: this.connection,
+                cwd: this.cwd,
+                path: this.selectedPath,
+                cacheScope: this.cacheScope,
+                initialPromptPassword: this.pdfPromptPasswordOnOpen,
+                onOpenExternalLink: this.onOpenExternalLink
+              })
+            }
+            .width('100%').layoutWeight(1)
+            .backgroundColor($r('app.color.card')).borderRadius(Radius.card).clip(true)
+          } else {
+            Row({ space: Space.xs }) {
+              Text('若此 PDF 已加密或显示空白，可使用原生密码解锁')
+                .fontSize(FontSize.caption).fontColor($r('app.color.muted')).layoutWeight(1)
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              AppButton({
+                label: '使用密码打开',
+                kind: 'secondary',
+                compact: true,
+                onTap: () => {
+                  this.pdfPromptPasswordOnOpen = true;
+                  this.pdfNativeUnlockMode = true;
+                }
+              })
+            }
+            .width('100%')
+            .padding({ left: Space.sm, right: Space.sm, top: Space.xs, bottom: Space.xs })
+            .backgroundColor($r('app.color.card')).borderRadius(Radius.card)
+            .alignItems(VerticalAlign.Center)
+            Column() {
+              HtmlRenderWebView({
+                uri: this.imageUrl,
+                title: this.selectedPath.split('/').pop() || 'PDF',
+                nested: false,
+                isHtmlRender: false,
+                onOpenExternalLink: this.onOpenExternalLink,
+                onLoadError: () => {
+                  this.pdfPromptPasswordOnOpen = false;
+                  this.pdfNativeUnlockMode = true;
+                }
+              })
+            }
+            .width('100%').layoutWeight(1)
+            .backgroundColor($r('app.color.card')).borderRadius(Radius.card).clip(true)
           }
-          .width('100%').layoutWeight(1)
-          .backgroundColor($r('app.color.card')).borderRadius(Radius.card).clip(true)
           this.mediaActionBar()
         }.width('100%').layoutWeight(1)
       } else if (this.imageUrl && isHtml(this.selectedPath) && this.htmlMode === 'preview') {
@@ -1098,6 +1351,12 @@ export struct FilesPanel {
               .onClick(() => { this.richMode = 'source'; })
           }.width('100%').padding(2).backgroundColor($r('app.color.group'))
             .border({ width: Sizes.hairline, color: $r('app.color.border') }).borderRadius(9)
+        }
+        if (this.textEncodingBadgeLabel()) {
+          Row({ space: Space.xs }) {
+            StatusBadge({ text: this.textEncodingBadgeLabel(), tone: 'neutral' })
+            Text('可在右上角菜单切换编码').fontSize(FontSize.caption).fontColor($r('app.color.muted'))
+          }.width('100%').padding({ left: Space.xxs, right: Space.xxs }).alignItems(VerticalAlign.Center)
         }
         if (this.fullTextLoading) {
           Row({ space: Space.xs }) {
@@ -1169,7 +1428,7 @@ export struct FilesPanel {
                       mediaScopeKey: this.cacheScope + ':' + this.selectedPath + ':' + (this.connection ? this.connection.generationValue() : 0) + ':' + idx,
                       mediaReady: !!this.connection && this.connection.ready,
                       onCopy: this.onCopy,
-                      onOpenLink: (url: string) => { this.onOpenLink(url); },
+                      onOpenLink: (url: string) => { this.onOpenLink(resolveRelativeMarkdownLink(this.selectedPath, url)); },
                       onOpenImage: (path: string) => { void this.openFile(resolveRelativeMarkdownPath(this.selectedPath, path)); },
                       resolveMedia: this.connection ? (source: string, refresh: boolean): Promise<ResolvedMarkdownMedia> =>
                         this.connection!.markdownMediaUrl(resolveRelativeMarkdownPath(this.selectedPath, source), this.cwd, refresh) : undefined
@@ -1188,7 +1447,7 @@ export struct FilesPanel {
                   mediaScopeKey: this.cacheScope + ':' + this.selectedPath + ':' + (this.connection ? this.connection.generationValue() : 0),
                   mediaReady: !!this.connection && this.connection.ready,
                   onCopy: this.onCopy,
-                  onOpenLink: (url: string) => { this.onOpenLink(url); },
+                  onOpenLink: (url: string) => { this.onOpenLink(resolveRelativeMarkdownLink(this.selectedPath, url)); },
                   onOpenImage: (path: string) => { void this.openFile(resolveRelativeMarkdownPath(this.selectedPath, path)); },
                   resolveMedia: this.connection ? (source: string, refresh: boolean): Promise<ResolvedMarkdownMedia> =>
                     this.connection!.markdownMediaUrl(resolveRelativeMarkdownPath(this.selectedPath, source), this.cwd, refresh) : undefined })

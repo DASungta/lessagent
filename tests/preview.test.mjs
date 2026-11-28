@@ -4,6 +4,10 @@ import { readFile } from 'node:fs/promises';
 import { compile, data } from './load-core.mjs';
 import { previewViewport, previewPoint, previewControl, previewCanSend, previewJpeg,
   previewKey, previewMouse, previewNavigation, previewTabs, previewHistory, PREVIEW_MAX_FRAME_BYTES,
+  PREVIEW_MAX_MESSAGE_CHARS, PREVIEW_MAX_SELECT_MESSAGE_CHARS, PREVIEW_MAX_SELECT_OPTIONS,
+  PREVIEW_MAX_SELECT_LABEL_CHARS, PREVIEW_MAX_DIALOG_TEXT_CHARS, PREVIEW_SELECT_MENU_OVERSIZED_NOTICE,
+  previewDialog, previewDialogChanged, previewDialogDraftReset, previewDialogResponse,
+  previewSelectMenu, parsePreviewSelectMenuSafe, previewJsonMessageType, previewSelectMenuClosedId, previewSelectMenuResponse,
   PREVIEW_RESIZE_CHOICES, previewResizeInput, verifyPreviewResize, previewFrameMatchesViewport, previewDecodeSize,
   emptyThreadPreviewTabsState, applyPreviewListResult, applyPreviewEvent, latestPreviewTab } from '../entry/src/main/ets/protocol/Preview.ts';
 
@@ -1016,4 +1020,710 @@ test('PreviewPanel auto-connects on initial open only when requested with an act
   assert.equal(manualStreamCalls, 0);
   assert.equal(manualListCalls, 1);
   manualPanel.disconnect();
+});
+
+test('6B-5 #35046: previewControl & dialog helpers parse auth/prompt/confirm/alert/beforeunload and wipe passwords on any change', () => {
+  assert.equal(PREVIEW_MAX_MESSAGE_CHARS, 65536);
+  assert.equal(PREVIEW_MAX_SELECT_MESSAGE_CHARS, 512 * 1024);
+  assert.equal(PREVIEW_MAX_SELECT_OPTIONS, 2000);
+  assert.equal(PREVIEW_MAX_SELECT_LABEL_CHARS, 150);
+  assert.equal(PREVIEW_MAX_DIALOG_TEXT_CHARS, 4000);
+
+  const authControl = previewControl({
+    canOperate: true,
+    controller: 'you',
+    generation: 2,
+    dialog: {
+      type: 'auth',
+      message: 'https://private.local asks you to sign in.',
+      defaultValue: '',
+      authChallengeId: 'challenge-1'
+    }
+  });
+  assert.deepEqual(authControl.dialog, {
+    type: 'auth',
+    message: 'https://private.local asks you to sign in.',
+    defaultValue: '',
+    authChallengeId: 'challenge-1'
+  });
+
+  // All 5 dialog types parse and clamp text without splitting surrogate pairs
+  for (const type of ['alert', 'confirm', 'prompt', 'beforeunload']) {
+    const parsed = previewDialog({
+      type,
+      message: 'a'.repeat(3999) + '😀',
+      defaultValue: 'b'.repeat(4010)
+    });
+    assert.equal(parsed.type, type);
+    assert.equal(parsed.message, 'a'.repeat(3999));
+    assert.equal(parsed.message.isWellFormed(), true);
+    assert.equal(parsed.defaultValue.length, 4000);
+  }
+  assert.equal(previewDialog(null), null);
+  assert.equal(previewDialog(undefined), null);
+
+  // Invalid dialogs throw
+  for (const bad of [
+    'alert',
+    [],
+    { type: 'unknown', message: '', defaultValue: '' },
+    { type: 'alert', message: 123, defaultValue: '' },
+    { type: 'alert', message: '', defaultValue: null },
+    { type: 'auth', message: 'sign in', defaultValue: '' },
+    { type: 'auth', message: 'sign in', defaultValue: '', authChallengeId: '' },
+    { type: 'auth', message: 'sign in', defaultValue: '', authChallengeId: '   ' },
+    { type: 'auth', message: 'sign in', defaultValue: '', authChallengeId: 'x'.repeat(257) },
+    { type: 'auth', message: 'sign in', defaultValue: '', authChallengeId: 'bad\nid' }
+  ]) {
+    assert.throws(() => previewControl({ canOperate: true, controller: 'you', generation: 1, dialog: bad }), /预览控制状态无效/);
+  }
+
+  // previewCanSend for dialog and selectMenu strictly requires canOperate && controller === 'you'
+  for (const type of ['dialog', 'selectMenu']) {
+    assert.equal(previewCanSend(authControl, type), true);
+    assert.equal(previewCanSend({ ...authControl, canOperate: false }, type), false);
+    assert.equal(previewCanSend({ ...authControl, controller: 'agent' }, type), false);
+    assert.equal(previewCanSend({ ...authControl, controller: 'another-viewer' }, type), false);
+    assert.equal(previewCanSend({ ...authControl, controller: 'unclaimed' }, type), false);
+    assert.equal(previewCanSend(undefined, type), false);
+  }
+
+  // Draft reset wipes password on any change and preserves only on identical dialog
+  const auth1 = authControl.dialog;
+  const auth2 = { ...auth1, authChallengeId: 'challenge-2' };
+  const prompt1 = { type: 'prompt', message: 'Name?', defaultValue: 'default-name' };
+  assert.equal(previewDialogChanged(null, null), false);
+  assert.equal(previewDialogChanged(auth1, auth1), false);
+  assert.equal(previewDialogChanged(auth1, auth2), true);
+  assert.equal(previewDialogChanged(auth1, null), true);
+
+  assert.deepEqual(
+    previewDialogDraftReset(auth1, auth1, { promptText: '', username: 'alice', password: 'secret' }),
+    { promptText: '', username: 'alice', password: 'secret' }
+  );
+  assert.deepEqual(
+    previewDialogDraftReset(auth1, auth2, { promptText: '', username: 'alice', password: 'secret' }),
+    { promptText: '', username: '', password: '' }
+  );
+  assert.deepEqual(
+    previewDialogDraftReset(auth1, null, { promptText: '', username: 'alice', password: 'secret' }),
+    { promptText: '', username: '', password: '' }
+  );
+  assert.deepEqual(
+    previewDialogDraftReset(auth1, prompt1, { promptText: '', username: 'alice', password: 'secret' }),
+    { promptText: 'default-name', username: '', password: '' }
+  );
+  assert.deepEqual(
+    previewDialogDraftReset(prompt1, prompt1, { promptText: 'typed', username: '', password: 'leak' }),
+    { promptText: 'typed', username: '', password: '' }
+  );
+
+  // Dialog response builders
+  assert.deepEqual(
+    previewDialogResponse(auth1, true, { username: 'alice', password: 'p@ss' }),
+    { type: 'dialog', accept: true, authChallengeId: 'challenge-1', username: 'alice', password: 'p@ss' }
+  );
+  assert.deepEqual(
+    previewDialogResponse(auth1, false, { username: 'alice', password: 'p@ss' }),
+    { type: 'dialog', accept: false, authChallengeId: 'challenge-1' }
+  );
+  assert.throws(() => previewDialogResponse({ type: 'auth', message: 'x', defaultValue: '' }, true, { username: 'a', password: 'b' }));
+  assert.throws(() => previewDialogResponse(auth1, true, { username: 'a', password: 'p'.repeat(4001) }));
+  assert.deepEqual(previewDialogResponse(prompt1, true, { promptText: 'hello' }), { type: 'dialog', accept: true, promptText: 'hello' });
+  assert.deepEqual(previewDialogResponse(prompt1, false, { promptText: 'hello' }), { type: 'dialog', accept: false });
+  assert.deepEqual(previewDialogResponse({ type: 'confirm', message: 'Sure?', defaultValue: '' }, true), { type: 'dialog', accept: true });
+  assert.deepEqual(previewDialogResponse({ type: 'beforeunload', message: '', defaultValue: '' }, false), { type: 'dialog', accept: false });
+  assert.deepEqual(previewDialogResponse({ type: 'alert', message: 'Hi', defaultValue: '' }, true), { type: 'dialog', accept: true });
+});
+
+test('6B-5 #31561: previewSelectMenu & response validate geometry, option caps, clamping, and disabled indices', () => {
+  const menu = previewSelectMenu({
+    id: 'sel-1',
+    options: [
+      { label: 'First', disabled: false },
+      { label: 'x'.repeat(149) + '😀', disabled: false },
+      { label: 'Disabled Item', disabled: true }
+    ],
+    selectedIndex: 0,
+    x: 10,
+    y: 20,
+    width: 120,
+    height: 36
+  });
+  assert.equal(menu.id, 'sel-1');
+  assert.equal(menu.options.length, 3);
+  assert.equal(menu.options[1].label, 'x'.repeat(149));
+  assert.equal(menu.options[1].label.isWellFormed(), true);
+  assert.deepEqual(previewSelectMenuResponse(menu, 1), { type: 'selectMenu', id: 'sel-1', index: 1 });
+  assert.throws(() => previewSelectMenuResponse(menu, 2), /不可选择/);
+  assert.throws(() => previewSelectMenuResponse(menu, -1), /索引无效/);
+  assert.throws(() => previewSelectMenuResponse(menu, 3), /索引无效/);
+  assert.throws(() => previewSelectMenuResponse(menu, 1.5), /索引无效/);
+
+  assert.equal(previewSelectMenuClosedId({ id: 'sel-1' }), 'sel-1');
+  assert.equal(previewSelectMenuClosedId({ id: '' }), '');
+  assert.equal(previewSelectMenuClosedId({ id: 123 }), '');
+  assert.equal(previewSelectMenuClosedId({}), '');
+
+  // Rejects > 2000 options and malformed payloads
+  const tooMany = Array.from({ length: PREVIEW_MAX_SELECT_OPTIONS + 1 }, (_, i) => ({ label: String(i), disabled: false }));
+  assert.throws(() => previewSelectMenu({ id: 's', options: tooMany, selectedIndex: 0, x: 0, y: 0, width: 10, height: 10 }), /无效/);
+  assert.throws(() => previewSelectMenu({ id: 's', options: [{ label: 'a', disabled: false }], selectedIndex: 2, x: 0, y: 0, width: 10, height: 10 }), /无效/);
+  assert.throws(() => previewSelectMenu({ id: 's', options: [{ label: 'a', disabled: 'no' }], selectedIndex: 0, x: 0, y: 0, width: 10, height: 10 }), /无效/);
+  assert.throws(() => previewSelectMenu({ id: 's', options: [], selectedIndex: -1, x: 0, y: 0, width: -1, height: 10 }), /无效/);
+  assert.equal(previewSelectMenu({ id: 's', options: [], selectedIndex: -1, x: 0, y: 0, width: 0, height: 0 }).selectedIndex, -1);
+});
+
+test('6B-5: PreviewStream handles selectMenu size budget, control gating, stale closed IDs, and secret-free send failures', async () => {
+  const stream = new PreviewStream(() => true);
+  const menus = [];
+  const failures = [];
+  stream.onSelectMenu = m => menus.push(m);
+  stream.onFailure = f => failures.push(f);
+  await stream.start('wss://example.invalid/ws');
+  const socket = state.sockets.at(-1);
+
+  // Non-controller receives selectMenu -> ignored
+  controller(socket, 'agent');
+  socket.emit('message', JSON.stringify({
+    type: 'selectMenu', id: 'm-ignored', options: [{ label: 'A', disabled: false }], selectedIndex: 0, x: 0, y: 0, width: 50, height: 20
+  }));
+  assert.equal(menus.length, 0);
+
+  // Controller receives large selectMenu (> 64 KiB, <= 512 KiB) -> accepted!
+  controller(socket, 'you');
+  const bigOptions = Array.from({ length: 1200 }, (_, i) => ({ label: 'Option_' + String(i).padStart(4, '0') + '_' + 'z'.repeat(60), disabled: false }));
+  const bigMsg = JSON.stringify({ type: 'selectMenu', id: 'm-big', options: bigOptions, selectedIndex: 5, x: 1, y: 2, width: 100, height: 30 });
+  assert.ok(bigMsg.length > PREVIEW_MAX_MESSAGE_CHARS && bigMsg.length <= PREVIEW_MAX_SELECT_MESSAGE_CHARS);
+  socket.emit('message', bigMsg);
+  assert.equal(menus.length, 1);
+  assert.equal(menus[0].id, 'm-big');
+
+  // Stale selectMenuClosed ID is ignored; matching ID closes it
+  socket.emit('message', JSON.stringify({ type: 'selectMenuClosed', id: 'm-stale' }));
+  assert.equal(menus.length, 1);
+  socket.emit('message', JSON.stringify({ type: 'selectMenuClosed', id: 'm-big' }));
+  assert.equal(menus.length, 2);
+  assert.equal(menus[1], undefined);
+
+  // Re-open menu then lose control -> clears active menu automatically
+  socket.emit('message', JSON.stringify({
+    type: 'selectMenu', id: 'm-2', options: [{ label: 'B', disabled: false }], selectedIndex: 0, x: 0, y: 0, width: 50, height: 20
+  }));
+  assert.equal(menus.length, 3);
+  assert.equal(menus[2].id, 'm-2');
+  controller(socket, 'another-viewer');
+  assert.equal(menus.length, 4);
+  assert.equal(menus[3], undefined);
+  assert.equal(failures.length, 0);
+
+  // Non-selectMenu message > 64 KiB fails stream
+  const oversizedControl = JSON.stringify({ type: 'viewport', width: 100, height: 100, pad: 'x'.repeat(PREVIEW_MAX_MESSAGE_CHARS) });
+  socket.emit('message', oversizedControl);
+  assert.equal(failures.length, 1);
+  assert.match(failures[0], /超过限额/);
+
+  // send() failure must NEVER leak passwords into onFailure or thrown Error
+  await stream.start('wss://example.invalid/ws');
+  const socket2 = state.sockets.at(-1);
+  controller(socket2, 'you');
+  const secret = 'SuperSecretPassword!987654';
+  socket2.send = async () => { throw new Error('boom echoing ' + secret); };
+  await assert.rejects(
+    stream.send({ type: 'dialog', accept: true, authChallengeId: 'ch-1', username: 'bob', password: secret }),
+    err => !err.message.includes(secret)
+  );
+  assert.equal(failures.at(-1).includes(secret), false);
+  stream.stop();
+});
+
+test('6B-5: PreviewPanel handles pre-first-frame HTTP Auth, wipes password before send, blocks canvas touch, and manages select overlays', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const originalTouchType = globalThis.TouchType;
+  globalThis.TouchType = { Down: 0, Up: 1, Cancel: 2 };
+  const originalSize = state.imageSize;
+  const { panel, calls } = newPreviewAttempt();
+  try {
+    await tick();
+    const socket = state.sockets.at(-1);
+    assert.ok(panel.firstFrameRetryTimer);
+    assert.ok(panel.firstFrameTimer);
+
+    // Pre-first-frame HTTP Auth arrives -> cancels both timers, no timeout, no legacy error!
+    socket.emit('message', JSON.stringify({
+      type: 'control',
+      canOperate: true,
+      controller: 'you',
+      generation: 1,
+      dialog: { type: 'auth', message: 'https://intranet.local asks you to sign in.', defaultValue: '', authChallengeId: 'ch-1' }
+    }));
+    assert.equal(panel.error, '');
+    assert.equal(panel.status, '等待登录验证');
+    assert.equal(panel.firstFrameRetryTimer, 0);
+    assert.equal(panel.firstFrameTimer, 0);
+    assert.equal(panel.firstFrameTimedOut, false);
+    assert.equal(panel.dialog?.type, 'auth');
+
+    t.mock.timers.tick(15000);
+    await tick();
+    assert.equal(calls.media, 1);
+    assert.equal(panel.firstFrameTimedOut, false);
+
+    // Submitting auth wipes authPassword IMMEDIATELY BEFORE awaiting socket.send
+    panel.authUsername = 'alice';
+    panel.authPassword = 'top-secret-value';
+    let releaseSend;
+    const origSend = socket.send.bind(socket);
+    socket.send = async value => {
+      assert.equal(panel.authPassword, '', 'password must already be wiped before socket.send resolves');
+      await new Promise(resolve => { releaseSend = resolve; });
+      return origSend(value);
+    };
+    const submitting = panel.submitDialog(true);
+    assert.equal(panel.authPassword, '');
+    releaseSend();
+    await submitting;
+    socket.send = origSend;
+    assert.deepEqual(JSON.parse(socket.sent.at(-1)), {
+      type: 'dialog',
+      accept: true,
+      authChallengeId: 'ch-1',
+      username: 'alice',
+      password: 'top-secret-value'
+    });
+
+    // Re-challenge with new authChallengeId resets drafts; cancel sends accept: false + authChallengeId only
+    panel.authUsername = 'alice';
+    panel.authPassword = 'retry-pw';
+    socket.emit('message', JSON.stringify({
+      type: 'control',
+      canOperate: true,
+      controller: 'you',
+      generation: 2,
+      dialog: { type: 'auth', message: 'https://intranet.local asks you to sign in.', defaultValue: '', authChallengeId: 'ch-2' }
+    }));
+    assert.equal(panel.authUsername, '');
+    assert.equal(panel.authPassword, '');
+    await panel.submitDialog(false);
+    assert.deepEqual(JSON.parse(socket.sent.at(-1)), {
+      type: 'dialog',
+      accept: false,
+      authChallengeId: 'ch-2'
+    });
+
+    // Dialog clears -> first frame displays -> canvas touch blocked when selectMenu is open
+    controller(socket, 'you');
+    assert.equal(panel.dialog, null);
+    panel.displayWidth = 390; panel.displayHeight = 740;
+    socket.emit('message', JSON.stringify({ type: 'viewport', width: 390, height: 740 }));
+    state.imageSize = { width: 390, height: 740 };
+    socket.emit('message', jpeg());
+    await tick();
+    assert.equal(panel.status, '实时画面');
+
+    socket.emit('message', JSON.stringify({
+      type: 'selectMenu',
+      id: 'sel-42',
+      options: [{ label: 'One', disabled: false }, { label: 'Two', disabled: true }, { label: 'Three', disabled: false }],
+      selectedIndex: 0,
+      x: 10, y: 20, width: 100, height: 32
+    }));
+    assert.equal(panel.selectMenu?.id, 'sel-42');
+
+    // Touch on canvas while selectMenu is open sends ZERO mouse events
+    const sentBeforeTouch = socket.sent.length;
+    await panel.touch({ type: TouchType.Down, touches: [{ x: 100, y: 100 }], changedTouches: [{ x: 100, y: 100 }] });
+    await panel.touch({ type: TouchType.Up, touches: [{ x: 100, y: 100 }], changedTouches: [{ x: 100, y: 100 }] });
+    assert.equal(socket.sent.length, sentBeforeTouch);
+
+    // Disabled option is rejected without sending
+    await panel.chooseSelectOption(1);
+    assert.match(panel.error, /不可选择/);
+    assert.equal(socket.sent.length, sentBeforeTouch);
+    assert.equal(panel.selectMenu?.id, 'sel-42');
+
+    // Valid option sends selectMenu response and clears overlay
+    await panel.chooseSelectOption(2);
+    assert.equal(panel.selectMenu, undefined);
+    assert.deepEqual(JSON.parse(socket.sent.at(-1)), { type: 'selectMenu', id: 'sel-42', index: 2 });
+
+    // Local dismiss sends NOTHING over WebSocket
+    socket.emit('message', JSON.stringify({
+      type: 'selectMenu',
+      id: 'sel-43',
+      options: [{ label: 'Only', disabled: false }],
+      selectedIndex: 0,
+      x: 0, y: 0, width: 100, height: 30
+    }));
+    const sentBeforeDismiss = socket.sent.length;
+    panel.dismissSelectMenu();
+    assert.equal(panel.selectMenu, undefined);
+    assert.equal(socket.sent.length, sentBeforeDismiss);
+
+    // Backgrounding clears all interactive overlays and wipes authPassword
+    socket.emit('message', JSON.stringify({
+      type: 'control',
+      canOperate: true,
+      controller: 'you',
+      generation: 3,
+      dialog: { type: 'auth', message: 'Sign in', defaultValue: '', authChallengeId: 'ch-3' }
+    }));
+    panel.authUsername = 'u';
+    panel.authPassword = 'p';
+    panel.foreground = false;
+    panel.foregroundChanged();
+    assert.equal(panel.dialog, null);
+    assert.equal(panel.authUsername, '');
+    assert.equal(panel.authPassword, '');
+    assert.equal(panel.selectMenu, undefined);
+  } finally {
+    panel.disconnect();
+    state.imageSize = originalSize;
+    globalThis.TouchType = originalTouchType;
+  }
+
+  // Static check on PreviewPanel.ets UI overlay contract
+  const rawPanel = await readFile(new URL('../entry/src/main/ets/components/PreviewPanel.ets', import.meta.url), 'utf8');
+  assert.equal(rawPanel.includes('远端网页有对话框待处理，请在桌面端处理'), false);
+  assert.match(rawPanel, /InputType\.Password[\s\S]*?\.enableAutoFill\(false\)/);
+  assert.match(rawPanel, /请先取得控制权后回应/);
+});
+
+test('Finding #9: oversized selectMenu is silently ignored by non-controllers and emits a non-fatal notice for controllers without closing the stream', async () => {
+  // Unit coverage for parsePreviewSelectMenuSafe and previewJsonMessageType
+  const over2000Options = Array.from({ length: PREVIEW_MAX_SELECT_OPTIONS + 1 }, (_, i) => ({ label: String(i), disabled: false }));
+  const safeOversizedCount = parsePreviewSelectMenuSafe({
+    id: 'sel-over-count',
+    options: over2000Options,
+    selectedIndex: PREVIEW_MAX_SELECT_OPTIONS,
+    x: 10, y: 20, width: 120, height: 32
+  });
+  assert.equal(safeOversizedCount.ok, false);
+  assert.equal(safeOversizedCount.oversized, true);
+  assert.equal(safeOversizedCount.reason, PREVIEW_SELECT_MENU_OVERSIZED_NOTICE);
+
+  const safeOversizedChars = parsePreviewSelectMenuSafe({
+    id: 'sel-over-chars',
+    options: [{ label: 'a', disabled: false }],
+    selectedIndex: 0,
+    x: 0, y: 0, width: 100, height: 30
+  }, PREVIEW_MAX_SELECT_MESSAGE_CHARS + 1);
+  assert.equal(safeOversizedChars.ok, false);
+  assert.equal(safeOversizedChars.oversized, true);
+
+  const safeMalformed = parsePreviewSelectMenuSafe({
+    id: 'sel-bad',
+    options: 'not-an-array',
+    selectedIndex: 0,
+    x: 0, y: 0, width: 100, height: 30
+  });
+  assert.equal(safeMalformed.ok, false);
+  assert.equal(safeMalformed.oversized, false);
+
+  assert.equal(previewJsonMessageType('{"type":"selectMenu","id":"1","options":[]}'), 'selectMenu');
+  assert.equal(previewJsonMessageType('{"id":"1","options":[{"label":"\\"type\\":\\"viewport\\""}],"type":"selectMenu"}'), 'selectMenu');
+  assert.equal(previewJsonMessageType('{"nested":{"type":"selectMenu"},"type":"viewport"}'), 'viewport');
+  assert.equal(previewJsonMessageType('{"pad":"\\"type\\":\\"selectMenu\\"","type":"viewport"}'), 'viewport');
+
+  // 1) Non-controller receiving a 3,000-option selectMenu (both <= 512 KiB and > 512 KiB) ignores it and stays connected
+  const stream = new PreviewStream(() => true);
+  const menus = [];
+  const notices = [];
+  const failures = [];
+  const frames = [];
+  stream.onSelectMenu = m => menus.push(m);
+  stream.onNotice = n => notices.push(n);
+  stream.onFailure = f => failures.push(f);
+  stream.onFrame = f => frames.push(f);
+  await stream.start('wss://example.invalid/ws');
+  const socket = state.sockets.at(-1);
+
+  controller(socket, 'agent');
+  const options3000 = Array.from({ length: 3000 }, (_, i) => ({ label: 'o' + i, disabled: false }));
+  const msg3000 = JSON.stringify({
+    type: 'selectMenu', id: 'm-3000', options: options3000, selectedIndex: 0, x: 0, y: 0, width: 80, height: 24
+  });
+  assert.ok(msg3000.length <= PREVIEW_MAX_SELECT_MESSAGE_CHARS);
+  socket.emit('message', msg3000);
+
+  const hugeOptions = Array.from({ length: 3000 }, (_, i) => ({ label: 'Opt_' + i + '_' + 'k'.repeat(200), disabled: false }));
+  const hugeSelectMsg = JSON.stringify({
+    type: 'selectMenu', id: 'm-huge', options: hugeOptions, selectedIndex: 0, x: 0, y: 0, width: 80, height: 24
+  });
+  assert.ok(hugeSelectMsg.length > PREVIEW_MAX_SELECT_MESSAGE_CHARS);
+  socket.emit('message', hugeSelectMsg);
+
+  assert.equal(socket.closed, false);
+  assert.equal(failures.length, 0);
+  assert.equal(menus.length, 0);
+  assert.equal(notices.length, 0);
+
+  // Subsequent frame still decodes for non-controller
+  socket.emit('message', jpeg());
+  await tick();
+  assert.equal(frames.length, 1);
+
+  // 2) Controller receiving a 2,001-option selectMenu (<= 512 KiB) gets non-fatal notice, clears prior menu, stays connected
+  controller(socket, 'you');
+  socket.emit('message', JSON.stringify({
+    type: 'selectMenu', id: 'm-small', options: [{ label: 'One', disabled: false }], selectedIndex: 0, x: 0, y: 0, width: 50, height: 20
+  }));
+  assert.equal(menus.length, 1);
+  assert.equal(menus[0].id, 'm-small');
+
+  const msg2001 = JSON.stringify({
+    type: 'selectMenu', id: 'm-2001', options: over2000Options, selectedIndex: 1, x: 0, y: 0, width: 80, height: 24
+  });
+  assert.ok(msg2001.length <= PREVIEW_MAX_SELECT_MESSAGE_CHARS);
+  socket.emit('message', msg2001);
+  assert.equal(socket.closed, false);
+  assert.equal(failures.length, 0);
+  assert.equal(menus.at(-1), undefined);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0], PREVIEW_SELECT_MENU_OVERSIZED_NOTICE);
+
+  // Subsequent frame still decodes after > 2000 options selectMenu
+  socket.emit('message', jpeg());
+  await tick();
+  assert.equal(frames.length, 2);
+
+  // 3) Controller receiving > 512 KiB selectMenu gets non-fatal notice and continues receiving frames
+  socket.emit('message', hugeSelectMsg);
+  assert.equal(socket.closed, false);
+  assert.equal(failures.length, 0);
+  assert.equal(notices.length, 2);
+  assert.equal(notices[1], PREVIEW_SELECT_MENU_OVERSIZED_NOTICE);
+
+  socket.emit('message', jpeg());
+  await tick();
+  assert.equal(frames.length, 3);
+
+  // 4) Non-selectMenu message > 512 KiB (even with embedded selectMenu text) still fails stream
+  const spoofedHuge = JSON.stringify({
+    type: 'viewport',
+    width: 100,
+    height: 100,
+    pad: '"type":"selectMenu"'.repeat(35000)
+  });
+  assert.ok(spoofedHuge.length > PREVIEW_MAX_SELECT_MESSAGE_CHARS);
+  socket.emit('message', spoofedHuge);
+  assert.equal(socket.closed, true);
+  assert.equal(failures.length, 1);
+  assert.match(failures[0], /超过限额/);
+
+  for (const frame of frames) await frame.release();
+  stream.stop();
+
+  // 5) PreviewPanel wires onNotice to update status and clear selectMenu without disconnecting
+  const panel = new PreviewPanel();
+  panel.tabId = 'tab-sel';
+  panel.isCurrent = () => true;
+  panel.streamUrl = async () => 'wss://example.invalid/ws';
+  panel.listTabs = async () => [{ tabId: 'tab-sel', title: 'Select', url: 'https://example.com' }];
+  try {
+    await panel.connect();
+    const panelSocket = state.sockets.at(-1);
+    controller(panelSocket, 'you');
+    panelSocket.emit('message', JSON.stringify({
+      type: 'selectMenu', id: 'm-open', options: [{ label: 'A', disabled: false }], selectedIndex: 0, x: 0, y: 0, width: 60, height: 24
+    }));
+    assert.equal(panel.selectMenu?.id, 'm-open');
+    panelSocket.emit('message', msg2001);
+    assert.equal(panelSocket.closed, false);
+    assert.equal(panel.error, '');
+    assert.equal(panel.selectMenu, undefined);
+    assert.equal(panel.status, PREVIEW_SELECT_MENU_OVERSIZED_NOTICE);
+    panelSocket.emit('message', jpeg());
+    await tick();
+    assert.equal(panel.frameCount, 1);
+    assert.equal(panel.status, '实时画面');
+  } finally {
+    panel.disconnect();
+  }
+});
+
+test('Finding #10: HTTP auth dialog during pendingAdjustment allows takeControl/submit/cancel and re-arms first-frame wait on close', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const originalSize = state.imageSize;
+  const panel = new PreviewPanel();
+  panel.tabId = 'tab-auth';
+  panel.isCurrent = () => true;
+  panel.streamUrl = async () => 'wss://example.invalid/ws';
+  panel.listTabs = async () => [{ tabId: 'tab-auth', title: 'Auth', url: 'https://private.local', zoomFactor: 1, viewport: { _tag: 'freeform', width: 1280, height: 800 } }];
+  try {
+    // Connect and start a viewport adjustment (resize), leaving pendingAdjustment active with no matching frame yet
+    await panel.connect();
+    const initialSocket = state.sockets.at(-1);
+    controller(initialSocket, 'you');
+    panel.resizeTab = async () => ({ width: 390, height: 844 });
+    await panel.applyResize();
+
+    const socket = state.sockets.at(-1);
+    assert.notEqual(socket, initialSocket);
+    assert.equal(panel.pendingAdjustment, '尺寸切换');
+    assert.equal(panel.frame, undefined);
+    assert.equal(panel.waitingForFrame, true);
+    assert.ok(panel.firstFrameTimer);
+
+    // Server sends HTTP auth dialog while another controller (agent) holds control
+    socket.emit('message', JSON.stringify({
+      type: 'control',
+      canOperate: true,
+      controller: 'agent',
+      generation: 2,
+      dialog: { type: 'auth', message: 'Sign in required', defaultValue: '', authChallengeId: 'ch-adj-1' }
+    }));
+    assert.equal(panel.dialog?.type, 'auth');
+    assert.equal(panel.firstFrameTimer, 0);
+    assert.equal(panel.firstFrameTimedOut, false);
+
+    // Non-dialog actions like reload remain blocked during pendingAdjustment, while takeControl is allowed!
+    const sentBefore = socket.sent.length;
+    await panel.send({ type: 'reload' });
+    assert.equal(socket.sent.length, sentBefore);
+    await panel.send({ type: 'takeControl' });
+    assert.equal(socket.sent.length, sentBefore + 1);
+    assert.deepEqual(JSON.parse(socket.sent.at(-1)), { type: 'takeControl' });
+
+    // Server grants control to viewer with the same auth dialog still open
+    socket.emit('message', JSON.stringify({
+      type: 'control',
+      canOperate: true,
+      controller: 'you',
+      generation: 3,
+      dialog: { type: 'auth', message: 'Sign in required', defaultValue: '', authChallengeId: 'ch-adj-1' }
+    }));
+    assert.equal(panel.controlling, true);
+    assert.equal(panel.pendingAdjustment, '尺寸切换');
+
+    // Controller can submit Login (accept: true) despite pendingAdjustment!
+    panel.authUsername = 'admin';
+    panel.authPassword = 'pw';
+    await panel.submitDialog(true);
+    assert.equal(panel.authPassword, '');
+    assert.deepEqual(JSON.parse(socket.sent.at(-1)), {
+      type: 'dialog',
+      accept: true,
+      authChallengeId: 'ch-adj-1',
+      username: 'admin',
+      password: 'pw'
+    });
+
+    // Controller can also Cancel (accept: false) despite pendingAdjustment!
+    await panel.submitDialog(false);
+    assert.deepEqual(JSON.parse(socket.sent.at(-1)), {
+      type: 'dialog',
+      accept: false,
+      authChallengeId: 'ch-adj-1'
+    });
+
+    // Auth dialog closes while still no frame has arrived -> first-frame timer MUST be re-armed!
+    socket.emit('message', JSON.stringify({
+      type: 'control',
+      canOperate: true,
+      controller: 'you',
+      generation: 4,
+      dialog: null
+    }));
+    assert.equal(panel.dialog, null);
+    assert.equal(panel.waitingForFrame, true);
+    assert.equal(panel.firstFrameTimedOut, false);
+    assert.ok(panel.firstFrameTimer, 'firstFrameTimer must be re-armed when auth dialog closes without a frame');
+
+    // If page still fails to paint after 12s, panel surfaces timeout instead of stalling silently
+    t.mock.timers.tick(12000);
+    assert.equal(panel.firstFrameTimedOut, true);
+
+    // If a matching frame then arrives, adjustment completes cleanly
+    socket.emit('message', JSON.stringify({ type: 'viewport', width: 390, height: 844 }));
+    state.imageSize = { width: 390, height: 844 };
+    socket.emit('message', jpeg());
+    await tick();
+    assert.equal(panel.pendingAdjustment, '');
+    assert.equal(panel.waitingForFrame, false);
+    assert.equal(panel.firstFrameTimedOut, false);
+    assert.equal(panel.frameCount, 1);
+  } finally {
+    panel.disconnect();
+    state.imageSize = originalSize;
+  }
+
+  // Static check: dialog inputs, submit/cancel buttons, and dialog takeControl are not disabled by pendingAdjustment
+  const rawPanel = await readFile(new URL('../entry/src/main/ets/components/PreviewPanel.ets', import.meta.url), 'utf8');
+  const dialogSection = rawPanel.slice(rawPanel.indexOf('if (this.dialog !== null) {'));
+  assert.equal(dialogSection.includes('pendingAdjustment'), false, 'dialog overlay controls must not be disabled by pendingAdjustment');
+});
+
+test('Finding #9 Round 2: >9 MiB valid selectMenu never closes observer or controller socket and continues decoding frames', async () => {
+  const stream = new PreviewStream(() => true);
+  const menus = [];
+  const notices = [];
+  const failures = [];
+  const frames = [];
+  stream.onSelectMenu = m => menus.push(m);
+  stream.onNotice = n => notices.push(n);
+  stream.onFailure = f => failures.push(f);
+  stream.onFrame = f => frames.push(f);
+
+  // Build valid >9 MiB selectMenu messages (both "type"-first and "type"-last).
+  const hugeLabel = 'L'.repeat(900);
+  const hugeOptionsChunk = JSON.stringify({ label: hugeLabel, disabled: false });
+  const optionCount = 10500;
+  const optionsBody = Array(optionCount).fill(hugeOptionsChunk).join(',');
+  const selectMenuTypeFirst = `{"type":"selectMenu","id":"m-9mb-1","options":[${optionsBody}],"selectedIndex":0,"x":0,"y":0,"width":100,"height":30}`;
+  const selectMenuTypeLast = `{"id":"m-9mb-2","options":[${optionsBody}],"selectedIndex":0,"x":0,"y":0,"width":100,"height":30,"type":"selectMenu"}`;
+  assert.ok(selectMenuTypeFirst.length > 9 * 1024 * 1024, `expected >9 MiB, got ${selectMenuTypeFirst.length}`);
+  assert.ok(selectMenuTypeLast.length > 9 * 1024 * 1024, `expected >9 MiB, got ${selectMenuTypeLast.length}`);
+
+  try {
+    await stream.start('wss://example.invalid/ws');
+    const socket = state.sockets.at(-1);
+
+    // 1) Observer receiving >9 MiB selectMenu (type first AND type last) silently drops it without closing socket.
+    controller(socket, 'agent');
+    socket.emit('message', selectMenuTypeFirst);
+    socket.emit('message', selectMenuTypeLast);
+    assert.equal(socket.closed, false);
+    assert.equal(failures.length, 0);
+    assert.equal(notices.length, 0);
+    assert.equal(menus.length, 0);
+
+    socket.emit('message', jpeg());
+    await tick();
+    assert.equal(frames.length, 1);
+
+    // 2) Controller receiving >9 MiB selectMenu gets non-fatal notice, clears active menu, and stays connected.
+    controller(socket, 'you');
+    socket.emit('message', JSON.stringify({
+      type: 'selectMenu', id: 'm-active', options: [{ label: 'A', disabled: false }], selectedIndex: 0, x: 0, y: 0, width: 60, height: 24
+    }));
+    assert.equal(menus.at(-1)?.id, 'm-active');
+
+    socket.emit('message', selectMenuTypeFirst);
+    assert.equal(socket.closed, false);
+    assert.equal(failures.length, 0);
+    assert.equal(menus.at(-1), undefined);
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0], PREVIEW_SELECT_MENU_OVERSIZED_NOTICE);
+
+    socket.emit('message', selectMenuTypeLast);
+    assert.equal(socket.closed, false);
+    assert.equal(failures.length, 0);
+    assert.equal(notices.length, 2);
+    assert.equal(notices[1], PREVIEW_SELECT_MENU_OVERSIZED_NOTICE);
+
+    socket.emit('message', jpeg());
+    await tick();
+    assert.equal(frames.length, 2);
+
+    // 3) >9 MiB non-selectMenu payload still disconnects with size-limit error.
+    const hugeNonSelect = `{"type":"viewport","width":800,"height":600,"pad":"${'x'.repeat(9 * 1024 * 1024)}"}`;
+    socket.emit('message', hugeNonSelect);
+    assert.equal(socket.closed, true);
+    assert.equal(failures.length, 1);
+    assert.match(failures[0], /超过限额/);
+  } finally {
+    for (const frame of frames) await frame.release();
+    stream.stop();
+  }
 });

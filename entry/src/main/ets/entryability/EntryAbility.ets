@@ -13,6 +13,7 @@ import { startNetworkMonitor, stopNetworkMonitor } from '../services/NetworkMoni
 import { preparePrivacyConsent, isPrivacyConsentAccepted } from '../services/PrivacyConsent';
 import { prepareWorkspacePreferences } from '../services/WorkspacePrefs';
 import { prepareDrafts } from '../storage/DraftStore';
+import { sweepPdfPreviewCache } from '../services/PdfPreviewCache';
 import { window, KeyboardAvoidMode } from '@kit.ArkUI';
 
 export default class EntryAbility extends UIAbility {
@@ -36,6 +37,7 @@ export default class EntryAbility extends UIAbility {
     if (!acceptCloudCallback(incomingUri)) acceptPairingLink(incomingUri);
   }
   onWindowStageCreate(stage: window.WindowStage): void {
+    try { sweepPdfPreviewCache(this.context.cacheDir); } catch (_) {}
     preparePrivacyConsent(this.context.filesDir);
     const privacyAccepted = isPrivacyConsentAccepted();
     AppStorage.setOrCreate('t3PrivacyAccepted', privacyAccepted);
@@ -80,10 +82,11 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate('t3Foreground', true); this.applyKeepAwake();
     if (!isPrivacyConsentAccepted()) return;
     void cloud?.onForeground().catch(() => {});
-    void environments?.resume().catch(() => { client.status = '请解锁后安全重连'; client.onUpdate(); });
+    void environments?.resume(true).catch(() => { client.status = '请解锁后安全重连'; client.onUpdate(); });
   }
   onBackground(): void {
     AppStorage.setOrCreate('t3Foreground', false); this.applyKeepAwake();
+    cloud?.onBackground();
     environments?.suspend();
   }
   onConfigurationUpdate(newConfig: Configuration): void {

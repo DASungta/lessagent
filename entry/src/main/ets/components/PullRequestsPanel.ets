@@ -16,16 +16,22 @@ import {
 import { CodeLine } from './CodeLine';
 import { DiffLineNumber } from './DiffLineNumber';
 import { detectCodeLanguage, WordDiffSegment } from '../protocol/FilePreview';
-import { buildStackMergeHeads, computeHunkWordDiffs, DiffFile, DiffHunk, DiffRow, filterDiffTestFiles, firstPullRequestCursor,
-  hasPullRequestCursors, isPullRequestFileViewed, isStalePullRequestHeadError, LabelCandidateView, mergePullRequestRows,
+import { buildStackMergeHeads, canEnableStackAutoMerge, collectPullRequestStackNumbers, computeHunkWordDiffs, DiffFile,
+  DiffHunk, DiffRow, DisableAutoMergeTargetResolution, evaluatePullRequestStackScope, filterDiffTestFiles,
+  firstPullRequestCursor, hasPullRequestCursors, isIncompletePullRequestStack, isPullRequestFileViewed,
+  isStalePullRequestHeadError, LabelCandidateView, MAX_CONFIRMED_PULL_REQUEST_STACKS, mergePullRequestRows,
   normalizePullRequestCursors, orderParsedDiffFilesForReview, parseDiff, parsePullRequestStack, pinPullRequestMutation,
-  PullRequestActionExtra, PullRequestAgentTask, PullRequestAgentTaskOption, pullRequestAgentPrompt, pullRequestAgentTaskOptions,
-  PullRequestDetailView, pullRequestErrorDetail, PullRequestGuideView, PullRequestListFilterOptions, PullRequestMutationPin,
+  PullRequestActionExtra, PullRequestAgentTask, PullRequestAgentTaskOption, pullRequestAgentPrompt,
+  pullRequestAgentTaskOptions, PullRequestDetailView, pullRequestErrorDetail, PullRequestGuideView,
+  pullRequestHasConflictingStackNumbers, pullRequestKnownInStack, PullRequestListFilterOptions, PullRequestMutationPin,
   PullRequestPage, pullRequestPatch, pullRequestPinMatches, PullRequestProjectChoice, pullRequestProjectChoices,
   PullRequestProjectSource, pullRequestRef, PullRequestRow, PullRequestSavedView, pullRequestSavedViewSignature,
-  PullRequestStackHead, PullRequestStackLayer, pullRequestStateLabel, ReviewerCandidateView, reviewCommentDraft,
-  ReviewGuideExcerpt, ReviewGuideFile, ReviewGuideNote, ReviewGuideStop, PullRequestActivityView, PullRequestCommentView,
-  PullRequestThreadCommentView, PullRequestThreadView, PullRequestCheckView, tagPullRequestRows } from '../protocol/R5';
+  pullRequestStackCacheKey, PullRequestStackHead, PullRequestStackInfo, PullRequestStackLayer,
+  PullRequestStackMembershipInput, PullRequestStackScope, pullRequestStateLabel, readConfirmedPullRequestStack,
+  resolveDisableAutoMergeTarget, ReviewerCandidateView, reviewCommentDraft, ReviewGuideExcerpt, ReviewGuideFile,
+  ReviewGuideNote, ReviewGuideStop, PullRequestActivityView, PullRequestCommentView, PullRequestThreadCommentView,
+  PullRequestThreadView, PullRequestCheckView, singlePullRequestMergeAllowed, tagPullRequestRows,
+  updateConfirmedPullRequestStackCache } from '../protocol/R5';
 import { configEnvironmentId, record, text } from '../protocol/Wire';
 import { MarkdownView } from './MarkdownView';
 
@@ -117,6 +123,10 @@ export struct PullRequestsPanel {
   @State viewedError: string = '';
   @State stackLayers: PullRequestStackLayer[] = [];
   @State stackNumber: number | undefined = undefined;
+  @State stackBase: string = '';
+  @State stackFresh: boolean = false;
+  @State stackCheckFailed: boolean = false;
+  @State stackError: string = '';
   @State reviewedHeadSha: string = '';
   @State draftsStaleHead: boolean = false;
 
@@ -129,6 +139,9 @@ export struct PullRequestsPanel {
   private lastTargetsSignature: string = '';
   private detailConnection: T3Client | undefined = undefined;
   private hunkWordDiffCache: Map<string, Map<number, WordDiffSegment[]>> = new Map();
+  private confirmedStacks: Map<string, PullRequestStackInfo> = new Map<string, PullRequestStackInfo>();
+  private conflictedStacks: Set<string> = new Set<string>();
+  private stackIncompleteReply: boolean = false;
 
   aboutToAppear(): void {
     this.alive = true;
@@ -477,6 +490,13 @@ export struct PullRequestsPanel {
     return this.prKeyFor(this.selected);
   }
 
+  private envIdFor(connection: T3Client | undefined, row: PullRequestRow | undefined): string {
+    const liveEnv = connection ? configEnvironmentId(connection.config) : '';
+    if (liveEnv) return liveEnv;
+    if (row && row.localId) return row.localId;
+    return this.activeLocalId || '';
+  }
+
   private currentEnvId(): string {
     const client = this.activeDetailClient();
     const liveEnv = client ? configEnvironmentId(client.config) : '';
@@ -502,12 +522,107 @@ export struct PullRequestsPanel {
     this.editing = false;
   }
 
+  private markStackConflict(environmentId: string, prKey: string): void {
+    const key = pullRequestStackCacheKey(environmentId, prKey);
+    if (!key) return;
+    this.confirmedStacks.delete(key);
+    if (this.conflictedStacks.has(key)) this.conflictedStacks.delete(key);
+    this.conflictedStacks.add(key);
+    while (this.conflictedStacks.size > MAX_CONFIRMED_PULL_REQUEST_STACKS) {
+      const oldest = this.conflictedStacks.values().next().value as string | undefined;
+      if (oldest === undefined) break;
+      this.conflictedStacks.delete(oldest);
+    }
+  }
+
+  private clearStackConflict(environmentId: string, prKey: string): void {
+    const key = pullRequestStackCacheKey(environmentId, prKey);
+    if (!key) return;
+    this.conflictedStacks.delete(key);
+  }
+
+  private hasStackConflict(environmentId: string, prKey: string): boolean {
+    const key = pullRequestStackCacheKey(environmentId, prKey);
+    if (!key) return false;
+    return this.conflictedStacks.has(key);
+  }
+
+  private applyStackLookupResult(
+    stackCacheEnvId: string,
+    prKey: string,
+    row: PullRequestRow,
+    detail: PullRequestDetailView,
+    rawStack: Object
+  ): void {
+    const stackInfo = parsePullRequestStack(rawStack);
+    if (isIncompletePullRequestStack(stackInfo)) {
+      this.applyStackLookupFailure(
+        stackCacheEnvId,
+        prKey,
+        row,
+        detail,
+        'Stack 信息缺少编号，请刷新重试',
+        true,
+        stackInfo.layers
+      );
+      return;
+    }
+    this.clearStackConflict(stackCacheEnvId, prKey);
+    updateConfirmedPullRequestStackCache(this.confirmedStacks, stackCacheEnvId, prKey, stackInfo);
+    this.stackNumber = stackInfo.number;
+    this.stackLayers = stackInfo.layers;
+    this.stackBase = stackInfo.base || '';
+    this.stackFresh = true;
+    this.stackCheckFailed = false;
+    this.stackIncompleteReply = false;
+    this.stackError = '';
+  }
+
+  private applyStackLookupFailure(
+    stackCacheEnvId: string,
+    prKey: string,
+    row: PullRequestRow,
+    detail: PullRequestDetailView,
+    errorMessage: string,
+    incompleteReply: boolean,
+    incompleteLayers?: PullRequestStackLayer[]
+  ): void {
+    const retained = readConfirmedPullRequestStack(this.confirmedStacks, stackCacheEnvId, prKey);
+    const membership: PullRequestStackMembershipInput = {
+      row,
+      detail,
+      confirmedStack: retained,
+      stackLayers: incompleteLayers
+    };
+    const distinctNumbers = collectPullRequestStackNumbers(membership);
+    if (this.hasStackConflict(stackCacheEnvId, prKey) || distinctNumbers.length > 1) {
+      this.markStackConflict(stackCacheEnvId, prKey);
+      this.stackNumber = undefined;
+      this.stackLayers = incompleteLayers && incompleteLayers.length > 0 ? incompleteLayers : [];
+      this.stackBase = '';
+    } else if (retained) {
+      this.stackNumber = retained.number;
+      this.stackLayers = incompleteLayers && incompleteLayers.length > 0 ? incompleteLayers : retained.layers;
+      this.stackBase = retained.base || '';
+    } else {
+      this.stackNumber = distinctNumbers.length === 1 ? distinctNumbers[0] : undefined;
+      this.stackLayers = incompleteLayers && incompleteLayers.length > 0 ? incompleteLayers : [];
+      this.stackBase = detail.stackBase || (detail.stack && detail.stack.base ? detail.stack.base : '') || row.stackBase || '';
+    }
+    this.stackFresh = false;
+    this.stackCheckFailed = true;
+    this.stackIncompleteReply = incompleteReply;
+    this.stackError = errorMessage;
+  }
+
   private async open(row: PullRequestRow): Promise<void> {
     const connection = this.clientForRow(row);
     if (!this.alive || !connection || (this.busy && !this.readingDetail)) return;
     const previousKey = this.currentPrKey();
     const nextKey = this.prKeyFor(row);
-    const isDifferentPr = !previousKey || previousKey !== nextKey;
+    const nextEnvId = this.envIdFor(connection, row);
+    const isDifferentPr = !previousKey || previousKey !== nextKey ||
+      (!!this.loadedEnvironmentId && this.loadedEnvironmentId !== nextEnvId);
     const previousReviewedHead = isDifferentPr ? '' : this.reviewedHeadSha.trim();
     const revision = ++this.readRevision;
     const generation = connection.generationValue();
@@ -533,8 +648,22 @@ export struct PullRequestsPanel {
     this.guide = undefined; this.guideError = ''; this.guideBusy = false; this.activityError = '';
     this.liveChecks = []; this.liveChecksState = '';
     this.viewedServerStates = {}; this.viewedOptimistic = {}; this.viewedError = '';
-    this.stackLayers = [];
-    this.stackNumber = undefined;
+    const cachedStack = this.hasStackConflict(nextEnvId, nextKey)
+      ? undefined
+      : readConfirmedPullRequestStack(this.confirmedStacks, nextEnvId, nextKey);
+    if (cachedStack) {
+      this.stackNumber = cachedStack.number;
+      this.stackLayers = cachedStack.layers;
+      this.stackBase = cachedStack.base || '';
+    } else {
+      this.stackLayers = [];
+      this.stackNumber = undefined;
+      this.stackBase = '';
+    }
+    this.stackFresh = false;
+    this.stackCheckFailed = false;
+    this.stackIncompleteReply = false;
+    this.stackError = '';
     this.hunkWordDiffCache.clear();
     this.readingDetail = true; this.busy = true; this.loading = true;
     try {
@@ -559,7 +688,21 @@ export struct PullRequestsPanel {
           this.draftsStaleHead = false;
         }
       }
-      this.loadedEnvironmentId = configEnvironmentId(connection.config) || row.localId || this.activeLocalId || '';
+      const stackCacheEnvId = this.envIdFor(connection, row);
+      this.loadedEnvironmentId = stackCacheEnvId;
+      const cachedAfterDetail = readConfirmedPullRequestStack(this.confirmedStacks, stackCacheEnvId, nextKey);
+      if (pullRequestHasConflictingStackNumbers({
+        row,
+        detail,
+        stackNumber: this.stackNumber,
+        confirmedStack: cachedAfterDetail
+      })) {
+        this.markStackConflict(stackCacheEnvId, nextKey);
+        this.stackNumber = undefined;
+        this.stackLayers = [];
+        this.stackBase = '';
+        this.stackFresh = false;
+      }
       try {
         const activity = await connection.pullRequestActivity(ref);
         if (!current()) return;
@@ -592,19 +735,40 @@ export struct PullRequestsPanel {
           this.viewedServerStates = nextMap;
         } catch (_) { if (!current()) return; }
       }
-      if (row.stackSize > 1 || detail.stacks === true || detail.stackActions === true ||
-        detail.capabilities?.stacks === true || detail.capabilities?.stackActions === true) {
+      const rowHasStackNumber = row.stackNumber !== undefined && Number.isSafeInteger(row.stackNumber) && row.stackNumber > 0;
+      const detailHasStack = collectPullRequestStackNumbers({ detail }).length > 0 ||
+        (detail.stackSize !== undefined && detail.stackSize > 1) ||
+        (detail.stackPosition !== undefined && detail.stackPosition > 0) ||
+        (detail.stack !== undefined && ((detail.stack.size !== undefined && detail.stack.size > 1) ||
+          (detail.stack.position !== undefined && detail.stack.position > 0))) ||
+        (detail.autoMergePlan !== undefined && (detail.autoMergePlan.scope === 'stack' ||
+          (detail.autoMergePlan.stackNumber !== undefined && detail.autoMergePlan.stackNumber > 0)));
+      const shouldQueryStack = row.stackSize > 1 || row.stackPosition > 0 || rowHasStackNumber || detailHasStack ||
+        this.stackNumber !== undefined || cachedAfterDetail !== undefined ||
+        this.hasStackConflict(stackCacheEnvId, nextKey) ||
+        detail.stacks === true || detail.stackActions === true ||
+        detail.stackAutoMerge === true || detail.capabilities?.stacks === true ||
+        detail.capabilities?.stackActions === true || detail.capabilities?.stackAutoMerge === true;
+      if (shouldQueryStack) {
         try {
           const rawStack = await connection.pullRequestStack(ref);
           if (!current()) return;
-          const stackInfo = parsePullRequestStack(rawStack);
-          this.stackNumber = stackInfo.number;
-          this.stackLayers = stackInfo.layers;
-        } catch (_) {
+          this.applyStackLookupResult(stackCacheEnvId, nextKey, row, detail, rawStack);
+        } catch (reason) {
           if (!current()) return;
-          this.stackNumber = undefined;
-          this.stackLayers = [];
+          const errMsg = pullRequestErrorDetail(reason as Object) || (reason as Error).message || 'Stack 状态检查失败';
+          this.applyStackLookupFailure(stackCacheEnvId, nextKey, row, detail, errMsg, false);
         }
+      } else {
+        this.clearStackConflict(stackCacheEnvId, nextKey);
+        updateConfirmedPullRequestStackCache(this.confirmedStacks, stackCacheEnvId, nextKey, undefined);
+        this.stackNumber = undefined;
+        this.stackLayers = [];
+        this.stackBase = '';
+        this.stackFresh = true;
+        this.stackCheckFailed = false;
+        this.stackIncompleteReply = false;
+        this.stackError = '';
       }
       try {
         const guide = await connection.pullRequestReviewGuide(ref);
@@ -621,9 +785,49 @@ export struct PullRequestsPanel {
         this.selected = undefined;
         this.detailConnection = undefined;
         this.loadedEnvironmentId = '';
+        this.stackLayers = [];
+        this.stackNumber = undefined;
+        this.stackBase = '';
+        this.stackFresh = false;
+        this.stackCheckFailed = false;
+        this.stackIncompleteReply = false;
+        this.stackError = '';
         if (isDifferentPr) this.reviewedHeadSha = '';
       }
     } finally { if (this.readRevision === revision) this.finishDetailRead(); }
+  }
+
+  private async retryStackLookup(): Promise<void> {
+    const connection = this.activeDetailClient();
+    const row = this.selected;
+    const detail = this.detail;
+    if (!this.alive || !connection || !row || !detail || this.busy || this.readingDetail) return;
+    const revision = this.readRevision;
+    const generation = connection.generationValue();
+    const projectId = this.projectId;
+    const rowProjectId = row.projectId || projectId;
+    const repository = row.repository;
+    const number = row.number;
+    const stackCacheEnvId = this.envIdFor(connection, row);
+    const prKey = this.prKeyFor(row);
+    const current = (): boolean => this.readCurrent(connection, generation, revision, projectId) &&
+      !!this.selected && (this.selected.projectId || this.projectId) === rowProjectId &&
+      this.selected.repository === repository && this.selected.number === number;
+    this.busy = true;
+    this.error = '';
+    try {
+      const ref = pullRequestRef(rowProjectId, repository, number, row.host || '');
+      const rawStack = await connection.pullRequestStack(ref);
+      if (!current()) return;
+      this.applyStackLookupResult(stackCacheEnvId, prKey, row, detail, rawStack);
+      this.loadedEnvironmentId = stackCacheEnvId;
+    } catch (reason) {
+      if (!current()) return;
+      const errMsg = pullRequestErrorDetail(reason as Object) || (reason as Error).message || 'Stack 状态检查失败';
+      this.applyStackLookupFailure(stackCacheEnvId, prKey, row, detail, errMsg, false);
+    } finally {
+      if (this.readRevision === revision) this.busy = false;
+    }
   }
 
   private closeDetail(): void {
@@ -639,6 +843,11 @@ export struct PullRequestsPanel {
     this.viewedServerStates = {}; this.viewedOptimistic = {}; this.viewedError = '';
     this.stackLayers = [];
     this.stackNumber = undefined;
+    this.stackBase = '';
+    this.stackFresh = false;
+    this.stackCheckFailed = false;
+    this.stackIncompleteReply = false;
+    this.stackError = '';
     this.hunkWordDiffCache.clear();
     void this.loadList();
   }
@@ -683,9 +892,178 @@ export struct PullRequestsPanel {
     return this.detail.stackActions === true || this.detail.capabilities?.stackActions === true;
   }
 
+  private supportsStackAutoMerge(): boolean {
+    if (!this.detail) return false;
+    return this.detail.stackAutoMerge === true || this.detail.capabilities?.stackAutoMerge === true;
+  }
+
+  private hasStack(): boolean {
+    return this.stackNumber !== undefined && Number.isSafeInteger(this.stackNumber) && this.stackNumber > 0;
+  }
+
+  private stackAutoMergeScope(): PullRequestStackScope | undefined {
+    if (!this.detail || !this.hasStack()) return undefined;
+    return evaluatePullRequestStackScope(this.stackLayers, this.detail.number);
+  }
+
+  private isStackAutoMergeAction(): boolean {
+    return this.hasStack() && this.supportsStackActions() && this.supportsStackAutoMerge();
+  }
+
+  private autoMergeStatusBadgeText(): string {
+    if (!this.detail || !this.detail.autoMergeEnabled) return '';
+    const method = (this.detail.autoMergeMethod || '').trim();
+    return method ? ('自动合并已开启 · ' + method) : '自动合并已开启';
+  }
+
+  private stackAutoMergeButtonLabel(): string {
+    const scope = this.stackAutoMergeScope();
+    if (scope && scope.layers.length > 0) {
+      return '开启 Stack 自动合并（' + scope.layers.length + ' 个 PR）';
+    }
+    return '开启 Stack 自动合并';
+  }
+
+  private autoMergeBlockedReason(): string {
+    if (!this.detail || this.detail.autoMergeEnabled || !this.detail.actions.includes('enable-auto-merge')) return '';
+    if (this.hasStack()) {
+      if (!this.supportsStackActions() || !this.supportsStackAutoMerge()) {
+        return '当前服务端或仓库不支持 Stack 自动合并。';
+      }
+      if (!this.stackFresh) {
+        return this.stackCheckFailed
+          ? 'Stack 状态检查失败，请刷新后再开启 Stack 自动合并。'
+          : 'Stack 状态未刷新，请刷新后再开启 Stack 自动合并。';
+      }
+      const scope = evaluatePullRequestStackScope(this.stackLayers, this.detail.number);
+      if (scope.reason) return scope.reason;
+      if (this.detail.mergeMethods.length === 0) return '当前仓库没有可用的合并方式。';
+      if (!(this.detail.headSha || '').trim()) return '当前 PR 缺少提交 SHA，请先刷新核对最新提交后再操作。';
+      return '';
+    }
+    if (!singlePullRequestMergeAllowed(this.supportsStackActions(), false, this.stackFresh)) {
+      return this.stackCheckFailed ? 'Stack 状态检查失败，请刷新后再操作。' : 'Stack 状态尚未就绪，请刷新后再操作。';
+    }
+    return '';
+  }
+
+  private disableAutoMergeTarget(): DisableAutoMergeTargetResolution {
+    if (!this.detail) {
+      return { allowed: false, stackNumber: undefined, isStackCancel: false, reason: '' };
+    }
+    const currentEnv = this.currentEnvId();
+    if (this.loadedEnvironmentId && currentEnv && this.loadedEnvironmentId !== currentEnv) {
+      return {
+        allowed: false,
+        stackNumber: undefined,
+        isStackCancel: false,
+        reason: '当前环境已切换，请先刷新 PR 后再操作。'
+      };
+    }
+    const supportsActions = this.supportsStackActions();
+    const supportsAuto = this.supportsStackAutoMerge();
+    const prKey = this.currentPrKey();
+    if (this.stackFresh && !this.stackCheckFailed && !this.stackIncompleteReply) {
+      return resolveDisableAutoMergeTarget({
+        supportsStackActions: supportsActions,
+        supportsStackAutoMerge: supportsAuto,
+        freshStackNumber: this.stackNumber,
+        stackNumber: this.stackNumber,
+        stackLayers: this.stackLayers,
+        knownInStack: this.hasStack() || this.stackLayers.length > 0,
+        stackFresh: true,
+        stackCheckFailed: false,
+        incompleteStackReply: false
+      });
+    }
+    const confirmed = readConfirmedPullRequestStack(this.confirmedStacks, currentEnv, prKey);
+    const detailStackNumber = this.detail.stackNumber !== undefined
+      ? this.detail.stackNumber
+      : (this.detail.stack
+        ? (this.detail.stack.stackNumber !== undefined ? this.detail.stack.stackNumber : this.detail.stack.number)
+        : undefined);
+    const membership: PullRequestStackMembershipInput = {
+      row: this.selected,
+      detail: this.detail,
+      stackNumber: this.stackNumber,
+      stackLayers: this.stackLayers,
+      confirmedStack: confirmed
+    };
+    return resolveDisableAutoMergeTarget({
+      supportsStackActions: supportsActions,
+      supportsStackAutoMerge: supportsAuto,
+      stackNumber: this.stackNumber,
+      cachedStackNumber: confirmed ? confirmed.number : undefined,
+      detailStackNumber,
+      planStackNumber: this.detail.autoMergePlan ? this.detail.autoMergePlan.stackNumber : undefined,
+      rowStackNumber: this.selected ? this.selected.stackNumber : undefined,
+      row: this.selected,
+      detail: this.detail,
+      confirmedStack: confirmed,
+      stackLayers: this.stackLayers,
+      knownInStack: pullRequestKnownInStack(membership) || this.stackIncompleteReply,
+      stackFresh: this.stackFresh,
+      stackCheckFailed: this.stackCheckFailed,
+      incompleteStackReply: this.stackIncompleteReply,
+      hasStackConflict: this.hasStackConflict(currentEnv, prKey)
+    });
+  }
+
+  private disableAutoMergeBlockedReason(): string {
+    if (!this.detail || !this.detail.actions.includes('disable-auto-merge')) return '';
+    const target = this.disableAutoMergeTarget();
+    return target.allowed ? '' : target.reason;
+  }
+
+  private stackLookupNotice(): string {
+    const blocked = this.disableAutoMergeBlockedReason();
+    if (blocked) {
+      return this.stackError ? (blocked + '（' + this.stackError + '）') : blocked;
+    }
+    if (!this.stackCheckFailed) return '';
+    const detailPart = this.stackError ? ('（' + this.stackError + '）') : '';
+    if (this.hasStack()) {
+      return 'Stack #' + String(this.stackNumber) + ' 状态刷新失败' + detailPart + '，已保留上次确认的 Stack 信息；开启或合并 Stack 需先刷新成功。';
+    }
+    return 'Stack 状态查询失败' + detailPart + '，请刷新重试。';
+  }
+
+  private canTriggerAutoMerge(): boolean {
+    if (!this.detail || this.busy || this.detail.autoMergeEnabled || !this.detail.actions.includes('enable-auto-merge')) {
+      return false;
+    }
+    if (this.hasStack()) {
+      return canEnableStackAutoMerge(this.detail, this.stackNumber, this.stackLayers, this.stackFresh);
+    }
+    return singlePullRequestMergeAllowed(this.supportsStackActions(), false, this.stackFresh);
+  }
+
+  private stackHeadsMatch(expected: PullRequestStackHead[], live: PullRequestStackHead[]): boolean {
+    if (expected.length !== live.length) return false;
+    for (let i = 0; i < expected.length; i += 1) {
+      if (expected[i].number !== live[i].number ||
+        expected[i].headSha.trim() !== live[i].headSha.trim()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private stackHeadsUnchanged(pin: PullRequestMutationPin): boolean {
+    if (!this.detail || !this.stackFresh || this.stackCheckFailed) return false;
+    const liveHead = (this.detail.headSha || '').trim();
+    if (!liveHead || liveHead !== pin.expectedHeadSha) return false;
+    if (pin.stackNumber !== undefined && this.stackNumber !== pin.stackNumber) return false;
+    if (!pin.expectedStackHeads || pin.expectedStackHeads.length === 0) return false;
+    const liveScope = evaluatePullRequestStackScope(this.stackLayers, this.detail.number);
+    if (liveScope.reason !== '') return false;
+    return this.stackHeadsMatch(pin.expectedStackHeads, liveScope.heads);
+  }
+
   private stackMergeHeads(): PullRequestStackHead[] | undefined {
     if (!this.detail) return undefined;
     if (!this.supportsStackActions()) return undefined;
+    if (!this.stackFresh) return undefined;
     if (this.stackNumber === undefined || !Number.isSafeInteger(this.stackNumber) || this.stackNumber <= 0) {
       return undefined;
     }
@@ -724,6 +1102,11 @@ export struct PullRequestsPanel {
       this.error = '当前 PR 缺少提交 SHA，请先刷新核对最新提交后再操作。';
       return;
     }
+    if ((this.supportsStackActions() || this.supportsStackAutoMerge() || this.hasStack() ||
+      this.stackLayers.length > 0 || this.stackIncompleteReply) && (!this.stackFresh || this.stackCheckFailed)) {
+      this.error = 'Stack 信息尚未刷新完成或已过期，请刷新后重试。';
+      return;
+    }
     const pin = pinPullRequestMutation(this.currentEnvId(), this.currentPrKey(), headSha);
     const shaLabel = '，目标提交：' + this.shortSha(pin.expectedHeadSha);
     AlertDialog.show({
@@ -743,16 +1126,87 @@ export struct PullRequestsPanel {
     });
   }
 
-  private confirmAutoMerge(): void {
+  private confirmAutoMerge(method?: string): void {
     if (!this.detail || this.busy) return;
     const headSha = (this.detail.headSha || '').trim();
     if (!headSha) {
       this.error = '当前 PR 缺少提交 SHA，请先刷新核对最新提交后再操作。';
       return;
     }
-    const method = this.detail.mergeMethods.length > 0 ? this.detail.mergeMethods[0] : '';
+    const requestedMethod = typeof method === 'string' ? method.trim() : '';
+    if (this.hasStack()) {
+      if (!this.supportsStackActions() || !this.supportsStackAutoMerge()) {
+        this.error = '当前服务端或仓库不支持 Stack 自动合并。';
+        return;
+      }
+      if (!this.stackFresh) {
+        this.error = this.stackCheckFailed
+          ? 'Stack 状态检查失败，请刷新核对后再操作。'
+          : 'Stack 状态已过期或检查失败，请刷新核对后再操作。';
+        return;
+      }
+      const scope = evaluatePullRequestStackScope(this.stackLayers, this.detail.number);
+      if (scope.reason) {
+        this.error = scope.reason;
+        return;
+      }
+      if (scope.heads.length === 0) {
+        this.error = '请刷新 Stack 以获取所有层级的最新提交 SHA。';
+        return;
+      }
+      const chosenMethod = requestedMethod
+        ? (this.detail.mergeMethods.length === 0 || this.detail.mergeMethods.includes(requestedMethod) ? requestedMethod : '')
+        : (this.detail.mergeMethods.length > 0 ? this.detail.mergeMethods[0] : '');
+      if (!chosenMethod) {
+        this.error = '当前仓库没有可用的合并方式。';
+        return;
+      }
+      const pin = pinPullRequestMutation(
+        this.currentEnvId(),
+        this.currentPrKey(),
+        headSha,
+        this.stackNumber,
+        scope.heads
+      );
+      const layerText = scope.layers.map((layer: PullRequestStackLayer) => '#' + layer.number).join(' → ');
+      const basePart = this.stackBase ? (' 合入 ' + this.stackBase) : '';
+      const shaLabel = '，目标提交：' + this.shortSha(pin.expectedHeadSha);
+      AlertDialog.show({
+        title: '开启 Stack 自动合并？',
+        message: '将在满足条件后按顺序自动合并 ' + layerText + basePart + '（方式：' + chosenMethod + shaLabel + '）。若条件已满足，可能会立即合并。',
+        primaryButton: { value: '取消', action: () => {} },
+        secondaryButton: {
+          value: '确认开启',
+          action: () => {
+            if (!pullRequestPinMatches(pin, this.currentEnvId(), this.currentPrKey())) {
+              this.error = '当前 PR 或环境已切换，已取消 Stack 自动合并操作。';
+              return;
+            }
+            if (!this.stackFresh || this.stackCheckFailed) {
+              this.error = 'Stack 信息尚未刷新完成或已过期，请刷新后重试。';
+              return;
+            }
+            if (!this.stackHeadsUnchanged(pin)) {
+              this.error = 'PR 或 Stack 提交已更新，请重新核对后再操作。';
+              return;
+            }
+            void this.runAction('enable-auto-merge', chosenMethod, {
+              expectedHeadSha: pin.expectedHeadSha,
+              stackNumber: pin.stackNumber,
+              expectedStackHeads: pin.expectedStackHeads
+            }, pin);
+          }
+        }
+      });
+      return;
+    }
+    if (!singlePullRequestMergeAllowed(this.supportsStackActions(), false, this.stackFresh)) {
+      this.error = this.stackCheckFailed ? 'Stack 状态检查失败，请刷新核对后再操作。' : 'Stack 状态尚未就绪，请刷新核对后再操作。';
+      return;
+    }
+    const chosenMethod = requestedMethod || (this.detail.mergeMethods.length > 0 ? this.detail.mergeMethods[0] : '');
     const pin = pinPullRequestMutation(this.currentEnvId(), this.currentPrKey(), headSha);
-    const methodLabel = method ? ('方式：' + method) : '使用默认合并方式';
+    const methodLabel = chosenMethod ? ('方式：' + chosenMethod) : '使用默认合并方式';
     const shaLabel = '，目标提交：' + this.shortSha(pin.expectedHeadSha);
     AlertDialog.show({
       title: '开启自动合并？',
@@ -765,7 +1219,48 @@ export struct PullRequestsPanel {
             this.error = '当前 PR 或环境已切换，已取消自动合并操作。';
             return;
           }
-          void this.runAction('enable-auto-merge', method, { expectedHeadSha: pin.expectedHeadSha }, pin);
+          void this.runAction('enable-auto-merge', chosenMethod, { expectedHeadSha: pin.expectedHeadSha }, pin);
+        }
+      }
+    });
+  }
+
+  private confirmDisableAutoMerge(): void {
+    if (!this.detail || this.busy) return;
+    const target = this.disableAutoMergeTarget();
+    if (!target.allowed) {
+      this.error = target.reason || 'Stack 信息查询失败，无法确认所属 Stack 编号。请先刷新重试，避免仅取消当前 PR 而遗留栈内下层自动合并。';
+      return;
+    }
+    const isStackCancel = target.isStackCancel;
+    const capturedStackNumber = target.stackNumber;
+    const pin = pinPullRequestMutation(this.currentEnvId(), this.currentPrKey(), '', capturedStackNumber);
+    AlertDialog.show({
+      title: isStackCancel ? '取消 Stack 自动合并？' : '取消自动合并？',
+      message: isStackCancel
+        ? ('将取消 Stack #' + String(capturedStackNumber) + ' 中此 PR 及其下层排队的自动合并计划。')
+        : '将停止在此 PR 满足条件时自动合并。',
+      primaryButton: { value: '保留', action: () => {} },
+      secondaryButton: {
+        value: '确认取消',
+        action: () => {
+          if (!pullRequestPinMatches(pin, this.currentEnvId(), this.currentPrKey())) {
+            this.error = '当前 PR 或环境已切换，已取消操作。';
+            return;
+          }
+          const liveTarget = this.disableAutoMergeTarget();
+          if (!liveTarget.allowed) {
+            this.error = liveTarget.reason || 'Stack 信息未就绪，已取消操作。';
+            return;
+          }
+          if (capturedStackNumber !== liveTarget.stackNumber || isStackCancel !== liveTarget.isStackCancel) {
+            this.error = 'PR 的 Stack 状态已变化，请重新确认后再操作。';
+            return;
+          }
+          const extra: PullRequestActionExtra | undefined = capturedStackNumber !== undefined
+            ? { stackNumber: capturedStackNumber }
+            : undefined;
+          void this.runAction('disable-auto-merge', '', extra, pin);
         }
       }
     });
@@ -780,6 +1275,12 @@ export struct PullRequestsPanel {
     }
     if (!this.supportsStackActions()) {
       this.error = '当前服务端或仓库不支持 Stack 合并操作。';
+      return;
+    }
+    if (!this.stackFresh) {
+      this.error = this.stackCheckFailed
+        ? 'Stack 状态检查失败，请刷新核对后再合并。'
+        : 'Stack 状态已过期，请刷新核对后再合并。';
       return;
     }
     if (this.stackNumber === undefined || !Number.isSafeInteger(this.stackNumber) || this.stackNumber <= 0) {
@@ -862,6 +1363,13 @@ export struct PullRequestsPanel {
       this.error = '当前 PR 或环境已切换，已取消操作。';
       return;
     }
+    if (pin?.stackNumber !== undefined && extra?.stackNumber !== undefined && pin.stackNumber !== extra.stackNumber) {
+      this.error = 'Stack 状态已变化，请重新确认。';
+      return;
+    }
+    const stackNum = pin?.stackNumber !== undefined ? pin.stackNumber : extra?.stackNumber;
+    const stackHeads = pin?.expectedStackHeads !== undefined ? pin.expectedStackHeads : extra?.expectedStackHeads;
+    const isStackOp = action === 'merge-stack' || stackNum !== undefined || stackHeads !== undefined;
     const guarded = action === 'merge' || action === 'enable-auto-merge' || action === 'merge-stack';
     if (guarded) {
       const expectedSha = ((pin ? pin.expectedHeadSha : '') || (extra && extra.expectedHeadSha ? extra.expectedHeadSha : '')).trim();
@@ -869,22 +1377,94 @@ export struct PullRequestsPanel {
         this.error = '当前 PR 缺少提交 SHA，请先刷新核对最新提交后再操作。';
         return;
       }
-      const isStackOp = action === 'merge-stack' || (extra !== undefined && extra.stackNumber !== undefined) ||
-        (pin !== undefined && pin.stackNumber !== undefined);
       if (isStackOp) {
-        const stackNum = pin?.stackNumber !== undefined ? pin.stackNumber : extra?.stackNumber;
-        const stackHeads = pin?.expectedStackHeads !== undefined ? pin.expectedStackHeads : extra?.expectedStackHeads;
-        if (!this.supportsStackActions() || stackNum === undefined || !Number.isSafeInteger(stackNum) || stackNum <= 0 ||
-          !stackHeads || stackHeads.length < 2 ||
-          stackHeads.some((item: PullRequestStackHead) => !item.headSha || !item.headSha.trim())) {
-          this.error = 'Stack 合并参数不完整或服务端不支持 Stack 操作，请刷新核对后再操作。';
+        if (!this.stackFresh || this.stackCheckFailed) {
+          this.error = 'Stack 信息尚未刷新完成或已过期，请刷新后重试。';
           return;
         }
+        const validStackNum = stackNum !== undefined && Number.isSafeInteger(stackNum) && stackNum > 0;
+        const validHeads = !!stackHeads && stackHeads.length > 0 &&
+          !stackHeads.some((item: PullRequestStackHead) =>
+            !Number.isSafeInteger(item.number) || item.number <= 0 || !item.headSha || !item.headSha.trim());
+        if (action === 'enable-auto-merge') {
+          if (!this.supportsStackActions() || !this.supportsStackAutoMerge() || !validStackNum || !validHeads) {
+            this.error = 'Stack 自动合并参数不完整或服务端不支持 Stack 自动合并，请刷新核对后再操作。';
+            return;
+          }
+        } else {
+          if (!this.supportsStackActions() || !validStackNum || !validHeads || !stackHeads || stackHeads.length < 2) {
+            this.error = 'Stack 合并参数不完整或服务端不支持 Stack 操作，请刷新核对后再操作。';
+            return;
+          }
+        }
+        if (stackNum !== this.stackNumber) {
+          this.error = 'Stack 状态已变化，请重新确认。';
+          return;
+        }
+        const liveHead = this.detail ? (this.detail.headSha || '').trim() : '';
+        if (!this.detail || !liveHead || liveHead !== expectedSha) {
+          this.error = 'PR 或 Stack 提交已更新，请重新核对后再操作。';
+          return;
+        }
+        if (action === 'enable-auto-merge') {
+          const liveScope = evaluatePullRequestStackScope(this.stackLayers, this.detail.number);
+          if (liveScope.reason !== '' || !stackHeads || !this.stackHeadsMatch(stackHeads, liveScope.heads)) {
+            this.error = liveScope.reason || 'PR 或 Stack 提交已更新，请重新核对后再操作。';
+            return;
+          }
+        } else {
+          const liveHeads = buildStackMergeHeads(this.stackLayers, this.detail.number);
+          if (!liveHeads || !stackHeads || !this.stackHeadsMatch(stackHeads, liveHeads)) {
+            this.error = 'PR 或 Stack 提交已更新，请重新核对后再操作。';
+            return;
+          }
+        }
+      } else {
+        const requiresFreshStack = this.supportsStackActions() || this.supportsStackAutoMerge() ||
+          this.hasStack() || this.stackLayers.length > 0 || this.stackIncompleteReply;
+        if (requiresFreshStack && (!this.stackFresh || this.stackCheckFailed)) {
+          this.error = 'Stack 信息尚未刷新完成或已过期，请刷新后重试。';
+          return;
+        }
+        if (action === 'enable-auto-merge' && (this.hasStack() || this.stackLayers.length > 0 || this.stackIncompleteReply)) {
+          this.error = 'PR 的 Stack 状态已变化，请重新确认后再操作。';
+          return;
+        }
+        if (expectedSha) {
+          const liveHead = this.detail ? this.detail.headSha : '';
+          if (!this.detail || !liveHead || liveHead !== expectedSha) {
+            this.error = 'PR 的最新提交已更新，请重新核对后再操作。';
+            return;
+          }
+        }
+      }
+    } else if (action === 'disable-auto-merge') {
+      const liveTarget = this.disableAutoMergeTarget();
+      if (!liveTarget.allowed) {
+        this.error = liveTarget.reason || 'Stack 信息查询失败，无法确认所属 Stack 编号。请先刷新重试，避免仅取消当前 PR 而遗留栈内下层自动合并。';
+        return;
+      }
+      if (stackNum !== undefined) {
+        const validStackNum = Number.isSafeInteger(stackNum) && stackNum > 0;
+        if (!this.supportsStackActions() || !this.supportsStackAutoMerge() || !validStackNum) {
+          this.error = '当前服务端或仓库不支持取消 Stack 自动合并，请刷新核对后再操作。';
+          return;
+        }
+        if (liveTarget.stackNumber !== stackNum) {
+          this.error = 'PR 的 Stack 状态已变化，请重新确认后再操作。';
+          return;
+        }
+      } else if (liveTarget.isStackCancel && liveTarget.stackNumber !== undefined) {
+        this.error = '此 PR 属于 Stack #' + String(liveTarget.stackNumber) + '，请通过取消 Stack 自动合并操作执行，避免遗留栈内下层自动合并。';
+        return;
       }
     }
+    const effectiveExtra: PullRequestActionExtra | undefined = action === 'disable-auto-merge'
+      ? (stackNum !== undefined ? { stackNumber: stackNum } : undefined)
+      : extra;
     this.busy = true; this.error = ''; this.notice = '正在执行 ' + action + '…';
     try {
-      await connection.pullRequestAction(this.ref(), action, mergeMethod, '', extra);
+      await connection.pullRequestAction(this.ref(), action, mergeMethod, '', effectiveExtra);
       this.notice = '操作已提交；请刷新核对服务端状态';
       const row = this.selected;
       if (row) {
@@ -892,6 +1472,9 @@ export struct PullRequestsPanel {
         await this.open(row);
       }
     } catch (reason) {
+      if (isStackOp) {
+        this.stackFresh = false;
+      }
       const detail = pullRequestErrorDetail(reason as Object);
       const msg = detail || (reason as Error).message || '';
       if (isStalePullRequestHeadError(detail) || isStalePullRequestHeadError(msg)) {
@@ -1885,6 +2468,20 @@ export struct PullRequestsPanel {
 
           GroupCard({ title: 'PR 操作' }) {
             Column({ space: Space.xs }) {
+              if (this.detail.autoMergeEnabled) {
+                StatusBadge({ text: this.autoMergeStatusBadgeText(), tone: 'info' })
+              }
+              if (this.stackLookupNotice()) {
+                Column({ space: Space.xs }) {
+                  Text(this.stackLookupNotice())
+                    .fontSize(FontSize.caption).fontColor($r('app.color.danger')).width('100%')
+                  AppButton({
+                    label: '重试 Stack 查询', kind: 'secondary', compact: true, disabled: this.busy,
+                    onTap: () => { void this.retryStackLookup(); }
+                  })
+                }.width('100%').padding(Space.xs).backgroundColor($r('app.color.danger_bg')).borderRadius(Radius.tool)
+                  .alignItems(HorizontalAlign.Start)
+              }
               Flex({ wrap: FlexWrap.Wrap }) {
                 if (this.detail.draft && this.detail.actions.includes('ready')) {
                   Button('标记就绪').fontSize(FontSize.callout).fontWeight(Weight.medium)
@@ -1915,20 +2512,37 @@ export struct PullRequestsPanel {
                   .constraintSize({ minHeight: 38 }).padding({ left: Space.sm, right: Space.sm }).margin({ right: 6, bottom: 6 })
                   .onClick(() => { this.editing = true; })
                 if (!this.detail.autoMergeEnabled && this.detail.actions.includes('enable-auto-merge')) {
-                  Button('开启自动合并').fontSize(FontSize.callout).fontWeight(Weight.medium)
-                    .backgroundColor($r('app.color.info_bg')).fontColor($r('app.color.primary_text')).borderRadius(Radius.button)
-                    .constraintSize({ minHeight: 38 }).padding({ left: Space.sm, right: Space.sm }).margin({ right: 6, bottom: 6 })
-                    .enabled(!this.busy)
-                    .onClick(() => { this.confirmAutoMerge(); })
+                  if (this.hasStack()) {
+                    if (this.isStackAutoMergeAction()) {
+                      Button(this.stackAutoMergeButtonLabel()).fontSize(FontSize.callout).fontWeight(Weight.medium)
+                        .backgroundColor($r('app.color.info_bg')).fontColor($r('app.color.primary_text')).borderRadius(Radius.button)
+                        .constraintSize({ minHeight: 38 }).padding({ left: Space.sm, right: Space.sm }).margin({ right: 6, bottom: 6 })
+                        .opacity(this.canTriggerAutoMerge() ? 1 : 0.55)
+                        .enabled(this.canTriggerAutoMerge())
+                        .onClick(() => { this.confirmAutoMerge(); })
+                    }
+                  } else {
+                    Button('开启自动合并').fontSize(FontSize.callout).fontWeight(Weight.medium)
+                      .backgroundColor($r('app.color.info_bg')).fontColor($r('app.color.primary_text')).borderRadius(Radius.button)
+                      .constraintSize({ minHeight: 38 }).padding({ left: Space.sm, right: Space.sm }).margin({ right: 6, bottom: 6 })
+                      .opacity(this.canTriggerAutoMerge() ? 1 : 0.55)
+                      .enabled(this.canTriggerAutoMerge())
+                      .onClick(() => { this.confirmAutoMerge(); })
+                  }
                 }
-                if (this.detail.actions.includes('disable-auto-merge')) {
-                  Button('取消自动合并').fontSize(FontSize.callout).fontWeight(Weight.medium)
+                if (this.detail.actions.includes('disable-auto-merge') && this.disableAutoMergeTarget().allowed) {
+                  Button(this.disableAutoMergeTarget().isStackCancel ? '取消 Stack 自动合并' : '取消自动合并')
+                    .fontSize(FontSize.callout).fontWeight(Weight.medium)
                     .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).borderRadius(Radius.button)
                     .constraintSize({ minHeight: 38 }).padding({ left: Space.sm, right: Space.sm }).margin({ right: 6, bottom: 6 })
                     .enabled(!this.busy)
-                    .onClick(() => { void this.runAction('disable-auto-merge'); })
+                    .onClick(() => { this.confirmDisableAutoMerge(); })
                 }
               }.width('100%')
+              if (this.autoMergeBlockedReason()) {
+                Text(this.autoMergeBlockedReason())
+                  .fontSize(FontSize.caption).fontColor($r('app.color.muted')).width('100%')
+              }
               if (this.detail.mergeMethods.length && this.detail.actions.includes('merge')) {
                 Text('合并方式').fontSize(FontSize.caption).fontColor($r('app.color.muted')).width('100%')
                 Flex({ wrap: FlexWrap.Wrap }) {

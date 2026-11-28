@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import {composerUrl} from './load-core.mjs';
 import {ThreadState} from '../entry/src/main/ets/protocol/Wire.ts';
 const {
   launchTask, validateTaskSettings, optionControls, supportedModes, queuedRuns, queueCommand, modelOptionsSummary,
   shouldExpandComposer, resolveCompactEditorGeometry, layoutExpandedModelControl,
-  composerAttachmentKind, composerAttachmentExtensionBadge, formatAttachmentSize, composerContextChipLabel
+  composerAttachmentKind, composerAttachmentExtensionBadge, formatAttachmentSize, composerContextChipLabel,
+  parseProviderRuntimeModeLimits, runtimeModeLimitReasonText, runtimeModeChoices,
+  sameModelSelection, queuedEditModelSelection
 }=await import(composerUrl);
 const config={providers:[{instanceId:'codex',driver:'codex',installed:true,enabled:true,models:[{slug:'m',capabilities:{optionDescriptors:[{id:'reasoningEffort',label:'Reasoning',type:'select',options:[{id:'high',label:'High'}]},{id:'fast',label:'Fast',type:'boolean'}]}}],supportedRuntimeModes:['approval-required','full-access']}],settings:{}};
 const settings={modelSelection:{instanceId:'codex',model:'m',options:[{id:'reasoningEffort',value:'high'},{id:'fast',value:false}]},runtimeMode:'approval-required',interactionMode:'default'};
@@ -182,4 +185,138 @@ test('composer attachment preview helpers classify media types, badges, sizes, a
  assert.equal(composerContextChipLabel('terminal','npm test'),'终端 · npm test');
  assert.equal(composerContextChipLabel('thread','修复登录闪退'),'会话 · 修复登录闪退');
  assert.equal(composerContextChipLabel('environment','ca02'),'环境 · ca02');
+});
+
+test('#43162: provider runtime mode limits parse cleanly, yield to managed policy, and allow preserving existing disabled mode', async () => {
+ assert.deepEqual(
+  parseProviderRuntimeModeLimits([
+   { mode: 'auto', reason: 'project-settings' },
+   { mode: 'auto', reason: 'user-settings' },
+   { mode: 'unknown-mode', reason: 'settings' },
+   { mode: 'full-access', reason: 'future-reason' },
+   null
+  ]),
+  [{ mode: 'auto', reason: 'project-settings' }]
+ );
+ assert.deepEqual(
+  parseProviderRuntimeModeLimits({ limits: [{ mode: 'auto', reason: 'managed-settings' }] }),
+  [{ mode: 'auto', reason: 'managed-settings' }]
+ );
+ assert.equal(runtimeModeLimitReasonText('managed-settings'), '你所在组织的 Claude 设置关闭了自动模式。');
+ assert.equal(runtimeModeLimitReasonText('user-settings'), '你的 Claude 设置关闭了自动模式。');
+ assert.equal(runtimeModeLimitReasonText('project-settings'), '此项目的 Claude 设置关闭了自动模式。');
+ assert.equal(runtimeModeLimitReasonText('settings'), 'Claude 的设置关闭了自动模式。');
+
+ const claudeCfg = {
+  providers: [{
+   instanceId: 'claude',
+   driver: 'claudeAgent',
+   installed: true,
+   enabled: true,
+   models: [{ slug: 'sonnet', capabilities: { optionDescriptors: [] } }],
+   supportedRuntimeModes: ['approval-required', 'auto-accept-edits', 'auto', 'full-access']
+  }],
+  settings: {}
+ };
+ const claudeSel = { instanceId: 'claude', model: 'sonnet' };
+ const limits = [{ mode: 'auto', reason: 'project-settings' }];
+
+ const choices = runtimeModeChoices(claudeCfg, claudeSel, limits, 'approval-required');
+ assert.deepEqual(
+  choices.map(c => [c.mode, c.selectable, c.disabledReason]),
+  [
+   ['approval-required', true, ''],
+   ['auto-accept-edits', true, ''],
+   ['auto', false, '此项目的 Claude 设置关闭了自动模式。'],
+   ['full-access', true, '']
+  ]
+ );
+
+ // Managed policy maxRuntimeMode takes precedence over provider limits.
+ const managedClaude = { ...claudeCfg, managedPolicy: { organizationName: 'Acme', limits: { maxRuntimeMode: 'auto-accept-edits' } } };
+ const managedChoices = runtimeModeChoices(managedClaude, claudeSel, limits, 'approval-required');
+ const autoChoice = managedChoices.find(c => c.mode === 'auto');
+ assert.equal(autoChoice.selectable, false);
+ assert.match(autoChoice.disabledReason, /Acme/);
+ assert.doesNotMatch(autoChoice.disabledReason, /Claude/);
+
+ // Selecting a mode disabled by limits is rejected, while keeping previousRuntimeMode='auto' is allowed.
+ assert.throws(
+  () => validateTaskSettings(claudeCfg, 'p', { modelSelection: claudeSel, runtimeMode: 'auto', interactionMode: 'default' }, limits, 'approval-required'),
+  /此项目的 Claude 设置关闭了自动模式/
+ );
+ assert.doesNotThrow(
+  () => validateTaskSettings(claudeCfg, 'p', { modelSelection: claudeSel, runtimeMode: 'auto', interactionMode: 'default' }, limits, 'auto')
+ );
+ assert.throws(
+  () => validateTaskSettings(managedClaude, 'p', { modelSelection: claudeSel, runtimeMode: 'auto', interactionMode: 'default' }, limits, 'auto'),
+  /组织策略/
+ );
+
+ const panelSource = await readFile(new URL('../entry/src/main/ets/components/TaskSettingsPanel.ets', import.meta.url), 'utf8');
+ assert.match(panelSource, /@Prop runtimeModeLimits: ProviderRuntimeModeLimit\[\]/);
+ assert.match(panelSource, /onProviderInstanceChange:/);
+ assert.match(panelSource, /runtimeModeChoices\(/);
+});
+
+test('#41814: queuedRuns preserves modelSelection & followsThreadSelection and queuedEditModelSelection only sends changes', async () => {
+ const runs = [
+  {
+   id: 'r1', status: 'queued', userMessageId: 'm1', queuePosition: 0, queueHeld: false,
+   modelSelection: { instanceId: 'codex', model: 'm', options: [{ id: 'reasoningEffort', value: 'high' }] }
+  },
+  { id: 'r2', status: 'queued', userMessageId: 'm2', queuePosition: 1, queueHeld: false }
+ ];
+ const messages = [
+  { id: 'm1', text: 'pinned prompt' },
+  { id: 'm2', text: 'follows thread', followsThreadSelection: true }
+ ];
+ const parsed = queuedRuns(runs, messages);
+ assert.deepEqual(parsed[0].modelSelection, { instanceId: 'codex', model: 'm', options: [{ id: 'reasoningEffort', value: 'high' }] });
+ assert.equal(parsed[0].followsThreadSelection, undefined);
+ assert.equal(parsed[1].modelSelection, undefined);
+ assert.equal(parsed[1].followsThreadSelection, true);
+
+ assert.equal(
+  sameModelSelection(
+   { instanceId: 'codex', model: 'm', options: [{ id: 'a', value: '1' }, { id: 'b', value: true }] },
+   { instanceId: 'codex', model: 'm', options: [{ id: 'b', value: true }, { id: 'a', value: '1' }] }
+  ),
+  true
+ );
+ assert.equal(
+  sameModelSelection(
+   { instanceId: 'codex', model: 'm', options: [{ id: 'a', value: '1' }] },
+   { instanceId: 'codex', model: 'm', options: [{ id: 'a', value: '2' }] }
+  ),
+  false
+ );
+
+ // Unchanged model/options -> undefined (preserves original on old & new servers)
+ assert.equal(queuedEditModelSelection(parsed[0], undefined), undefined);
+ assert.equal(
+  queuedEditModelSelection(parsed[0], { instanceId: 'codex', model: 'm', options: [{ id: 'reasoningEffort', value: 'high' }] }),
+  undefined
+ );
+ // Changed option -> returns new modelSelection
+ const changed = queuedEditModelSelection(parsed[0], { instanceId: 'codex', model: 'm', options: [{ id: 'reasoningEffort', value: 'medium' }] });
+ assert.deepEqual(changed, { instanceId: 'codex', model: 'm', options: [{ id: 'reasoningEffort', value: 'medium' }] });
+ // followsThreadSelection: undefined keeps following, explicit selection unpins
+ assert.equal(queuedEditModelSelection(parsed[1], undefined), undefined);
+ assert.deepEqual(queuedEditModelSelection(parsed[1], { instanceId: 'codex', model: 'm' }), { instanceId: 'codex', model: 'm' });
+
+ // queueCommand includes modelSelection only when provided
+ assert.deepEqual(
+  queueCommand('c', 't', 'edit', 'r1', null, 'edited', undefined),
+  { type: 'queued-run.edit', commandId: 'c', threadId: 't', runId: 'r1', text: 'edited' }
+ );
+ assert.deepEqual(
+  queueCommand('c', 't', 'edit', 'r1', null, 'edited', changed),
+  { type: 'queued-run.edit', commandId: 'c', threadId: 't', runId: 'r1', text: 'edited', modelSelection: changed }
+ );
+
+ const queuePanel = await readFile(new URL('../entry/src/main/ets/components/QueuePanel.ets', import.meta.url), 'utf8');
+ assert.match(queuePanel, /queuedEditModelSelection\(/);
+ assert.match(queuePanel, /跟随会话模型/);
+ assert.match(queuePanel, /editingModelSelection/);
 });

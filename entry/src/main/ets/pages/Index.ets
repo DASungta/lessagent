@@ -9,7 +9,7 @@ import { DevicePreviewPanel } from '../components/DevicePreviewPanel';
 import { DevicePreviewChoice, DeviceStreamAccess, safeDeviceHubBase } from '../protocol/DevicePreview';
 import { VoiceInputPanel } from '../components/VoiceInputPanel';
 import { NotificationTarget, NotificationRun } from '../protocol/LocalNotifications';
-import { configureNotificationTargets, setVisibleNotificationThread, observeThreadNotifications,
+import { configureNotificationTargets, localNotificationsEnabled, setVisibleNotificationThread, observeThreadNotifications,
   peekNotificationTarget, clearNotificationTarget } from '../services/LocalNotifications';
 import { PreviewPanel } from '../components/PreviewPanel';
 import { image } from '@kit.ImageKit';
@@ -22,13 +22,13 @@ import { IncomingShareAttachment, MAX_SHARED_TEXT_CHARS, SharePart, shareDraftTe
 import { TerminalPanel } from '../components/TerminalPanel';
 import { TerminalSize, terminalInput, terminalAccess } from '../protocol/Terminal';
 import {
-  TaskSettings, ModelSelection, OptionSelection, QueuedRun, queuedRuns, validateTaskSettings, modelOptionsSummary,
+  TaskSettings, ModelSelection, OptionSelection, ProviderRuntimeModeLimit, QueuedRun, queuedRuns, validateTaskSettings, modelOptionsSummary,
   ModelFavoriteEntry,
   CompactEditorGeometry, ExpandedModelLayout, shouldExpandComposer, resolveCompactEditorGeometry, layoutExpandedModelControl,
   composerAttachmentKind
 } from '../protocol/Composer';
 import { BranchView, branches, ComposerContextRecord, ComposerDraft, composerDraftLabel, composerDraft, contextRecord,
-  draftSettings, emptyWorkspace, DraftWorkspace, switchDraftWorkspaceMode, draftWorkspaceForBranch, mentionContext, skillContext, attachmentLimitError,
+  draftSettings, emptyWorkspace, DraftWorkspace, mergeBranchPages, switchDraftWorkspaceMode, draftWorkspaceForBranch, mentionContext, skillContext, attachmentLimitError,
   terminalContext, R4_MAX_CONTEXT_RECORDS,
   BranchView as R4Branch, proposedPlans, PlanView, SubagentView, GuestShareView, GuestMessageView,
   BackgroundTaskView, tokenUsage, TokenUsage, DraftAttachment } from '../protocol/R4';
@@ -57,6 +57,7 @@ import {
   initialDelayedConnectionUiState,
   isBackgroundWorkStopPending,
   PendingBackgroundTaskView,
+  runStopRequested,
   stepDelayedConnectionUi
 } from '../protocol/FloatingStatus';
 import { MessageFooter } from '../components/MessageFooter';
@@ -67,7 +68,7 @@ import {
   formatMessageTimestamp, groupWorkByMessage, isPlainUserText, LiveThinkingRow,
   MessageFooterMeta, MessageWorkMap, toggleExpandedUserMessage, TurnWorkGroup, visibleWorkItems
 } from '../protocol/ThreadItems';
-import { HtmlRenderEntry, htmlRenderFileName } from '../protocol/HtmlRender';
+import { HtmlRenderEntry, htmlRenderFileName, HtmlRenderImageItem, HtmlRenderImageRequest } from '../protocol/HtmlRender';
 import { HtmlRenderWebView } from '../components/HtmlRenderView';
 import { classifyMarkdownLink, resolveFileLinkForWorkspace, ThreadLinkTarget } from '../protocol/MarkdownLinks';
 import { isHtml } from '../protocol/Files';
@@ -113,7 +114,10 @@ import { startNetworkMonitor } from '../services/NetworkMonitor';
 import { acceptPrivacyConsent, PRIVACY_POLICY_DETAIL, PRIVACY_POLICY_SUMMARY } from '../services/PrivacyConsent';
 import { CloudAccountPanel } from '../components/CloudAccountPanel';
 import { takeCloudCallback } from '../services/CloudCallbackInbox';
-import { ClerkSsoProvider, CloudDevice, CloudPairingLink, DEFAULT_SSO_PROVIDERS, deviceApprovalPrompts } from '../protocol/Cloud';
+import { advanceConnectDeviceWatermark, ClerkSsoProvider, CloudDevice, CloudPairingLink, ConnectDeviceWatermark,
+  connectNewDeviceAlert, DEFAULT_SSO_PROVIDERS, deviceApprovalPrompts, enqueuePendingNewDeviceAlert,
+  PendingNewDeviceAlert, takePendingNewDeviceAlert, unseenConnectDevices } from '../protocol/Cloud';
+import { ConnectDevicesSeenStore } from '../storage/CloudPrefsStore';
 import {
   ArchiveEnvironmentEntry, ArchiveProjectGroup, ProjectGroup, ProjectView, ScopedProject, ScopedThread, ThreadCapabilities,
   ThreadProjectRef, ThreadShelfState, ThreadView, attachPendingSubagentRequests, buildArchiveGroups, buildProjectGroups, buildThreadShelves,
@@ -126,6 +130,7 @@ import {
   worktreeRepositoryChoices
 } from '../protocol/ThreadRepositories';
 import {
+  extractLinkedEnvironmentIdsFromThread,
   linkedManualReasonMessage,
   LinkedThreadTarget,
   ParsedThreadLink,
@@ -482,6 +487,7 @@ struct Index {
   @State filesInitialPath: string = '';
   @State filesInitialDir: string = '';
   @State filesInitialLine: number = 0;
+  @State filesOpenNonce: number = 0;
   @State filesDirectFileOnly: boolean = false;
   @State markdownImageUrl: string = '';
   @State markdownImageKind: string = 'image';
@@ -490,10 +496,32 @@ struct Index {
   @State markdownImageSource: string = '';
   @State markdownImageStatus: string = '';
   @State markdownImageBusy: boolean = false;
+  @State markdownImageGallery: HtmlRenderImageItem[] = [];
+  @State markdownImageIndex: number = 0;
+  @State markdownImageScale: number = 1;
+  @State markdownImageOffsetX: number = 0;
+  @State markdownImageOffsetY: number = 0;
+  private markdownImageBaseScale: number = 1;
+  private markdownImagePanStartX: number = 0;
+  private markdownImagePanStartY: number = 0;
   private markdownImageOwner: T3Client | undefined = undefined;
   private markdownImageThreadId: string = '';
   private markdownImageCwd: string = '';
   private markdownImageScopeId: string = '';
+  private threadStopPending: boolean = false;
+  @State taskRuntimeModeLimits: ProviderRuntimeModeLimit[] = [];
+  private taskRuntimeLimitsSeq: number = 0;
+  @State branchNextCursor: number | null = null;
+  @State branchesLoadingMore: boolean = false;
+  private branchSearchTimer: number = 0;
+  private branchQuerySent: string = '';
+  private connectDevicesSeenStore: ConnectDevicesSeenStore | undefined = undefined;
+  private connectDevicesSeen: Record<string, number> = {};
+  private connectDevicesSeenBoundary: Record<string, string[]> = {};
+  private connectDevicesSeenOverflow: Record<string, boolean> = {};
+  private newDeviceAlertShowing: boolean = false;
+  private pendingNewDeviceAlerts: PendingNewDeviceAlert[] = [];
+  private peerLinkPrewarmSignature: string = '';
   @State promptSuggestion: string = '';
   @State draftEnvironmentError: string = '';
   @State pendingDraftId: string = '';
@@ -588,6 +616,24 @@ struct Index {
     this.snoozedExpanded = workspacePrefs.snoozedShelfExpanded;
     this.settledExpanded = workspacePrefs.settledShelfExpanded;
     this.localFavorites = localModelFavorites();
+    try {
+      const hostCtx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      if (hostCtx && hostCtx.filesDir) {
+        this.connectDevicesSeenStore = new ConnectDevicesSeenStore(hostCtx.filesDir);
+        const watermarks = this.connectDevicesSeenStore.loadWatermarks();
+        const seenMap: Record<string, number> = {};
+        const boundaryMap: Record<string, string[]> = {};
+        const overflowMap: Record<string, boolean> = {};
+        for (const key of Object.keys(watermarks)) {
+          seenMap[key] = watermarks[key].seenThrough;
+          boundaryMap[key] = watermarks[key].boundaryThumbprints;
+          if (watermarks[key].boundaryOverflowed === true) overflowMap[key] = true;
+        }
+        this.connectDevicesSeen = seenMap;
+        this.connectDevicesSeenBoundary = boundaryMap;
+        this.connectDevicesSeenOverflow = overflowMap;
+      }
+    } catch (_) {}
     const update = (): void => {
       if (!this.alive) return;
       this.bindEnvironment();
@@ -621,6 +667,8 @@ struct Index {
       this.queued = !this.draftMode && client.thread ? queuedRuns(client.thread.runs, client.thread.messageRecords) : [];
       this.threadRunning = !this.draftMode && !!client.thread?.runs.some((run: Record<string, Object>) =>
         ['preparing', 'starting', 'running', 'waiting'].includes(String(run.status)));
+      this.threadStopPending = this.threadRunning && !!client.thread &&
+        runStopRequested(client.thread.runs, client.thread.items, client.unconfirmedStopRunId());
       if (client.recoveredMessageId && this.messages.some((m: ChatMessage) =>
         m.id === client.recoveredMessageId && m.text === this.prompt)) {
         this.prompt = '';
@@ -772,12 +820,24 @@ struct Index {
     void this.restoreAddress();
     this.incomingPairing();
     this.incomingCloudCallback();
+    if (this.appForeground) this.startClockTimer();
+  }
+
+  private startClockTimer(): void {
+    if (this.clockTimer || !this.alive) return;
     this.clockTimer = setInterval(() => {
-      if (!this.alive) return;
+      if (!this.alive || !this.appForeground) return;
       this.nowMs = Date.now();
       this.rebuildWorkspace();
       this.refreshFloatingCapsule();
     }, 30000) as number;
+  }
+
+  private stopClockTimer(): void {
+    if (this.clockTimer) {
+      clearInterval(this.clockTimer);
+      this.clockTimer = 0;
+    }
   }
 
   private incomingPairing(): void {
@@ -1029,7 +1089,98 @@ struct Index {
     this.approvedDevices = source.authAccess.devices.slice();
     this.deviceEnvironmentLabel = source.environmentLabel || this.environmentEntries.find((entry: EnvironmentEntry) =>
       entry.localId === this.selectedLocalId)?.label || '';
-    this.offerDeviceApprovals();
+    const envId = source.currentEnvironmentId();
+    if (source.authAccessLoaded && source.authAccess.devicesKnown === true && envId) {
+      const seenVal = this.connectDevicesSeen[envId];
+      const seenThrough = typeof seenVal === 'number' && Number.isFinite(seenVal) ? seenVal : undefined;
+      const seenOverflow = this.connectDevicesSeenOverflow[envId] === true;
+      const seenBoundary = !seenOverflow && Array.isArray(this.connectDevicesSeenBoundary[envId])
+        ? this.connectDevicesSeenBoundary[envId]
+        : [];
+      const diff = unseenConnectDevices(this.approvedDevices, seenThrough, seenBoundary);
+      if (seenThrough === undefined || source.requireDeviceApproval) {
+        if (seenThrough === undefined || diff.newest > seenThrough || diff.unseen.length > 0 ||
+          (!seenOverflow && diff.newest === seenThrough && seenBoundary.length === 0 && diff.newestThumbprints.length > 0)) {
+          this.persistConnectDevicesSeen(envId, diff.newest, diff.newestThumbprints);
+        }
+      } else if (diff.unseen.length > 0) {
+        this.pendingNewDeviceAlerts = enqueuePendingNewDeviceAlert(
+          this.pendingNewDeviceAlerts,
+          envId,
+          this.deviceEnvironmentLabel || envId,
+          diff.unseen,
+          diff.newest
+        );
+        this.drainNewConnectDeviceAlerts();
+      } else if (!seenOverflow && diff.newest === seenThrough && seenBoundary.length === 0 &&
+        diff.newestThumbprints.length > 0) {
+        // Migrate legacy numeric-only watermark by recording observed boundary thumbprints without alerting.
+        this.persistConnectDevicesSeen(envId, diff.newest, diff.newestThumbprints);
+      }
+    }
+    if (source.requireDeviceApproval) {
+      this.offerDeviceApprovals();
+    }
+  }
+  private persistConnectDevicesSeen(envId: string, newest: number, newestThumbprints: string[]): void {
+    const existingVal = this.connectDevicesSeen[envId];
+    const existing: ConnectDeviceWatermark | undefined = typeof existingVal === 'number' && Number.isFinite(existingVal)
+      ? {
+        seenThrough: existingVal,
+        boundaryThumbprints: Array.isArray(this.connectDevicesSeenBoundary[envId])
+          ? this.connectDevicesSeenBoundary[envId]
+          : [],
+        boundaryOverflowed: this.connectDevicesSeenOverflow[envId] === true
+      }
+      : undefined;
+    const updated = advanceConnectDeviceWatermark(existing, newest, newestThumbprints);
+    this.connectDevicesSeen[envId] = updated.seenThrough;
+    this.connectDevicesSeenBoundary[envId] = updated.boundaryThumbprints;
+    this.connectDevicesSeenOverflow[envId] = updated.boundaryOverflowed === true;
+    if (this.connectDevicesSeenStore) {
+      try {
+        this.connectDevicesSeenStore.setWatermark(
+          envId,
+          updated.seenThrough,
+          updated.boundaryThumbprints,
+          updated.boundaryOverflowed === true
+        );
+      } catch (_) {}
+    }
+  }
+  private drainNewConnectDeviceAlerts(): void {
+    if (!this.alive || !this.appForeground || this.newDeviceAlertShowing) return;
+    if (this.pendingNewDeviceAlerts.length === 0) return;
+    const dequeued = takePendingNewDeviceAlert(
+      this.pendingNewDeviceAlerts,
+      this.connectDevicesSeen,
+      this.connectDevicesSeenBoundary
+    );
+    this.pendingNewDeviceAlerts = dequeued.remaining;
+    const entry = dequeued.alert;
+    if (!entry) return;
+    const notice = connectNewDeviceAlert(entry.envLabel, entry.devices);
+    if (!notice) {
+      this.drainNewConnectDeviceAlerts();
+      return;
+    }
+    this.persistConnectDevicesSeen(entry.envId, entry.newest, entry.newestThumbprints);
+    this.newDeviceAlertShowing = true;
+    const finishAlert = (openServer: boolean): void => {
+      this.newDeviceAlertShowing = false;
+      if (openServer) this.openPanel('server');
+      setTimeout(() => { this.drainNewConnectDeviceAlerts(); }, 100);
+    };
+    AlertDialog.show({
+      title: notice.title,
+      message: notice.message,
+      primaryButton: { value: '知道了', action: () => { finishAlert(false); } },
+      secondaryButton: {
+        value: notice.inspectLabel,
+        action: () => { finishAlert(true); }
+      },
+      cancel: () => { finishAlert(false); }
+    });
   }
   private offerDeviceApprovals(): void {
     if (this.approvalShowing || !this.alive) return;
@@ -1052,10 +1203,13 @@ struct Index {
   }
   private ensureDeviceWatch(): void {
     const source = client;
-    const key = this.selectedLocalId + ':' + String(source.ready) + ':' + String(source.requireDeviceApproval);
-    if (!source.ready || !source.requireDeviceApproval) {
+    const active = this.alive && this.appForeground && source.ready;
+    const key = this.selectedLocalId + ':' + String(source.generationValue()) + ':' + String(source.ready);
+    if (!active) {
       if (this.deviceWatchKey) { this.deviceWatchGeneration++; this.deviceWatchKey = ''; source.stopAuthAccess(); }
-      this.pendingDevices = []; this.approvedDevices = []; this.deviceEnvironmentLabel = '';
+      if (!source.ready) {
+        this.pendingDevices = []; this.approvedDevices = []; this.deviceEnvironmentLabel = '';
+      }
       return;
     }
     if (key === this.deviceWatchKey) { this.updateDevices(); return; }
@@ -1064,7 +1218,7 @@ struct Index {
     this.deviceWatchKey = key;
     const generation = ++this.deviceWatchGeneration;
     void source.refreshPeerAccess().then(() => {
-      if (generation !== this.deviceWatchGeneration || source !== client || !source.canManagePeerAccess()) return;
+      if (generation !== this.deviceWatchGeneration || source !== client || !this.appForeground || !source.canManagePeerAccess()) return;
       source.watchAuthAccess(() => { if (generation === this.deviceWatchGeneration) this.updateDevices(); });
       this.updateDevices();
     }).catch(() => {});
@@ -1256,7 +1410,7 @@ struct Index {
         if (this.panel === 'mcp-app') this.panelOpen = false;
       }
       this.workMap = emptyWorkMap();
-      this.liveThinking = { visible: false, kind: 'thinking', label: '', runId: '' };
+      this.liveThinking = emptyLiveThinkingRow();
       this.messageFooterMap = {};
       this.forkingMessageId = '';
       this.canOperateChat = false;
@@ -1330,10 +1484,10 @@ struct Index {
       const wake = Date.parse(thread.snoozedUntil);
       if (Number.isFinite(wake) && wake > this.nowMs && (!next || wake < next)) next = wake;
     }
-    if (next) {
+    if (next && this.appForeground) {
       this.snoozeTimer = setTimeout(() => {
         this.snoozeTimer = 0;
-        if (!this.alive) return;
+        if (!this.alive || !this.appForeground) return;
         this.nowMs = Date.now(); this.rebuildWorkspace();
       }, Math.max(500, Math.min(next - this.nowMs + 100, 60000))) as number;
     }
@@ -1373,6 +1527,7 @@ struct Index {
     const visible: NotificationTarget | undefined = this.page === 'chat' && !this.draftMode && this.threadId ?
       { localId: this.selectedLocalId, environmentId: this.draftEnvironment(), threadId: this.threadId } : undefined;
     setVisibleNotificationThread(visible);
+    if (!localNotificationsEnabled()) return;
     for (const entry of this.registry().directory.entries) {
       const owner = this.registry().clients.get(entry.localId);
       const thread = owner?.thread;
@@ -2006,10 +2161,11 @@ struct Index {
     if (this.clockTimer) clearInterval(this.clockTimer);
     if (this.snoozeTimer) clearTimeout(this.snoozeTimer);
     if (this.searchTimer) clearTimeout(this.searchTimer);
+    if (this.branchSearchTimer) clearTimeout(this.branchSearchTimer);
     if (this.undoTimer) clearTimeout(this.undoTimer);
     if (this.backgroundStopTimer) clearTimeout(this.backgroundStopTimer);
     if (this.connUiTimer) clearTimeout(this.connUiTimer);
-    this.clockTimer = 0; this.snoozeTimer = 0; this.searchTimer = 0; this.undoTimer = 0;
+    this.clockTimer = 0; this.snoozeTimer = 0; this.searchTimer = 0; this.branchSearchTimer = 0; this.undoTimer = 0;
     this.backgroundStopTimer = 0; this.connUiTimer = 0;
     this.registry().onUpdate = () => {};
   }
@@ -2343,38 +2499,70 @@ struct Index {
       owner.generationValue() === generation && this.draftKey() === draft && this.projectId === projectId && this.draftCwd() === cwd;
   }
 
-  private async loadBranches(): Promise<void> {
+  private async loadBranches(query: string = '', cursor?: number): Promise<void> {
     const owner = client;
     const cwd = this.draftCwd();
+    const trimmedQuery = query.trim();
+    const isLoadMore = cursor !== undefined && cursor !== null;
     const request = ++this.branchRequest;
     if (!cwd || !owner.ready || !this.draftMode || !this.appForeground || this.page !== 'chat') {
-      this.branches = []; this.branchesLoading = false; return;
+      this.branches = []; this.branchNextCursor = null; this.branchesLoading = false; this.branchesLoadingMore = false; return;
     }
     const generation = owner.generationValue();
     const draft = this.draftKey();
     const projectId = this.projectId;
     const currentRequest = (): boolean => request === this.branchRequest &&
       this.draftBranchContext(owner, generation, draft, projectId, cwd);
-    this.branchesLoading = true;
+    this.branchQuerySent = trimmedQuery;
+    if (isLoadMore) {
+      this.branchesLoadingMore = true;
+    } else {
+      this.branchesLoading = true;
+      this.branchNextCursor = null;
+    }
     try {
-      const refs = await owner.listBranches(cwd);
+      const page = await owner.listBranchesPage(cwd, trimmedQuery, isLoadMore ? cursor : undefined, 'local', 100);
       if (!currentRequest()) return;
-      this.branches = refs;
-      if (refs.length > 0) this.draftIsGitRepo = true;
-      const current = refs.find((ref: BranchView) => ref.current);
-      if (this.draftWorkspace.mode === 'local' && !this.draftWorkspace.branch && current) {
-        this.draftWorkspace.branch = current.name;
-      }
-      if (this.draftWorkspace.mode === 'worktree' && !this.draftWorkspace.branch) {
-        this.draftWorkspace.branch = refs.find((ref: BranchView) => ref.isDefault)?.name || current?.name || '';
+      const merged = isLoadMore ? mergeBranchPages(this.branches, page.branches) : page.branches;
+      this.branches = merged;
+      this.branchNextCursor = page.nextCursor;
+      if (merged.length > 0 || page.isRepo) this.draftIsGitRepo = true;
+      if (!trimmedQuery && !isLoadMore) {
+        const current = merged.find((ref: BranchView) => ref.current);
+        if (this.draftWorkspace.mode === 'local' && !this.draftWorkspace.branch && current) {
+          this.draftWorkspace.branch = current.name;
+        }
+        if (this.draftWorkspace.mode === 'worktree' && !this.draftWorkspace.branch) {
+          this.draftWorkspace.branch = merged.find((ref: BranchView) => ref.isDefault)?.name || current?.name || '';
+        }
       }
     } catch (error) {
       if (currentRequest()) {
-        this.branches = [];
+        if (!isLoadMore) {
+          this.branches = [];
+          this.branchNextCursor = null;
+        }
         const trackedCount = this.draftProject()?.trackedFolders?.length || 0;
         if (trackedCount === 0) this.status = (error as Error).message;
       }
-    } finally { if (request === this.branchRequest) this.branchesLoading = false; }
+    } finally {
+      if (request === this.branchRequest) {
+        this.branchesLoading = false;
+        this.branchesLoadingMore = false;
+      }
+    }
+  }
+
+  private scheduleDraftBranchSearch(value: string): void {
+    this.commandQuery = value;
+    if (this.branchSearchTimer) { clearTimeout(this.branchSearchTimer); this.branchSearchTimer = 0; }
+    const trimmed = value.trim();
+    if (trimmed === this.branchQuerySent) return;
+    this.branchSearchTimer = setTimeout(() => {
+      this.branchSearchTimer = 0;
+      if (!this.alive || !this.panelOpen || this.panel !== 'composer-command' || this.commandPanel !== 'branch') return;
+      void this.loadBranches(this.commandQuery);
+    }, 200) as number;
   }
 
   private async loadDraftRepositories(): Promise<void> {
@@ -3095,6 +3283,20 @@ struct Index {
     this.extraBackground = client.threadBackgroundTasks();
     this.extraGuest = client.threadGuestShare();
     this.extraUsage = client.currentUsage();
+    if (client.ready && !this.draftMode) {
+      const wanted = extractLinkedEnvironmentIdsFromThread(
+        client.thread.messageRecords,
+        client.thread.items,
+        client.thread.subagents
+      );
+      if (wanted.length > 0) {
+        const sig = this.selectedLocalId + ':' + client.generationValue() + ':' + client.thread.threadId + ':' + wanted.join(',');
+        if (sig !== this.peerLinkPrewarmSignature) {
+          this.peerLinkPrewarmSignature = sig;
+          void client.refreshPeerLinkNamesLacking(wanted).catch(() => {});
+        }
+      }
+    }
   }
 
   private syncDelayedConnectionUi(): void {
@@ -3192,11 +3394,13 @@ struct Index {
     this.liveThinking = deriveLiveThinkingRow({
       draftMode: false,
       threadSynced: synced,
+      threadId: this.threadId,
       runs: thread ? thread.runs : [],
       items: thread ? thread.items : [],
       messages: this.messages,
       providerTurns: thread ? thread.providerTurns : [],
       providerSessions: thread ? thread.providerSessions : [],
+      providerThreads: thread ? thread.providerThreads : [],
       nodes: thread ? thread.nodes : [],
       details: thread ? thread.details : {},
       tailGroup: this.workMap.tail,
@@ -3454,6 +3658,21 @@ struct Index {
       await new systemShare.ShareController(data).show(context, {});
     } catch (_) { this.status = '无法打开系统分享，请重试'; }
   }
+  private async refreshTaskRuntimeModeLimits(instanceId: string): Promise<void> {
+    const seq = ++this.taskRuntimeLimitsSeq;
+    const owner = client;
+    const cwd = this.currentWorkspace();
+    const id = (instanceId || '').trim();
+    if (!owner.ready || !id || !cwd) {
+      this.taskRuntimeModeLimits = [];
+      return;
+    }
+    const limits = await owner.providerRuntimeModeLimits(id, cwd);
+    if (this.alive && seq === this.taskRuntimeLimitsSeq && owner === client) {
+      this.taskRuntimeModeLimits = limits;
+    }
+  }
+
   private openTaskSettings(): void {
     if (!this.draftMode && client.thread) {
       const details = client.thread.details;
@@ -3461,16 +3680,19 @@ struct Index {
         runtimeMode: typeof details.runtimeMode === 'string' ? details.runtimeMode : 'approval-required',
         interactionMode: typeof details.interactionMode === 'string' ? details.interactionMode : 'default' };
     }
+    this.taskRuntimeModeLimits = [];
     this.openPanel('task-settings');
+    void this.refreshTaskRuntimeModeLimits(this.taskSettings.modelSelection.instanceId);
   }
 
   private async saveTaskSettings(settings: TaskSettings): Promise<void> {
     if (this.busy || this.unknown) return;
     const owner = client; this.busy = true;
     let applied = this.taskSettings;
+    const previousRuntimeMode = this.taskSettings.runtimeMode;
     let failure = '';
     try {
-      validateTaskSettings(owner.config, this.projectId, settings);
+      validateTaskSettings(owner.config, this.projectId, settings, this.taskRuntimeModeLimits, previousRuntimeMode);
       if (!this.draftMode) {
         if (JSON.stringify(applied.modelSelection) !== JSON.stringify(settings.modelSelection)) {
           await owner.configureThread(settings);
@@ -3540,12 +3762,18 @@ struct Index {
     finally { this.busy = false; }
   }
 
-  private async queueAction(action: string, id: string, before: string | null, prompt: string): Promise<void> {
+  private async queueAction(
+    action: string,
+    id: string,
+    before: string | null,
+    prompt: string,
+    modelSelection?: ModelSelection
+  ): Promise<void> {
     if (this.busy || this.unknown) return;
     const owner = client; this.busy = true;
     try {
       if (action === 'promote') await owner.promoteQueued(id);
-      else await owner.queue(action, id, before, prompt);
+      else await owner.queue(action, id, before, prompt, modelSelection);
       if (owner === client) this.status = '队列操作已确认';
     }
     catch (error) { this.status = (error as Error).message; }
@@ -3714,8 +3942,15 @@ struct Index {
         }
         await owner.watch(id);
       } else {
-        const running = !!owner.thread?.runs.some((run: Record<string, Object>) => ['preparing', 'starting', 'running', 'waiting'].includes(String(run.status)));
-        await owner.send(submitted, followUpDelivery(this.sendMode || 'auto', running, workspacePrefs.followUpBehavior), submittedContext);
+        const runs = owner.thread ? owner.thread.runs : [];
+        const items = owner.thread ? owner.thread.items : [];
+        const running = runs.some((run: Record<string, Object>) => ['preparing', 'starting', 'running', 'waiting'].includes(String(run.status)));
+        const stopPending = runStopRequested(runs, items, owner.unconfirmedStopRunId());
+        await owner.send(
+          submitted,
+          followUpDelivery(this.sendMode || 'auto', running, workspacePrefs.followUpBehavior, stopPending),
+          submittedContext
+        );
         if (owner === client) {
           this.pendingScrollBottomKey = localId + ':' + this.threadId;
           if (this.prompt === submitted) {
@@ -3918,12 +4153,21 @@ struct Index {
     this.scheduleDraftSave();
   }
 
+  private currentThreadStopPending(): boolean {
+    if (this.draftMode || !client.thread) return false;
+    return runStopRequested(client.thread.runs, client.thread.items, client.unconfirmedStopRunId());
+  }
+
   private composerSendModeMenu(): MenuElement[] {
-    return [
+    const stopPending = this.currentThreadStopPending();
+    const items: MenuElement[] = [
       { value: this.sendMode === 'auto' ? '✓ 自动发送' : '自动发送', action: () => { this.sendMode = 'auto'; } },
-      { value: this.sendMode === 'queue' ? '✓ 排队发送' : '排队发送', action: () => { this.sendMode = 'queue'; } },
-      { value: this.sendMode === 'steer' ? '✓ 引导运行' : '引导运行', action: () => { this.sendMode = 'steer'; } }
+      { value: this.sendMode === 'queue' ? '✓ 排队发送' : '排队发送', action: () => { this.sendMode = 'queue'; } }
     ];
+    if (!stopPending) {
+      items.push({ value: this.sendMode === 'steer' ? '✓ 引导运行' : '引导运行', action: () => { this.sendMode = 'steer'; } });
+    }
+    return items;
   }
 
   private composerAttachmentMenu(uploading: boolean, canRetry: boolean, hasAttachments: boolean,
@@ -3953,7 +4197,9 @@ struct Index {
         items.push({ value: '恢复自动发送', action: () => { this.sendMode = 'auto'; } });
       } else if (threadRunning) {
         items.push({ value: '排队发送', action: () => { this.sendMode = 'queue'; } });
-        items.push({ value: '引导运行', action: () => { this.sendMode = 'steer'; } });
+        if (!this.threadStopPending) {
+          items.push({ value: '引导运行', action: () => { this.sendMode = 'steer'; } });
+        }
       }
     }
     if (hasAttachments) {
@@ -4064,7 +4310,7 @@ struct Index {
     if (!tid) return;
     const currentEntry = this.environmentEntries.find((candidate: EnvironmentEntry) =>
       !candidate.deleting && candidate.localId === this.selectedLocalId);
-    const viaEnvId = currentEntry?.environmentId || '';
+    const viaEnvId = currentEntry?.environmentId || client.currentEnvironmentId();
     const targetMode = resolveSideThreadOpenTarget(
       parseSideThreadOpenTarget(workspacePrefs.sideThreadOpenTarget),
       intent,
@@ -4113,23 +4359,36 @@ struct Index {
     }
     const ownEntry = this.environmentEntries.find((candidate: EnvironmentEntry) =>
       !candidate.deleting && candidate.enabled && candidate.environmentId === envId);
-    const resolution = resolveLinkedThreadOpen({
-      ownConnected: ownEntry !== undefined,
+    const ownClient = ownEntry ? this.registry().clients.get(ownEntry.localId) : undefined;
+    const ownConnected = ownEntry !== undefined && (ownClient === undefined || ownClient.ready || !client.linkedEnvironmentsEnabled());
+    let resolution = resolveLinkedThreadOpen({
+      ownConnected,
       targetEnvironmentId: envId,
       viaEnvironmentId: viaEnvId,
       linkedEnvironmentsEnabled: client.ready && client.linkedEnvironmentsEnabled()
     });
+    if (resolution === 'unavailable' && client.ready) {
+      try {
+        await client.refreshPeerLinkNamesLacking([envId]);
+      } catch (_) {}
+      resolution = resolveLinkedThreadOpen({
+        ownConnected,
+        targetEnvironmentId: envId,
+        viaEnvironmentId: viaEnvId,
+        linkedEnvironmentsEnabled: client.ready && client.linkedEnvironmentsEnabled()
+      });
+    }
     if (resolution === 'direct' && ownEntry) {
       await openConnectedInTarget(ownEntry, tid);
       return;
     }
     if (resolution === 'linked') {
       let label = remoteLabel.trim() || client.peerLinkLabel(envId);
-      if (!label) {
+      if (!client.peerLinkLabel(envId)) {
         try {
-          const names = await client.peerLinkNames();
+          const names = await client.refreshPeerLinkNamesLacking([envId]);
           const matched = names.find((item) => item.environmentId === envId);
-          if (matched) label = matched.label;
+          if (matched && matched.label) label = matched.label;
         } catch (_) {}
       }
       this.linkedThreadTarget = {
@@ -4289,7 +4548,7 @@ struct Index {
     return undefined;
   }
 
-  private async openLink(url: string): Promise<void> {
+  private async openLink(url: string, baseCwd?: string): Promise<void> {
     const contextRef = parseComposerContextHref(url);
     if (contextRef) {
       const row = this.findContextRecordById(contextRef.contextId);
@@ -4298,8 +4557,8 @@ struct Index {
         await this.openSideThread('linked', row.threadId.trim(), envId, '');
         return;
       }
-      if (contextRef.kind === 'mention' && row && typeof row.path === 'string' && row.path.trim()) {
-        await this.openLink(row.path.trim());
+      if (contextRef.kind === 'mention' && row && typeof row.path === 'string' && row.path.length > 0) {
+        await this.openMentionFilePath(row.path);
         return;
       }
       if (contextRef.kind === 'environment' && row && typeof row.label === 'string' && row.label.trim()) {
@@ -4323,8 +4582,10 @@ struct Index {
       return;
     }
     if (classified.kind === 'file' && classified.file) {
-      const cwd = this.currentWorkspace();
-      const resolved = resolveFileLinkForWorkspace(cwd, classified.file);
+      const threadCwd = this.currentWorkspace();
+      const effectiveCwd = (baseCwd !== undefined && baseCwd.trim().length > 0) ? baseCwd : threadCwd;
+      const keepOverride = effectiveCwd !== threadCwd ? effectiveCwd : '';
+      const resolved = resolveFileLinkForWorkspace(effectiveCwd, classified.file);
       if (!resolved) {
         this.status = '缺少工作目录，无法解析相对路径';
         return;
@@ -4345,21 +4606,70 @@ struct Index {
           this.filesOverrideCwd = resolved.absolutePath;
           this.filesInitialDir = '';
         } else {
-          this.filesOverrideCwd = '';
+          this.filesOverrideCwd = keepOverride;
           this.filesInitialDir = resolved.path;
         }
+        this.filesOpenNonce++;
         this.page = 'files';
         return;
       }
-      this.filesOverrideCwd = '';
+      this.filesOverrideCwd = resolved.isOutsideWorkspace ? '' : keepOverride;
       this.filesInitialDir = '';
       this.filesInitialPath = resolved.path;
       this.filesInitialLine = resolved.line;
       this.filesDirectFileOnly = true;
+      this.filesOpenNonce++;
       this.page = 'files';
       return;
     }
     this.status = '暂不支持打开此链接';
+  }
+  private async openMentionFilePath(rawPath: string): Promise<void> {
+    if (!rawPath || /[\x00-\x1f]/.test(rawPath)) {
+      this.status = '上下文文件路径无效';
+      return;
+    }
+    const cwd = this.currentWorkspace();
+    const resolved = resolveFileLinkForWorkspace(cwd, {
+      path: rawPath,
+      line: 0,
+      column: 0,
+      isAbsolute: rawPath.startsWith('/') || /^[A-Za-z]:[\\/]/.test(rawPath),
+      isHomeRelative: rawPath.startsWith('~/') || rawPath.startsWith('~\\'),
+      isDirectoryHint: rawPath.endsWith('/') || rawPath.endsWith('\\')
+    });
+    const targetPath = resolved ? (resolved.isOutsideWorkspace ? resolved.absolutePath : resolved.path) : rawPath;
+    const absPath = resolved ? resolved.absolutePath : (rawPath.startsWith('/') ? rawPath : (cwd ? cwd.replace(/[\\/]+$/, '') + '/' + rawPath : rawPath));
+    let metaKind = '';
+    if (client.ready && absPath) {
+      metaKind = await client.fileMetadataKind(absPath);
+    }
+    if (this.page === 'chat' && !this.draftMode && this.threadId) {
+      this.pendingScrollRestore = this.captureCurrentChatPosition();
+    }
+    this.panelOpen = false;
+    if (metaKind === 'directory' || (resolved && resolved.isDirectoryHint)) {
+      this.filesInitialPath = '';
+      this.filesInitialLine = 0;
+      this.filesDirectFileOnly = false;
+      if (resolved && resolved.isOutsideWorkspace) {
+        this.filesOverrideCwd = resolved.absolutePath;
+        this.filesInitialDir = '';
+      } else {
+        this.filesOverrideCwd = '';
+        this.filesInitialDir = targetPath;
+      }
+      this.filesOpenNonce++;
+      this.page = 'files';
+      return;
+    }
+    this.filesOverrideCwd = '';
+    this.filesInitialDir = '';
+    this.filesInitialPath = targetPath;
+    this.filesInitialLine = 0;
+    this.filesDirectFileOnly = true;
+    this.filesOpenNonce++;
+    this.page = 'files';
   }
   private needsChatScrollFallback(restore: SideThreadReturnPoint): boolean {
     if (restore.scrollY <= 0 && restore.scrollIndex <= 0) return false;
@@ -4866,6 +5176,51 @@ struct Index {
     }
   }
 
+  private resetMarkdownImageZoom(): void {
+    this.markdownImageScale = 1;
+    this.markdownImageBaseScale = 1;
+    this.markdownImageOffsetX = 0;
+    this.markdownImageOffsetY = 0;
+    this.markdownImagePanStartX = 0;
+    this.markdownImagePanStartY = 0;
+  }
+
+  private selectGalleryImage(nextIndex: number): void {
+    if (!this.markdownImageGallery.length) return;
+    const clamped = Math.max(0, Math.min(nextIndex, this.markdownImageGallery.length - 1));
+    const item = this.markdownImageGallery[clamped];
+    this.markdownImageIndex = clamped;
+    this.markdownImageUrl = item.src;
+    this.markdownImageAlt = item.name;
+    this.markdownImageKind = 'image';
+    this.markdownImagePath = /^https?:\/\//i.test(item.src) ? item.src : '';
+    this.markdownImageSource = item.src;
+    this.markdownImageStatus = '';
+    this.markdownImageBusy = false;
+    this.resetMarkdownImageZoom();
+  }
+
+  private openHtmlRenderImage(request: HtmlRenderImageRequest): void {
+    if (!request || !request.images || request.images.length === 0) return;
+    const clamped = Math.max(0, Math.min(request.index, request.images.length - 1));
+    const current = request.images[clamped];
+    this.markdownImageOwner = client;
+    this.markdownImageScopeId = this.selectedLocalId;
+    this.markdownImageThreadId = !this.draftMode && client.thread ? client.thread.threadId : '';
+    this.markdownImageCwd = this.currentWorkspace();
+    this.markdownImageGallery = request.images.slice();
+    this.markdownImageIndex = clamped;
+    this.markdownImageUrl = current.src;
+    this.markdownImageAlt = current.name;
+    this.markdownImageKind = 'image';
+    this.markdownImagePath = /^https?:\/\//i.test(current.src) ? current.src : '';
+    this.markdownImageSource = current.src;
+    this.markdownImageStatus = '';
+    this.markdownImageBusy = false;
+    this.resetMarkdownImageZoom();
+    this.openPanel('markdown-image');
+  }
+
   private async openMarkdownImageFor(
     owner: T3Client,
     threadId: string,
@@ -4888,6 +5243,9 @@ struct Index {
       this.markdownImageScopeId = scopeId || this.selectedLocalId;
       this.markdownImageThreadId = threadId;
       this.markdownImageCwd = cwd;
+      this.markdownImageGallery = [];
+      this.markdownImageIndex = 0;
+      this.resetMarkdownImageZoom();
       this.markdownImageSource = value;
       this.markdownImageAlt = alt;
       this.markdownImageUrl = classified.uri;
@@ -4908,6 +5266,9 @@ struct Index {
       this.markdownImageScopeId = scopeId || this.selectedLocalId;
       this.markdownImageThreadId = threadId;
       this.markdownImageCwd = cwd;
+      this.markdownImageGallery = [];
+      this.markdownImageIndex = 0;
+      this.resetMarkdownImageZoom();
       this.markdownImageSource = value;
       this.markdownImageAlt = alt;
       this.markdownImageUrl = resolved.url;
@@ -5274,11 +5635,25 @@ struct Index {
     this.refreshLinkedWhenChanged();
   }
   private refreshLinkedOnForeground(): void {
-    if (!this.appForeground) { this.keyboard.reset(); this.composingText = false; }
-    if (this.appForeground && this.alive && !this.loaded) void this.restoreAddress();
-    if (this.appForeground) void this.openShortcut();
+    if (!this.appForeground) {
+      this.keyboard.reset();
+      this.composingText = false;
+      this.stopClockTimer();
+      if (this.snoozeTimer) { clearTimeout(this.snoozeTimer); this.snoozeTimer = 0; }
+      this.ensureDeviceWatch();
+      this.ensureBrowserPreviewWatch();
+      return;
+    }
+    this.nowMs = Date.now();
+    this.startClockTimer();
+    this.rebuildWorkspace();
+    this.refreshFloatingCapsule();
+    if (this.alive && !this.loaded) void this.restoreAddress();
+    void this.openShortcut();
     this.linkedSignature = ''; this.linkedGeneration++;
     this.refreshLinkedWhenChanged();
+    this.ensureDeviceWatch();
+    this.drainNewConnectDeviceAlerts();
     this.ensureBrowserPreviewWatch();
   }
   private refreshLinkedWhenChanged(): void {
@@ -5378,9 +5753,12 @@ struct Index {
     if (!targetThreadId || targetThreadId !== this.threadId || client.thread?.threadId !== targetThreadId) {
       throw new Error('目标会话已变化，未发送应用消息');
     }
-    const running = !!(client.thread?.runs && client.thread.runs.some((run: Record<string, Object>) =>
-      ['preparing', 'starting', 'running', 'waiting'].includes(String(run.status))));
-    const delivery = followUpDelivery('auto', running, workspacePrefs.followUpBehavior);
+    const runs = client.thread ? client.thread.runs : [];
+    const items = client.thread ? client.thread.items : [];
+    const running = runs.some((run: Record<string, Object>) =>
+      ['preparing', 'starting', 'running', 'waiting'].includes(String(run.status)));
+    const stopPending = runStopRequested(runs, items, client.unconfirmedStopRunId());
+    const delivery = followUpDelivery('auto', running, workspacePrefs.followUpBehavior, stopPending);
     await client.sendMcpAppMessage(targetThreadId, trimmed, delivery);
   }
 
@@ -5770,17 +6148,103 @@ struct Index {
                     }
                   })
               } else if (this.markdownImageUrl) {
-                Image(this.markdownImageUrl).width('100%').constraintSize({ maxHeight: 460 })
-                  .objectFit(ImageFit.Contain).borderRadius(Radius.tool)
-                  .onError(() => {
-                    const failedUrl = this.markdownImageUrl;
-                    const owner = this.markdownImageOwner || client;
-                    if (/^https?:\/\//i.test(failedUrl)) {
-                      void this.downloadMediaToLocalCache(owner, failedUrl, 'image', this.markdownImagePath).then((localUri: string) => {
-                        if (this.markdownImageUrl === failedUrl && localUri) this.markdownImageUrl = localUri;
-                      }).catch((err: Error) => { this.markdownImageStatus = err.message || '图片加载失败'; });
+                Stack({ alignContent: Alignment.Center }) {
+                  Image(this.markdownImageUrl)
+                    .width('100%')
+                    .height('100%')
+                    .objectFit(ImageFit.Contain)
+                    .scale({ x: this.markdownImageScale, y: this.markdownImageScale })
+                    .translate({ x: this.markdownImageOffsetX, y: this.markdownImageOffsetY })
+                    .onError(() => {
+                      const failedUrl = this.markdownImageUrl;
+                      const owner = this.markdownImageOwner || client;
+                      if (/^https?:\/\//i.test(failedUrl)) {
+                        void this.downloadMediaToLocalCache(owner, failedUrl, 'image', this.markdownImagePath).then((localUri: string) => {
+                          if (this.markdownImageUrl === failedUrl && localUri) this.markdownImageUrl = localUri;
+                        }).catch((err: Error) => { this.markdownImageStatus = err.message || '图片加载失败'; });
+                      }
+                    })
+                }
+                .width('100%')
+                .height(this.markdownImageGallery.length > 0 ? 440 : 400)
+                .clip(true)
+                .borderRadius(Radius.tool)
+                .backgroundColor($r('app.color.group'))
+                .gesture(
+                  GestureGroup(
+                    GestureMode.Parallel,
+                    TapGesture({ count: 2 }).onAction(() => {
+                      if (this.markdownImageScale > 1.05) {
+                        this.resetMarkdownImageZoom();
+                      } else {
+                        this.markdownImageScale = 2.5;
+                        this.markdownImageBaseScale = 2.5;
+                        this.markdownImageOffsetX = 0;
+                        this.markdownImageOffsetY = 0;
+                      }
+                    }),
+                    PinchGesture({ fingers: 2 })
+                      .onActionStart(() => { this.markdownImageBaseScale = this.markdownImageScale; })
+                      .onActionUpdate((event: GestureEvent) => {
+                        const next = Math.max(1, Math.min(4, this.markdownImageBaseScale * event.scale));
+                        this.markdownImageScale = next;
+                        if (next <= 1.02) {
+                          this.markdownImageOffsetX = 0;
+                          this.markdownImageOffsetY = 0;
+                        }
+                      })
+                      .onActionEnd(() => {
+                        if (this.markdownImageScale <= 1.02) this.resetMarkdownImageZoom();
+                        else this.markdownImageBaseScale = this.markdownImageScale;
+                      }),
+                    PanGesture({ fingers: 1 })
+                      .onActionStart(() => {
+                        this.markdownImagePanStartX = this.markdownImageOffsetX;
+                        this.markdownImagePanStartY = this.markdownImageOffsetY;
+                      })
+                      .onActionUpdate((event: GestureEvent) => {
+                        if (this.markdownImageScale <= 1.05) return;
+                        const maxShift = (this.markdownImageScale - 1) * 180;
+                        this.markdownImageOffsetX = Math.max(-maxShift, Math.min(maxShift, this.markdownImagePanStartX + event.offsetX));
+                        this.markdownImageOffsetY = Math.max(-maxShift, Math.min(maxShift, this.markdownImagePanStartY + event.offsetY));
+                      })
+                  )
+                )
+                if (this.markdownImageGallery.length > 1 || this.markdownImageScale > 1.05) {
+                  Row({ space: Space.xs }) {
+                    if (this.markdownImageGallery.length > 1) {
+                      AppButton({
+                        label: '上一张',
+                        kind: 'secondary',
+                        compact: true,
+                        disabled: this.markdownImageIndex <= 0,
+                        onTap: () => { this.selectGalleryImage(this.markdownImageIndex - 1); }
+                      })
+                      Text((this.markdownImageIndex + 1) + ' / ' + this.markdownImageGallery.length)
+                        .fontSize(FontSize.caption)
+                        .fontColor($r('app.color.muted'))
+                        .textAlign(TextAlign.Center)
+                        .layoutWeight(1)
+                      AppButton({
+                        label: '下一张',
+                        kind: 'secondary',
+                        compact: true,
+                        disabled: this.markdownImageIndex >= this.markdownImageGallery.length - 1,
+                        onTap: () => { this.selectGalleryImage(this.markdownImageIndex + 1); }
+                      })
+                    } else {
+                      Blank().layoutWeight(1)
                     }
-                  })
+                    if (this.markdownImageScale > 1.05) {
+                      AppButton({
+                        label: '还原缩放',
+                        kind: 'secondary',
+                        compact: true,
+                        onTap: () => { this.resetMarkdownImageZoom(); }
+                      })
+                    }
+                  }.width('100%').alignItems(VerticalAlign.Center)
+                }
               } else {
                 Text(this.markdownImageKind === 'video' ? '没有可播放的视频' : '没有可显示的图片').fontSize(FontSize.callout).fontColor($r('app.color.muted')).width('100%')
               }
@@ -5921,7 +6385,10 @@ struct Index {
         mentionModels: this.commandPanel === 'mention' ? this.sheetMentionGroups().models : [],
         mentionFileItems: this.commandPanel === 'mention' ? this.sheetMentionGroups().files : [],
         mentionLoading: this.commandPanel === 'mention' ? this.mentionLoading : false,
-        branches: this.branches, environments: this.environmentLabels(),
+        branches: this.branches,
+        branchesHasMore: this.branchNextCursor !== null,
+        branchesLoadingMore: this.branchesLoadingMore,
+        environments: this.environmentLabels(),
         repoChoices: this.draftRepoChoices,
         repoChoicesLoaded: this.draftRepoChoicesLoaded,
         selectedRepos: this.draftWorkspace.repositories,
@@ -5930,6 +6397,7 @@ struct Index {
         onClose: () => this.panelOpen = false,
         onQuery: (value: string) => {
           if (this.commandPanel === 'mention') this.triggerSheetMentionSearch(value, false);
+          else if (this.commandPanel === 'branch') this.scheduleDraftBranchSearch(value);
           else this.commandQuery = value;
         },
         onCommand: (value: string) => this.insertCommand(value),
@@ -5937,6 +6405,11 @@ struct Index {
         onFile: (path: string) => { this.addFileContext(path); this.panelOpen = false; },
         onMentionSelect: (item: MentionItem) => { this.applyMentionItem(item); },
         onBranch: (ref: BranchView) => { void this.selectBranch(ref).catch((error: Error) => this.status = error.message); },
+        onLoadMoreBranches: () => {
+          if (this.branchNextCursor !== null && !this.branchesLoadingMore) {
+            void this.loadBranches(this.commandQuery, this.branchNextCursor);
+          }
+        },
         onEnvironment: (label: string) => {
           const id = this.environmentIdForLabel(label);
           if (id) void this.switchDraftEnvironment(id).catch((error: Error) => this.status = error.message);
@@ -6004,28 +6477,36 @@ struct Index {
     } else if (this.panel === 'background-work') {
       ThreadBackgroundWorkPanel({
         tasks: this.pendingBackgroundItems,
+        currentEnvironmentLabel: client.environmentLabel || this.environmentEntries.find((entry: EnvironmentEntry) =>
+          entry.localId === this.selectedLocalId)?.label || '',
         canOperate: this.ready && client.canScope('orchestration:operate') !== false,
         stopPending: isBackgroundWorkStopPending(this.backgroundStopRequest, this.selectedLocalId + ':' + this.threadId, this.pendingBackgroundItems, this.nowMs),
         busy: this.busy,
         onClose: () => { this.panelOpen = false; },
-        onOpenThread: (threadId: string) => { void this.openSideThread('subagent', threadId, '', ''); },
+        onOpenThread: (threadId: string, remoteEnvironmentId?: string, remoteLabel?: string) => {
+          void this.openSideThread('subagent', threadId, remoteEnvironmentId || '', remoteLabel || '');
+        },
         onStopAll: () => { this.stopBackgroundWork(); }
       })
     } else if (this.panelOpen && this.panel === 'task-settings') {
       TaskSettingsPanel({ models: this.models, config: client.config, localFavorites: this.localFavorites,
+        runtimeModeLimits: this.taskRuntimeModeLimits,
         settings: this.taskSettings, busy: this.busy || this.unknown, status: this.status,
         onSave: (settings: TaskSettings) => { void this.saveTaskSettings(settings); }, onClose: () => this.panelOpen = false,
         onInstall: (id: string) => { void this.installProvider(id); },
         onAuth: (id: string) => { void this.startProviderAuth(id); },
         onRefreshProviders: (id: string) => { void this.refreshProvider(id); },
+        onProviderInstanceChange: (id: string) => { void this.refreshTaskRuntimeModeLimits(id); },
         onToggleFavorite: (provider: string, model: string, favorite: boolean) =>
           this.toggleModelFavorite(provider, model, favorite) })
     } else if (this.panel === 'queue') {
-      QueuePanel({ runs: this.queued, busy: this.busy || this.unknown,
+      QueuePanel({ runs: this.queued, models: this.models, config: client.config, busy: this.busy || this.unknown,
         active: !!client.thread && client.thread.runs.some((run: Record<string, Object>) =>
           ['preparing', 'starting', 'running', 'waiting'].includes(String(run.status))),
         status: this.status, onClose: () => this.panelOpen = false,
-        onAction: (action: string, id: string, before: string | null, prompt: string) => { void this.queueAction(action, id, before, prompt); } })
+        onAction: (action: string, id: string, before: string | null, prompt: string, modelSelection?: ModelSelection) => {
+          void this.queueAction(action, id, before, prompt, modelSelection);
+        } })
     } else if (this.panel === 'snooze' && this.snoozeThread) {
       SnoozePanel({ thread: this.snoozeThread, settings: this.workspace().presets(this.snoozeThread.localId),
         onClose: () => { this.panelOpen = false; this.snoozeThread = undefined; },
@@ -6874,6 +7355,7 @@ struct Index {
       onReference: (line: ActivityLine) => this.addTerminalContext(line),
       onOpenDiff: () => this.openReview(),
       onOpenHtmlFullscreen: (entry: HtmlRenderEntry, uri: string) => this.openHtmlFullscreen(entry, uri),
+      onOpenHtmlImage: (req: HtmlRenderImageRequest) => this.openHtmlRenderImage(req),
       onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); }
     })
   }
@@ -6987,6 +7469,7 @@ struct Index {
                 onReference: (line: ActivityLine) => this.addTerminalContext(line),
                 onOpenDiff: () => this.openReview(),
                 onOpenHtmlFullscreen: (entry: HtmlRenderEntry, uri: string) => this.openHtmlFullscreen(entry, uri),
+                onOpenHtmlImage: (req: HtmlRenderImageRequest) => this.openHtmlRenderImage(req),
                 onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); }
               })
             }
@@ -7019,6 +7502,7 @@ struct Index {
                 onReference: (line: ActivityLine) => this.addTerminalContext(line),
                 onOpenDiff: () => this.openReview(),
                 onOpenHtmlFullscreen: (entry: HtmlRenderEntry, uri: string) => this.openHtmlFullscreen(entry, uri),
+                onOpenHtmlImage: (req: HtmlRenderImageRequest) => this.openHtmlRenderImage(req),
                 onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); }
               })
             } else if (message.role !== 'user' && !this.draftMode) {
@@ -7032,6 +7516,7 @@ struct Index {
                 onReference: (line: ActivityLine) => this.addTerminalContext(line),
                 onOpenDiff: () => this.openReview(),
                 onOpenHtmlFullscreen: (entry: HtmlRenderEntry, uri: string) => this.openHtmlFullscreen(entry, uri),
+                onOpenHtmlImage: (req: HtmlRenderImageRequest) => this.openHtmlRenderImage(req),
                 onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); }
               })
             }
@@ -7049,6 +7534,9 @@ struct Index {
         ListItem() {
           ThreadThinkingRow({
             label: this.liveThinking.label,
+            kind: this.liveThinking.kind,
+            providerDriver: this.liveThinking.providerDriver,
+            providerModel: this.liveThinking.providerModel,
             active: true
           })
         }
@@ -8269,6 +8757,7 @@ struct Index {
                           nested: false,
                           isHtmlRender: true,
                           onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); },
+                          onOpenImage: (req: HtmlRenderImageRequest) => this.openHtmlRenderImage(req),
                           onLoadError: () => { this.htmlViewerError = '页面加载失败，请重试'; }
                         })
                       }, (key: string) => key)
@@ -8292,13 +8781,14 @@ struct Index {
                   initialPath: this.filesInitialPath,
                   initialDir: this.filesInitialDir,
                   initialLine: this.filesInitialLine,
+                  openRequestNonce: this.filesOpenNonce,
                   directFileOnly: this.filesDirectFileOnly,
                   onBack: () => { this.returnToChatWithScrollRestore(); },
                   onCompose: (value: Object, label: string) => this.addExternalContext(value, label),
                   onCopy: (value: string) => { void this.copy(value); },
                   onStatus: (value: string) => this.status = value,
                   onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); },
-                  onOpenLink: (url: string) => { void this.openLink(url); } })
+                  onOpenLink: (url: string) => { void this.openLink(url, this.filesOverrideCwd || this.currentWorkspace()); } })
               } else if (this.page === 'review') {
                 ReviewPanel({ connection: client, cwd: this.currentWorkspace(), threadId: this.threadId,
                   projectId: this.projectId,
@@ -8525,7 +9015,7 @@ struct Index {
         this.panel === 'extras' || this.panel === 'agents' ? '62%' :
         this.panel === 'background-work' ? '52%' :
         this.panel === 'composer-command' ? '78%' :
-        this.panel === 'paste-context' ? '48%' : this.panel === 'markdown-image' ? '80%' :
+        this.panel === 'paste-context' ? '48%' : this.panel === 'markdown-image' ? '92%' :
         this.panel === 'rename' ? '36%' : this.panel === 'filter' ? '58%' :
         this.panel === 'linked-thread' || this.panel === 'side-thread' || this.panel === 'link-batch' || this.panel === 'mcp-app' ? '88%' :
         this.panel === 'mcp-sign-in' ? '72%' :

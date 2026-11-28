@@ -3,9 +3,11 @@ import {
   ActivityIcon, activityLines, ActivityLine, activitySummary, ActivitySummary, appendOutput,
   ColoredDiffLine, isActivityInProgress, MessageWorkMap, parseDiffPreviewLines, resolveExpandedActivityBody, TurnWorkGroup
 } from '../protocol/ThreadItems';
-import { HtmlRenderEntry } from '../protocol/HtmlRender';
+import { HtmlRenderEntry, HtmlRenderImageRequest } from '../protocol/HtmlRender';
+import { providerLogoKind } from '../protocol/ThreadRow';
 import { ThreadHtmlRenderCard } from './HtmlRenderView';
 import { MarkdownView } from './MarkdownView';
+import { ProviderLogo } from './ui/ProviderLogo';
 import { ResolvedMarkdownMedia } from '../protocol/Markdown';
 import { record, text } from '../protocol/Wire';
 import { FontSize, LineHeight, Radius, Space, Weight } from '../common/Theme';
@@ -225,6 +227,7 @@ struct ProminentWorkRow {
 @Component
 export struct ThreadActivity {
   connection: T3Client | undefined = undefined;
+  @StorageLink('t3Foreground') @Watch('foregroundChanged') foreground: boolean = true;
   @Prop groupId: string = '';
   @Prop items: Record<string, Object>[] = [];
   @Prop prominentItems: Record<string, Object>[] = [];
@@ -249,19 +252,66 @@ export struct ThreadActivity {
   @State output: string = '';
   @State detail: string = '';
   @State showCheckpointFiles: boolean = false;
+  private alive: boolean = true;
   private stream: ((value: Object) => void) | undefined = undefined;
+  private streamOwner: T3Client | undefined = undefined;
   onToggleGroup: () => void = () => {};
   onCopy: (value: string) => void = () => {};
   onReference: (line: ActivityLine) => void = () => {};
   onOpenDiff: () => void = () => {};
   onOpenHtmlFullscreen: (entry: HtmlRenderEntry, uri: string) => void = () => {};
+  onOpenHtmlImage: (request: HtmlRenderImageRequest) => void = () => {};
   onOpenExternalLink: (url: string) => void = () => {};
 
-  aboutToDisappear(): void { this.stopStream(); }
+  aboutToAppear(): void { this.alive = true; }
+  aboutToDisappear(): void { this.alive = false; this.stopStream(); }
+
+  private foregroundChanged(): void {
+    if (!this.foreground) {
+      this.stopStream();
+      return;
+    }
+    if (!this.alive || !this.expanded || this.stream || !this.connection || !this.connection.ready) return;
+    const line = activityLines(this.items).find((entry: ActivityLine): boolean => entry.itemId === this.expanded);
+    if (line && line.kind === 'command_execution' && isActivityInProgress(line)) {
+      void this.resumeCommandStream(line);
+    }
+  }
 
   private stopStream(): void {
-    if (this.connection && this.stream) this.connection.stopRpcStream(this.stream);
+    const owner = this.streamOwner || this.connection;
+    if (owner && this.stream) owner.stopRpcStream(this.stream);
     this.stream = undefined;
+    this.streamOwner = undefined;
+  }
+
+  private async resumeCommandStream(line: ActivityLine): Promise<void> {
+    const connection = this.connection;
+    if (!this.alive || !this.foreground || !connection || !connection.ready || this.expanded !== line.itemId) return;
+    try {
+      const item = await connection.turnItem(line.itemId);
+      if (!this.alive || !this.foreground || this.expanded !== line.itemId || this.connection !== connection) return;
+      if (item && typeof item.output === 'string' && item.output) {
+        this.output = item.output;
+      }
+      const itemStatus = item && typeof item.status === 'string' ? item.status : '';
+      const stillActive = itemStatus
+        ? (itemStatus === 'inProgress' || itemStatus === 'running' || itemStatus === 'pending' || itemStatus === 'waiting')
+        : isActivityInProgress(line);
+      if (stillActive && !this.stream && connection.ready) {
+        this.startCommandStream(connection, line.itemId);
+      }
+    } catch (_) {}
+  }
+
+  private startCommandStream(connection: T3Client, itemId: string): void {
+    this.stopStream();
+    this.streamOwner = connection;
+    this.stream = connection.commandOutput(itemId, (value: Object) => {
+      if (!this.alive || !this.foreground || this.expanded !== itemId) return;
+      const frame = record(value);
+      this.output = appendOutput(this.output, text(frame.kind), text(frame.text), frame.truncated === true);
+    });
   }
 
   private isGroupOpen(): boolean {
@@ -281,7 +331,7 @@ export struct ThreadActivity {
     if (!connection || !connection.ready) return;
     try {
       const item = await connection.turnItem(line.itemId);
-      if (this.expanded !== line.itemId) return;
+      if (!this.alive || this.expanded !== line.itemId) return;
       if (item) {
         if (line.kind === 'file_change') {
           if (typeof item.diffStr === 'string' && item.diffStr) this.output = item.diffStr;
@@ -299,11 +349,8 @@ export struct ThreadActivity {
           if (fetchedOutput) this.output = fetchedOutput;
         }
       }
-      if (line.kind === 'command_execution' && isActivityInProgress(line)) {
-        this.stream = connection.commandOutput(line.itemId, (value: Object) => {
-          const frame = record(value);
-          this.output = appendOutput(this.output, text(frame.kind), text(frame.text), frame.truncated === true);
-        });
+      if (this.foreground && line.kind === 'command_execution' && isActivityInProgress(line)) {
+        this.startCommandStream(connection, line.itemId);
       }
     } catch (error) { this.detail = (error as Error).message; }
   }
@@ -645,7 +692,8 @@ export struct ThreadActivity {
               entry,
               scopeKey: this.htmlRenderScopeKey,
               onOpenFullscreen: this.onOpenHtmlFullscreen,
-              onOpenExternalLink: this.onOpenExternalLink
+              onOpenExternalLink: this.onOpenExternalLink,
+              onOpenImage: this.onOpenHtmlImage
             })
           }, (entry: HtmlRenderEntry) => entry.id + ':' + entry.render.attachmentId)
         }.width('100%')
@@ -667,6 +715,7 @@ export struct MessageWorkSlot {
   onReference: (line: ActivityLine) => void = () => {};
   onOpenDiff: () => void = () => {};
   onOpenHtmlFullscreen: (entry: HtmlRenderEntry, uri: string) => void = () => {};
+  onOpenHtmlImage: (request: HtmlRenderImageRequest) => void = () => {};
   onOpenExternalLink: (url: string) => void = () => {};
 
   private currentGroup(): TurnWorkGroup | undefined {
@@ -709,6 +758,7 @@ export struct MessageWorkSlot {
             onReference: this.onReference,
             onOpenDiff: this.onOpenDiff,
             onOpenHtmlFullscreen: this.onOpenHtmlFullscreen,
+            onOpenHtmlImage: this.onOpenHtmlImage,
             onOpenExternalLink: this.onOpenExternalLink
           })
         }
@@ -722,6 +772,9 @@ export struct MessageWorkSlot {
 @Component
 export struct ThreadThinkingRow {
   @Prop label: string = '正在思考…';
+  @Prop kind: string = 'thinking';
+  @Prop providerDriver: string = '';
+  @Prop providerModel: string = '';
   @Prop @Watch('syncPulse') active: boolean = true;
   @State private pulseOpacity: number = 1;
 
@@ -750,12 +803,16 @@ export struct ThreadThinkingRow {
 
   build() {
     Row({ space: 6 }) {
-      Image($r('app.media.ui_thinking'))
-        .width(15)
-        .height(15)
-        .objectFit(ImageFit.Contain)
-        .opacity(0.85)
-        .accessibilityLevel('no')
+      if (this.kind === 'starting' && providerLogoKind(this.providerDriver, this.providerModel) !== 'none') {
+        ProviderLogo({ driver: this.providerDriver, model: this.providerModel, logoSize: 15 })
+      } else {
+        Image($r('app.media.ui_thinking'))
+          .width(15)
+          .height(15)
+          .objectFit(ImageFit.Contain)
+          .opacity(0.85)
+          .accessibilityLevel('no')
+      }
       Text(this.label || '正在思考…')
         .fontSize(FontSize.callout)
         .lineHeight(LineHeight.callout)

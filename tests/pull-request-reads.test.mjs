@@ -8,10 +8,14 @@ const wireUrl = new URL('../entry/src/main/ets/protocol/Wire.ts', import.meta.ur
 const reads = source.slice(source.indexOf('  private alive:'), source.indexOf('  private async saveEdit()'));
 const { PanelHarness, getLastDialog, clearLastDialog } = await import(data(compile(`
   import { configEnvironmentId } from ${JSON.stringify(wireUrl)};
-  import { buildStackMergeHeads, computeHunkWordDiffs, firstPullRequestCursor, hasPullRequestCursors, isPullRequestFileViewed,
-    isStalePullRequestHeadError, mergePullRequestRows, normalizePullRequestCursors, orderParsedDiffFilesForReview,
-    parseDiff, parsePullRequestStack, pinPullRequestMutation, pullRequestErrorDetail, pullRequestPatch, pullRequestPinMatches,
-    pullRequestProjectChoices, pullRequestRef, reviewCommentDraft, tagPullRequestRows } from ${JSON.stringify(r5Url)};
+  import { buildStackMergeHeads, canEnableStackAutoMerge, collectPullRequestStackNumbers, computeHunkWordDiffs,
+    evaluatePullRequestStackScope, firstPullRequestCursor, hasPullRequestCursors, isIncompletePullRequestStack,
+    isPullRequestFileViewed, isStalePullRequestHeadError, MAX_CONFIRMED_PULL_REQUEST_STACKS, mergePullRequestRows,
+    normalizePullRequestCursors, orderParsedDiffFilesForReview, parseDiff, parsePullRequestStack, pinPullRequestMutation,
+    pullRequestErrorDetail, pullRequestHasConflictingStackNumbers, pullRequestKnownInStack,
+    pullRequestPatch, pullRequestPinMatches, pullRequestProjectChoices, pullRequestRef, pullRequestStackCacheKey,
+    readConfirmedPullRequestStack, resolveDisableAutoMergeTarget, reviewCommentDraft, singlePullRequestMergeAllowed,
+    tagPullRequestRows, updateConfirmedPullRequestStackCache } from ${JSON.stringify(r5Url)};
   const localPullRequestSavedViews = () => [];
   let lastDialog;
   export function getLastDialog() { return lastDialog; }
@@ -38,7 +42,8 @@ const { PanelHarness, getLastDialog, clearLastDialog } = await import(data(compi
     guide = undefined; guideBusy = false; guideError = ''; activityError = '';
     liveChecks = []; liveChecksState = '';
     viewedServerStates = {}; viewedOptimistic = {}; viewedError = '';
-    stackLayers = []; stackNumber = undefined; reviewedHeadSha = ''; draftsStaleHead = false;
+    stackLayers = []; stackNumber = undefined; stackBase = ''; stackFresh = false; stackCheckFailed = false; stackError = '';
+    reviewedHeadSha = ''; draftsStaleHead = false;
     ${reads}
   }
 `)));
@@ -257,34 +262,50 @@ test('6A-6 #41761: merge, auto-merge, stack-merge, and review confirm dialogs pi
   await panel.open(row(10));
   assert.equal(panel.reviewedHeadSha, 'aaaa111122223333');
 
-  // 1. Single-PR merge pins SHA at dialog open time
+  // 1. Single-PR merge pins SHA at dialog open time and rejects client-side if headSha mutates before confirm
   clearLastDialog();
   panel.confirmMerge('squash');
   const mergeDialog = getLastDialog();
   assert.ok(mergeDialog);
   assert.match(mergeDialog.message, /aaaa111/);
-  // Mutate live detail.headSha BEFORE user clicks confirm
-  panel.detail = { ...panel.detail, headSha: 'bbbb999988887777' };
+  // Confirming while headSha matches sends exact pinned expectedHeadSha
   mergeDialog.secondaryButton.action();
   await wait();
   assert.equal(actionCalls.length, 1);
   assert.equal(actionCalls[0].action, 'merge');
   assert.equal(actionCalls[0].mergeMethod, 'squash');
   assert.equal(actionCalls[0].extra.expectedHeadSha, 'aaaa111122223333');
+  // Mutate live detail.headSha BEFORE confirming a second dialog -> refused client-side!
+  clearLastDialog();
+  panel.confirmMerge('squash');
+  const staleMergeDialog = getLastDialog();
+  panel.detail = { ...panel.detail, headSha: 'bbbb999988887777' };
+  staleMergeDialog.secondaryButton.action();
+  await wait();
+  assert.equal(actionCalls.length, 1);
+  assert.match(panel.error, /最新提交已更新/);
 
-  // 2. Auto-merge pins SHA at dialog open time
+  // 2. Auto-merge pins SHA at dialog open time and rejects client-side if headSha mutates before confirm
   panel.detail = { ...panel.detail, headSha: 'cccc333344445555' };
+  panel.error = '';
   clearLastDialog();
   panel.confirmAutoMerge();
   const autoDialog = getLastDialog();
   assert.ok(autoDialog);
   assert.match(autoDialog.message, /cccc333/);
-  panel.detail = { ...panel.detail, headSha: 'dddd666677778888' };
   autoDialog.secondaryButton.action();
   await wait();
   assert.equal(actionCalls.length, 2);
   assert.equal(actionCalls[1].action, 'enable-auto-merge');
   assert.equal(actionCalls[1].extra.expectedHeadSha, 'cccc333344445555');
+  clearLastDialog();
+  panel.confirmAutoMerge();
+  const staleAutoDialog = getLastDialog();
+  panel.detail = { ...panel.detail, headSha: 'dddd666677778888' };
+  staleAutoDialog.secondaryButton.action();
+  await wait();
+  assert.equal(actionCalls.length, 2);
+  assert.match(panel.error, /最新提交已更新/);
 
   // 3. Stack merge loads real stack.number (7, NOT PR #42) and pins stackNumber, headSha, and expectedStackHeads at dialog open time
   connection.pullRequestDetail = async (ref) => ({
@@ -316,9 +337,6 @@ test('6A-6 #41761: merge, auto-merge, stack-merge, and review confirm dialogs pi
   const stackDialog = getLastDialog();
   assert.ok(stackDialog);
   assert.match(stackDialog.message, /eeee111/);
-  panel.detail = { ...panel.detail, number: 99, headSha: 'mutated-sha' };
-  panel.stackNumber = 999;
-  panel.stackLayers[1].headSha = 'mutated-layer-sha';
   stackDialog.secondaryButton.action();
   await wait();
   assert.equal(actionCalls.length, 3);
@@ -329,6 +347,16 @@ test('6A-6 #41761: merge, auto-merge, stack-merge, and review confirm dialogs pi
     { number: 41, headSha: 'base1111' },
     { number: 42, headSha: 'eeee111122223333' }
   ]);
+  // If stackNumber or layer heads mutate while an open stack merge dialog waits, confirming is refused
+  clearLastDialog();
+  panel.confirmStackMerge();
+  const driftedStackDialog = getLastDialog();
+  assert.ok(driftedStackDialog);
+  panel.stackLayers[1].headSha = 'mutated-layer-sha';
+  driftedStackDialog.secondaryButton.action();
+  await wait();
+  assert.equal(actionCalls.length, 3);
+  assert.match(panel.error, /已更新|重新核对/);
 
   // 4. Review submission pins reviewedHeadSha at dialog open time and passes it as 5th arg to pullRequestReview
   panel.reviewedHeadSha = 'ffff444455556666';
@@ -795,4 +823,815 @@ test('F2 #11: real RpcFailure with upstream stale-head errorMessage triggers ref
   };
   await panel.runAction('merge', 'squash', { expectedHeadSha: 'aaaa11112222' });
   assert.match(panel.error, /Required status check ci is failing/);
+});
+
+test('Slice 3 #41809: stack auto-merge pins dialog-open heads, rejects live head drift, gates on capability/freshness/scope, and cancels without heads/freshness', async () => {
+  const { panel, connection } = harness();
+  const actionCalls = [];
+  let stackQueries = 0;
+  connection.config = { environment: { environmentId: 'env-1' } };
+  connection.pullRequestDiff = async () => diff('src/a.ts');
+  connection.pullRequestAction = async (ref, action, mergeMethod, updateMethod, extra) => {
+    actionCalls.push({ ref, action, mergeMethod, updateMethod, extra });
+    return {};
+  };
+
+  // 1. Happy path: stackAutoMerge capability triggers stack query even when row.stackSize is 0, sets stackBase + stackFresh
+  connection.pullRequestDetail = async (ref) => ({
+    ...row(ref.number),
+    title: 'PR ' + ref.number,
+    body: '',
+    state: 'open',
+    draft: false,
+    headSha: 'sha42',
+    mergeMethods: ['squash', 'rebase'],
+    mergeable: 'mergeable',
+    actions: ['merge', 'enable-auto-merge', 'disable-auto-merge'],
+    autoMergeEnabled: false,
+    autoMergeMethod: '',
+    stacks: true,
+    stackActions: true,
+    stackAutoMerge: true,
+    capabilities: { stacks: true, stackActions: true, stackAutoMerge: true },
+    activity: {}
+  });
+  connection.pullRequestStack = async () => {
+    stackQueries += 1;
+    return {
+      stack: {
+        number: 7,
+        base: 'main',
+        layers: [
+          { number: 40, title: 'Merged', state: 'merged', headSha: '', isDraft: false, position: 1 },
+          { number: 41, title: 'Base', state: 'open', headSha: 'sha41', isDraft: false, position: 2 },
+          { number: 42, title: 'Top', state: 'open', headSha: 'sha42', isDraft: false, position: 3 }
+        ]
+      }
+    };
+  };
+  await panel.open(row(42));
+  assert.equal(stackQueries, 1);
+  assert.equal(panel.stackNumber, 7);
+  assert.equal(panel.stackBase, 'main');
+  assert.equal(panel.stackFresh, true);
+  assert.equal(panel.stackCheckFailed, false);
+  assert.equal(panel.stackAutoMergeButtonLabel(), '开启 Stack 自动合并（2 个 PR）');
+  assert.equal(panel.canTriggerAutoMerge(), true);
+
+  clearLastDialog();
+  panel.confirmAutoMerge('rebase');
+  const okDialog = getLastDialog();
+  assert.ok(okDialog);
+  assert.equal(okDialog.title, '开启 Stack 自动合并？');
+  assert.match(okDialog.message, /#41 → #42/);
+  assert.match(okDialog.message, /main/);
+  assert.match(okDialog.message, /rebase/);
+  assert.match(okDialog.message, /sha42/);
+  okDialog.secondaryButton.action();
+  await wait();
+  assert.equal(actionCalls.length, 1);
+  assert.equal(actionCalls[0].action, 'enable-auto-merge');
+  assert.equal(actionCalls[0].mergeMethod, 'rebase');
+  assert.deepEqual(actionCalls[0].extra, {
+    expectedHeadSha: 'sha42',
+    stackNumber: 7,
+    expectedStackHeads: [
+      { number: 41, headSha: 'sha41' },
+      { number: 42, headSha: 'sha42' }
+    ]
+  });
+
+  // 2. CRITICAL: if ANY stack layer head OR detail.headSha changes while the confirm dialog is open, refuse!
+  clearLastDialog();
+  panel.confirmAutoMerge('squash');
+  const driftLayerDialog = getLastDialog();
+  assert.ok(driftLayerDialog);
+  panel.stackLayers[1].headSha = 'sha41-new-push';
+  driftLayerDialog.secondaryButton.action();
+  await wait();
+  assert.equal(actionCalls.length, 1);
+  assert.equal(panel.error, 'PR 或 Stack 提交已更新，请重新核对后再操作。');
+
+  // Restore layer head, test detail.headSha drift while dialog is open
+  panel.stackLayers[1].headSha = 'sha41';
+  panel.error = '';
+  clearLastDialog();
+  panel.confirmAutoMerge('squash');
+  const driftPrDialog = getLastDialog();
+  assert.ok(driftPrDialog);
+  panel.detail = { ...panel.detail, headSha: 'sha42-new-push' };
+  driftPrDialog.secondaryButton.action();
+  await wait();
+  assert.equal(actionCalls.length, 1);
+  assert.equal(panel.error, 'PR 或 Stack 提交已更新，请重新核对后再操作。');
+
+  // 3. Single unmerged open layer in a stack (lower layers already merged) is allowed for stack auto-merge
+  panel.detail = { ...panel.detail, headSha: 'sha42' };
+  panel.stackLayers = [
+    { number: 41, title: 'Merged', state: 'merged', headSha: '', mergeable: 'unknown', position: 1, isDraft: false },
+    { number: 42, title: 'Top', state: 'open', headSha: 'sha42', mergeable: 'mergeable', position: 2, isDraft: false }
+  ];
+  panel.error = '';
+  clearLastDialog();
+  panel.confirmAutoMerge('squash');
+  const singleLayerDialog = getLastDialog();
+  assert.ok(singleLayerDialog);
+  singleLayerDialog.secondaryButton.action();
+  await wait();
+  assert.equal(actionCalls.length, 2);
+  assert.deepEqual(actionCalls[1].extra, {
+    expectedHeadSha: 'sha42',
+    stackNumber: 7,
+    expectedStackHeads: [{ number: 42, headSha: 'sha42' }]
+  });
+
+  // 4. Draft layer, closed layer, missing stackAutoMerge capability, stale stackFresh all gate stack auto-merge
+  panel.stackLayers = [
+    { number: 41, title: 'Draft base', state: 'open', headSha: 'sha41', mergeable: 'mergeable', position: 1, isDraft: true },
+    { number: 42, title: 'Top', state: 'open', headSha: 'sha42', mergeable: 'mergeable', position: 2, isDraft: false }
+  ];
+  clearLastDialog();
+  panel.confirmAutoMerge();
+  assert.equal(getLastDialog(), undefined);
+  assert.equal(panel.error, '请先将待合并的所有草稿 PR 标记为就绪。');
+
+  panel.stackLayers[0].isDraft = false;
+  panel.stackLayers[0].state = 'closed';
+  clearLastDialog();
+  panel.confirmAutoMerge();
+  assert.equal(getLastDialog(), undefined);
+  assert.equal(panel.error, '请先重新打开下层已关闭的 PR 再操作。');
+
+  panel.stackLayers[0].state = 'open';
+  panel.stackFresh = false;
+  clearLastDialog();
+  panel.confirmAutoMerge();
+  assert.equal(getLastDialog(), undefined);
+  assert.match(panel.error, /刷新/);
+
+  // 5. Cancel stack auto-merge works EVEN WHEN stackFresh === false and headSha === '', sending ONLY stackNumber
+  panel.detail = { ...panel.detail, headSha: '', autoMergeEnabled: true, autoMergeMethod: 'squash' };
+  assert.equal(panel.autoMergeStatusBadgeText(), '自动合并已开启 · squash');
+  panel.error = '';
+  clearLastDialog();
+  panel.confirmDisableAutoMerge();
+  const disableDialog = getLastDialog();
+  assert.ok(disableDialog);
+  assert.equal(disableDialog.title, '取消 Stack 自动合并？');
+  disableDialog.secondaryButton.action();
+  await wait();
+  assert.equal(actionCalls.length, 3);
+  assert.equal(actionCalls[2].action, 'disable-auto-merge');
+  assert.equal(actionCalls[2].mergeMethod, '');
+  assert.deepEqual(actionCalls[2].extra, { stackNumber: 7 });
+  assert.equal('expectedHeadSha' in actionCalls[2].extra, false);
+  assert.equal('expectedStackHeads' in actionCalls[2].extra, false);
+
+  // 6. On stack action error, stackFresh becomes false
+  connection.pullRequestAction = async () => { throw new Error('stack action rejected'); };
+  panel.stackFresh = true;
+  panel.detail = { ...panel.detail, headSha: 'sha42', autoMergeEnabled: false };
+  await panel.runAction('enable-auto-merge', 'squash', {
+    expectedHeadSha: 'sha42',
+    stackNumber: 7,
+    expectedStackHeads: [
+      { number: 41, headSha: 'sha41' },
+      { number: 42, headSha: 'sha42' }
+    ]
+  });
+  assert.equal(panel.stackFresh, false);
+  assert.match(panel.error, /stack action rejected/);
+
+  // 7. When stack refresh fails for a previously confirmed Stack PR, stackNumber is retained for cancel while enable-auto-merge stays blocked;
+  //    for a different unconfirmed PR on a stackActions-capable host, hasStack stays false and single-PR auto-merge is blocked
+  connection.pullRequestAction = async (ref, action, mergeMethod, updateMethod, extra) => {
+    actionCalls.push({ ref, action, mergeMethod, updateMethod, extra });
+    return {};
+  };
+  connection.pullRequestStack = async () => { throw new Error('stack api timeout'); };
+  await panel.open(row(42));
+  assert.equal(panel.stackFresh, false);
+  assert.equal(panel.stackCheckFailed, true);
+  assert.equal(panel.hasStack(), true);
+  assert.equal(panel.stackNumber, 7);
+  assert.equal(panel.canTriggerAutoMerge(), false);
+  clearLastDialog();
+  panel.confirmAutoMerge();
+  assert.equal(getLastDialog(), undefined);
+  assert.match(panel.error, /Stack 状态检查失败/);
+
+  await panel.open(row(43));
+  assert.equal(panel.stackFresh, false);
+  assert.equal(panel.stackCheckFailed, true);
+  assert.equal(panel.hasStack(), false);
+  assert.equal(panel.canTriggerAutoMerge(), false);
+  clearLastDialog();
+  panel.confirmAutoMerge();
+  assert.equal(getLastDialog(), undefined);
+  assert.match(panel.error, /Stack 状态检查失败/);
+
+  // 8. UI renders active badge, stack auto-merge button, disable hint, and wires confirmDisableAutoMerge
+  assert.match(source, /自动合并已开启/);
+  assert.match(source, /开启 Stack 自动合并/);
+  assert.match(source, /取消 Stack 自动合并/);
+  assert.match(source, /取消自动合并/);
+  assert.match(source, /this\.confirmDisableAutoMerge\(\)/);
+  assert.match(source, /this\.autoMergeBlockedReason\(\)/);
+});
+
+test('Finding #2: failed Stack refresh retains confirmed stackNumber for disable-auto-merge, isolates PRs/envs, blocks unknown-number stack cancellation, and clears cache on confirmed non-stack', async () => {
+  const { panel, connection } = harness();
+  const actionCalls = [];
+  connection.config = { environment: { environmentId: 'env-1' } };
+  connection.pullRequestDiff = async () => diff('src/a.ts');
+  connection.pullRequestAction = async (ref, action, mergeMethod, updateMethod, extra) => {
+    actionCalls.push({ ref, action, mergeMethod, updateMethod, extra });
+    return {};
+  };
+  let detailOverride = () => ({});
+  connection.pullRequestDetail = async (ref) => ({
+    ...row(ref.number),
+    title: 'PR ' + ref.number,
+    body: '',
+    state: 'open',
+    draft: false,
+    headSha: 'sha-' + ref.number,
+    mergeMethods: ['squash'],
+    mergeable: 'mergeable',
+    actions: ['merge', 'enable-auto-merge', 'disable-auto-merge'],
+    autoMergeEnabled: true,
+    autoMergeMethod: 'squash',
+    stacks: true,
+    stackActions: true,
+    stackAutoMerge: true,
+    capabilities: { stacks: true, stackActions: true, stackAutoMerge: true },
+    activity: {},
+    ...detailOverride(ref)
+  });
+
+  // 1. Confirm PR #100 belongs to Stack #42 on env-1
+  connection.pullRequestStack = async () => ({
+    stack: {
+      number: 42,
+      base: 'main',
+      layers: [
+        { number: 99, title: 'Base', state: 'open', headSha: 'sha-99', isDraft: false, position: 1 },
+        { number: 100, title: 'Top', state: 'open', headSha: 'sha-100', isDraft: false, position: 2 }
+      ]
+    }
+  });
+  await panel.open(row(100));
+  assert.equal(panel.stackNumber, 42);
+  assert.equal(panel.stackFresh, true);
+  assert.equal(panel.stackCheckFailed, false);
+
+  // Refresh PR #100 when pullRequestStack fails: retains stackNumber=42, keeps stackFresh=false
+  connection.pullRequestStack = async () => { throw new Error('stack api 503'); };
+  await panel.open(row(100));
+  assert.equal(panel.stackNumber, 42);
+  assert.equal(panel.stackFresh, false);
+  assert.equal(panel.stackCheckFailed, true);
+  assert.equal(panel.stackError, 'stack api 503');
+  assert.match(panel.stackLookupNotice(), /Stack #42.*stack api 503/);
+
+  // enable-auto-merge and stack merge stay blocked while stackFresh === false
+  panel.detail = { ...panel.detail, autoMergeEnabled: false };
+  assert.equal(panel.canTriggerAutoMerge(), false);
+  clearLastDialog();
+  panel.confirmAutoMerge();
+  assert.equal(getLastDialog(), undefined);
+  assert.match(panel.error, /Stack 状态检查失败/);
+  assert.equal(panel.stackMergeHeads(), undefined);
+  clearLastDialog();
+  panel.confirmStackMerge();
+  assert.equal(getLastDialog(), undefined);
+  assert.match(panel.error, /Stack 状态检查失败/);
+
+  // disable-auto-merge STILL retains stackNumber=42 (never silently narrows to single PR)
+  panel.detail = { ...panel.detail, autoMergeEnabled: true };
+  panel.error = '';
+  assert.deepEqual(panel.disableAutoMergeTarget(), {
+    allowed: true,
+    stackNumber: 42,
+    isStackCancel: true,
+    reason: ''
+  });
+  clearLastDialog();
+  panel.confirmDisableAutoMerge();
+  const retainedCancelDialog = getLastDialog();
+  assert.ok(retainedCancelDialog);
+  assert.equal(retainedCancelDialog.title, '取消 Stack 自动合并？');
+  assert.match(retainedCancelDialog.message, /Stack #42/);
+  retainedCancelDialog.secondaryButton.action();
+  await wait();
+  assert.equal(actionCalls.length, 1);
+  assert.equal(actionCalls[0].action, 'disable-auto-merge');
+  assert.deepEqual(actionCalls[0].extra, { stackNumber: 42 });
+
+  // Direct runAction('disable-auto-merge') without stackNumber refuses while Stack #42 is retained
+  panel.error = '';
+  await panel.runAction('disable-auto-merge');
+  assert.equal(actionCalls.length, 1);
+  assert.match(panel.error, /Stack #42/);
+
+  // Closing and reopening PR #100 while pullRequestStack still fails still retains Stack #42
+  panel.closeDetail();
+  assert.equal(panel.stackNumber, undefined);
+  await panel.open(row(100));
+  assert.equal(panel.stackNumber, 42);
+  assert.equal(panel.stackFresh, false);
+  assert.equal(panel.stackCheckFailed, true);
+
+  // 2. Switching to a different PR or a different environment does NOT leak Stack #42
+  await panel.open(row(101));
+  assert.equal(panel.stackNumber, undefined);
+  assert.equal(panel.stackCheckFailed, true);
+  assert.equal(panel.disableAutoMergeTarget().stackNumber, undefined);
+
+  connection.config = { environment: { environmentId: 'env-2' } };
+  await panel.open(row(100));
+  assert.equal(panel.stackNumber, undefined);
+  assert.equal(panel.stackCheckFailed, true);
+  assert.equal(panel.disableAutoMergeTarget().stackNumber, undefined);
+
+  // Switching back to env-1 + PR #100 restores Stack #42
+  connection.config = { environment: { environmentId: 'env-1' } };
+  await panel.open(row(100));
+  assert.equal(panel.stackNumber, 42);
+
+  // 3. Known stack membership (row.stackSize > 1) with failed pullRequestStack and no confirmed stackNumber BLOCKS cancellation
+  await panel.open({ ...row(200), stackSize: 3, stackPosition: 2 });
+  assert.equal(panel.stackNumber, undefined);
+  assert.equal(panel.stackFresh, false);
+  assert.equal(panel.stackCheckFailed, true);
+  const blockedTarget = panel.disableAutoMergeTarget();
+  assert.equal(blockedTarget.allowed, false);
+  assert.equal(blockedTarget.stackNumber, undefined);
+  assert.match(blockedTarget.reason, /Stack 信息查询失败.*Stack 编号/);
+  assert.match(panel.stackLookupNotice(), /Stack 信息查询失败.*stack api 503/);
+
+  clearLastDialog();
+  panel.confirmDisableAutoMerge();
+  assert.equal(getLastDialog(), undefined);
+  assert.match(panel.error, /Stack 信息查询失败.*Stack 编号/);
+
+  panel.error = '';
+  await panel.runAction('disable-auto-merge');
+  assert.equal(actionCalls.length, 1);
+  assert.match(panel.error, /Stack 信息查询失败.*Stack 编号/);
+
+  // Known stack membership via detail.autoMergePlan.scope === 'stack' (without stackNumber) ALSO blocks cancellation
+  detailOverride = () => ({ autoMergePlan: { scope: 'stack' } });
+  await panel.open(row(201));
+  assert.equal(panel.stackNumber, undefined);
+  assert.equal(panel.disableAutoMergeTarget().allowed, false);
+  clearLastDialog();
+  panel.confirmDisableAutoMerge();
+  assert.equal(getLastDialog(), undefined);
+  assert.match(panel.error, /Stack 信息查询失败/);
+
+  // Known stackNumber directly on detail.autoMergePlan recovers stack cancel even when pullRequestStack fails
+  detailOverride = () => ({ autoMergePlan: { scope: 'stack', stackNumber: 88 } });
+  await panel.open(row(202));
+  assert.equal(panel.stackNumber, 88);
+  assert.equal(panel.stackFresh, false);
+  assert.deepEqual(panel.disableAutoMergeTarget(), {
+    allowed: true,
+    stackNumber: 88,
+    isStackCancel: true,
+    reason: ''
+  });
+  detailOverride = () => ({});
+
+  // Retrying stack lookup on PR #200 recovers stackNumber=55 and unblocks Stack cancellation
+  await panel.open({ ...row(200), stackSize: 3, stackPosition: 2 });
+  assert.equal(panel.disableAutoMergeTarget().allowed, false);
+  connection.pullRequestStack = async () => ({
+    stack: {
+      number: 55,
+      base: 'main',
+      layers: [
+        { number: 199, title: 'Base', state: 'open', headSha: 'sha-199', position: 1 },
+        { number: 200, title: 'Top', state: 'open', headSha: 'sha-200', position: 2 }
+      ]
+    }
+  });
+  await panel.retryStackLookup();
+  assert.equal(panel.stackNumber, 55);
+  assert.equal(panel.stackFresh, true);
+  assert.equal(panel.stackCheckFailed, false);
+  assert.equal(panel.stackLookupNotice(), '');
+  clearLastDialog();
+  panel.confirmDisableAutoMerge();
+  const recoveredDialog = getLastDialog();
+  assert.ok(recoveredDialog);
+  assert.equal(recoveredDialog.title, '取消 Stack 自动合并？');
+  recoveredDialog.secondaryButton.action();
+  await wait();
+  assert.equal(actionCalls.length, 2);
+  assert.deepEqual(actionCalls[1].extra, { stackNumber: 55 });
+
+  // 4. Confirmed non-stack PR clears stale stack cache and allows single-PR disable-auto-merge
+  connection.pullRequestStack = async () => ({ stack: null });
+  await panel.open(row(100));
+  assert.equal(panel.stackNumber, undefined);
+  assert.equal(panel.stackFresh, true);
+  assert.equal(panel.stackCheckFailed, false);
+  assert.deepEqual(panel.disableAutoMergeTarget(), {
+    allowed: true,
+    stackNumber: undefined,
+    isStackCancel: false,
+    reason: ''
+  });
+  clearLastDialog();
+  panel.confirmDisableAutoMerge();
+  const singleCancelDialog = getLastDialog();
+  assert.ok(singleCancelDialog);
+  assert.equal(singleCancelDialog.title, '取消自动合并？');
+  singleCancelDialog.secondaryButton.action();
+  await wait();
+  assert.equal(actionCalls.length, 3);
+  assert.equal(actionCalls[2].action, 'disable-auto-merge');
+  assert.equal(actionCalls[2].extra, undefined);
+
+  // Subsequent failed refresh on PR #100 does NOT resurrect cleared Stack #42
+  connection.pullRequestStack = async () => { throw new Error('transient error'); };
+  await panel.open(row(100));
+  assert.equal(panel.stackNumber, undefined);
+  assert.equal(panel.stackCheckFailed, true);
+
+  // 5. UI surfaces failed lookup notice + Retry button before offering cancellation and gates cancel button on target.allowed
+  assert.match(source, /this\.stackLookupNotice\(\)/);
+  assert.match(source, /重试 Stack 查询/);
+  assert.match(source, /this\.retryStackLookup\(\)/);
+  assert.match(source, /this\.detail\.actions\.includes\('disable-auto-merge'\) && this\.disableAutoMergeTarget\(\)\.allowed/);
+});
+
+test('Finding #2 Round 2: cached 42 vs fresh autoMergePlan 88 + failed stack lookup blocks cancel, stale open dialogs refuse after stack:null or stackFresh=false, and incomplete stack reply blocks single-PR cancel', async () => {
+  const { panel, connection } = harness();
+  const actionCalls = [];
+  connection.config = { environment: { environmentId: 'env-1' } };
+  connection.pullRequestDiff = async () => diff('src/a.ts');
+  connection.pullRequestAction = async (ref, action, mergeMethod, updateMethod, extra) => {
+    actionCalls.push({ ref, action, mergeMethod, updateMethod, extra });
+    return {};
+  };
+  let detailOverride = () => ({});
+  connection.pullRequestDetail = async (ref) => ({
+    ...row(ref.number),
+    title: 'PR ' + ref.number,
+    body: '',
+    state: 'open',
+    draft: false,
+    headSha: 'sha-' + ref.number,
+    mergeMethods: ['squash'],
+    mergeable: 'mergeable',
+    actions: ['merge', 'enable-auto-merge', 'disable-auto-merge'],
+    autoMergeEnabled: true,
+    autoMergeMethod: 'squash',
+    stacks: true,
+    stackActions: true,
+    stackAutoMerge: true,
+    capabilities: { stacks: true, stackActions: true, stackAutoMerge: true },
+    activity: {},
+    ...detailOverride(ref)
+  });
+
+  // Scenario 1: Cache Stack 42, refresh same PR with autoMergePlan.stackNumber = 88, then fail pullRequestStack -> BLOCKED (never sends 42!)
+  connection.pullRequestStack = async () => ({
+    stack: {
+      number: 42,
+      base: 'main',
+      layers: [
+        { number: 99, title: 'Base', state: 'open', headSha: 'sha-99', isDraft: false, position: 1 },
+        { number: 100, title: 'Top', state: 'open', headSha: 'sha-100', isDraft: false, position: 2 }
+      ]
+    }
+  });
+  await panel.open(row(100));
+  assert.equal(panel.stackNumber, 42);
+  assert.equal(panel.stackFresh, true);
+
+  detailOverride = () => ({ autoMergePlan: { scope: 'stack', stackNumber: 88 } });
+  connection.pullRequestStack = async () => { throw new Error('stack lookup 503'); };
+  await panel.open(row(100));
+  assert.equal(panel.stackNumber, undefined);
+  assert.equal(panel.stackFresh, false);
+  assert.equal(panel.stackCheckFailed, true);
+  const conflictTarget = panel.disableAutoMergeTarget();
+  assert.equal(conflictTarget.allowed, false);
+  assert.equal(conflictTarget.stackNumber, undefined);
+  assert.equal(conflictTarget.reason, 'Stack 编号与最新 PR 详情不一致，请先刷新确认 Stack 后再取消自动合并。');
+
+  clearLastDialog();
+  panel.confirmDisableAutoMerge();
+  assert.equal(getLastDialog(), undefined);
+  assert.equal(panel.error, 'Stack 编号与最新 PR 详情不一致，请先刷新确认 Stack 后再取消自动合并。');
+
+  // Direct runAction with stale 42 or without stackNumber is ALSO refused inside runAction
+  panel.error = '';
+  await panel.runAction('disable-auto-merge', '', { stackNumber: 42 });
+  assert.equal(actionCalls.length, 0);
+  assert.match(panel.error, /不一致/);
+
+  panel.error = '';
+  await panel.runAction('disable-auto-merge');
+  assert.equal(actionCalls.length, 0);
+  assert.match(panel.error, /不一致/);
+
+  // Even a subsequent refresh where autoMergePlan has no stackNumber and pullRequestStack still fails NEVER resurrects stale 42
+  detailOverride = () => ({ autoMergePlan: { scope: 'stack' } });
+  await panel.open(row(100));
+  assert.equal(panel.stackNumber, undefined);
+  assert.equal(panel.disableAutoMergeTarget().allowed, false);
+  assert.equal(actionCalls.length, 0);
+
+  // Recovering with a fresh stack lookup for 88 clears conflict and unblocks Stack 88 cancel
+  detailOverride = () => ({ autoMergePlan: { scope: 'stack', stackNumber: 88 } });
+  connection.pullRequestStack = async () => ({
+    stack: {
+      number: 88,
+      base: 'main',
+      layers: [
+        { number: 99, title: 'Base', state: 'open', headSha: 'sha-99', isDraft: false, position: 1 },
+        { number: 100, title: 'Top', state: 'open', headSha: 'sha-100', isDraft: false, position: 2 }
+      ]
+    }
+  });
+  await panel.retryStackLookup();
+  assert.equal(panel.stackNumber, 88);
+  assert.equal(panel.stackFresh, true);
+  assert.equal(panel.disableAutoMergeTarget().allowed, true);
+  assert.equal(panel.disableAutoMergeTarget().stackNumber, 88);
+
+  // Scenario 2: Existing open cancel dialog for Stack 42 MUST NOT dispatch 42 after refresh reports { stack: null }
+  detailOverride = () => ({});
+  connection.pullRequestStack = async () => ({
+    stack: {
+      number: 42,
+      base: 'main',
+      layers: [
+        { number: 109, title: 'Base', state: 'open', headSha: 'sha-109', isDraft: false, position: 1 },
+        { number: 110, title: 'Top', state: 'open', headSha: 'sha-110', isDraft: false, position: 2 }
+      ]
+    }
+  });
+  await panel.open(row(110));
+  assert.equal(panel.stackNumber, 42);
+  clearLastDialog();
+  panel.confirmDisableAutoMerge();
+  const staleCancelDialog = getLastDialog();
+  assert.ok(staleCancelDialog);
+  assert.match(staleCancelDialog.message, /Stack #42/);
+
+  // Refresh reports explicit non-Stack { stack: null }
+  connection.pullRequestStack = async () => ({ stack: null });
+  await panel.open(row(110));
+  assert.equal(panel.stackNumber, undefined);
+  assert.equal(panel.stackFresh, true);
+
+  // Confirming the stale open cancel dialog is BLOCKED (never dispatches 42!)
+  panel.error = '';
+  staleCancelDialog.secondaryButton.action();
+  await wait();
+  assert.equal(actionCalls.length, 0);
+  assert.match(panel.error, /Stack 状态已变化/);
+
+  // Direct runAction('disable-auto-merge', '', { stackNumber: 42 }) is ALSO blocked when live target is non-stack
+  panel.error = '';
+  await panel.runAction('disable-auto-merge', '', { stackNumber: 42 });
+  assert.equal(actionCalls.length, 0);
+  assert.match(panel.error, /Stack 状态已变化/);
+
+  // Scenario 3: Existing open merge & enable-auto-merge dialogs MUST NOT dispatch when stackFresh becomes false (failed refresh)
+  detailOverride = () => ({ autoMergeEnabled: false });
+  connection.pullRequestStack = async () => ({
+    stack: {
+      number: 42,
+      base: 'main',
+      layers: [
+        { number: 119, title: 'Base', state: 'open', headSha: 'sha-119', isDraft: false, position: 1 },
+        { number: 120, title: 'Top', state: 'open', headSha: 'sha-120', isDraft: false, position: 2 }
+      ]
+    }
+  });
+  await panel.open(row(120));
+  assert.equal(panel.stackNumber, 42);
+  assert.equal(panel.stackFresh, true);
+
+  // Open Stack merge dialog, Stack enable-auto-merge dialog, and single-PR merge dialog while stackFresh === true
+  clearLastDialog();
+  panel.confirmStackMerge();
+  const staleStackMergeDialog = getLastDialog();
+  assert.ok(staleStackMergeDialog);
+
+  clearLastDialog();
+  panel.confirmAutoMerge('squash');
+  const staleAutoMergeDialog = getLastDialog();
+  assert.ok(staleAutoMergeDialog);
+
+  clearLastDialog();
+  panel.confirmMerge('squash');
+  const staleSingleMergeDialog = getLastDialog();
+  assert.ok(staleSingleMergeDialog);
+
+  // Now a refresh fails so stackFresh becomes false (while stackNumber=42 and stackLayers remain retained!)
+  connection.pullRequestStack = async () => { throw new Error('stack timeout'); };
+  await panel.open(row(120));
+  assert.equal(panel.stackNumber, 42);
+  assert.equal(panel.stackFresh, false);
+  assert.equal(panel.stackCheckFailed, true);
+
+  // Confirming ALL THREE stale dialogs is BLOCKED inside runAction — zero RPCs sent!
+  panel.error = '';
+  staleStackMergeDialog.secondaryButton.action();
+  await wait();
+  assert.equal(actionCalls.length, 0);
+  assert.match(panel.error, /尚未刷新完成或已过期/);
+
+  panel.error = '';
+  staleAutoMergeDialog.secondaryButton.action();
+  await wait();
+  assert.equal(actionCalls.length, 0);
+  assert.match(panel.error, /尚未刷新完成或已过期/);
+
+  panel.error = '';
+  staleSingleMergeDialog.secondaryButton.action();
+  await wait();
+  assert.equal(actionCalls.length, 0);
+  assert.match(panel.error, /尚未刷新完成或已过期/);
+
+  // Direct runAction calls while stackFresh === false are ALSO blocked
+  panel.error = '';
+  await panel.runAction('merge', 'squash', {
+    expectedHeadSha: 'sha-120',
+    stackNumber: 42,
+    expectedStackHeads: [
+      { number: 119, headSha: 'sha-119' },
+      { number: 120, headSha: 'sha-120' }
+    ]
+  });
+  assert.equal(actionCalls.length, 0);
+  assert.match(panel.error, /尚未刷新完成或已过期/);
+
+  panel.error = '';
+  await panel.runAction('enable-auto-merge', 'squash', {
+    expectedHeadSha: 'sha-120',
+    stackNumber: 42,
+    expectedStackHeads: [
+      { number: 119, headSha: 'sha-119' },
+      { number: 120, headSha: 'sha-120' }
+    ]
+  });
+  assert.equal(actionCalls.length, 0);
+  assert.match(panel.error, /尚未刷新完成或已过期/);
+
+  // Single-PR enable-auto-merge dialog opened on stack:null is ALSO blocked if stackFresh becomes false or PR joins a stack
+  connection.pullRequestStack = async () => ({ stack: null });
+  await panel.open(row(125));
+  assert.equal(panel.stackNumber, undefined);
+  assert.equal(panel.stackFresh, true);
+  clearLastDialog();
+  panel.confirmAutoMerge('squash');
+  const staleSingleAutoDialog = getLastDialog();
+  assert.ok(staleSingleAutoDialog);
+  connection.pullRequestStack = async () => { throw new Error('stack timeout'); };
+  await panel.open(row(125));
+  assert.equal(panel.stackFresh, false);
+  panel.error = '';
+  staleSingleAutoDialog.secondaryButton.action();
+  await wait();
+  assert.equal(actionCalls.length, 0);
+  assert.match(panel.error, /尚未刷新完成或已过期/);
+
+  connection.pullRequestStack = async () => ({
+    stack: {
+      number: 77,
+      base: 'main',
+      layers: [
+        { number: 124, title: 'Base', state: 'open', headSha: 'sha-124', isDraft: false, position: 1 },
+        { number: 125, title: 'Top', state: 'open', headSha: 'sha-125', isDraft: false, position: 2 }
+      ]
+    }
+  });
+  await panel.open(row(125));
+  assert.equal(panel.stackNumber, 77);
+  assert.equal(panel.stackFresh, true);
+  panel.error = '';
+  staleSingleAutoDialog.secondaryButton.action();
+  await wait();
+  assert.equal(actionCalls.length, 0);
+  assert.match(panel.error, /Stack 状态已变化/);
+
+  // Scenario 4: pullRequestStack reply containing layers (or size > 1) WITHOUT stackNumber is NOT fresh, preserves membership, and BLOCKS single-PR disable-auto-merge
+  detailOverride = () => ({ autoMergeEnabled: true });
+  connection.pullRequestStack = async () => ({
+    layers: [
+      { number: 129, title: 'Base', state: 'open', headSha: 'sha-129', position: 1 },
+      { number: 130, title: 'Top', state: 'open', headSha: 'sha-130', position: 2 }
+    ],
+    stackNumber: undefined
+  });
+  await panel.open(row(130));
+  assert.equal(panel.stackNumber, undefined);
+  assert.equal(panel.stackFresh, false);
+  assert.equal(panel.stackCheckFailed, true);
+  assert.equal(panel.stackError, 'Stack 信息缺少编号，请刷新重试');
+  assert.equal(panel.stackLayers.length, 2);
+  const incompleteTarget = panel.disableAutoMergeTarget();
+  assert.equal(incompleteTarget.allowed, false);
+  assert.equal(incompleteTarget.stackNumber, undefined);
+  assert.match(incompleteTarget.reason, /缺少编号/);
+
+  clearLastDialog();
+  panel.confirmDisableAutoMerge();
+  assert.equal(getLastDialog(), undefined);
+  assert.match(panel.error, /缺少编号/);
+
+  panel.error = '';
+  await panel.runAction('disable-auto-merge');
+  assert.equal(actionCalls.length, 0);
+  assert.match(panel.error, /缺少编号/);
+
+  // Also verify incomplete reply does NOT wipe previously confirmed Stack #42 on PR #120
+  connection.pullRequestStack = async () => ({
+    layers: [
+      { number: 119, title: 'Base', state: 'open', headSha: 'sha-119', position: 1 },
+      { number: 120, title: 'Top', state: 'open', headSha: 'sha-120', position: 2 }
+    ],
+    stackNumber: undefined
+  });
+  await panel.open(row(120));
+  assert.equal(panel.stackFresh, false);
+  assert.equal(panel.stackCheckFailed, true);
+  assert.equal(panel.stackError, 'Stack 信息缺少编号，请刷新重试');
+  assert.equal(panel.stackNumber, 42);
+  assert.equal(panel.disableAutoMergeTarget().isStackCancel, true);
+  assert.equal(panel.disableAutoMergeTarget().stackNumber, 42);
+  // Single-PR cancel without stackNumber is still blocked!
+  panel.error = '';
+  await panel.runAction('disable-auto-merge');
+  assert.equal(actionCalls.length, 0);
+  assert.match(panel.error, /Stack #42/);
+
+  // Also verify size > 1 with empty layers and no stackNumber blocks single-PR cancel
+  connection.pullRequestStack = async () => ({ stack: { size: 2, layers: [] } });
+  await panel.open(row(131));
+  assert.equal(panel.stackFresh, false);
+  assert.equal(panel.stackCheckFailed, true);
+  assert.equal(panel.stackError, 'Stack 信息缺少编号，请刷新重试');
+  assert.equal(panel.disableAutoMergeTarget().allowed, false);
+  panel.error = '';
+  await panel.runAction('disable-auto-merge');
+  assert.equal(actionCalls.length, 0);
+});
+
+test('Round 3 #2: single-PR merge and enable-auto-merge reject stale expectedHeadSha after PR refreshes to a new head', async () => {
+  const { panel, connection } = harness();
+  let currentSha = 'aaa';
+  const actionCalls = [];
+  connection.config = { environment: { environmentId: 'env-1' } };
+  connection.pullRequestDetail = async (ref) => ({
+    ...row(ref.number),
+    title: 'Single PR ' + ref.number,
+    body: '',
+    headSha: currentSha,
+    mergeMethods: ['squash'],
+    mergeable: 'mergeable',
+    actions: ['merge', 'enable-auto-merge'],
+    stackActions: false,
+    capabilities: { stacks: false, stackActions: false, stackAutoMerge: false },
+    activity: {}
+  });
+  connection.pullRequestDiff = async () => diff('src/a.ts');
+  connection.pullRequestStack = async () => ({ stack: null });
+  connection.pullRequestAction = async (ref, action, extra) => {
+    actionCalls.push({ ref, action, extra });
+    return {};
+  };
+
+  await panel.open(row(55));
+  clearLastDialog();
+  panel.confirmMerge('squash');
+  const staleMergeDialog = getLastDialog();
+  assert.ok(staleMergeDialog);
+
+  clearLastDialog();
+  panel.confirmAutoMerge();
+  const staleAutoDialog = getLastDialog();
+  assert.ok(staleAutoDialog);
+
+  // Same PR refreshes to new head 'bbb' before user confirms old dialogs
+  currentSha = 'bbb';
+  await panel.open(row(55));
+  assert.equal(panel.detail.headSha, 'bbb');
+
+  await staleMergeDialog.secondaryButton.action();
+  assert.equal(actionCalls.length, 0, 'stale single-PR merge dialog must not dispatch aaa after refresh to bbb');
+  assert.match(panel.error, /最新提交已更新/);
+
+  panel.error = '';
+  await staleAutoDialog.secondaryButton.action();
+  assert.equal(actionCalls.length, 0, 'stale single-PR enable-auto-merge dialog must not dispatch aaa after refresh to bbb');
+  assert.match(panel.error, /最新提交已更新/);
 });
