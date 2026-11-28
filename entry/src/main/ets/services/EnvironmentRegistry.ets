@@ -4,7 +4,7 @@ import { T3Client, CloudTransport, RouteProbeResult } from './T3Client';
 import { SessionStore } from '../storage/SessionStore';
 import { EnvironmentStore, ProtectedEnvironmentAssets } from '../storage/EnvironmentStore';
 import { ShellCacheStore, ShellCacheStorage } from '../storage/ShellCacheStore';
-import { EnvironmentDirectory, EnvironmentEntry, EnvironmentAssets, RecoveryReference, DirectRoute, environmentRoutes, environmentDirectory, migrateLegacy, savedSession, pullRequestRoutingAllowed } from '../protocol/Environment';
+import { EnvironmentDirectory, EnvironmentEntry, EnvironmentAssets, RecoveryReference, DirectRoute, canRemoveRoute, environmentRoutes, environmentDirectory, migrateLegacy, savedSession, pullRequestRoutingAllowed } from '../protocol/Environment';
 import { CachedShellEntry, RecoveryState, RecoveryStorage, SessionStorage, recoveryState, SavedSession } from '../protocol/Core';
 import { pairingTarget } from '../protocol/Pairing';
 
@@ -504,7 +504,9 @@ export class EnvironmentRegistry {
       const entry = this.entry(localId); const routes = environmentRoutes(entry);
       const removed = routes.find((route: DirectRoute) => route.credentialRef === reference);
       if (!removed) return;
-      if (routes.length === 1) { await this.beginRemoval(localId); return; }
+      if (!canRemoveRoute(routes, reference)) {
+        throw new Error('至少需要保留一条连接路径；如需删除整个环境，请使用“删除环境”并确认。');
+      }
       const client = this.clients.get(localId);
       // An unresolved marker is environment-scoped recovery state, not an in-flight request.
       // Removing one direct route may reconnect elsewhere; whole-environment removal still blocks it.

@@ -551,3 +551,159 @@ test('U3: orderParsedDiffFilesForReview, filterDiffTestFiles, and Review/PR pane
     assert.match(src, /显示测试文件/, name);
   }
 });
+
+test('6A-6 #41761: reviewSubmitInput validates optional expectedHeadSha and mutation pin helpers detect mismatch/stale head', () => {
+  const ref = { projectId: 'p1', repository: 'org/repo', number: 42 };
+  const withoutSha = r5.reviewSubmitInput(ref, 'approve', 'LGTM', []);
+  assert.equal(withoutSha.verdict, 'approve');
+  assert.equal('expectedHeadSha' in withoutSha, false);
+
+  const emptySha = r5.reviewSubmitInput(ref, 'comment', 'note', [], '   ');
+  assert.equal('expectedHeadSha' in emptySha, false);
+
+  const withSha = r5.reviewSubmitInput(ref, 'approve', 'LGTM', [{ path: 'a.ts', body: 'ok' }], '  abc123def456  ');
+  assert.equal(withSha.expectedHeadSha, 'abc123def456');
+  assert.equal(withSha.comments.length, 1);
+
+  assert.throws(() => r5.reviewSubmitInput(ref, 'approve', 'LGTM', [], 'abc 123'), /哈希/);
+  assert.throws(() => r5.reviewSubmitInput(ref, 'approve', 'LGTM', [], 'abc\n123'), /哈希/);
+  assert.throws(() => r5.reviewSubmitInput(ref, 'approve', 'LGTM', [], 'abc\x00123'), /哈希/);
+  assert.throws(() => r5.reviewSubmitInput(ref, 'approve', 'LGTM', [], 'a'.repeat(257)), /哈希/);
+
+  const heads = [{ number: 41, headSha: 'sha-41' }, { number: 42, headSha: 'sha-42' }];
+  const pin = r5.pinPullRequestMutation(' env-1 ', ' pr:org/repo:42 ', ' sha-42 ', 42, heads);
+  assert.deepEqual(pin, {
+    environmentId: 'env-1',
+    prKey: 'pr:org/repo:42',
+    expectedHeadSha: 'sha-42',
+    stackNumber: 42,
+    expectedStackHeads: [{ number: 41, headSha: 'sha-41' }, { number: 42, headSha: 'sha-42' }]
+  });
+  // Mutating original heads array does not mutate pinned snapshot
+  heads[1].headSha = 'mutated-sha';
+  assert.equal(pin.expectedStackHeads[1].headSha, 'sha-42');
+
+  assert.equal(r5.pullRequestPinMatches(pin, 'env-1', 'pr:org/repo:42'), true);
+  assert.equal(r5.pullRequestPinMatches(pin, 'env-2', 'pr:org/repo:42'), false);
+  assert.equal(r5.pullRequestPinMatches(pin, 'env-1', 'pr:org/repo:43'), false);
+  assert.equal(r5.pullRequestPinMatches(r5.pinPullRequestMutation('env-1', '', 'sha-42'), 'env-1', ''), false);
+
+  for (const staleMsg of [
+    'The head is now deadbeef. Review the new commits first.',
+    'Review the new commits first.',
+    'expectedHeadSha mismatch: expected abc123, got def456',
+    'expectedStackHeads mismatch for layer #41',
+    'PR head has changed since review',
+    'head commit is stale',
+    'Pull request head is out of date',
+    'New commit pushed to branch',
+    'Commit updated on remote',
+    'SHA mismatch on target PR',
+    '远端最新提交已变更，请刷新',
+    '目标提交已过期'
+  ]) {
+    assert.equal(r5.isStalePullRequestHeadError(staleMsg), true, staleMsg);
+  }
+  for (const otherMsg of ['', 'Network timeout', 'Permission denied', 'Merge conflict in src/app.ts']) {
+    assert.equal(r5.isStalePullRequestHeadError(otherMsg), false, otherMsg);
+  }
+});
+
+test('F2: pullRequestDetail parses stack capabilities, parsePullRequestStack extracts stackNumber, buildStackMergeHeads requires complete open SHAs, and pullRequestErrorDetail reads RpcFailure.errorMessage', async () => {
+  const wireUrl = new URL('../entry/src/main/ets/protocol/Wire.ts', import.meta.url).href;
+  const wire = await import(wireUrl);
+
+  const detail = r5.pullRequestDetail({
+    number: 42, title: 'Stacked PR', body: '', url: 'u', state: 'open', isDraft: false,
+    repository: 'o/r', projectId: 'p', headBranch: 'feat/2', baseBranch: 'feat/1',
+    additions: 5, deletions: 1, changedFiles: 1, mergeability: 'mergeable', headSha: 'sha42',
+    capabilities: { stacks: true, stackActions: true, stackAutoMerge: true, mergeMethods: ['squash'], review: {} },
+    viewerPermissions: { actions: ['merge'] }
+  });
+  assert.equal(detail.stacks, true);
+  assert.equal(detail.stackActions, true);
+  assert.equal(detail.stackAutoMerge, true);
+  assert.deepEqual(detail.capabilities, { stacks: true, stackActions: true, stackAutoMerge: true });
+
+  const defaultDetail = r5.pullRequestDetail({
+    number: 43, title: 'Plain PR', body: '', url: 'u', state: 'open',
+    repository: 'o/r', projectId: 'p', headBranch: 'feat', baseBranch: 'main',
+    additions: 1, deletions: 0, changedFiles: 1, mergeability: 'mergeable',
+    capabilities: { review: {} }, viewerPermissions: {}
+  });
+  assert.equal(defaultDetail.stacks, false);
+  assert.equal(defaultDetail.stackActions, false);
+  assert.equal(defaultDetail.stackAutoMerge, false);
+  assert.deepEqual(defaultDetail.capabilities, { stacks: false, stackActions: false, stackAutoMerge: false });
+
+  // parsePullRequestStack extracts positive safe integer stack number + layers
+  const stackInfo = r5.parsePullRequestStack({
+    stack: {
+      number: 7,
+      layers: [
+        { number: 40, title: 'Merged base', state: 'merged', headSha: '', position: 1 },
+        { number: 41, title: 'Open base', state: 'open', headSha: ' sha41 ', position: 2 },
+        { number: 42, title: 'Open target', state: 'open', headSha: 'sha42', position: 3 },
+        { number: 43, title: 'Above target', state: 'open', headSha: 'sha43', position: 4 }
+      ]
+    }
+  });
+  assert.equal(stackInfo.number, 7);
+  assert.equal(stackInfo.layers.length, 4);
+  assert.equal(r5.parsePullRequestStack({ stack: { number: 0, layers: [] } }).number, undefined);
+  assert.equal(r5.parsePullRequestStack({ stack: { number: -3, layers: [] } }).number, undefined);
+  assert.equal(r5.parsePullRequestStack({ stack: { number: 1.5, layers: [] } }).number, undefined);
+  assert.deepEqual(r5.parsePullRequestStack({ stack: null }), { number: undefined, layers: [] });
+  assert.equal(r5.parsePullRequestStack({ number: 19, layers: [] }).number, 19);
+
+  // buildStackMergeHeads returns complete trimmed heads up through targetNumber
+  assert.deepEqual(r5.buildStackMergeHeads(stackInfo.layers, 42), [
+    { number: 41, headSha: 'sha41' },
+    { number: 42, headSha: 'sha42' }
+  ]);
+  // Missing SHA on ANY open layer up through target returns undefined (never silently drops)
+  assert.equal(r5.buildStackMergeHeads([
+    { number: 41, title: 'Base', state: 'open', headSha: '   ', mergeable: 'mergeable', position: 1 },
+    { number: 42, title: 'Target', state: 'open', headSha: 'sha42', mergeable: 'mergeable', position: 2 }
+  ], 42), undefined);
+  assert.equal(r5.buildStackMergeHeads([
+    { number: 41, title: 'Base', state: 'open', headSha: 'sha41', mergeable: 'mergeable', position: 1 },
+    { number: 42, title: 'Target', state: 'open', headSha: '', mergeable: 'mergeable', position: 2 }
+  ], 42), undefined);
+  // Closed unmerged predecessor in open -> closed -> open stack must return undefined (never skip closed layer)
+  assert.equal(r5.buildStackMergeHeads([
+    { number: 1, title: 'Open base', state: 'open', headSha: 'sha1', mergeable: 'mergeable', position: 1 },
+    { number: 2, title: 'Closed middle', state: 'closed', headSha: 'sha2', mergeable: 'unknown', position: 2 },
+    { number: 3, title: 'Open target', state: 'open', headSha: 'sha3', mergeable: 'mergeable', position: 3 }
+  ], 3), undefined);
+  // Non-member or fewer than 2 open layers returns undefined
+  assert.equal(r5.buildStackMergeHeads(stackInfo.layers, 999), undefined);
+  assert.equal(r5.buildStackMergeHeads(stackInfo.layers, 41), undefined);
+  assert.equal(r5.buildStackMergeHeads(stackInfo.layers, 40), undefined);
+
+  // pullRequestErrorDetail prefers RpcFailure.errorMessage over generic wrapper message
+  const rpcErr = new wire.RpcFailure(
+    '服务端拒绝请求或任务失败，请在远端服务端核对详情',
+    true,
+    'PullRequestError',
+    'stale_head',
+    '  The head is now deadbeef. Review the new commits first.  '
+  );
+  assert.equal(r5.pullRequestErrorDetail(rpcErr), 'The head is now deadbeef. Review the new commits first.');
+  assert.equal(r5.isStalePullRequestHeadError(r5.pullRequestErrorDetail(rpcErr)), true);
+
+  assert.equal(
+    r5.pullRequestErrorDetail({
+      message: '服务端拒绝请求或任务失败，请在远端服务端核对详情',
+      errorMessage: 'The head is now 9999aaaa. Review the new commits first.'
+    }),
+    'The head is now 9999aaaa. Review the new commits first.'
+  );
+  assert.equal(
+    r5.pullRequestErrorDetail({ message: '  fallback message  ', errorMessage: '   ' }),
+    'fallback message'
+  );
+  assert.equal(r5.pullRequestErrorDetail(new Error('plain error')), 'plain error');
+  assert.equal(r5.pullRequestErrorDetail(undefined), '');
+  assert.equal(r5.pullRequestErrorDetail({}), '');
+});

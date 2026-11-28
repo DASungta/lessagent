@@ -23,6 +23,11 @@ const markdownMediaCacheUrl = 'data:text/javascript;base64,' + Buffer.from(ts.tr
     .replace("'../protocol/Markdown'", JSON.stringify(markdownUrl)),
   { compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 } }
 ).outputText).toString('base64');
+const worktreeSettingsUrl = 'data:text/javascript;base64,' + Buffer.from(ts.transpileModule(
+  (await readFile(new URL('../entry/src/main/ets/protocol/WorktreeSettings.ts', import.meta.url), 'utf8'))
+    .replace("'./Wire'", JSON.stringify(wire)),
+  { compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 } }
+).outputText).toString('base64');
 let moduleId = 0;
 async function setup(options = {}) {
   const requests = [];
@@ -31,9 +36,17 @@ async function setup(options = {}) {
   let destroyed = 0;
   let socket;
   const kit = {
-    util: { generateRandomUUID: () => 'test-' + Math.random().toString(36).slice(2) },
+    util: {
+      generateRandomUUID: () => 'test-' + Math.random().toString(36).slice(2),
+      TextDecoder: {
+        create: (_enc, opts) => {
+          const dec = new TextDecoder('utf-8', opts);
+          return { decodeToString: (bytes) => dec.decode(bytes) };
+        }
+      }
+    },
     http: {
-      RequestMethod: { GET: 'GET', POST: 'POST' }, HttpDataType: { STRING: 'string' },
+      RequestMethod: { GET: 'GET', POST: 'POST' }, HttpDataType: { STRING: 'string', ARRAY_BUFFER: 'arraybuffer' },
       createHttp: () => ({
         request: async (url, args) => {
           requests.push({ url, args });
@@ -42,6 +55,10 @@ async function setup(options = {}) {
           }
           if (args.method === 'POST' && args.extraData === '') {
             throw Object.assign(new Error('Invalid extraData'), { code: 401 });
+          }
+          if (url.includes('/api/assets/')) {
+            if (options.onAssetRequest) return await options.onAssetRequest(url, args);
+            return { responseCode: 200, result: new Uint8Array([1, 2, 3]).buffer };
           }
           let value;
           let status = 200;
@@ -130,6 +147,7 @@ async function setup(options = {}) {
                 providers: options.providers ?? [],
                 ...(options.secretRequestReferences ? {secretRequestReferences:true} : {}),
                 settings: options.settings ?? {linkedEnvironmentsEnabled:options.peerLinks===true},
+                ...(options.managedPolicy ? {managedPolicy: options.managedPolicy} : {}),
                 ...(options.newProjectsRoot ? {newProjectsRoot: options.newProjectsRoot} : {}),
                 ...(options.scratchWorkspaceRoot ? {scratchWorkspaceRoot: options.scratchWorkspaceRoot} : {})
               };
@@ -183,7 +201,7 @@ async function setup(options = {}) {
                   currentSocket.emit({ _tag: 'Exit', requestId: value.id, exit: { _tag: 'Failure', cause: { _id: 'Cause', reasons: [{ _tag: 'Fail', error: { _tag: 'SecretRequestError', reason: options.secretFailureReason } }] } } });
                   return;
                 }
-                const result = value.tag === 'assets.createUrl' ? {relativeUrl:'/api/assets/synthetic',expiresAt:Date.now()+120000,imageDimensions:{width:1260,height:2720}} : value.tag === 'orchestration.launchThread' ? {threadId: options.launchIdentity ?? value.payload.threadId, projection:{},resumed:false} : value.tag === 'attachments.createUploadUrl' ? {attachmentId:'pending-test',relativeUrl:options.uploadPath ?? '/api/attachments/upload/signed.token',expiresAt:Date.now()+60000} : value.tag === 'server.getConfig' ? configPayload : value.tag === 'peerLinks.list' ? {links:[{environmentId:'peer',label:'Synthetic peer',status:'reachable',expiresAt:new Date(Date.now()+86400000).toISOString(),lastError:null}]} : { sequence: 11 };
+                const result = value.tag === 'assets.createUrl' ? {relativeUrl:'/api/assets/synthetic.sig/file.png',expiresAt:Date.now()+120000,imageDimensions:{width:1260,height:2720}} : value.tag === 'orchestration.launchThread' ? {threadId: options.launchIdentity ?? value.payload.threadId, projection:{},resumed:false} : value.tag === 'attachments.createUploadUrl' ? {attachmentId:'pending-test',relativeUrl:options.uploadPath ?? '/api/attachments/upload/signed.token',expiresAt:Date.now()+60000} : value.tag === 'server.getConfig' ? configPayload : value.tag === 'peerLinks.list' ? {links:[{environmentId:'peer',label:'Synthetic peer',status:'reachable',expiresAt:new Date(Date.now()+86400000).toISOString(),lastError:null}]} : { sequence: 11 };
                 currentSocket.emit({ _tag: 'Exit', requestId: value.id, exit: { _tag: 'Success', value: result } });
               }
             });
@@ -216,6 +234,7 @@ async function setup(options = {}) {
     .replace("'../protocol/Files'", JSON.stringify(filesUrl))
     .replace("'../protocol/Markdown'", JSON.stringify(markdownUrl))
     .replace("'./MarkdownMediaCache'", JSON.stringify(markdownMediaCacheUrl))
+    .replace("'../protocol/WorktreeSettings'", JSON.stringify(worktreeSettingsUrl))
     .replace("'../protocol/HtmlRender'", JSON.stringify(htmlRenderUrl))
     .replace("'../protocol/ServerClock'", JSON.stringify(serverClockUrl))
     .replace("'../protocol/AgentFeedback'", JSON.stringify(agentFeedbackUrl))
@@ -763,6 +782,7 @@ test('usage-limit recovery uses the projected run and reset time',async()=>{
 
 test('secret references use the configured provider and never send a typed value',async()=>{
  const {client,frames}=await setup({providers:[],secretRequestReferences:true,
+  sessionState:{authenticated:true,permissions:['access:read','providers:manage']},
   settings:{secretProviders:{vault:{kind:'vault',label:'Vault'}}}});
  try{
   await client.connect('https://test','synthetic');
@@ -774,6 +794,72 @@ test('secret references use the configured provider and never send a typed value
     answer:{type:'reference',reference:{provider:'vault',reference:'apps/example'}}});
   assert.ok(!JSON.stringify(frame.payload).includes('secretValue'));
  }finally{client.disconnect()}
+});
+test('secretReference enforces fail-closed providers:manage scope and passes through server EnvironmentAuthorizationError',async()=>{
+ // 1. Unknown / loading sessionAccess (undefined) -> throws and sends NO RPC
+ const loading=await setup({
+  providers:[],
+  secretRequestReferences:true,
+  settings:{secretProviders:{vault:{kind:'vault',label:'Vault'}}},
+  waitAccess:()=>new Promise(()=>{})
+ });
+ try{
+  await loading.client.connect('https://test','synthetic');
+  await loading.client.watch('thread-sec-loading');await new Promise(setImmediate);
+  assert.equal(loading.client.sessionAccess,undefined);
+  loading.client.thread.items=[{id:'sec-1',type:'secret_request',secretStatus:'pending',label:'Key',reason:'Need',visibility:'local'}];
+  await assert.rejects(
+   ()=>loading.client.secretReference('sec-1','vault','apps/example'),
+   /当前连接没有管理秘密引用的权限，请直接输入敏感值/
+  );
+  assert.equal(loading.frames.filter(v=>v.tag==='secrets.answerRequest').length,0);
+ }finally{loading.client.disconnect()}
+
+ // 2. Session missing providers:manage (false) -> throws and sends NO RPC
+ const denied=await setup({
+  providers:[],
+  secretRequestReferences:true,
+  sessionState:{authenticated:true,permissions:['access:read','orchestration:operate']},
+  settings:{secretProviders:{vault:{kind:'vault',label:'Vault'}}}
+ });
+ try{
+  await denied.client.connect('https://test','synthetic');
+  await denied.client.watch('thread-sec-denied');await new Promise(setImmediate);
+  denied.client.thread.items=[{id:'sec-2',type:'secret_request',secretStatus:'pending',label:'Key',reason:'Need',visibility:'local'}];
+  await assert.rejects(
+   ()=>denied.client.secretReference('sec-2','vault','apps/example'),
+   /当前连接没有管理秘密引用的权限，请直接输入敏感值/
+  );
+  assert.equal(denied.frames.filter(v=>v.tag==='secrets.answerRequest').length,0);
+ }finally{denied.client.disconnect()}
+
+ // 3. Runtime server revocation (EnvironmentAuthorizationError) -> passes through original server reason
+ const revoked=await setup({
+  providers:[],
+  secretRequestReferences:true,
+  sessionState:{authenticated:true,permissions:['access:read','providers:manage']},
+  settings:{secretProviders:{vault:{kind:'vault',label:'Vault'}}},
+  onRequest:(frame,sock)=>{
+   if(frame.tag==='secrets.answerRequest'){
+    sock.emit({_tag:'Exit',requestId:frame.id,exit:{_tag:'Failure',cause:{
+     _id:'Cause',
+     reasons:[{_tag:'Fail',error:{_tag:'EnvironmentAuthorizationError',message:'Scope providers:manage revoked by policy'}}]
+    }}});
+    return 'handled';
+   }
+   return undefined;
+  }
+ });
+ try{
+  await revoked.client.connect('https://test','synthetic');
+  await revoked.client.watch('thread-sec-revoked');await new Promise(setImmediate);
+  revoked.client.thread.items=[{id:'sec-3',type:'secret_request',secretStatus:'pending',label:'Key',reason:'Need',visibility:'local'}];
+  await assert.rejects(
+   ()=>revoked.client.secretReference('sec-3','vault','apps/example'),
+   /Scope providers:manage revoked by policy/
+  );
+  assert.equal(revoked.frames.filter(v=>v.tag==='secrets.answerRequest').length,1);
+ }finally{revoked.client.disconnect()}
 });
 test('multi-field secret requests submit trimmed values, reject references, and map fields_mismatch errors',async()=>{
  const {client,frames}=await setup({providers:[],secretRequestReferences:true,
@@ -906,7 +992,7 @@ test('markdownMediaUrl resolves host absolute paths, relative paths and caches s
   assert.equal(s.frames.filter(f=>f.tag==='assets.createUrl').length,0);
 
   const abs=await s.client.markdownMediaUrl('/Users/zhangyc/.local/share/shot.jpeg','/repo');
-  assert.equal(abs.url,'https://test/api/assets/synthetic');
+  assert.equal(abs.url,'https://test/api/assets/synthetic.sig/file.png');
   assert.equal(abs.width,1260);
   assert.equal(abs.height,2720);
   assert.deepEqual(s.frames.filter(f=>f.tag==='assets.createUrl').at(-1).payload.resource,{
@@ -2499,7 +2585,7 @@ test('htmlRenderUrl, filePreviewUrl, and fileMetadataKind use inline attachment,
     await new Promise(setImmediate);
 
     const renderUrl = await s.client.htmlRenderUrl('thread-html-abc-html', 'Upstream Report');
-    assert.equal(renderUrl, 'https://test/api/assets/synthetic');
+    assert.equal(renderUrl, 'https://test/api/assets/synthetic.sig/file.png');
     const renderReq = s.frames.filter((f) => f.tag === 'assets.createUrl').at(-1);
     assert.deepEqual(renderReq.payload.resource, {
       _tag: 'attachment',
@@ -2850,5 +2936,767 @@ test('L4: T3Client.linkPeerEnvironment sends peerLinks.link payload and propagat
     assert.equal(mapped.detail, 'other machine answered');
   } finally {
     s.client.disconnect();
+  }
+});
+
+test('6A-1: downloadFullWorkspaceText and mcpAppAssetUrl require valid relativeUrl+expiresAt and guard rpc changes', async () => {
+  let assetResponse = { relativeUrl: '/api/assets/signed-ok.sig/readme.txt', expiresAt: Date.now() + 120000 };
+  let holdAsset = null;
+  const appRef = {
+    attachmentId: 'att-mcp-1',
+    server: 'demo',
+    tool: 'render',
+    resourceUri: 'ui://demo/widget',
+    title: 'Widget'
+  };
+  const s = await setup({
+    onRequest: (frame, sock) => {
+      if (frame.tag === 'assets.createUrl') {
+        if (holdAsset) {
+          const resolveNow = () => sock.emit({ _tag: 'Exit', requestId: frame.id, exit: { _tag: 'Success', value: assetResponse } });
+          holdAsset(resolveNow);
+          return 'handled';
+        }
+        sock.emit({ _tag: 'Exit', requestId: frame.id, exit: { _tag: 'Success', value: assetResponse } });
+        return 'handled';
+      }
+      return undefined;
+    },
+    onAssetRequest: async () => ({
+      responseCode: 200,
+      result: new TextEncoder().encode('hello workspace utf-8').buffer
+    })
+  });
+  try {
+    await s.client.connect('https://test', 'synthetic');
+    await s.client.watch('thread-assets');
+    await new Promise(setImmediate);
+
+    // Happy paths use relativeUrl + expiresAt
+    const fullText = await s.client.downloadFullWorkspaceText('/repo', 'README.md');
+    assert.equal(fullText, 'hello workspace utf-8');
+    assert.equal(s.requests.at(-1).url, 'https://test/api/assets/signed-ok.sig/readme.txt');
+
+    assetResponse = { relativeUrl: '/api/assets/app-ok.sig/widget.html', expiresAt: Date.now() + 120000 };
+    const appUrl = await s.client.mcpAppAssetUrl(appRef);
+    assert.equal(appUrl, 'https://test/api/assets/app-ok.sig/widget.html');
+
+    // Reject responses that only provide result.url (missing relativeUrl)
+    assetResponse = { url: '/api/assets/legacy.sig/file.txt', expiresAt: Date.now() + 120000 };
+    await assert.rejects(() => s.client.downloadFullWorkspaceText('/repo', 'README.md'), /协议格式错误/);
+    await assert.rejects(() => s.client.mcpAppAssetUrl(appRef), /协议格式错误/);
+
+    // Reject missing/invalid expiresAt
+    assetResponse = { relativeUrl: '/api/assets/no-exp.sig/file.txt' };
+    await assert.rejects(() => s.client.downloadFullWorkspaceText('/repo', 'README.md'), /文件链接已过期/);
+    await assert.rejects(() => s.client.mcpAppAssetUrl(appRef), /应用链接已过期/);
+
+    // Reject invalid relativeUrl (traversal, query, fragment)
+    for (const badRelative of [
+      '/api/assets/../etc/passwd',
+      '/api/assets/sig/file.png?token=1',
+      '/api/assets/sig/file.png#frag'
+    ]) {
+      assetResponse = { relativeUrl: badRelative, expiresAt: Date.now() + 120000 };
+      await assert.rejects(() => s.client.downloadFullWorkspaceText('/repo', 'README.md'), /资源链接无效/);
+      await assert.rejects(() => s.client.mcpAppAssetUrl(appRef), /资源链接无效/);
+    }
+
+    // Connection change guard: downloadFullWorkspaceText returns undefined without fetching HTTP
+    assetResponse = { relativeUrl: '/api/assets/after-swap.sig/readme.txt', expiresAt: Date.now() + 120000 };
+    let releaseDownload;
+    holdAsset = (fn) => { releaseDownload = fn; };
+    const httpCountBefore = s.requests.length;
+    const pendingDownload = s.client.downloadFullWorkspaceText('/repo', 'README.md');
+    await new Promise(setImmediate);
+    const originalRpc = s.client.rpc;
+    s.client.rpc = { request: () => Promise.reject(new Error('swapped')) };
+    releaseDownload();
+    assert.equal(await pendingDownload, undefined);
+    assert.equal(s.requests.length, httpCountBefore);
+
+    // Restore rpc and verify mcpAppAssetUrl rejects on rpc swap
+    s.client.rpc = originalRpc;
+    let releaseApp;
+    holdAsset = (fn) => { releaseApp = fn; };
+    const pendingApp = s.client.mcpAppAssetUrl(appRef);
+    await new Promise(setImmediate);
+    s.client.rpc = { request: () => Promise.reject(new Error('swapped')) };
+    releaseApp();
+    await assert.rejects(() => pendingApp, /连接已变更/);
+    s.client.rpc = originalRpc;
+  } finally {
+    s.client.disconnect();
+  }
+});
+
+test('6A-1: createGuestShare continues reading result.url unchanged', async () => {
+  const s = await setup({
+    onRequest: (frame, sock) => {
+      if (frame.tag === 'guestShare.create') {
+        sock.emit({
+          _tag: 'Exit',
+          requestId: frame.id,
+          exit: { _tag: 'Success', value: { url: 'https://test/share/guest-share-token' } }
+        });
+        return 'handled';
+      }
+      return undefined;
+    }
+  });
+  try {
+    await s.client.connect('https://test', 'synthetic');
+    await s.client.watch('thread-guest');
+    await new Promise(setImmediate);
+    const shareUrl = await s.client.createGuestShare();
+    assert.equal(shareUrl, 'https://test/share/guest-share-token');
+  } finally {
+    s.client.disconnect();
+  }
+});
+
+test('6A-1: downloadUrlBytes 403/410 evicts stale signed URL from mediaCache so next markdownMediaUrl re-mints', async () => {
+  let mintCount = 0;
+  let assetStatus = 403;
+  const s = await setup({
+    onRequest: (frame, sock) => {
+      if (frame.tag === 'assets.createUrl') {
+        mintCount += 1;
+        sock.emit({
+          _tag: 'Exit',
+          requestId: frame.id,
+          exit: {
+            _tag: 'Success',
+            value: {
+              relativeUrl: `/api/assets/token-v${mintCount}.sig/shot.png`,
+              expiresAt: Date.now() + 300000,
+              imageDimensions: { width: 800, height: 600 }
+            }
+          }
+        });
+        return 'handled';
+      }
+      return undefined;
+    },
+    onAssetRequest: async () => {
+      if (assetStatus !== 200) {
+        return { responseCode: assetStatus, result: new ArrayBuffer(0) };
+      }
+      return { responseCode: 200, result: new Uint8Array([9, 8, 7]).buffer };
+    }
+  });
+  try {
+    await s.client.connect('https://test', 'synthetic');
+    await s.client.watch('thread-media-evict');
+    await new Promise(setImmediate);
+
+    const first = await s.client.markdownMediaUrl('/Users/demo/shot.png', '/repo');
+    assert.equal(first.url, 'https://test/api/assets/token-v1.sig/shot.png');
+    assert.equal(mintCount, 1);
+
+    // Cache hit before rejection
+    const cached = await s.client.markdownMediaUrl('/Users/demo/shot.png', '/repo');
+    assert.equal(cached.url, first.url);
+    assert.equal(mintCount, 1);
+
+    // 403 evicts stale URL from mediaCache
+    assetStatus = 403;
+    await assert.rejects(() => s.client.downloadUrlBytes(first.url), /媒体下载失败（403）/);
+    const second = await s.client.markdownMediaUrl('/Users/demo/shot.png', '/repo');
+    assert.equal(second.url, 'https://test/api/assets/token-v2.sig/shot.png');
+    assert.equal(mintCount, 2);
+
+    // 410 also evicts stale URL from mediaCache
+    assetStatus = 410;
+    await assert.rejects(() => s.client.downloadUrlBytes(second.url), /媒体下载失败（410）/);
+    const third = await s.client.markdownMediaUrl('/Users/demo/shot.png', '/repo');
+    assert.equal(third.url, 'https://test/api/assets/token-v3.sig/shot.png');
+    assert.equal(mintCount, 3);
+
+    // Direct helper evictMarkdownMediaUrl returns true once, then false, and forces re-mint
+    assert.equal(s.client.evictMarkdownMediaUrl(third.url), true);
+    assert.equal(s.client.evictMarkdownMediaUrl(third.url), false);
+    const fourth = await s.client.markdownMediaUrl('/Users/demo/shot.png', '/repo');
+    assert.equal(fourth.url, 'https://test/api/assets/token-v4.sig/shot.png');
+    assert.equal(mintCount, 4);
+
+    // 200 succeeds cleanly
+    assetStatus = 200;
+    const bytes = await s.client.downloadUrlBytes(fourth.url);
+    assert.equal(bytes.byteLength, 3);
+  } finally {
+    s.client.disconnect();
+  }
+});
+
+test('6A-6: pullRequestReview forwards expectedHeadSha when supplied and omits it when empty', async () => {
+  const s = await setup();
+  try {
+    await s.client.connect('https://test', 'synthetic');
+    const ref = { provider: 'github', host: 'github.com', repository: 'acme/app', number: 42 };
+
+    await s.client.pullRequestReview(ref, 'approve', 'Looks good', [], 'deadbeef1234567890');
+    const withSha = s.frames.filter((f) => f.tag === 'pullRequests.submitReview').at(-1).payload;
+    assert.equal(withSha.verdict, 'approve');
+    assert.equal(withSha.body, 'Looks good');
+    assert.equal(withSha.expectedHeadSha, 'deadbeef1234567890');
+
+    await s.client.pullRequestReview(ref, 'comment', 'Note', []);
+    const withoutSha = s.frames.filter((f) => f.tag === 'pullRequests.submitReview').at(-1).payload;
+    assert.equal(withoutSha.verdict, 'comment');
+    assert.equal('expectedHeadSha' in withoutSha, false);
+
+    await s.client.pullRequestReview(ref, 'request-changes', 'Fix', [], '   ');
+    const withBlankSha = s.frames.filter((f) => f.tag === 'pullRequests.submitReview').at(-1).payload;
+    assert.equal('expectedHeadSha' in withBlankSha, false);
+  } finally {
+    s.client.disconnect();
+  }
+});
+
+test('6A-5: worktree launch preflight blocks org policy / unapproved layout commands, allows empty or older servers, and formats server TaskFolderError', async () => {
+  const providers = [{ instanceId: 'codex', driver: 'codex', enabled: true, installed: true, models: [{ slug: 'gpt-5', name: 'GPT-5' }] }];
+  const settings = { modelSelection: { instanceId: 'codex', model: 'gpt-5' }, runtimeMode: 'approval-required', interactionMode: 'default' };
+  const worktreeWorkspace = { mode: 'worktree', branch: 'main', worktreePath: '', startFromOrigin: true };
+
+  // 1. Org policy disabled + project has layout commands -> blocks BEFORE launchThread, zero provisional thread/recovery
+  const policyBlocked = await setup({
+    providers,
+    sessionState: { authenticated: true, permissions: ['access:read', 'filesystem:read', 'orchestration:operate'] },
+    managedPolicy: { organization: 'Acme Corp', limits: { worktreeLayoutCommands: false } },
+    onRequest: (frame, sock) => {
+      if (frame.tag === 'workspace.layoutCommands') {
+        sock.emit({
+          _tag: 'Exit',
+          requestId: frame.id,
+          exit: { _tag: 'Success', value: { commands: [{ kind: 'create', command: 'pnpm install', approved: true }] } }
+        });
+        return 'handled';
+      }
+      return undefined;
+    }
+  });
+  try {
+    await policyBlocked.client.connect('https://test', 'synthetic');
+    await new Promise(setImmediate);
+    policyBlocked.client.draftScope = 'draft:proj-1';
+    await assert.rejects(
+      () => policyBlocked.client.launch('proj-1', 'Do work', settings, worktreeWorkspace),
+      /Acme Corp.*组织策略已禁用项目工作树布局命令/
+    );
+    assert.equal(policyBlocked.frames.filter((f) => f.tag === 'orchestration.launchThread').length, 0);
+    assert.equal(policyBlocked.client.thread, undefined);
+    assert.equal(policyBlocked.client.recovery, undefined);
+    assert.equal(policyBlocked.client.draftScope, 'draft:proj-1');
+  } finally {
+    policyBlocked.client.disconnect();
+  }
+
+  // 2. Project has unapproved layout commands -> blocks with approval guidance BEFORE launchThread
+  const unapproved = await setup({
+    providers,
+    sessionState: { authenticated: true, permissions: ['access:read', 'filesystem:read', 'orchestration:operate'] },
+    onRequest: (frame, sock) => {
+      if (frame.tag === 'workspace.layoutCommands') {
+        sock.emit({
+          _tag: 'Exit',
+          requestId: frame.id,
+          exit: { _tag: 'Success', value: { commands: [{ kind: 'create', command: 'npm ci', approved: false }] } }
+        });
+        return 'handled';
+      }
+      return undefined;
+    }
+  });
+  try {
+    await unapproved.client.connect('https://test', 'synthetic');
+    await new Promise(setImmediate);
+    await assert.rejects(
+      () => unapproved.client.launch('proj-2', 'Do work', settings, worktreeWorkspace),
+      /尚未批准的工作树布局命令/
+    );
+    assert.equal(unapproved.frames.filter((f) => f.tag === 'orchestration.launchThread').length, 0);
+    assert.equal(unapproved.client.thread, undefined);
+    assert.equal(unapproved.client.recovery, undefined);
+  } finally {
+    unapproved.client.disconnect();
+  }
+
+  // 3b. Approved create + unapproved remove -> proceeds with launchThread (creation only checks kind === 'create')
+  const removeUnapproved = await setup({
+    providers,
+    sessionState: { authenticated: true, permissions: ['access:read', 'filesystem:read', 'orchestration:operate'] },
+    onRequest: (frame, sock) => {
+      if (frame.tag === 'workspace.layoutCommands') {
+        sock.emit({
+          _tag: 'Exit',
+          requestId: frame.id,
+          exit: {
+            _tag: 'Success',
+            value: {
+              commands: [
+                { kind: 'create', command: 'pnpm install', approved: true },
+                { kind: 'remove', command: 'rm -rf .cache', approved: false }
+              ]
+            }
+          }
+        });
+        return 'handled';
+      }
+      return undefined;
+    }
+  });
+  try {
+    await removeUnapproved.client.connect('https://test', 'synthetic');
+    await new Promise(setImmediate);
+    const threadId = await removeUnapproved.client.launch('proj-3b', 'Do work', settings, worktreeWorkspace);
+    assert.ok(threadId);
+    assert.equal(removeUnapproved.frames.filter((f) => f.tag === 'orchestration.launchThread').length, 1);
+  } finally {
+    removeUnapproved.client.disconnect();
+  }
+
+  // 3. Org policy disabled + project has NO layout commands (commands: []) -> proceeds with launchThread
+  const policyEmpty = await setup({
+    providers,
+    sessionState: { authenticated: true, permissions: ['access:read', 'filesystem:read', 'orchestration:operate'] },
+    managedPolicy: { organization: 'Acme Corp', limits: { worktreeLayoutCommands: false } },
+    onRequest: (frame, sock) => {
+      if (frame.tag === 'workspace.layoutCommands') {
+        sock.emit({ _tag: 'Exit', requestId: frame.id, exit: { _tag: 'Success', value: { commands: [] } } });
+        return 'handled';
+      }
+      return undefined;
+    }
+  });
+  try {
+    await policyEmpty.client.connect('https://test', 'synthetic');
+    await new Promise(setImmediate);
+    const threadId = await policyEmpty.client.launch('proj-3', 'Do work', settings, worktreeWorkspace);
+    assert.ok(threadId);
+    assert.equal(policyEmpty.frames.filter((f) => f.tag === 'orchestration.launchThread').length, 1);
+  } finally {
+    policyEmpty.client.disconnect();
+  }
+
+  // 4. Older server rejecting workspace.layoutCommands -> falls through gracefully to launchThread
+  const olderServer = await setup({
+    providers,
+    sessionState: { authenticated: true, permissions: ['access:read', 'filesystem:read', 'orchestration:operate'] },
+    onRequest: (frame, sock) => {
+      if (frame.tag === 'workspace.layoutCommands') {
+        sock.emit({
+          _tag: 'Exit',
+          requestId: frame.id,
+          exit: { _tag: 'Failure', cause: { _tag: 'Fail', error: { message: 'unknown method' } } }
+        });
+        return 'handled';
+      }
+      return undefined;
+    }
+  });
+  try {
+    await olderServer.client.connect('https://test', 'synthetic');
+    await new Promise(setImmediate);
+    const threadId = await olderServer.client.launch('proj-4', 'Do work', settings, worktreeWorkspace);
+    assert.ok(threadId);
+    assert.equal(olderServer.frames.filter((f) => f.tag === 'orchestration.launchThread').length, 1);
+  } finally {
+    olderServer.client.disconnect();
+  }
+
+  // 5. Server rejecting orchestration.launchThread with TaskFolderError -> drops provisional recovery/thread & surfaces Chinese guidance
+  let clears = 0;
+  let savedRecovery = undefined;
+  const serverReject = await setup({
+    providers,
+    sessionState: { authenticated: true, permissions: ['access:read', 'orchestration:operate'] },
+    recoveryStore: {
+      async load() { return savedRecovery; },
+      async save(v) { savedRecovery = structuredClone(v); },
+      async clear() { clears += 1; savedRecovery = undefined; }
+    },
+    onRequest: (frame, sock) => {
+      if (frame.tag === 'orchestration.launchThread') {
+        sock.emit({
+          _tag: 'Exit',
+          requestId: frame.id,
+          exit: {
+            _tag: 'Failure',
+            cause: {
+              _id: 'Cause',
+              reasons: [{
+                _tag: 'Fail',
+                error: {
+                  _tag: 'TaskFolderError',
+                  message: 'Project worktreeLayout commands in t3.json cannot run because nobody has approved them yet.'
+                }
+              }]
+            }
+          }
+        });
+        return 'handled';
+      }
+      return undefined;
+    }
+  });
+  try {
+    await serverReject.client.connect('https://test', 'synthetic');
+    await new Promise(setImmediate);
+    await assert.rejects(
+      () => serverReject.client.launch('proj-5', 'Do work', settings, worktreeWorkspace),
+      /尚未批准的工作树布局命令/
+    );
+    assert.equal(serverReject.client.thread, undefined);
+    assert.equal(serverReject.client.recovery, undefined);
+    assert.ok(clears >= 1);
+  } finally {
+    serverReject.client.disconnect();
+  }
+});
+
+test('F4-1: sendMcpAppMessage binds to confirmed thread and never sends or clears staged composer attachments', async () => {
+  const s = await setup();
+  try {
+    await s.client.connect('https://test', 'synthetic');
+    await s.client.watch('t-mcp-app');
+    await new Promise(setImmediate);
+
+    // Stage a composer attachment on the confirmed thread
+    await s.client.upload('staged.txt', new Uint8Array([1, 2, 3]).buffer);
+    assert.equal(s.client.attachments.length, 1);
+    assert.equal(s.client.attachment?.name, 'staged.txt');
+
+    // Sending via MCP app must NOT attach staged files and must NOT clear staged composer attachments
+    await s.client.sendMcpAppMessage('t-mcp-app', 'hello from app', 'auto');
+    const appFrames = s.frames.filter((f) => f.tag === 'orchestration.dispatchCommand' && f.payload?.type === 'message.dispatch');
+    assert.equal(appFrames.length, 1);
+    assert.equal(appFrames[0].payload.threadId, 't-mcp-app');
+    assert.equal(appFrames[0].payload.text, 'hello from app');
+    assert.equal(appFrames[0].payload.deliveryIntent, 'auto');
+    assert.ok(!appFrames[0].payload.attachments || appFrames[0].payload.attachments.length === 0);
+    assert.equal(appFrames[0].payload.context, undefined);
+    assert.equal(s.client.attachments.length, 1);
+    assert.equal(s.client.attachments[0].name, 'staged.txt');
+    assert.equal(s.client.attachment?.name, 'staged.txt');
+
+    // Wrong threadId rejects and sends no RPC
+    await assert.rejects(
+      () => s.client.sendMcpAppMessage('other-thread', 'hello'),
+      /目标会话已变化/
+    );
+    assert.equal(
+      s.frames.filter((f) => f.tag === 'orchestration.dispatchCommand' && f.payload?.type === 'message.dispatch').length,
+      1
+    );
+
+    // Invalid delivery and empty prompt reject without sending RPC or clearing attachments
+    await assert.rejects(() => s.client.sendMcpAppMessage('t-mcp-app', '   ', 'auto'), /请输入指令/);
+    await assert.rejects(() => s.client.sendMcpAppMessage('t-mcp-app', 'hello', 'invalid'), /无效发送方式/);
+    assert.equal(
+      s.frames.filter((f) => f.tag === 'orchestration.dispatchCommand' && f.payload?.type === 'message.dispatch').length,
+      1
+    );
+    assert.equal(s.client.attachments.length, 1);
+
+    // Normal composer send still delivers and clears the staged attachment
+    await s.client.send('composer prompt');
+    const normalFrame = s.frames.filter((f) => f.tag === 'orchestration.dispatchCommand' && f.payload?.type === 'message.dispatch').at(-1);
+    assert.equal(normalFrame.payload.attachments.length, 1);
+    assert.equal(normalFrame.payload.attachments[0].name, 'staged.txt');
+    assert.equal(s.client.attachments.length, 0);
+    assert.equal(s.client.attachment, undefined);
+  } finally {
+    s.client.disconnect();
+  }
+});
+
+test('F4-6: known secrets.answerRequest refusal clears recovery.pendingId and refreshes session access while transport loss keeps pendingId', async () => {
+  // 1. Definitive EnvironmentAuthorizationError clears recovery.pendingId, triggers refreshSessionAccess, and unblocks follow-up mutations
+  let rejectSecret = true;
+  const store = memoryRecovery();
+  const options = {
+    providers: [],
+    secretRequestReferences: true,
+    recoveryStore: store,
+    sessionState: { authenticated: true, permissions: ['access:read', 'providers:manage'] },
+    settings: { secretProviders: { vault: { kind: 'vault', label: 'Vault' } } },
+    onRequest: (frame, sock) => {
+      if (frame.tag === 'secrets.answerRequest' && rejectSecret) {
+        sock.emit({
+          _tag: 'Exit',
+          requestId: frame.id,
+          exit: {
+            _tag: 'Failure',
+            cause: {
+              _id: 'Cause',
+              reasons: [{ _tag: 'Fail', error: { _tag: 'EnvironmentAuthorizationError', message: 'Scope providers:manage revoked by policy' } }]
+            }
+          }
+        });
+        return 'handled';
+      }
+      return undefined;
+    }
+  };
+  const revoked = await setup(options);
+  try {
+    await revoked.client.connect('https://test', 'synthetic');
+    await revoked.client.watch('thread-sec-f4');
+    await new Promise(setImmediate);
+    assert.equal(revoked.client.canScope('providers:manage'), true);
+
+    revoked.client.thread.items = [{ id: 'sec-f4', type: 'secret_request', secretStatus: 'pending', label: 'Key', reason: 'Need', visibility: 'local' }];
+    const sessionCallsBefore = revoked.requests.filter((r) => new URL(r.url).pathname === '/api/auth/session').length;
+    // Simulate server having revoked providers:manage before the refresh call lands
+    options.sessionState = { authenticated: true, permissions: ['access:read'] };
+
+    await assert.rejects(
+      () => revoked.client.secretReference('sec-f4', 'vault', 'apps/example'),
+      /Scope providers:manage revoked by policy/
+    );
+    assert.equal(revoked.client.recovery?.pendingId, '');
+    assert.equal(revoked.client.recovery?.pendingKind, '');
+    assert.equal((await store.load())?.pendingId, '');
+    assert.equal(revoked.client.mutationPending, false);
+
+    // Wait for background refreshSessionAccess to converge permissions
+    await new Promise((r) => setTimeout(r, 20));
+    const sessionCallsAfter = revoked.requests.filter((r) => new URL(r.url).pathname === '/api/auth/session').length;
+    assert.equal(sessionCallsAfter, sessionCallsBefore + 1);
+    assert.equal(revoked.client.canScope('providers:manage'), false);
+
+    // Follow-up direct secret() and send() are NOT blocked by unknown pending state
+    rejectSecret = false;
+    await revoked.client.secret('sec-f4', 'DIRECT_VALUE', false);
+    await revoked.client.send('follow-up after refusal');
+    assert.equal(revoked.frames.filter((f) => f.tag === 'secrets.answerRequest').length, 2);
+    assert.equal(revoked.frames.filter((f) => f.payload?.type === 'message.dispatch').length, 1);
+  } finally {
+    revoked.client.disconnect();
+  }
+
+  // 2. Transport disconnect during secrets.answerRequest preserves recovery.pendingId (unknown outcome)
+  const dropStore = memoryRecovery();
+  const dropped = await setup({
+    providers: [],
+    secretRequestReferences: true,
+    recoveryStore: dropStore,
+    sessionState: { authenticated: true, permissions: ['access:read', 'providers:manage'] },
+    settings: { secretProviders: { vault: { kind: 'vault', label: 'Vault' } } },
+    onRequest: (frame, sock) => {
+      if (frame.tag === 'secrets.answerRequest') {
+        sock.emitClose({ code: 1006, reason: 'network drop during secret answer' });
+        return 'handled';
+      }
+      return undefined;
+    }
+  });
+  try {
+    await dropped.client.connect('https://test', 'synthetic');
+    await dropped.client.watch('thread-sec-drop');
+    await new Promise(setImmediate);
+    dropped.client.thread.items = [{ id: 'sec-drop', type: 'secret_request', secretStatus: 'pending', label: 'Key', reason: 'Need', visibility: 'local' }];
+    await assert.rejects(() => dropped.client.secretReference('sec-drop', 'vault', 'apps/example'));
+    assert.ok(dropped.client.recovery?.pendingId, 'transport disconnect must preserve recovery.pendingId');
+    assert.equal(dropped.client.recovery?.pendingKind, 'secret');
+    assert.equal((await dropStore.load())?.pendingId, dropped.client.recovery.pendingId);
+  } finally {
+    dropped.client.disconnect();
+  }
+});
+
+test('F4-12: markdownMediaUrl converts server expiresAt with serverClockOffset and skips caching near-expiry URLs', async () => {
+  const { recordServerClock, clearServerClock, serverClockOffset } = await import(serverClockUrl);
+  const envId = 'env-clock-skew';
+  const offsetMs = 600000; // Server clock is 10 minutes ahead of local device clock
+  let mintCount = 0;
+  let ttlMs = 30000; // 30s remaining on server (< 60s expiry margin -> must not be cached)
+  const s = await setup({
+    environmentId: envId,
+    onRequest: (frame, sock) => {
+      if (frame.tag === 'assets.createUrl') {
+        mintCount += 1;
+        sock.emit({
+          _tag: 'Exit',
+          requestId: frame.id,
+          exit: {
+            _tag: 'Success',
+            value: {
+              relativeUrl: `/api/assets/skew-v${mintCount}.sig/photo.png`,
+              expiresAt: Date.now() + offsetMs + ttlMs,
+              imageDimensions: { width: 400, height: 300 }
+            }
+          }
+        });
+        return 'handled';
+      }
+      return undefined;
+    }
+  });
+  try {
+    await s.client.connect('https://test', 'synthetic');
+    await s.client.watch('thread-clock-skew');
+    await new Promise(setImmediate);
+
+    const sampleNow = Date.now();
+    recordServerClock(envId, new Date(sampleNow + offsetMs).toISOString(), sampleNow, sampleNow);
+    assert.ok(Math.abs(serverClockOffset(envId) - offsetMs) < 5);
+
+    // 30s remaining on server (raw expiresAt looks +630s in local epoch) -> converted to ~now+30s and NOT cached
+    ttlMs = 30000;
+    const first = await s.client.markdownMediaUrl('/Users/demo/near-expiry.png', '/repo');
+    assert.equal(first.url, 'https://test/api/assets/skew-v1.sig/photo.png');
+    assert.equal(mintCount, 1);
+    assert.ok(Math.abs(first.expiresAt - (Date.now() + 30000)) < 5000, 'expiresAt must be converted using serverClockOffset, got ' + (first.expiresAt - Date.now()));
+
+    const second = await s.client.markdownMediaUrl('/Users/demo/near-expiry.png', '/repo');
+    assert.equal(second.url, 'https://test/api/assets/skew-v2.sig/photo.png');
+    assert.equal(mintCount, 2, 'near-expiry URL (30s remaining) must not be cached');
+
+    // 180s remaining on server -> converted to ~now+180s and cached cleanly
+    ttlMs = 180000;
+    const third = await s.client.markdownMediaUrl('/Users/demo/fresh.png', '/repo');
+    assert.equal(third.url, 'https://test/api/assets/skew-v3.sig/photo.png');
+    assert.equal(mintCount, 3);
+    assert.ok(Math.abs(third.expiresAt - (Date.now() + 180000)) < 5000);
+
+    const fourth = await s.client.markdownMediaUrl('/Users/demo/fresh.png', '/repo');
+    assert.equal(fourth.url, third.url);
+    assert.equal(mintCount, 3, 'healthy signed URL must hit cache');
+  } finally {
+    clearServerClock(envId);
+    s.client.disconnect();
+  }
+});
+
+test('R2 fixes: record_failed retains secret recovery, MCP recovery skips recoveredMessageId, and worktreeSetup binds to threadId with resubscribe', async () => {
+  // 1. secrets.answerRequest record_failed keeps recovery.pendingId (ambiguous post-write error)
+  const recStore = memoryRecovery();
+  const recFail = await setup({
+    providers: [],
+    secretRequestReferences: true,
+    recoveryStore: recStore,
+    sessionState: { authenticated: true, permissions: ['access:read', 'providers:manage'] },
+    settings: { secretProviders: { vault: { kind: 'vault', label: 'Vault' } } },
+    onRequest: (frame, sock) => {
+      if (frame.tag === 'secrets.answerRequest') {
+        sock.emit({
+          _tag: 'Exit',
+          requestId: frame.id,
+          exit: {
+            _tag: 'Failure',
+            cause: {
+              _tag: 'Fail',
+              error: { _tag: 'SecretRequestError', reason: 'record_failed', message: 'Verification read failed' }
+            }
+          }
+        });
+        return 'handled';
+      }
+      return undefined;
+    }
+  });
+  try {
+    await recFail.client.connect('https://test', 'synthetic');
+    await recFail.client.watch('thread-record-failed');
+    await new Promise(setImmediate);
+    recFail.client.thread.items = [{ id: 'sec-rf', type: 'secret_request', secretStatus: 'pending', label: 'Key', reason: 'Need', visibility: 'local' }];
+    await assert.rejects(() => recFail.client.secretReference('sec-rf', 'vault', 'apps/example'));
+    assert.ok(recFail.client.recovery?.pendingId, 'record_failed must preserve recovery.pendingId for reconciliation');
+    assert.equal((await recStore.load())?.pendingId, recFail.client.recovery.pendingId);
+  } finally {
+    recFail.client.disconnect();
+  }
+
+  // 2. sendMcpAppMessage uses pendingKind=mcp_message, passes production recoveryState validator, and does not set recoveredMessageId
+  const { recoveryState } = await import(coreUrl);
+  const baseMcpStore = memoryRecovery();
+  const mcpStore = {
+    load: () => baseMcpStore.load(),
+    save: async (value) => baseMcpStore.save(recoveryState(value, value.base, value.environmentId)),
+    clear: () => baseMcpStore.clear()
+  };
+  const mcpRec = await setup({
+    providers: [],
+    recoveryStore: mcpStore,
+    onRequest: (frame, sock) => {
+      if (frame.tag === 'orchestration.dispatchCommand' && frame.payload?.type === 'message.dispatch') {
+        sock.emitClose({ code: 1006, reason: 'lost ack on mcp message' });
+        return 'handled';
+      }
+      return undefined;
+    }
+  });
+  try {
+    await mcpRec.client.connect('https://test', 'synthetic');
+    await mcpRec.client.watch('thread-mcp-rec');
+    await new Promise(setImmediate);
+    await assert.rejects(() => mcpRec.client.sendMcpAppMessage('thread-mcp-rec', 'same text as draft', 'auto'));
+    assert.equal(mcpRec.client.recovery?.pendingKind, 'mcp_message');
+    assert.ok(mcpRec.client.recovery?.pendingId);
+  } finally {
+    mcpRec.client.disconnect();
+  }
+
+  // 3. worktreeSetup subscription is bound to its threadId, ignores late thread-A chunks in thread-B, and resubscribes on preparing run
+  let wtSocket;
+  const wtRequestIds = [];
+  const wtSub = await setup({
+    providers: [],
+    onRequest: (frame, sock) => {
+      if (frame.tag === 'subscribeWorktreeSetup') {
+        wtSocket = sock;
+        wtRequestIds.push({ id: frame.id, threadId: frame.payload?.threadId });
+        return 'handled';
+      }
+      if (frame.tag === 'orchestration.subscribeThread' && frame.payload?.threadId === 'thread-wt-prep') {
+        sock.emit({
+          _tag: 'Chunk',
+          requestId: frame.id,
+          values: [{
+            kind: 'snapshot',
+            snapshotSequence: 10,
+            projection: {
+              thread: { id: 'thread-wt-prep', projectId: 'p1', title: 'Prep', createdAt: '2026-11-28T00:00:00Z', updatedAt: '2026-11-28T00:00:00Z' },
+              runs: [{ id: 'run-prep', status: 'preparing', createdAt: '2026-11-28T00:00:00Z' }],
+              items: [],
+              requests: [],
+              messages: []
+            }
+          }]
+        });
+        return 'handled';
+      }
+      return undefined;
+    }
+  });
+  try {
+    await wtSub.client.connect('https://test', 'synthetic');
+    await wtSub.client.watch('thread-wt-a');
+    await new Promise(setImmediate);
+    wtSub.client.watchWorktreeSetup('thread-wt-a');
+    await new Promise(setImmediate);
+    assert.equal(wtSub.client.worktreeSetupThreadId, 'thread-wt-a');
+    const reqA = wtRequestIds[0];
+    assert.equal(reqA.threadId, 'thread-wt-a');
+
+    // Switch to thread B -> clears thread A's worktreeSetup and ignores late chunks from thread A
+    await wtSub.client.watch('thread-wt-b');
+    await new Promise(setImmediate);
+    assert.equal(wtSub.client.worktreeSetup, undefined);
+    assert.equal(wtSub.client.worktreeSetupThreadId, '');
+    wtSocket.emit({ _tag: 'Chunk', requestId: reqA.id, values: [{ phase: 'failed', error: 'late A failure' }] });
+    await new Promise(setImmediate);
+    assert.equal(wtSub.client.worktreeSetup, undefined);
+    await assert.rejects(() => wtSub.client.cancelWorktreeSetup('thread-wt-a'), /当前会话已变化/);
+
+    // Returning to a thread with a preparing run automatically resubscribes subscribeWorktreeSetup
+    await wtSub.client.watch('thread-wt-prep');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(wtSub.client.worktreeSetupThreadId, 'thread-wt-prep');
+    assert.ok(wtRequestIds.some((r) => r.threadId === 'thread-wt-prep'));
+  } finally {
+    wtSub.client.disconnect();
   }
 });

@@ -77,15 +77,15 @@ import { PeerLinkForm } from '../components/PeerLinkForm';
 import { LinkMachine, linkReachableAddresses, linkOrigin } from '../protocol/LinkTarget';
 import { LinkedEnvironmentGroup } from '../components/LinkedEnvironmentsSection';
 import { takePairingLink } from '../services/PairingInbox';
-import { pairingTarget } from '../protocol/Pairing';
+import { PairingTarget, pairingFormTarget, pairingOriginOf, parsePairingLink } from '../protocol/Pairing';
+import { formatWorktreeLayoutError } from '../protocol/WorktreeSettings';
 import { AttachmentPicker } from '../services/AttachmentPicker';
 import { client, bindClient, T3Client } from '../services/T3Client';
 import { environments, EnvironmentRegistry } from '../services/EnvironmentRegistry';
 import { EnvironmentEntry, environmentRoutes, DirectRoute } from '../protocol/Environment';
 import { ConnectionsPanel } from '../components/ConnectionsPanel';
 import { PairingScanCard } from '../components/PairingScanCard';
-import { PairingTarget } from '../protocol/Pairing';
-import { ChatAttachment, ChatMessage, objects, optionalRecord, parseModelSelection, record, text } from '../protocol/Wire';
+import { ChatAttachment, ChatMessage, configEnvironmentId, objects, optionalRecord, parseModelSelection, record, text } from '../protocol/Wire';
 import { MarkdownMediaBlock, MarkdownView } from '../components/MarkdownView';
 import { classifyMarkdownMediaSource, ResolvedMarkdownMedia } from '../protocol/Markdown';
 import { canSaveToPhotoGallery, mediaCopyLabel, mediaCopyValue, mediaFileName } from '../protocol/MediaTransfer';
@@ -219,6 +219,15 @@ interface ShareUploadPlan {
 interface MediaCacheEntry {
   full: string;
   mtime: number;
+}
+
+interface WorktreeDraftRecovery {
+  localId: string;
+  projectId: string;
+  prompt: string;
+  context: ComposerContextRecord[];
+  settings: TaskSettings;
+  workspace: DraftWorkspace;
 }
 
 @Entry
@@ -376,6 +385,7 @@ struct Index {
   @Provide('t3MessageFooterMap') messageFooterMap: Record<string, MessageFooterMeta> = {};
   @Provide('t3ForkingMessageId') forkingMessageId: string = '';
   @Provide('t3CanOperateChat') canOperateChat: boolean = false;
+  @State canUseSecretReferences: boolean = false;
   private lastWorkThreadKey: string = '';
   private renderedThreadKey: string = '';
   @State hasMoreHistory: boolean = false;
@@ -389,6 +399,8 @@ struct Index {
   @State panel: string = 'server';
   @State address: string = '';
   @State credential: string = '';
+  @State pairingLinkInput: string = '';
+  private credentialBoundOrigin: string = '';
   @State routeFor: string = '';
   @State pairingStatus: string = '填写地址与配对码后确认';
   @State pairingError: boolean = false;
@@ -553,6 +565,7 @@ struct Index {
   private textDrafts: Map<string, string> = new Map();
   private settingsDrafts: Map<string, TaskSettings> = new Map();
   private contextDrafts: Map<string, ComposerContextRecord[]> = new Map();
+  private worktreeDraftRecoveries: Map<string, WorktreeDraftRecovery> = new Map<string, WorktreeDraftRecovery>();
 
   aboutToAppear(): void {
     this.alive = true;
@@ -617,6 +630,7 @@ struct Index {
       this.attachmentName = client.attachment?.name || '';
       this.unknown = !!client.recovery?.pendingId;
       this.canOperateChat = !this.draftMode && client.ready && !this.unknown && client.canScope('orchestration:operate') !== false;
+      this.canUseSecretReferences = !this.draftMode && client.ready && !this.unknown && client.canScope('providers:manage') === true;
       this.canResumeLatestRun = !this.draftMode && !!client.thread && client.resumableRunId().length > 0;
       this.projects = client.shell.projects.slice();
       this.threads = client.shell.threads.slice();
@@ -628,8 +642,21 @@ struct Index {
         ? parseMcpSignInNotices(client.thread.items, client.thread.threadId, client.thread.details, client.thread.providerThreads) : [];
       this.mcpAppEntries = !this.draftMode && client.thread
         ? extractMcpAppEntries(client.thread.items) : [];
+      if (this.fullscreenMcpApp) {
+        const liveFullscreen = this.mcpAppEntries.find((e: McpAppEntry) => e.id === this.fullscreenMcpApp?.id);
+        if (liveFullscreen) this.fullscreenMcpApp = liveFullscreen;
+      }
       this.refreshExtras();
-      this.worktreeSetup = client.worktreeSetup;
+      this.worktreeSetup = (!this.draftMode && client.thread &&
+        client.worktreeSetupThreadId === client.thread.threadId)
+        ? client.worktreeSetup : undefined;
+      if (client.thread) {
+        const worktreePhase = this.worktreeSetup ? this.worktreeSetup.phase : undefined;
+        if (worktreePhase === 'done' || worktreePhase === 'ready' || worktreePhase === 'completed' ||
+          (!this.worktreeSetup && !!client.threadWorktreePath())) {
+          this.clearPersistedWorktreeRecovery(this.selectedLocalId, client.thread.threadId);
+        }
+      }
       if (!this.busy) this.refreshAttachments();
       try { this.linkItems = !this.draftMode && client.thread ? linkRequests(client.thread.items, client.thread.threadId) : []; }
       catch (_) { this.linkItems = []; this.status = '环境链接请求格式无效'; }
@@ -757,12 +784,25 @@ struct Index {
     if (!this.alive || this.busy) return;
     const target = takePairingLink();
     if (target) {
-      this.address = target.base; this.credential = target.code;
+      this.routeFor = '';
+      this.linkedConnectTarget = undefined;
+      this.address = target.base;
+      this.credential = target.code;
+      this.credentialBoundOrigin = target.base;
+      this.pairingLinkInput = '';
       this.pairingError = false;
-      this.pairingStatus = '请确认目标后添加环境'; this.openPanel('connection-new');
+      this.pairingStatus = '请确认目标后添加环境';
+      this.openPanel('connection-new');
     } else {
       const error = AppStorage.get<string>('t3PairingError');
-      if (error) { this.credential = ''; this.pairingError = true; this.pairingStatus = error; this.status = error; AppStorage.setOrCreate('t3PairingError', ''); }
+      if (error) {
+        this.credential = '';
+        this.credentialBoundOrigin = '';
+        this.pairingError = true;
+        this.pairingStatus = error;
+        this.status = error;
+        AppStorage.setOrCreate('t3PairingError', '');
+      }
     }
   }
 
@@ -1211,11 +1251,16 @@ struct Index {
       if (next) next.draftScope = '';
       this.messages = []; this.source.update([]); this.actions = []; this.feedbackItems = [];
       this.mcpSignInNotices = []; this.mcpAppEntries = []; this.tools = [];
+      if (this.fullscreenMcpApp) {
+        this.fullscreenMcpApp = undefined;
+        if (this.panel === 'mcp-app') this.panelOpen = false;
+      }
       this.workMap = emptyWorkMap();
       this.liveThinking = { visible: false, kind: 'thinking', label: '', runId: '' };
       this.messageFooterMap = {};
       this.forkingMessageId = '';
       this.canOperateChat = false;
+      this.canUseSecretReferences = false;
       this.renderedThreadKey = '';
       this.hasMoreHistory = false;
       this.chatAwayFromBottom = false;
@@ -1975,13 +2020,15 @@ struct Index {
     this.pairingError = false;
     this.pairingStatus = '正在连接与校验环境';
     try {
-      const target = pairingTarget(this.address, this.credential);
+      const target = pairingFormTarget(this.address, this.credential);
       const linkedTarget = this.linkedConnectTarget;
       let addedLocalId = '';
       if (this.routeFor) await this.registry().addRoute(this.routeFor, target.base, target.code);
       else if (linkedTarget) addedLocalId = await this.registry().add(target.base, target.code, linkedTarget.environmentId);
       else await this.registry().add(target.base, target.code);
       this.credential = '';
+      this.credentialBoundOrigin = '';
+      this.pairingLinkInput = '';
       this.address = target.base; this.routeFor = '';
       if (linkedTarget) {
         this.linkedConnectTarget = undefined;
@@ -2001,11 +2048,48 @@ struct Index {
       }
     } catch (error) {
       const message = (error as Error).message;
-      if (message.includes('服务器身份')) this.credential = '';
+      if (message.includes('服务器身份')) {
+        this.credential = '';
+        this.credentialBoundOrigin = '';
+      }
       this.pairingError = true;
       this.pairingStatus = message;
     }
     finally { this.busy = false; this.incomingPairing(); }
+  }
+  private applyImportedPairingTarget(target: PairingTarget, statusText: string): void {
+    this.address = target.base;
+    this.credential = target.code;
+    this.credentialBoundOrigin = target.base;
+    this.pairingLinkInput = '';
+    this.pairingError = false;
+    this.pairingStatus = statusText;
+  }
+  private importPairingLink(raw: string): boolean {
+    try {
+      const target = parsePairingLink(raw);
+      this.applyImportedPairingTarget(
+        target,
+        this.routeFor ? '已解析链接，请确认地址后添加连接路径' : '已解析链接，请确认地址后添加环境'
+      );
+      return true;
+    } catch (error) {
+      this.credential = '';
+      this.credentialBoundOrigin = '';
+      this.pairingError = true;
+      this.pairingStatus = (error as Error).message;
+      return false;
+    } finally {
+      this.pairingLinkInput = '';
+    }
+  }
+  private onPairingAddressChange(value: string): void {
+    this.address = value;
+    if (this.credentialBoundOrigin && pairingOriginOf(value) !== this.credentialBoundOrigin) {
+      this.credential = '';
+      this.credentialBoundOrigin = '';
+      this.linkedConnectTarget = undefined;
+    }
   }
   private draftKey(): string {
     return this.selectedLocalId + '\n' + (this.draftMode ? 'D:' + this.activeDraftId : 'T:' + this.threadId);
@@ -2187,7 +2271,8 @@ struct Index {
     this.draftModelCustomized = existing?.modelCustomized === true;
     client.draftScope = 'draft:' + this.activeDraftId;
     this.picker.clear(); this.canRetryAttachment = false; this.attachmentName = ''; client.attachments = []; client.attachment = undefined;
-    client.worktreeSetup = undefined; this.worktreeSetup = undefined;
+    if (typeof client.clearWorktreeSetup === 'function') client.clearWorktreeSetup(); else client.worktreeSetup = undefined;
+    this.worktreeSetup = undefined;
     const model = this.models[0];
     this.taskSettings = existing ? draftSettings(existing) : {
       modelSelection: this.resolveDraftModelChoice(defaults?.modelSelection, model),
@@ -2201,10 +2286,15 @@ struct Index {
     this.branches = []; this.branchesLoading = false; this.commandPanel = '';
     this.messages = []; this.source.update([]); this.actions = []; this.feedbackItems = [];
     this.mcpSignInNotices = []; this.mcpAppEntries = []; this.tools = []; this.linkItems = [];
+    if (this.fullscreenMcpApp) {
+      this.fullscreenMcpApp = undefined;
+      if (this.panel === 'mcp-app') this.panelOpen = false;
+    }
     this.workMap = emptyWorkMap();
     this.messageFooterMap = {};
     this.forkingMessageId = '';
     this.canOperateChat = false;
+    this.canUseSecretReferences = false;
     this.renderedThreadKey = '';
     this.hasMoreHistory = false;
     this.chatAwayFromBottom = false;
@@ -3476,6 +3566,10 @@ struct Index {
     if (targetKey !== this.renderedThreadKey) {
       this.messages = [];
       this.source.update([]);
+      this.actions = [];
+      this.feedbackItems = [];
+      this.mcpSignInNotices = [];
+      this.mcpAppEntries = [];
       this.workMap = emptyWorkMap();
       this.messageFooterMap = {};
       this.forkingMessageId = '';
@@ -3499,6 +3593,10 @@ struct Index {
     this.pendingScrollBottomKey = preserveScroll ? '' : targetKey;
     if (!preserveScroll) this.pendingScrollRestore = undefined;
     this.lastAutoWatchKey = this.selectedLocalId + ':' + client.generationValue() + ':' + id;
+    if (this.fullscreenMcpApp && id !== this.threadId) {
+      this.fullscreenMcpApp = undefined;
+      if (this.panel === 'mcp-app') this.panelOpen = false;
+    }
     this.threadId = id;
     this.prompt = this.textDrafts.get(this.draftKey()) || '';
     this.draftContext = (this.contextDrafts.get(this.draftKey()) || []).slice();
@@ -3542,16 +3640,78 @@ struct Index {
       if (this.draftMode) {
         await this.persistDraft();
         const isRootGit = this.draftIsGitRepo !== false || !Array.isArray(this.draftRepoChoices) || this.draftRepoChoices.length === 0;
-        const id = await owner.launch(this.projectId, submitted, this.taskSettings, this.draftWorkspace, submittedContext, isRootGit);
+        const launchedProjectId = this.projectId;
+        const launchedSettings = this.taskSettings;
+        const launchedWorkspace: DraftWorkspace = {
+          mode: this.draftWorkspace.mode,
+          branch: this.draftWorkspace.branch,
+          worktreePath: this.draftWorkspace.worktreePath,
+          startFromOrigin: this.draftWorkspace.startFromOrigin,
+          repositories: this.draftWorkspace.repositories ? this.draftWorkspace.repositories.slice() : undefined
+        };
+        const launchedAttachments = owner.attachments.slice();
+        const id = await owner.launch(launchedProjectId, submitted, launchedSettings, this.draftWorkspace, submittedContext, isRootGit);
         if (owner !== client || localId !== this.selectedLocalId) return;
+        const preserveWorktreeDraft = launchedWorkspace.mode === 'worktree';
+        if (preserveWorktreeDraft) {
+          const recoveryDraftId = draftId || util.generateRandomUUID();
+          const recoveryDraft: ComposerDraft = {
+            version: 1,
+            draftId: recoveryDraftId,
+            localId,
+            environmentId: this.draftEnvironment() || configEnvironmentId(owner.config),
+            projectId: launchedProjectId,
+            text: submitted,
+            modelSelection: launchedSettings.modelSelection,
+            runtimeMode: launchedSettings.runtimeMode,
+            interactionMode: launchedSettings.interactionMode,
+            workspace: launchedWorkspace,
+            attachments: launchedAttachments,
+            context: submittedContext.slice(),
+            updatedAt: Date.now(),
+            worktreeRecoveryThreadId: id
+          };
+          if (this.draftModelCustomized) recoveryDraft.modelCustomized = true;
+          const others = Array.isArray(this.draftRecords)
+            ? this.draftRecords.filter((item: ComposerDraft) =>
+              item.draftId !== recoveryDraftId &&
+              !(item.localId === localId && item.worktreeRecoveryThreadId === id))
+            : [];
+          const nextRecords = [recoveryDraft].concat(others);
+          this.draftRecords = nextRecords;
+          if (draftStore) {
+            try { await draftStore.save(nextRecords); } catch (_) {}
+          }
+          if (!this.worktreeDraftRecoveries) {
+            this.worktreeDraftRecoveries = new Map<string, WorktreeDraftRecovery>();
+          }
+          const recoveryKey = localId + ':' + id;
+          const recovery: WorktreeDraftRecovery = {
+            localId,
+            projectId: launchedProjectId,
+            prompt: submitted,
+            context: submittedContext.slice(),
+            settings: launchedSettings,
+            workspace: launchedWorkspace
+          };
+          this.worktreeDraftRecoveries.delete(recoveryKey);
+          this.worktreeDraftRecoveries.set(recoveryKey, recovery);
+          while (this.worktreeDraftRecoveries.size > 20) {
+            const oldest = this.worktreeDraftRecoveries.keys().next();
+            if (oldest.done) break;
+            this.worktreeDraftRecoveries.delete(oldest.value);
+          }
+        }
         this.draftMode = false; this.threadId = id; this.activeDraftId = '';
         this.pendingScrollBottomKey = localId + ':' + id;
         if (this.prompt === submitted) this.prompt = '';
         else this.textDrafts.set(this.draftKey(), this.prompt);
         this.draftContext = []; this.attachments = [];
         this.contextDrafts.delete(key);
-        try { await this.deleteDraft(draftId); }
-        catch (error) { this.status = '会话已创建，但草稿清理失败：' + (error as Error).message; }
+        if (!preserveWorktreeDraft) {
+          try { await this.deleteDraft(draftId); }
+          catch (error) { this.status = '会话已创建，但草稿清理失败：' + (error as Error).message; }
+        }
         await owner.watch(id);
       } else {
         const running = !!owner.thread?.runs.some((run: Record<string, Object>) => ['preparing', 'starting', 'running', 'waiting'].includes(String(run.status)));
@@ -3566,13 +3726,16 @@ struct Index {
       }
     } catch (error) {
       if (owner !== client || localId !== this.selectedLocalId) return;
-      this.status = (error as Error).message;
       if (owner.recovery?.pendingId && this.draftMode) {
         this.textDrafts.set(localId + '\nT:' + owner.recovery.threadId, submitted);
         this.contextDrafts.set(localId + '\nT:' + owner.recovery.threadId, submittedContext.slice());
         await this.deleteDraft(draftId);
         this.draftMode = false; this.activeDraftId = ''; owner.draftScope = ''; this.threadId = owner.recovery.threadId;
         this.status = '任务提交结果未知，请同步原会话核对，不会再次创建';
+      } else {
+        const rawMessage = (error as Error).message;
+        const mapped = formatWorktreeLayoutError(rawMessage, owner.config);
+        this.status = mapped || rawMessage;
       }
     }
     finally { this.busy = false; this.incomingPairing(); }
@@ -3585,6 +3748,117 @@ struct Index {
     finally { this.busy = false; this.incomingPairing(); }
   }
 
+  private worktreeRecoveryDraftFor(localId: string, threadId: string): ComposerDraft | undefined {
+    if (!localId || !threadId || !Array.isArray(this.draftRecords)) return undefined;
+    return this.draftRecords.find((item: ComposerDraft) =>
+      item.localId === localId && item.worktreeRecoveryThreadId === threadId);
+  }
+
+  private hasRestorableFailedWorktreeDraft(): boolean {
+    if (this.draftMode || !this.threadId) return false;
+    if (!this.worktreeRecoveryDraftFor(this.selectedLocalId, this.threadId)) return false;
+    if (client.threadWorktreePath()) return false;
+    if (this.worktreeSetup && client.worktreeSetupThreadId === this.threadId) {
+      return this.worktreeSetup.phase === 'failed';
+    }
+    const runs = client.thread?.threadId === this.threadId ? client.thread.runs : [];
+    return runs.some((run: Record<string, Object>) =>
+      ['failed', 'cancelled', 'interrupted'].includes(String(run.status)));
+  }
+
+  private clearPersistedWorktreeRecovery(localId: string, threadId: string): void {
+    const key = localId + ':' + threadId;
+    if (this.worktreeDraftRecoveries) this.worktreeDraftRecoveries.delete(key);
+    if (!Array.isArray(this.draftRecords)) return;
+    const match = this.draftRecords.find((item: ComposerDraft) =>
+      item.localId === localId && item.worktreeRecoveryThreadId === threadId);
+    if (!match) return;
+    const kept = this.draftRecords.filter((item: ComposerDraft) => item.draftId !== match.draftId);
+    this.draftRecords = kept;
+    if (draftStore) void draftStore.save(kept).catch(() => {});
+  }
+
+  private async restoreWorktreeDraft(switchToRoot: boolean = false): Promise<void> {
+    if (this.busy || this.unknown) return;
+    const key = this.selectedLocalId + ':' + this.threadId;
+    const persisted = this.worktreeRecoveryDraftFor(this.selectedLocalId, this.threadId);
+    if (persisted) {
+      const restoredWorkspace: DraftWorkspace = switchToRoot
+        ? emptyWorkspace()
+        : {
+          mode: persisted.workspace.mode,
+          branch: persisted.workspace.branch,
+          worktreePath: persisted.workspace.worktreePath,
+          startFromOrigin: persisted.workspace.startFromOrigin,
+          repositories: persisted.workspace.repositories ? persisted.workspace.repositories.slice() : undefined
+        };
+      const updated: ComposerDraft = {
+        version: 1,
+        draftId: persisted.draftId,
+        localId: persisted.localId,
+        environmentId: persisted.environmentId,
+        projectId: persisted.projectId,
+        text: persisted.text,
+        modelSelection: persisted.modelSelection,
+        runtimeMode: persisted.runtimeMode,
+        interactionMode: persisted.interactionMode,
+        workspace: restoredWorkspace,
+        attachments: persisted.attachments.slice(),
+        context: persisted.context.slice(),
+        updatedAt: Date.now()
+      };
+      if (persisted.modelCustomized === true) updated.modelCustomized = true;
+      const nextRecords = [updated].concat(
+        this.draftRecords.filter((item: ComposerDraft) => item.draftId !== persisted.draftId)
+      );
+      this.draftRecords = nextRecords;
+      try {
+        if (draftStore) await draftStore.save(nextRecords);
+      } catch (error) {
+        this.status = '草稿恢复保存失败：' + (error as Error).message;
+        return;
+      }
+      if (this.worktreeDraftRecoveries) this.worktreeDraftRecoveries.delete(key);
+      await this.beginDraft(updated.projectId, updated.draftId);
+      if (!this.draftMode || this.projectId !== updated.projectId) return;
+      this.status = switchToRoot
+        ? '已恢复原草稿与附件并切换为当前工作区，确认后可重新发送'
+        : '已恢复原草稿、附件与工作区选择，修改后可重新发送';
+      return;
+    }
+    if (!this.worktreeDraftRecoveries) return;
+    const snap = this.worktreeDraftRecoveries.get(key);
+    if (!snap) return;
+    await this.beginDraft(snap.projectId);
+    if (!this.draftMode || this.projectId !== snap.projectId) return;
+    this.prompt = snap.prompt;
+    this.draftContext = snap.context.slice();
+    this.taskSettings = snap.settings;
+    if (snap.settings.modelSelection) {
+      this.activeModelInstanceId = snap.settings.modelSelection.instanceId;
+      this.activeModelSlug = snap.settings.modelSelection.model;
+    }
+    this.draftWorkspace = switchToRoot
+      ? emptyWorkspace()
+      : {
+        mode: snap.workspace.mode,
+        branch: snap.workspace.branch,
+        worktreePath: snap.workspace.worktreePath,
+        startFromOrigin: snap.workspace.startFromOrigin,
+        repositories: snap.workspace.repositories ? snap.workspace.repositories.slice() : undefined
+      };
+    try {
+      await this.persistDraft();
+    } catch (error) {
+      this.status = '已恢复原草稿，但本地保存失败：' + (error as Error).message;
+      return;
+    }
+    this.worktreeDraftRecoveries.delete(key);
+    this.status = switchToRoot
+      ? '已恢复原草稿并切换为当前工作区，确认后可重新发送'
+      : '已恢复原草稿与工作区选择，修改后可重新发送';
+  }
+
   private async forget(localId: string): Promise<void> {
     await this.registry().remove(localId);
     this.pickers.get(localId)?.clear(); this.pickers.delete(localId);
@@ -3593,6 +3867,10 @@ struct Index {
     this.textDrafts.forEach((value: string, key: string) => { if (key.startsWith(prefix)) this.textDrafts.delete(key); });
     this.settingsDrafts.forEach((value: TaskSettings, key: string) => { if (key.startsWith(prefix)) this.settingsDrafts.delete(key); });
     this.contextDrafts.forEach((value: ComposerContextRecord[], key: string) => { if (key.startsWith(prefix)) this.contextDrafts.delete(key); });
+    const recoveryPrefix = localId + ':';
+    this.worktreeDraftRecoveries.forEach((_value: WorktreeDraftRecovery, key: string) => {
+      if (key.startsWith(recoveryPrefix)) this.worktreeDraftRecoveries.delete(key);
+    });
     const kept = this.draftRecords.filter((item: ComposerDraft) => item.localId !== localId);
     this.draftRecords = kept;
     if (draftStore) await draftStore.save(kept);
@@ -3925,8 +4203,11 @@ struct Index {
         this.linkedConnectNotice = '';
         this.linkedConnectError = false;
         this.routeFor = '';
-        this.address = outcome.prefill.host;
+        const prefillOrigin = pairingOriginOf(outcome.prefill.host);
+        this.address = prefillOrigin || outcome.prefill.host;
         this.credential = outcome.prefill.credential;
+        this.credentialBoundOrigin = outcome.prefill.credential ? prefillOrigin : '';
+        this.pairingLinkInput = '';
         this.pairingError = false;
         this.pairingStatus = outcome.prefill.credential
           ? '已获取「' + outcome.prefill.label + '」的一次性配对材料，请确认目标地址后点击确认连接'
@@ -4641,14 +4922,62 @@ struct Index {
     const tid = !this.draftMode && client.thread ? client.thread.threadId : '';
     await this.openMarkdownImageFor(client, tid, this.currentWorkspace(), value, this.selectedLocalId);
   }
-  private addExternalContext(value: Object, label: string): void {
+  private async addExternalContext(value: Object, label: string): Promise<boolean> {
+    const targetKey = this.draftKey();
+    const targetDraftMode = this.draftMode;
+    const targetDraftId = this.activeDraftId;
+    let mutated = false;
+    let targetContextId = '';
+    let hadExisting = false;
+    let previousItem: ComposerContextRecord | undefined = undefined;
     try {
       const item = contextRecord(value);
-      if (!this.draftContext.some((current: ComposerContextRecord) => current.contextId === item.contextId)) {
-        this.draftContext = this.draftContext.concat([item]);
+      targetContextId = item.contextId;
+      const existingIdx = this.draftContext.findIndex((c: ComposerContextRecord) =>
+        c.contextId === targetContextId);
+      hadExisting = existingIdx >= 0;
+      previousItem = hadExisting ? this.draftContext[existingIdx] : undefined;
+      let next: ComposerContextRecord[];
+      if (existingIdx >= 0) {
+        next = this.draftContext.slice();
+        next[existingIdx] = item;
+      } else {
+        if (this.draftContext.length >= R4_MAX_CONTEXT_RECORDS) {
+          this.status = '上下文数量已达上限（最多 ' + R4_MAX_CONTEXT_RECORDS + ' 条）';
+          return false;
+        }
+        next = this.draftContext.concat([item]);
+      }
+      this.draftContext = next;
+      this.contextDrafts.set(targetKey, next.slice());
+      mutated = true;
+      if (targetDraftMode) {
+        await this.persistDraft();
       }
       this.status = '已加入上下文：' + label;
-    } catch (error) { this.status = (error as Error).message; }
+      return true;
+    } catch (error) {
+      if (mutated) {
+        const rollbackTarget = (list: ComposerContextRecord[]): ComposerContextRecord[] => {
+          if (hadExisting && previousItem) {
+            const idx = list.findIndex((c: ComposerContextRecord) => c.contextId === targetContextId);
+            if (idx >= 0) {
+              const restored = list.slice();
+              restored[idx] = previousItem;
+              return restored;
+            }
+            return list.slice();
+          }
+          return list.filter((c: ComposerContextRecord) => c.contextId !== targetContextId);
+        };
+        this.contextDrafts.set(targetKey, rollbackTarget(this.contextDrafts.get(targetKey) || []));
+        if (this.draftKey() === targetKey && this.activeDraftId === targetDraftId) {
+          this.draftContext = rollbackTarget(this.draftContext);
+        }
+      }
+      this.status = (error as Error).message;
+      return false;
+    }
   }
   private currentWorkspace(): string {
     return this.draftMode ? this.draftCwd() : client.threadCwd();
@@ -4790,6 +5119,8 @@ struct Index {
         const backToLinked = this.linkedConnectTarget !== undefined && this.linkedThreadTarget !== undefined;
         this.panel = backToLinked ? 'linked-thread' : 'server';
         this.credential = '';
+        this.credentialBoundOrigin = '';
+        this.pairingLinkInput = '';
         this.routeFor = '';
         this.linkedConnectTarget = undefined;
         this.pairingError = false;
@@ -4797,6 +5128,7 @@ struct Index {
       else {
         if (this.panel === 'snooze') this.snoozeThread = undefined;
         if (this.panel === 'rename') this.renameThread = undefined;
+        if (this.panel === 'mcp-app') this.fullscreenMcpApp = undefined;
         this.panelOpen = false;
       }
       return true;
@@ -5036,14 +5368,20 @@ struct Index {
     this.status = message;
   }
 
-  private async sendMcpAppMessage(textValue: string): Promise<void> {
-    const body = textValue.trim();
-    if (!body || this.draftMode || !client.ready || this.busy || this.unknown) {
+  private async sendMcpAppMessage(body: string, pinnedThreadId?: string): Promise<void> {
+    const trimmed = body.trim();
+    if (!trimmed) return;
+    if (this.draftMode || !client.ready || this.busy || this.unknown) {
       throw new Error('当前无法发送消息');
     }
-    const running = !!client.thread?.runs.some((run: Record<string, Object>) =>
-      ['preparing', 'starting', 'running', 'waiting'].includes(String(run.status)));
-    await client.send(body, followUpDelivery('auto', running, workspacePrefs.followUpBehavior), []);
+    const targetThreadId = (pinnedThreadId || this.threadId).trim();
+    if (!targetThreadId || targetThreadId !== this.threadId || client.thread?.threadId !== targetThreadId) {
+      throw new Error('目标会话已变化，未发送应用消息');
+    }
+    const running = !!(client.thread?.runs && client.thread.runs.some((run: Record<string, Object>) =>
+      ['preparing', 'starting', 'running', 'waiting'].includes(String(run.status))));
+    const delivery = followUpDelivery('auto', running, workspacePrefs.followUpBehavior);
+    await client.sendMcpAppMessage(targetThreadId, trimmed, delivery);
   }
 
   private async startPrAgentTask(localId: string, projectId: string, prompt: string): Promise<void> {
@@ -5924,9 +6262,9 @@ struct Index {
             cloudConfigured: this.cloudConfigured, cloudSignedIn: this.cloudSignedIn, cloudAccountLabel: this.cloudAccountSummary(), cloudStatus: this.cloudStatus, cloudEnvironments: this.cloudEnvironments,
             deviceEnvironmentLabel: this.deviceEnvironmentLabel, pendingDevices: this.pendingDevices,
             approvedDevices: this.approvedDevices,
-            onClose: () => { this.panelOpen = false; this.credential = ''; },
-            onAdd: () => { this.routeFor = ''; this.linkedConnectTarget = undefined; this.address = ''; this.credential = ''; this.pairingError = false; this.pairingStatus = '填写地址与配对码后确认'; this.panel = 'connection-new'; },
-            onAddRoute: (id: string) => { this.routeFor = id; this.linkedConnectTarget = undefined; this.address = ''; this.credential = ''; this.pairingError = false; this.pairingStatus = '为当前环境添加连接路径'; this.panel = 'connection-new'; },
+            onClose: () => { this.panelOpen = false; this.credential = ''; this.credentialBoundOrigin = ''; this.pairingLinkInput = ''; },
+            onAdd: () => { this.routeFor = ''; this.linkedConnectTarget = undefined; this.address = ''; this.credential = ''; this.credentialBoundOrigin = ''; this.pairingLinkInput = ''; this.pairingError = false; this.pairingStatus = '填写地址与配对码后确认'; this.panel = 'connection-new'; },
+            onAddRoute: (id: string) => { this.routeFor = id; this.linkedConnectTarget = undefined; this.address = ''; this.credential = ''; this.credentialBoundOrigin = ''; this.pairingLinkInput = ''; this.pairingError = false; this.pairingStatus = '为当前环境添加连接路径'; this.panel = 'connection-new'; },
             onLinkBatch: (localId: string) => { this.linkBatchSourceLocalId = localId; this.panel = 'link-batch'; },
             onRemoveLink: (sourceLocalId: string, targetEnvironmentId: string, targetLabel: string) =>
               this.removePeerLinkFromConnections(sourceLocalId, targetEnvironmentId, targetLabel),
@@ -5955,6 +6293,8 @@ struct Index {
             const backToLinked = this.linkedConnectTarget !== undefined && this.linkedThreadTarget !== undefined;
             this.panel = backToLinked ? 'linked-thread' : 'server';
             this.credential = '';
+            this.credentialBoundOrigin = '';
+            this.pairingLinkInput = '';
             this.routeFor = '';
             this.linkedConnectTarget = undefined;
             this.pairingError = false;
@@ -5971,7 +6311,37 @@ struct Index {
         Scroll() {
           Column({ space: 0 }) {
             PairingScanCard({ active: this.panelOpen && this.panel === 'connection-new' && !this.busy,
-              onTarget: (target: PairingTarget) => { this.address = target.base; this.credential = target.code; this.pairingError = false; this.pairingStatus = this.routeFor ? '请确认目标后添加连接路径' : '请确认目标后添加环境'; } })
+              onTarget: (target: PairingTarget) => {
+                this.applyImportedPairingTarget(
+                  target,
+                  this.routeFor ? '请确认目标后添加连接路径' : '请确认目标后添加环境'
+                );
+              } })
+
+            GroupCard({
+              title: '导入完整配对链接',
+              footnote: '粘贴完整配对链接后会解析并填入下方地址与配对码，请核对目标地址后再确认。'
+            }) {
+              Row({ space: Space.xs }) {
+                TextInput({ placeholder: 'lessagent://pair?... 或含 token 的配对链接', text: this.pairingLinkInput })
+                  .layoutWeight(1).height(42)
+                  .fontSize(FontSize.body).fontColor($r('app.color.ink')).placeholderColor($r('app.color.placeholder'))
+                  .backgroundColor(Color.Transparent).padding(0)
+                  .accessibilityText('完整配对链接').type(InputType.Password).enableAutoFill(false).enabled(!this.busy)
+                  .onChange((value: string) => { this.pairingLinkInput = value; })
+                AppButton({
+                  label: '解析填入',
+                  kind: 'secondary',
+                  compact: true,
+                  disabled: this.busy || !this.pairingLinkInput.trim(),
+                  onTap: () => { this.importPairingLink(this.pairingLinkInput); }
+                })
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+              .padding({ left: 14, right: 14, top: Space.xs, bottom: Space.xs })
+              .constraintSize({ minHeight: Sizes.formRowMin })
+            }
 
             GroupCard({
               title: '或在这里输入',
@@ -5982,7 +6352,8 @@ struct Index {
                 TextInput({ placeholder: '192.168.1.100:3773', text: this.address }).layoutWeight(1).height(42)
                   .fontSize(FontSize.body).fontColor($r('app.color.ink')).placeholderColor($r('app.color.placeholder'))
                   .backgroundColor(Color.Transparent).padding(0)
-                  .accessibilityText('服务器地址').enabled(!this.busy).onChange((value: string) => this.address = value)
+                  .accessibilityText('服务器地址').enabled(!this.busy)
+                  .onChange((value: string) => this.onPairingAddressChange(value))
               }
               .width('100%')
               .alignItems(VerticalAlign.Center)
@@ -5993,7 +6364,11 @@ struct Index {
                 TextInput({ placeholder: 'Code', text: this.credential }).layoutWeight(1).height(42)
                   .fontSize(FontSize.body).fontColor($r('app.color.ink')).placeholderColor($r('app.color.placeholder'))
                   .backgroundColor(Color.Transparent).padding(0)
-                  .type(InputType.Password).enableAutoFill(false).enabled(!this.busy).onChange((value: string) => this.credential = value)
+                  .type(InputType.Password).enableAutoFill(false).enabled(!this.busy)
+                  .onChange((value: string) => {
+                    this.credential = value;
+                    if (!value.trim()) this.credentialBoundOrigin = '';
+                  })
               }
               .width('100%')
               .alignItems(VerticalAlign.Center)
@@ -6055,14 +6430,16 @@ struct Index {
         McpAppView({
           connection: client,
           entry: this.fullscreenMcpApp,
+          environmentId: this.draftEnvironment(),
           threadId: this.threadId,
+          awaitingUser: this.actions.length > 0,
           fullscreen: true,
           onExitFullscreen: () => {
             this.panelOpen = false;
             this.fullscreenMcpApp = undefined;
           },
           onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); },
-          onSendMessage: (body: string) => this.sendMcpAppMessage(body)
+          onSendMessage: (body: string, pinnedThreadId?: string) => this.sendMcpAppMessage(body, pinnedThreadId)
         }).layoutWeight(1)
       }.width('100%').height('100%').backgroundColor($r('app.color.group')).foregroundColor($r('app.color.ink'))
     } else {
@@ -6698,7 +7075,7 @@ struct Index {
           .alignItems(VerticalAlign.Center)
         }
       }
-      ForEach(this.actions, (card: ActionCard) => { ListItem() { RequestCard({ card, connection: client }) } }, (card: ActionCard) => this.selectedLocalId + ':' + card.id)
+      ForEach(this.actions, (card: ActionCard) => { ListItem() { RequestCard({ card, connection: client, canUseSecretReferences: this.canUseSecretReferences }) } }, (card: ActionCard) => this.selectedLocalId + ':' + card.id)
       ForEach(this.feedbackItems, (item: AgentFeedbackRequestView) => {
         ListItem() {
           FeedbackRequestCard({
@@ -6744,7 +7121,10 @@ struct Index {
           McpAppView({
             connection: client,
             entry,
+            environmentId: this.draftEnvironment(),
             threadId: this.threadId,
+            awaitingUser: this.actions.length > 0,
+            presentedFullscreen: this.panelOpen && this.panel === 'mcp-app' && this.fullscreenMcpApp?.id === entry.id,
             fullscreen: false,
             onExpand: (target: McpAppEntry) => {
               this.fullscreenMcpApp = target;
@@ -6752,10 +7132,10 @@ struct Index {
               this.panelOpen = true;
             },
             onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); },
-            onSendMessage: (body: string) => this.sendMcpAppMessage(body)
+            onSendMessage: (body: string, pinnedThreadId?: string) => this.sendMcpAppMessage(body, pinnedThreadId)
           })
         }
-      }, (entry: McpAppEntry) => this.selectedLocalId + ':mcpapp:' + entry.id + ':' + entry.revision)
+      }, (entry: McpAppEntry) => this.selectedLocalId + ':mcpapp:' + entry.id + ':' + entry.app.attachmentId)
       ForEach(this.linkItems, (item: LinkRequestView) => {
         ListItem() {
           if (item.status === 'pending' && item.visibility === 'local') {
@@ -6838,7 +7218,7 @@ struct Index {
           })
         }
       }
-      if (this.worktreeSetup) {
+      if (!this.draftMode && this.worktreeSetup && client.worktreeSetupThreadId === this.threadId) {
         ListItem() {
           Column({ space: Space.xs }) {
             Text('工作树准备 · ' + String(this.worktreeSetup.phase || 'running')).fontSize(FontSize.callout).fontWeight(Weight.semibold).width('100%')
@@ -6847,26 +7227,64 @@ struct Index {
                 .fontSize(FontSize.caption).fontColor($r('app.color.muted')).width('100%')
             }
             if (typeof this.worktreeSetup.error === 'string' && this.worktreeSetup.error) {
-              Text(this.worktreeSetup.error).fontSize(FontSize.caption).fontColor($r('app.color.danger')).width('100%')
+              Text(formatWorktreeLayoutError(this.worktreeSetup.error, client.config) || this.worktreeSetup.error)
+                .fontSize(FontSize.caption).fontColor($r('app.color.danger')).width('100%')
             }
             if (this.worktreeSetup.phase === 'failed') {
-              Row({ space: Space.xs }) {
-                AppButton({ label: '重试准备', kind: 'secondary', compact: true, disabled: this.busy, onTap: () => {
-                  const runs = client.thread?.runs || [];
-                  const failed = runs.slice().reverse().find((run: Record<string, Object>) =>
-                    ['preparing', 'failed'].includes(String(run.status)));
-                  if (!failed) { this.status = '没有可重试的准备运行'; return; }
-                  this.busy = true;
-                  void client.retryPreparedRun(String(failed.id)).catch((error: Error) => this.status = error.message)
-                    .finally(() => this.busy = false);
-                } })
-                AppButton({ label: '取消准备', kind: 'secondary', compact: true, disabled: this.busy, onTap: () => {
-                  this.busy = true;
-                  void client.cancelWorktreeSetup().catch((error: Error) => this.status = error.message)
-                    .finally(() => this.busy = false);
-                } })
+              Column({ space: Space.xs }) {
+                Row({ space: Space.xs }) {
+                  AppButton({ label: '重试准备', kind: 'secondary', compact: true, disabled: this.busy, onTap: () => {
+                    const pinnedThreadId = this.threadId;
+                    if (!pinnedThreadId || client.thread?.threadId !== pinnedThreadId || client.worktreeSetupThreadId !== pinnedThreadId) {
+                      this.status = '当前会话已变化，未重试准备'; return;
+                    }
+                    const runs = client.thread?.runs || [];
+                    const failed = runs.slice().reverse().find((run: Record<string, Object>) =>
+                      ['preparing', 'failed'].includes(String(run.status)));
+                    if (!failed) { this.status = '没有可重试的准备运行'; return; }
+                    this.busy = true;
+                    void client.retryPreparedRun(String(failed.id)).catch((error: Error) => this.status = error.message)
+                      .finally(() => this.busy = false);
+                  } })
+                  AppButton({ label: '取消准备', kind: 'secondary', compact: true, disabled: this.busy, onTap: () => {
+                    const pinnedThreadId = this.threadId;
+                    this.busy = true;
+                    void client.cancelWorktreeSetup(pinnedThreadId).catch((error: Error) => this.status = error.message)
+                      .finally(() => this.busy = false);
+                  } })
+                }.width('100%')
+                if (this.worktreeRecoveryDraftFor(this.selectedLocalId, this.threadId) !== undefined ||
+                  this.worktreeDraftRecoveries.has(this.selectedLocalId + ':' + this.threadId)) {
+                  Row({ space: Space.xs }) {
+                    AppButton({ label: '恢复草稿', kind: 'primary', compact: true, disabled: this.busy || this.unknown, onTap: () => {
+                      void this.restoreWorktreeDraft(false);
+                    } })
+                    AppButton({ label: '改用当前工作区恢复', kind: 'secondary', compact: true, disabled: this.busy || this.unknown, onTap: () => {
+                      void this.restoreWorktreeDraft(true);
+                    } })
+                  }.width('100%')
+                }
               }.width('100%')
             }
+          }.padding(Space.md).width('100%').backgroundColor($r('app.color.card')).border({ width: 1, color: $r('app.color.border') }).borderRadius(Radius.card)
+        }
+      } else if (this.hasRestorableFailedWorktreeDraft()) {
+        ListItem() {
+          Column({ space: Space.xs }) {
+            Text('工作树准备未完成').fontSize(FontSize.callout).fontWeight(Weight.semibold).width('100%')
+            Text('已保留本次任务的原始草稿、附件与工作区设置，可恢复编辑或改用当前工作区重新发送。')
+              .fontSize(FontSize.caption).fontColor($r('app.color.muted')).width('100%')
+            Row({ space: Space.xs }) {
+              AppButton({ label: '恢复草稿', kind: 'primary', compact: true, disabled: this.busy || this.unknown, onTap: () => {
+                void this.restoreWorktreeDraft(false);
+              } })
+              AppButton({ label: '改用当前工作区恢复', kind: 'secondary', compact: true, disabled: this.busy || this.unknown, onTap: () => {
+                void this.restoreWorktreeDraft(true);
+              } })
+              AppButton({ label: '放弃草稿', kind: 'text', compact: true, disabled: this.busy, onTap: () => {
+                this.clearPersistedWorktreeRecovery(this.selectedLocalId, this.threadId);
+              } })
+            }.width('100%')
           }.padding(Space.md).width('100%').backgroundColor($r('app.color.card')).border({ width: 1, color: $r('app.color.border') }).borderRadius(Radius.card)
         }
       }
@@ -7559,6 +7977,7 @@ struct Index {
         ProjectPicker({ groups: this.pickerGroups(), environments: this.pickerEnvironments(), shareTarget: this.choosingShare,
           drafts: this.choosingShare ? [] : this.draftRecords.filter((draft: ComposerDraft) =>
             draft.draftId !== this.pendingDraftId &&
+            !draft.worktreeRecoveryThreadId &&
             (!draft.localId || this.environmentEntries.some((entry: EnvironmentEntry) => entry.localId === draft.localId))),
           environmentId: this.pickerEnvironmentId, query: this.pickerQuery,
           scratchAvailable: !this.choosingShare && this.pickerEnvironments().some((environment) => !!environment.scratchWorkspaceRoot && environment.ready),
@@ -8112,7 +8531,17 @@ struct Index {
         this.panel === 'mcp-sign-in' ? '72%' :
         this.panel === 'cloud' || this.panel === 'snooze' ? '85%' : '70%',
         showClose: false,
-        onWillDismiss: (action: DismissSheetAction) => { if (this.panel !== 'peer-link' || !this.busy) action.dismiss(); },
+        onWillDismiss: (action: DismissSheetAction) => {
+          if (this.panel !== 'peer-link' || !this.busy) {
+            if (this.panel === 'mcp-app') this.fullscreenMcpApp = undefined;
+            if (this.panel === 'connection-new') {
+              this.credential = '';
+              this.credentialBoundOrigin = '';
+              this.pairingLinkInput = '';
+            }
+            action.dismiss();
+          }
+        },
         backgroundColor: $r('app.color.group') })
   }
 }

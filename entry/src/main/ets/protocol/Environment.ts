@@ -14,6 +14,9 @@ export function environmentRoutes(entry: EnvironmentEntry): DirectRoute[] {
   return [{ base: entry.base, credentialRef: entry.credentialRef }].concat(entry.alternateRoutes || [])
     .map((route: DirectRoute): DirectRoute => ({ base: route.base, credentialRef: route.credentialRef }));
 }
+export function canRemoveRoute(routes: DirectRoute[], reference?: string): boolean {
+  return routes.length > 1 && (!reference || routes.some((route: DirectRoute) => route.credentialRef === reference));
+}
 export function environmentRouteKey(entry: EnvironmentEntry): string {
   if (entry.kind === 'cloud') return entry.localId + ':cloud:' + (entry.cloudAccountId || '') + ':' + entry.base;
   return entry.localId + ':' + environmentRoutes(entry).map((route: DirectRoute) => route.credentialRef).join(',');

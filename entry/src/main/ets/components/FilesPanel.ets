@@ -46,7 +46,7 @@ export struct FilesPanel {
   @Prop initialLine: number = 0;
   @Prop directFileOnly: boolean = false;
   onBack: () => void = () => {};
-  onCompose: (record: Object, label: string) => void = () => {};
+  onCompose: (context: Object, label: string) => boolean | Promise<boolean> = () => true;
   onCopy: (value: string) => void = () => {};
   onStatus: (value: string) => void = () => {};
   onOpenExternalLink: (url: string) => void = () => {};
@@ -89,7 +89,11 @@ export struct FilesPanel {
   @State wrap: boolean = false;
   @State fileCommentOpen: boolean = false;
   @State fileComment: string = '';
+  @State fileCommentError: string = '';
+  @State savingContext: boolean = false;
   @State mediaBusy: boolean = false;
+  private pendingFileCommentId: string = '';
+  private contextSaveGeneration: number = 0;
   private generation: number = 0;
   private alive: boolean = false;
 
@@ -341,7 +345,8 @@ export struct FilesPanel {
     const useHtmlPreview = isHtml(path) && !match && (preferredHtmlMode || 'preview') === 'preview' && jumpLine <= 0;
     this.selectedPath = path; this.file = undefined; this.lines = []; this.linesTruncated = false;
     this.sourceLines = [];
-    this.fileCommentOpen = false; this.fileComment = '';
+    this.fileCommentOpen = false; this.fileComment = ''; this.fileCommentError = '';
+    this.pendingFileCommentId = ''; this.savingContext = false; this.contextSaveGeneration = (this.contextSaveGeneration || 0) + 1;
     this.fileError = ''; this.imageUrl = '';
     this.htmlMode = useHtmlPreview ? 'preview' : 'source';
     this.richMode = jumpLine > 0 || !!match ? 'source' : 'preview';
@@ -382,6 +387,8 @@ export struct FilesPanel {
     this.selectedPath = ''; this.file = undefined; this.lines = []; this.linesTruncated = false;
     this.sourceLines = [];
     this.imageUrl = ''; this.fileError = ''; this.fileCommentOpen = false; this.fileComment = '';
+    this.fileCommentError = ''; this.pendingFileCommentId = ''; this.savingContext = false;
+    this.contextSaveGeneration = (this.contextSaveGeneration || 0) + 1;
     this.fullTextLoading = false;
     this.markdownChunks = []; this.markdownDefinitions = ''; this.markdownFallbackSource = false;
     this.delimitedTable = undefined; this.rtfText = '';
@@ -391,6 +398,7 @@ export struct FilesPanel {
   }
 
   private selectLine(index: number): void {
+    if (this.savingContext) return;
     if (index < 0 || index >= this.sourceLines.length) {
       this.reportStatus('该行在服务预览中不完整，无法选取。');
       return;
@@ -409,24 +417,120 @@ export struct FilesPanel {
     return this.sourceLines.slice(from, to + 1).join('\n');
   }
 
-  private addSelectionContext(): void {
-    if (!this.file || this.selectionStart < 0) { this.reportStatus('请先选择行'); return; }
-    const from = Math.min(this.selectionStart, this.selectionEnd);
-    const to = Math.max(this.selectionStart, this.selectionEnd);
-    const text = this.selectedText();
-    const contextId = 'file_' + Date.now().toString(36);
-    this.onCompose(fileSelectionContext(this.selectedPath, from, to, text, contextId), this.selectedPath);
-    this.selectionStart = -1; this.selectionEnd = -1;
-    this.reportStatus('已加入输入上下文');
+  private addSelectionContext(): Promise<void> {
+    return this.submitSelectionContext();
   }
 
-  private submitFileComment(): void {
+  private async submitSelectionContext(): Promise<void> {
+    if (this.savingContext) return;
+    if (!this.file || this.selectionStart < 0) { this.reportStatus('请先选择行'); return; }
+    const submittedCwd = this.cwd;
+    const submittedPath = this.selectedPath;
+    const submittedStart = this.selectionStart;
+    const submittedEnd = this.selectionEnd;
+    const from = Math.min(submittedStart, submittedEnd);
+    const to = Math.max(submittedStart, submittedEnd);
+    const text = this.selectedText();
+    const contextId = 'file_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+    const saveSeq = ++this.contextSaveGeneration;
+    this.savingContext = true;
     try {
-      const context = fileCommentContext(this.selectedPath, this.fileComment, 'file_' + Date.now().toString(36));
-      this.onCompose(context, this.selectedPath + ' · 文件评论');
-      this.fileComment = ''; this.fileCommentOpen = false;
-      this.reportStatus('文件评论已加入输入上下文');
-    } catch (reason) { this.reportStatus((reason as Error).message); }
+      const saved: boolean = await Promise.resolve(
+        this.onCompose(fileSelectionContext(submittedPath, from, to, text, contextId), submittedPath)
+      );
+      const stillSame = this.alive && this.cwd === submittedCwd && this.selectedPath === submittedPath &&
+        this.contextSaveGeneration === saveSeq;
+      if (saved === true) {
+        if (stillSame && this.selectionStart === submittedStart && this.selectionEnd === submittedEnd) {
+          this.selectionStart = -1;
+          this.selectionEnd = -1;
+          this.reportStatus('已加入输入上下文');
+        }
+        return;
+      }
+      if (stillSame) {
+        this.reportStatus('加入上下文失败，请重试（选区已保留）');
+      }
+    } catch (reason) {
+      const stillSame = this.alive && this.cwd === submittedCwd && this.selectedPath === submittedPath &&
+        this.contextSaveGeneration === saveSeq;
+      if (stillSame) {
+        this.reportStatus((reason as Error).message || '加入上下文失败，请重试（选区已保留）');
+      }
+    } finally {
+      if (this.contextSaveGeneration === saveSeq) {
+        this.savingContext = false;
+      }
+    }
+  }
+
+  private openFileCommentEditor(): void {
+    if (!this.pendingFileCommentId) {
+      this.pendingFileCommentId = 'file_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+    }
+    this.fileCommentError = '';
+    this.fileCommentOpen = true;
+  }
+
+  private closeFileCommentEditor(): void {
+    this.contextSaveGeneration += 1;
+    this.savingContext = false;
+    this.fileCommentOpen = false;
+    this.fileComment = '';
+    this.fileCommentError = '';
+    this.pendingFileCommentId = '';
+  }
+
+  private async submitFileComment(): Promise<void> {
+    if (this.savingContext) return;
+    const submittedCwd = this.cwd;
+    const submittedPath = this.selectedPath;
+    const submittedText = this.fileComment;
+    const commentId = this.pendingFileCommentId ||
+      ('file_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6));
+    this.pendingFileCommentId = commentId;
+    let context: Object;
+    try {
+      context = fileCommentContext(submittedPath, submittedText, commentId);
+    } catch (reason) {
+      const msg = (reason as Error).message || '评论内容无效';
+      this.fileCommentError = msg;
+      this.reportStatus(msg);
+      return;
+    }
+    const saveSeq = ++this.contextSaveGeneration;
+    this.savingContext = true;
+    this.fileCommentError = '';
+    try {
+      const saved: boolean = await Promise.resolve(
+        this.onCompose(context, submittedPath + ' · 文件评论')
+      );
+      const stillSame = this.alive && this.cwd === submittedCwd && this.selectedPath === submittedPath &&
+        this.pendingFileCommentId === commentId;
+      if (saved === true) {
+        if (stillSame && this.fileComment === submittedText) {
+          this.closeFileCommentEditor();
+          this.reportStatus('文件评论已加入输入上下文');
+        }
+        return;
+      }
+      if (stillSame) {
+        this.fileCommentError = '文件评论保存失败，请重试（内容已保留）';
+        this.reportStatus(this.fileCommentError);
+      }
+    } catch (reason) {
+      const stillSame = this.alive && this.cwd === submittedCwd && this.selectedPath === submittedPath &&
+        this.pendingFileCommentId === commentId;
+      if (stillSame) {
+        const msg = (reason as Error).message || '文件评论保存失败，请重试（内容已保留）';
+        this.fileCommentError = msg;
+        this.reportStatus(msg);
+      }
+    } finally {
+      if (this.contextSaveGeneration === saveSeq) {
+        this.savingContext = false;
+      }
+    }
   }
 
   private selectedMediaKind(): string {
@@ -497,7 +601,15 @@ export struct FilesPanel {
     Menu() {
       MenuItem({ content: '复制路径' }).onClick(() => this.onCopy(this.selectedPath))
       MenuItem({ content: this.fileCommentOpen ? '关闭文件评论' : '文件评论' })
-        .onClick(() => { this.fileCommentOpen = !this.fileCommentOpen; })
+        .onClick(() => {
+          if (this.savingContext) return;
+          if (this.fileCommentOpen) {
+            this.fileCommentOpen = false;
+            this.fileCommentError = '';
+          } else {
+            this.openFileCommentEditor();
+          }
+        })
       if (canSaveToPhotoGallery(this.selectedPath, '', this.selectedMediaKind())) {
         MenuItem({ content: '保存到相册' }).onClick(() => { void this.saveMediaToGallery(false); })
       }
@@ -759,8 +871,9 @@ export struct FilesPanel {
         onTap: () => this.onCopy(this.selectedText())
       })
       AppButton({
-        label: '加入上下文', kind: 'primary', compact: true,
-        onTap: () => this.addSelectionContext()
+        label: this.savingContext ? '保存中…' : '加入上下文', kind: 'primary', compact: true,
+        disabled: this.savingContext,
+        onTap: () => { void this.addSelectionContext(); }
       })
     }.width('100%').padding({ left: 12, right: 12, top: Space.xs, bottom: Space.xs })
       .backgroundColor($r('app.color.card')).borderRadius(Radius.card).alignItems(VerticalAlign.Center)
@@ -773,17 +886,30 @@ export struct FilesPanel {
         GroupCard({ title: '文件评论' }) {
           Column({ space: Space.xs }) {
             TextArea({ placeholder: '针对整个文件的评论', text: this.fileComment })
+              .enabled(!this.savingContext)
               .constraintSize({ minHeight: 80 }).width('100%').fontSize(FontSize.body).fontColor($r('app.color.ink'))
               .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.group')).borderRadius(Radius.tool)
-              .padding(Space.xs).onChange((value: string) => { this.fileComment = value; })
+              .padding(Space.xs).onChange((value: string) => {
+                if (this.savingContext) return;
+                this.fileComment = value;
+                if (this.fileCommentError) this.fileCommentError = '';
+              })
+            if (this.fileCommentError) {
+              Text(this.fileCommentError)
+                .fontSize(FontSize.caption)
+                .fontColor($r('app.color.danger'))
+                .width('100%')
+            }
             Row({ space: Space.xs }) {
               AppButton({
                 label: '取消', kind: 'secondary', compact: true,
-                onTap: () => { this.fileCommentOpen = false; this.fileComment = ''; }
+                disabled: this.savingContext,
+                onTap: () => { this.closeFileCommentEditor(); }
               })
               AppButton({
-                label: '加入输入', kind: 'primary', compact: true, disabled: !this.fileComment.trim(),
-                onTap: () => this.submitFileComment()
+                label: this.savingContext ? '保存中…' : '加入输入', kind: 'primary', compact: true,
+                disabled: !this.fileComment.trim() || this.savingContext,
+                onTap: () => { void this.submitFileComment(); }
               })
             }.width('100%')
           }.width('100%').padding({ left: 14, right: 14, top: Space.xs, bottom: Space.xs })

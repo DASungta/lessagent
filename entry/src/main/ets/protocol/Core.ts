@@ -1,5 +1,5 @@
 import { compactArray, compactObjects, parseModelSelection, record, RpcFailure, text, objects, sequence, serverBase } from './Wire';
-import { ProjectView, ThreadView, RepositoryIdentityView, projectView, threadView, parseProjectIcon, parseProjectTrackedFolders, samePath } from './Projects';
+import { ProjectView, ThreadView, RepositoryIdentityView, projectView, threadView, parseProjectIcon, parseProjectTrackedFolders, samePath, sessionAllows } from './Projects';
 
 export interface Choice { id: string; label: string; projectId: string; }
 export interface ModelChoice {
@@ -304,6 +304,217 @@ export function markdown(source: string): MarkdownBlock[] {
 }
 
 export interface ApprovalChoice { decision: string; label: string; warning: string; }
+export interface ApprovalTextPart { text: string; named?: boolean; }
+export interface ApprovalTextLimit { length: number; namedRuns: number; tailLength: number; tailNamedRuns: number; }
+export interface ApprovalTextScan {
+  parts: ApprovalTextPart[];
+  tail: ApprovalTextPart[];
+  shownLength: number;
+  hiddenLength: number;
+  length: number;
+}
+export const APPROVAL_TEXT_LIMIT: ApprovalTextLimit = {
+  length: 100000,
+  namedRuns: 2000,
+  tailLength: 4000,
+  tailNamedRuns: 200
+};
+export interface ApprovalPushHookCommand { name: string; command: string; }
+export interface ApprovalPushHooks { branch: string; files: string[]; commands: ApprovalPushHookCommand[]; }
+export interface ApprovalPushHookRow { label: string; name?: string; code: string; }
+export const PUSH_HOOKS_APPROVAL_QUESTION = '是否运行此仓库的推送钩子？';
+
+const UNDRAWN_PATTERN = '[\\u0000-\\x08\\x0B-\\x1F\\x7F-\\x9F\\p{Zl}\\p{Zp}\\p{Cf}\\p{Default_Ignorable_Code_Point}]';
+const PICTOGRAPH = /^\p{Extended_Pictographic}$/u;
+const EMOJI = /^\p{Emoji}$/u;
+const SKIN_TONE_BASE = /^\p{Emoji_Modifier_Base}$/u;
+const JOINER = 0x200d;
+const TEXT_SELECTOR = 0xfe0e;
+const EMOJI_SELECTOR = 0xfe0f;
+const KEYCAP = 0x20e3;
+
+function isSkinTone(cp: number): boolean {
+  return cp >= 0x1f3fb && cp <= 0x1f3ff;
+}
+
+function isPicture(cp: number): boolean {
+  if (cp < 0 || isSkinTone(cp)) return false;
+  const ch = String.fromCodePoint(cp);
+  return PICTOGRAPH.test(ch) && EMOJI.test(ch);
+}
+
+function isKeycapBase(cp: number): boolean {
+  return (cp >= 0x30 && cp <= 0x39) || cp === 0x23 || cp === 0x2a;
+}
+
+function codePointBefore(source: string, end: number): number {
+  if (end <= 0) return -1;
+  const low = source.charCodeAt(end - 1);
+  if (low >= 0xdc00 && low <= 0xdfff && end >= 2) {
+    const high = source.charCodeAt(end - 2);
+    if (high >= 0xd800 && high <= 0xdbff) {
+      const cp = source.codePointAt(end - 2);
+      return cp !== undefined ? cp : low;
+    }
+  }
+  return low;
+}
+
+function isInsideEmoji(source: string, index: number, codePoint: number): boolean {
+  if (codePoint !== JOINER && codePoint !== TEXT_SELECTOR && codePoint !== EMOJI_SELECTOR) {
+    return false;
+  }
+  const before = codePointBefore(source, index);
+  const after = index + 1 < source.length ? (source.codePointAt(index + 1) ?? -1) : -1;
+  if (codePoint === TEXT_SELECTOR || codePoint === EMOJI_SELECTOR) {
+    return isPicture(before) || (codePoint === EMOJI_SELECTOR && isKeycapBase(before) && after === KEYCAP);
+  }
+  if (!isPicture(after)) return false;
+  if (isPicture(before)) return true;
+  const beforeStart = index - (before > 0xffff ? 2 : 1);
+  if (before === EMOJI_SELECTOR) {
+    return isPicture(codePointBefore(source, beforeStart));
+  }
+  if (isSkinTone(before)) {
+    const base = codePointBefore(source, beforeStart);
+    return base >= 0 && SKIN_TONE_BASE.test(String.fromCodePoint(base));
+  }
+  return false;
+}
+
+function nameUndrawnCodePoint(codePoint: number): string {
+  if (codePoint === 0x0d) return '\\r';
+  if (codePoint === 0x08) return '\\b';
+  if (codePoint === 0x1b) return '\\e';
+  return 'U+' + codePoint.toString(16).toUpperCase().padStart(4, '0');
+}
+
+function splitsCodePoint(source: string, index: number): boolean {
+  if (index <= 0 || index >= source.length) return false;
+  const before = source.charCodeAt(index - 1);
+  const after = source.charCodeAt(index);
+  return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
+}
+
+interface ApprovalSegmentScan {
+  parts: ApprovalTextPart[];
+  starts: number[];
+  stop: number;
+}
+
+function scanApprovalSegment(shown: string, maxNamedRuns: number): ApprovalSegmentScan {
+  const parts: ApprovalTextPart[] = [];
+  const starts: number[] = [];
+  let cursor = 0;
+  let namedRuns = 0;
+  const re = new RegExp(UNDRAWN_PATTERN, 'gu');
+  let match: RegExpExecArray | null = null;
+  while ((match = re.exec(shown)) !== null) {
+    const character = match[0];
+    const index = match.index;
+    const codePoint = character.codePointAt(0);
+    if (codePoint === undefined) continue;
+    if (isInsideEmoji(shown, index, codePoint)) continue;
+    const last = parts.length > 0 ? parts[parts.length - 1] : undefined;
+    if (index === cursor && last !== undefined && last.named === true) {
+      last.text += nameUndrawnCodePoint(codePoint);
+      cursor = index + character.length;
+      continue;
+    }
+    if (namedRuns >= maxNamedRuns) {
+      if (index > cursor) {
+        parts.push({ text: shown.slice(cursor, index) });
+        starts.push(cursor);
+      }
+      return { parts, starts, stop: index };
+    }
+    if (index > cursor) {
+      parts.push({ text: shown.slice(cursor, index) });
+      starts.push(cursor);
+    }
+    parts.push({ text: nameUndrawnCodePoint(codePoint), named: true });
+    starts.push(index);
+    namedRuns += 1;
+    cursor = index + character.length;
+  }
+  if (cursor < shown.length) {
+    parts.push({ text: shown.slice(cursor) });
+    starts.push(cursor);
+  }
+  return { parts, starts, stop: shown.length };
+}
+
+export function approvalTextParts(source: string, limit: ApprovalTextLimit = APPROVAL_TEXT_LIMIT): ApprovalTextScan {
+  const length = source.length;
+  const maxLength = Math.max(0, typeof limit.length === 'number' ? limit.length : APPROVAL_TEXT_LIMIT.length);
+  const maxNamedRuns = Math.max(0, typeof limit.namedRuns === 'number' ? limit.namedRuns : APPROVAL_TEXT_LIMIT.namedRuns);
+  const rawTailLength = Math.max(0, typeof limit.tailLength === 'number' ? limit.tailLength : APPROVAL_TEXT_LIMIT.tailLength);
+  const maxTailNamedRuns = Math.max(0, typeof limit.tailNamedRuns === 'number' ? limit.tailNamedRuns : APPROVAL_TEXT_LIMIT.tailNamedRuns);
+  const tailLength = Math.max(0, Math.min(rawTailLength, maxLength));
+  let headEnd = length > maxLength ? Math.max(0, maxLength - tailLength) : length;
+  if (splitsCodePoint(source, headEnd)) headEnd -= 1;
+  const head = scanApprovalSegment(source.slice(0, headEnd), maxNamedRuns);
+  if (head.stop === length) {
+    return { parts: head.parts, tail: [], shownLength: length, hiddenLength: 0, length };
+  }
+  let tailStart = Math.max(head.stop, length - tailLength);
+  if (splitsCodePoint(source, tailStart)) tailStart += 1;
+  const end = scanApprovalSegment(source.slice(tailStart), Number.POSITIVE_INFINITY);
+  let first = end.parts.length;
+  let tailNamed = 0;
+  for (let i = end.parts.length - 1; i >= 0; i -= 1) {
+    if (end.parts[i].named === true) {
+      if (tailNamed >= maxTailNamedRuns) break;
+      tailNamed += 1;
+    }
+    first = i;
+  }
+  const tail = end.parts.slice(first);
+  tailStart += first < end.starts.length ? end.starts[first] : end.stop;
+  if (tailStart === head.stop) {
+    return { parts: head.parts.concat(tail), tail: [], shownLength: length, hiddenLength: 0, length };
+  }
+  return {
+    parts: head.parts,
+    tail,
+    shownLength: head.stop,
+    hiddenLength: tailStart - head.stop,
+    length
+  };
+}
+
+function parseApprovalPushHooks(value: Object | undefined): ApprovalPushHooks | undefined {
+  if (value === undefined || value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined;
+  }
+  const row = value as Record<string, Object>;
+  if (typeof row.branch !== 'string') return undefined;
+  if (!Array.isArray(row.files) || !Array.isArray(row.commands)) return undefined;
+  const files: string[] = [];
+  for (const entry of row.files as Object[]) {
+    if (typeof entry !== 'string') return undefined;
+    files.push(entry);
+  }
+  const commands: ApprovalPushHookCommand[] = [];
+  for (const entry of row.commands as Object[]) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return undefined;
+    const cmd = entry as Record<string, Object>;
+    if (typeof cmd.name !== 'string' || typeof cmd.command !== 'string') return undefined;
+    commands.push({ name: cmd.name, command: cmd.command });
+  }
+  return { branch: row.branch, files, commands };
+}
+
+export function pushHooksApprovalRows(pushHooks: ApprovalPushHooks): ApprovalPushHookRow[] {
+  const rows: ApprovalPushHookRow[] = [{ label: '分支', code: pushHooks.branch }];
+  for (const file of pushHooks.files) {
+    rows.push({ label: '钩子文件', code: file });
+  }
+  for (const cmd of pushHooks.commands) {
+    rows.push({ label: '已配置钩子', name: cmd.name, code: cmd.command });
+  }
+  return rows;
+}
 export interface QuestionOption {
   label: string;
   description: string;
@@ -432,10 +643,46 @@ export function parseSecretFields(value: Object | undefined): SecretField[] {
 export interface ActionCard { id: string; requestId: string; kind: string; label: string; questions: Question[];
   enabled: boolean; responseType: string; canDismiss: boolean; approvalOptions: ApprovalChoice[]; requestKind: string;
   detail: string; reason: string; fullAccessOverride: string; secretUrl: string; secretPlaceholder: string;
-  secretDelivery: string; secretReference: boolean; secretFields: SecretField[]; }
+  secretDelivery: string; secretReference: boolean; secretFields: SecretField[];
+  appName?: string; pushHooks?: ApprovalPushHooks; }
 function safeSecretUrl(value: Object): string {
   if (typeof value !== 'string' || value.length > 2048 || /\s/.test(value)) return '';
   return /^https?:\/\/[^/]+/i.test(value) ? value : '';
+}
+export function redactUrlForStatus(raw: string): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048 || /[\s\u0000-\u001f\u007f]/.test(trimmed)) return '';
+  const match = /^(https?):\/\/([^/?#]+)(?:[/?#].*)?$/i.exec(trimmed);
+  if (!match) return '';
+  const scheme = match[1].toLowerCase();
+  const authority = match[2];
+  const atIndex = authority.lastIndexOf('@');
+  const hostPort = atIndex >= 0 ? authority.slice(atIndex + 1) : authority;
+  const hostMatch = /^(\[[a-fA-F0-9:]+\]|[a-zA-Z0-9.-]+)(?::(\d+))?$/.exec(hostPort);
+  if (!hostMatch) return '';
+  const host = hostMatch[1].toLowerCase();
+  const portText = hostMatch[2] || '';
+  if (portText) {
+    const port = Number(portText);
+    if (!Number.isSafeInteger(port) || port < 1 || port > 65535) return '';
+    if ((scheme === 'http' && port === 80) || (scheme === 'https' && port === 443)) {
+      return scheme + '://' + host;
+    }
+    return scheme + '://' + host + ':' + port;
+  }
+  return scheme + '://' + host;
+}
+export function canUseSecretReferences(session: Object | undefined, config?: Object): boolean {
+  try {
+    if (sessionAllows(session, 'providers:manage') !== true) return false;
+    if (config !== undefined) {
+      return record(config).secretRequestReferences === true;
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 export function cards(requests: Record<string, Object>[], items: Record<string, Object>[]): ActionCard[] {
   const result: ActionCard[] = [];
@@ -484,17 +731,26 @@ export function cards(requests: Record<string, Object>[], items: Record<string, 
             return { decision: text(option.decision), label: text(option.label),
               warning: typeof option.warning === 'string' ? option.warning : '' };
           }) : [];
-        result.push({ id: text(item.id), requestId: text(request.id), kind: item.type === 'user_input_request' ? 'input' : 'approval',
-          label: item.type === 'approval_request' ? text(item.requestKind) + '\n' + (typeof item.prompt === 'string' ? item.prompt : '') + '\n' + (typeof item.reason === 'string' ? item.reason : '') : '需要你的回答',
+        const appName = item.type === 'approval_request' && typeof item.appName === 'string' && item.appName.trim().length > 0
+          ? item.appName.trim() : undefined;
+        const pushHooks = item.type === 'approval_request' ? parseApprovalPushHooks(item.pushHooks) : undefined;
+        const requestKind = item.type === 'approval_request'
+          ? (typeof item.requestKind === 'string' ? item.requestKind : (pushHooks !== undefined ? 'push_hooks' : text(item.requestKind)))
+          : '';
+        const card: ActionCard = { id: text(item.id), requestId: text(request.id), kind: item.type === 'user_input_request' ? 'input' : 'approval',
+          label: item.type === 'approval_request' ? requestKind + '\n' + (typeof item.prompt === 'string' ? item.prompt : '') + '\n' + (typeof item.reason === 'string' ? item.reason : '') : '需要你的回答',
           questions, enabled: record(request.responseCapability).type !== 'not_resumable',
           responseType: text(record(request.responseCapability).type),
           canDismiss: item.type === 'user_input_request' &&
             (item.responseMode === 'message' || record(request.responseCapability).type === 'message'),
-          approvalOptions, requestKind: item.type === 'approval_request' ? text(item.requestKind) : '',
+          approvalOptions, requestKind,
           detail: item.type === 'approval_request' && typeof item.prompt === 'string' ? item.prompt : '',
           reason: typeof item.reason === 'string' ? item.reason : '',
           fullAccessOverride: typeof item.fullAccessOverride === 'string' ? item.fullAccessOverride : '',
-          secretUrl: '', secretPlaceholder: '', secretDelivery: '', secretReference: true, secretFields: [] });
+          secretUrl: '', secretPlaceholder: '', secretDelivery: '', secretReference: true, secretFields: [] };
+        if (appName !== undefined) card.appName = appName;
+        if (pushHooks !== undefined) card.pushHooks = pushHooks;
+        result.push(card);
       }
     } catch (_) {}
   }
@@ -564,8 +820,18 @@ const SECRET_REQUEST_ERROR_MESSAGES: Record<string, string> = {
 export function secretRequestErrorMessage(error: Object | undefined): string {
   if (error !== undefined && error !== null && typeof error === 'object') {
     const row = error as Record<string, Object>;
-    const tag = typeof row.errorTag === 'string' ? row.errorTag : '';
+    const tag = typeof row.errorTag === 'string' ? row.errorTag :
+      (typeof row._tag === 'string' ? row._tag : '');
     const reason = typeof row.errorReason === 'string' ? row.errorReason : '';
+    if (tag === 'EnvironmentAuthorizationError') {
+      const serverMessage = typeof row.errorMessage === 'string' ? row.errorMessage.trim() : '';
+      if (serverMessage) return serverMessage;
+      const fallbackMessage = typeof row.message === 'string' ? row.message.trim() : '';
+      if (fallbackMessage && fallbackMessage !== '服务端拒绝请求或任务失败，请在远端服务端核对详情') {
+        return fallbackMessage;
+      }
+      return '当前连接没有管理秘密引用的权限，请直接输入敏感值或联系管理员';
+    }
     if ((tag === 'SecretRequestError' || reason === 'fields_mismatch') &&
       Object.prototype.hasOwnProperty.call(SECRET_REQUEST_ERROR_MESSAGES, reason)) {
       return SECRET_REQUEST_ERROR_MESSAGES[reason];
@@ -582,7 +848,10 @@ export function secretRequestErrorMessage(error: Object | undefined): string {
 export function mapSecretRequestError(error: Object): Error {
   const mapped = secretRequestErrorMessage(error);
   if (error instanceof RpcFailure) {
-    if (mapped !== error.message) return new RpcFailure(mapped, error.known, error.errorTag, error.errorReason);
+    if (mapped !== error.message) {
+      return new RpcFailure(mapped, error.known, error.errorTag, error.errorReason,
+        error.errorMessage, error.errorLabel, error.answeredAs);
+    }
     return error;
   }
   if (error instanceof Error) {
@@ -633,7 +902,7 @@ export function recoveryState(value: Object, base: string, environmentId: string
     pendingId: typeof row.pendingId === 'string' ? row.pendingId : '',
     pendingKind: typeof row.pendingKind === 'string' ? row.pendingKind : '' };
   if (state.threadId.length > 128 || state.pendingId.length > 512 ||
-    !['', 'message', 'create', 'stop', 'response', 'secret'].includes(state.pendingKind) ||
+    !['', 'message', 'mcp_message', 'create', 'stop', 'response', 'secret'].includes(state.pendingKind) ||
     (!!state.pendingId !== !!state.pendingKind)) throw new Error('恢复记录无效');
   return state;
 }

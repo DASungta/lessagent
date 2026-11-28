@@ -150,9 +150,13 @@ test('a failed credential cleanup leaves a route tombstone and restart removes o
  const s=await setup(),id=await s.registry.add('https://a','code'),retired=s.registry.entry(id).credentialRef;await s.registry.addRoute(id,'https://b','code');
  const live=s.registry.entry(id).credentialRef;assert.notEqual(live,retired);const original=s.registry.assets.session.bind(s.registry.assets);let fail=true;
  s.registry.assets.session=alias=>{const store=original(alias),clear=store.clear.bind(store);store.clear=async()=>{if(alias===retired&&fail){fail=false;throw Error('locked')}await clear()};return store};
+ assert.equal(environmentModule.canRemoveRoute(environmentModule.environmentRoutes(s.registry.entry(id)), retired), true);
  await assert.rejects(s.registry.removeRoute(id,retired),/locked/);assert.deepEqual(s.getDirectory().entries[0].retiredCredentialRefs,[retired]);assert.ok(s.records.has(live));assert.ok(s.records.has(retired));
  await s.registry.reload();assert.equal(s.registry.entry(id).retiredCredentialRefs,undefined);assert.equal(s.records.has(retired),false);assert.ok(s.records.has(live));
- await s.registry.removeRoute(id,live);assert.equal(s.registry.directory.entries.length,0);
+ assert.equal(environmentModule.canRemoveRoute(environmentModule.environmentRoutes(s.registry.entry(id)), live), false);
+ await assert.rejects(s.registry.removeRoute(id,live),/至少需要保留一条连接路径/);
+ assert.equal(s.registry.directory.entries.length,1);assert.ok(s.records.has(live));
+ await s.registry.remove(id);assert.equal(s.registry.directory.entries.length,0);assert.equal(s.records.has(live),false);
 });
 test('reconnect probes saved routes concurrently in priority order with head-start fallback and per-route credentials',async()=>{
  const s=await setup(),id=await s.registry.add('https://a','code');await s.registry.addRoute(id,'https://peer.ts.net','code');

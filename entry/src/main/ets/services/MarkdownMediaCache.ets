@@ -24,7 +24,7 @@ export class MarkdownMediaCache {
   peek(key: string, now: number = Date.now()): ResolvedMarkdownMedia | undefined {
     const entry = this.entries.get(key);
     if (!entry) return undefined;
-    if (entry.value.expiresAt > 0 && entry.value.expiresAt - EXPIRY_MARGIN_MS <= now) {
+    if (entry.value.expiresAt <= now + EXPIRY_MARGIN_MS) {
       this.entries.delete(key);
       return undefined;
     }
@@ -32,16 +32,18 @@ export class MarkdownMediaCache {
   }
 
   async resolve(generation: number, key: string, fetcher: () => Promise<ResolvedMarkdownMedia>,
-    refresh: boolean = false, now: number = Date.now()): Promise<ResolvedMarkdownMedia> {
+    refresh: boolean = false, now?: number): Promise<ResolvedMarkdownMedia> {
+    const startNow = now !== undefined ? now : Date.now();
     if (!refresh) {
-      const cached = this.peek(key, now);
+      const cached = this.peek(key, startNow);
       if (cached) return cached;
       const pending = this.inFlight.get(key);
       if (pending) return pending;
     }
     const request = fetcher().then((result: ResolvedMarkdownMedia): ResolvedMarkdownMedia => {
       if (this.inFlight.get(key) === request) this.inFlight.delete(key);
-      if (result.url) {
+      const checkNow = now !== undefined ? now : Date.now();
+      if (result.url && result.expiresAt > checkNow + EXPIRY_MARGIN_MS) {
         this.entries.delete(key);
         this.entries.set(key, { generation, value: result });
         while (this.entries.size > MAX_CACHE_ENTRIES) {
@@ -49,6 +51,8 @@ export class MarkdownMediaCache {
           if (oldest.done) break;
           this.entries.delete(oldest.value);
         }
+      } else {
+        this.entries.delete(key);
       }
       return result;
     }, (error: Error): never => {
@@ -57,6 +61,22 @@ export class MarkdownMediaCache {
     });
     if (!refresh) this.inFlight.set(key, request);
     return request;
+  }
+
+  evict(key: string): void {
+    this.entries.delete(key);
+    this.inFlight.delete(key);
+  }
+
+  evictUrl(url: string): boolean {
+    const target = url.trim();
+    if (!target) return false;
+    const stale: string[] = [];
+    this.entries.forEach((entry: CachedMediaEntry, key: string) => {
+      if (entry.value.url === target || entry.value.url === url) stale.push(key);
+    });
+    for (const key of stale) this.entries.delete(key);
+    return stale.length > 0;
   }
 
   pruneGeneration(currentGeneration: number): void {

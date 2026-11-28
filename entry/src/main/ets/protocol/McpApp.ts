@@ -3,6 +3,11 @@ import { optionalRecord, record } from './Wire';
 export const MCP_APP_PROTOCOL_VERSION = '2026-01-26';
 export const MCP_APP_INLINE_MIN_HEIGHT = 120;
 export const MCP_APP_INLINE_MAX_HEIGHT = 560;
+export const MCP_APP_DOCUMENT_MESSAGE = 't3-mcp-app-document';
+export const MCP_APP_MAX_MESSAGE_BYTES = 256 * 1024;
+export const MCP_APP_MAX_PENDING_PROBES = 256;
+export const MCP_APP_MAX_PENDING_REQUESTS = 16;
+export const MCP_APP_MAX_MESSAGE_TEXT_CHARS = 32768;
 
 export interface McpSignInNoticeView {
   id: string;
@@ -13,6 +18,8 @@ export interface McpSignInNoticeView {
   level: string;
 }
 
+export type McpSignInNotice = McpSignInNoticeView;
+
 export interface McpSignInStartResult {
   authorizationUrl: string;
   signedInAt: string;
@@ -22,12 +29,25 @@ export interface McpSignInCompleteResult {
   signedInAt: string;
 }
 
+export interface McpAppPermissions {
+  camera?: boolean;
+  microphone?: boolean;
+  geolocation?: boolean;
+  clipboardWrite?: boolean;
+}
+
+export const HOST_ALLOWED_MCP_PERMISSIONS: McpAppPermissions = {
+  clipboardWrite: true
+};
+
 export interface McpAppReference {
   attachmentId: string;
   server: string;
   tool: string;
   resourceUri: string;
   title: string;
+  permissions?: McpAppPermissions;
+  prefersBorder?: boolean;
 }
 
 export interface McpAppEntry {
@@ -52,8 +72,54 @@ export interface McpAppCallToolResult {
   _meta?: Object;
 }
 
-function claudeMcpToolName(server: string, tool: string): string {
+export type McpAppControlType = 'linked' | 'frame_loaded' | 'unlinked' | 'navigated';
+
+export interface ParsedMcpAppEnvelope {
+  kind: 'control' | 'rpc';
+  control?: McpAppControlType;
+  linked?: boolean;
+  active: boolean;
+  message?: Record<string, Object>;
+}
+
+export interface McpAppActionPin {
+  environmentId: string;
+  threadId: string;
+  itemId: string;
+  generation: number;
+}
+
+export function claudeMcpToolName(server: string, tool: string): string {
   return 'mcp__' + server.replace(/[^a-zA-Z0-9_-]/g, '_') + '__' + tool.replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
+function isPermissionEnabled(value: Object | undefined): boolean {
+  if (value === true) return true;
+  return value !== undefined && value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function readMcpAppPermissions(value: Object | undefined): McpAppPermissions | undefined {
+  const row = optionalRecord(value);
+  if (!row) return undefined;
+  const perms: McpAppPermissions = {};
+  let anyEnabled = false;
+  if (isPermissionEnabled(row.camera)) {
+    perms.camera = true;
+    anyEnabled = true;
+  }
+  if (isPermissionEnabled(row.microphone)) {
+    perms.microphone = true;
+    anyEnabled = true;
+  }
+  if (isPermissionEnabled(row.geolocation)) {
+    perms.geolocation = true;
+    anyEnabled = true;
+  }
+  if (isPermissionEnabled(row.clipboardWrite)) {
+    perms.clipboardWrite = true;
+    anyEnabled = true;
+  }
+  return anyEnabled ? perms : undefined;
 }
 
 function readMcpAppRef(value: Object | undefined): McpAppReference | undefined {
@@ -65,7 +131,43 @@ function readMcpAppRef(value: Object | undefined): McpAppReference | undefined {
   const resourceUri = typeof row.resourceUri === 'string' ? row.resourceUri.trim() : '';
   if (!attachmentId || !server || !tool || !resourceUri.startsWith('ui://')) return undefined;
   const title = typeof row.title === 'string' && row.title.trim() ? row.title.trim() : (server + ' · ' + tool);
-  return { attachmentId, server, tool, resourceUri, title };
+  const ui = optionalRecord(row.ui);
+  const permissions = readMcpAppPermissions(row.permissions !== undefined ? row.permissions : (ui ? ui.permissions : undefined));
+  let prefersBorder: boolean | undefined = undefined;
+  if (typeof row.prefersBorder === 'boolean') {
+    prefersBorder = row.prefersBorder as boolean;
+  } else if (ui && typeof ui.prefersBorder === 'boolean') {
+    prefersBorder = ui.prefersBorder as boolean;
+  }
+  const ref: McpAppReference = { attachmentId, server, tool, resourceUri, title };
+  if (permissions !== undefined) ref.permissions = permissions;
+  if (prefersBorder !== undefined) ref.prefersBorder = prefersBorder;
+  return ref;
+}
+
+export function mcpAppAllowAttribute(
+  permissions?: McpAppPermissions,
+  hostAllowed: McpAppPermissions = HOST_ALLOWED_MCP_PERMISSIONS
+): string {
+  if (!permissions || !hostAllowed) return '';
+  const features: string[] = [];
+  if (permissions.camera === true && hostAllowed.camera === true) features.push('camera');
+  if (permissions.microphone === true && hostAllowed.microphone === true) features.push('microphone');
+  if (permissions.geolocation === true && hostAllowed.geolocation === true) features.push('geolocation');
+  if (permissions.clipboardWrite === true && hostAllowed.clipboardWrite === true) features.push('clipboard-write');
+  return features.join('; ');
+}
+
+export function mcpAppReferencesEqual(
+  left: McpAppReference | undefined,
+  right: McpAppReference | undefined
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return left.attachmentId === right.attachmentId &&
+    left.server === right.server &&
+    left.tool === right.tool &&
+    left.resourceUri === right.resourceUri;
 }
 
 /**
@@ -121,6 +223,245 @@ export function mcpAppAssetResource(app: McpAppReference): Record<string, Object
 export function clampMcpAppInlineHeight(height: number): number {
   if (!Number.isFinite(height) || height <= 0) return MCP_APP_INLINE_MAX_HEIGHT;
   return Math.min(MCP_APP_INLINE_MAX_HEIGHT, Math.max(MCP_APP_INLINE_MIN_HEIGHT, Math.round(height)));
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function escapeScriptJson(value: Object): string {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+export function mcpAppRelayDocument(src: string, allow: string, secret: string): string {
+  const script = '(function(){' +
+    'var frame=document.getElementById("app");' +
+    'var secret=' + escapeScriptJson(secret) + ';' +
+    'var docMsg=' + escapeScriptJson(MCP_APP_DOCUMENT_MESSAGE) + ';' +
+    'var maxPending=' + MCP_APP_MAX_PENDING_PROBES + ';' +
+    'var port=null;' +
+    'var live=true;' +
+    'var loads=0;' +
+    'var probe=0;' +
+    'var unconfirmed=Object.create(null);' +
+    'var waiting=0;' +
+    'var sendControl=function(ctrl,extra){' +
+    'if(window.__t3McpHost&&typeof window.__t3McpHost.post==="function"){' +
+    'window.__t3McpHost.post(JSON.stringify({secret:secret,active:false,control:ctrl,linked:extra===true}));' +
+    '}};' +
+    'var send=function(m){' +
+    'var u=navigator&&navigator.userActivation;' +
+    'var active=!!(u&&u.isActive)&&document.activeElement===frame;' +
+    'if(window.__t3McpHost&&typeof window.__t3McpHost.post==="function"){' +
+    'window.__t3McpHost.post(JSON.stringify({secret:secret,active:active,message:m}));' +
+    '}};' +
+    'frame.addEventListener("load",function(){' +
+    'loads+=1;' +
+    'if(loads>1&&live){' +
+    'live=false;port=null;unconfirmed=Object.create(null);waiting=0;' +
+    'sendControl("navigated",false);' +
+    '}else if(loads===1&&live){' +
+    'sendControl("frame_loaded",!!port);' +
+    '}});' +
+    'window.addEventListener("message",function(e){' +
+    'if(!live||e.source!==frame.contentWindow)return;' +
+    'if(!port){' +
+    'if(e.data&&typeof e.data==="object"&&e.data.t3===docMsg&&e.ports&&e.ports[0]){' +
+    'port=e.ports[0];' +
+    'port.onmessage=function(r){' +
+    'var k=r&&r.data?r.data.alive:undefined;' +
+    'if(live&&(typeof k==="number"||typeof k==="string")&&k in unconfirmed){' +
+    'var m=unconfirmed[k];delete unconfirmed[k];waiting-=1;send(m);' +
+    '}};' +
+    'sendControl("linked",true);' +
+    '}else{' +
+    'live=false;port=null;unconfirmed=Object.create(null);waiting=0;' +
+    'sendControl("unlinked",false);' +
+    '}' +
+    'return;' +
+    '}' +
+    'if(waiting<maxPending){' +
+    'var id=probe++;unconfirmed[id]=e.data;waiting+=1;' +
+    'port.postMessage({alive:id});' +
+    '}});' +
+    'window.__t3McpAppReceive=function(m){' +
+    'if(live&&port)port.postMessage({message:m,origin:location.origin});' +
+    '};' +
+    'frame.src=' + escapeScriptJson(src) + ';' +
+    '})();';
+
+  return '<!doctype html><html><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width, initial-scale=1">' +
+    '<style>html,body{margin:0;height:100%;background:transparent;overflow:hidden}' +
+    'iframe{border:0;display:block;width:100%;height:100%}</style></head>' +
+    '<body><iframe id="app" sandbox="allow-scripts allow-forms" allow="' + escapeHtmlAttr(allow) + '"></iframe>' +
+    '<script>' + script + '</script></body></html>';
+}
+
+function estimateUtf8Bytes(value: string): number {
+  let bytes = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length === 0 || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+export function parseMcpAppRelayEnvelope(
+  raw: string,
+  expectedSecret: string,
+  expectedGeneration: number,
+  actualGeneration: number
+): ParsedMcpAppEnvelope | undefined {
+  if (!raw || !expectedSecret || expectedGeneration !== actualGeneration || expectedGeneration < 0) {
+    return undefined;
+  }
+  if (raw.length > MCP_APP_MAX_MESSAGE_BYTES || estimateUtf8Bytes(raw) > MCP_APP_MAX_MESSAGE_BYTES) {
+    return undefined;
+  }
+  let parsed: Object | undefined = undefined;
+  try {
+    parsed = JSON.parse(raw) as Object;
+  } catch (_) {
+    return undefined;
+  }
+  const envelope = optionalRecord(parsed);
+  if (!envelope) return undefined;
+  if (typeof envelope.secret !== 'string' || !constantTimeEqual(envelope.secret, expectedSecret)) {
+    return undefined;
+  }
+
+  if (typeof envelope.control === 'string') {
+    const rawControl: string = envelope.control as string;
+    let control: McpAppControlType | undefined = undefined;
+    if (rawControl === 'unlinked') control = 'unlinked';
+    else if (rawControl === 'navigated') control = 'navigated';
+    else if (rawControl === 'linked') control = 'linked';
+    else if (rawControl === 'frame_loaded') control = 'frame_loaded';
+    if (control === undefined) return undefined;
+    return {
+      kind: 'control',
+      control,
+      linked: envelope.linked === true,
+      active: false
+    };
+  }
+
+  const msg = optionalRecord(envelope.message);
+  if (!msg) return undefined;
+
+  if (msg.jsonrpc !== '2.0') return undefined;
+  const hasMethod = typeof msg.method === 'string' && msg.method.length > 0;
+  const hasId = msg.id !== undefined;
+  if (!hasMethod && !hasId) return undefined;
+
+  return {
+    kind: 'rpc',
+    active: envelope.active === true,
+    message: msg
+  };
+}
+
+export function mcpAppPinMatches(pin: McpAppActionPin, current: McpAppActionPin): boolean {
+  if (!pin.itemId || !current.itemId) return false;
+  if (pin.generation < 0 || current.generation < 0) return false;
+  return pin.environmentId === current.environmentId &&
+    pin.threadId === current.threadId &&
+    pin.itemId === current.itemId &&
+    pin.generation === current.generation;
+}
+
+export function validateMcpAppLinkUrl(value: Object | undefined): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 4096) return '';
+  if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) return '';
+  if (!/^https?:\/\/[^/?#]*[a-zA-Z0-9][^/?#]*(?:[/?#].*)?$/i.test(trimmed)) return '';
+  return trimmed;
+}
+
+export function validateMcpAppMessageText(params: Record<string, Object>): string {
+  if (params.role !== 'user') return '';
+  const blocks: Object[] = Array.isArray(params.content)
+    ? (params.content as Object[])
+    : (params.content !== undefined && params.content !== null ? [params.content] : []);
+  if (blocks.length === 0) return '';
+  const parts: string[] = [];
+  for (const block of blocks) {
+    const rec = optionalRecord(block);
+    if (!rec || rec.type !== 'text' || typeof rec.text !== 'string') {
+      return '';
+    }
+    parts.push(rec.text as string);
+  }
+  const joined = parts.join('\n').trim();
+  if (!joined || joined.length > MCP_APP_MAX_MESSAGE_TEXT_CHARS) return '';
+  return joined;
+}
+
+export function buildMcpAppReceiveScript(payload: Object): string {
+  return 'window.__t3McpAppReceive && window.__t3McpAppReceive(' + escapeScriptJson(payload) + ');';
+}
+
+export function mcpAppStyleVariables(themeVars: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  const keys = Object.keys(themeVars);
+  for (const key of keys) {
+    out[key] = themeVars[key];
+  }
+  const setIf = (target: string, source: string | undefined): void => {
+    if (source && !out[target]) out[target] = source;
+  };
+  setIf('--color-background-primary', themeVars['--background']);
+  setIf('--color-background-secondary', themeVars['--card'] || themeVars['--secondary']);
+  setIf('--color-background-tertiary', themeVars['--muted'] || themeVars['--secondary']);
+  setIf('--color-background-inverse', themeVars['--foreground']);
+  setIf('--color-background-ghost', 'transparent');
+  setIf('--color-background-info', themeVars['--accent-surface'] || themeVars['--info']);
+  setIf('--color-background-danger', themeVars['--destructive-surface'] || themeVars['--destructive']);
+  setIf('--color-background-success', themeVars['--success']);
+  setIf('--color-background-warning', themeVars['--warning-surface'] || themeVars['--warning']);
+  setIf('--color-text-primary', themeVars['--foreground']);
+  setIf('--color-text-secondary', themeVars['--muted-foreground']);
+  setIf('--color-text-tertiary', themeVars['--muted-foreground']);
+  setIf('--color-text-inverse', themeVars['--background']);
+  setIf('--color-text-info', themeVars['--info-foreground'] || themeVars['--info']);
+  setIf('--color-text-danger', themeVars['--destructive']);
+  setIf('--color-text-success', themeVars['--success-foreground'] || themeVars['--success']);
+  setIf('--color-text-warning', themeVars['--warning']);
+  setIf('--color-border-primary', themeVars['--border']);
+  setIf('--color-border-secondary', themeVars['--input'] || themeVars['--border']);
+  setIf('--color-border-tertiary', themeVars['--border']);
+  setIf('--color-border-inverse', themeVars['--foreground']);
+  setIf('--color-ring-primary', themeVars['--ring']);
+  setIf('--border-radius-md', themeVars['--radius']);
+  return out;
 }
 
 function resolveProviderThreadId(
@@ -226,43 +567,112 @@ export function parseMcpAppToolInfo(value: Object): McpAppToolInfoResult {
   };
 }
 
-export function parseMcpAppCallToolResult(value: Object): McpAppCallToolResult {
-  const row = record(value);
-  const res: McpAppCallToolResult = {
-    content: Array.isArray(row.content) ? (row.content as Object[]) : []
+export interface ValidatedMcpAppModelContext {
+  valid: boolean;
+  content?: Object[];
+  structuredContent?: Record<string, Object>;
+}
+
+export function validateMcpAppModelContextParams(params: Record<string, Object>): ValidatedMcpAppModelContext {
+  const rawContent = params.content;
+  const rawStructured = params.structuredContent;
+  if (rawContent !== undefined && !Array.isArray(rawContent)) {
+    return { valid: false };
+  }
+  let structured: Record<string, Object> | undefined = undefined;
+  if (rawStructured !== undefined) {
+    structured = optionalRecord(rawStructured);
+    if (!structured) {
+      return { valid: false };
+    }
+  }
+  return {
+    valid: true,
+    content: rawContent !== undefined ? (rawContent as Object[]) : undefined,
+    structuredContent: structured
   };
-  if (row.structuredContent !== undefined) res.structuredContent = row.structuredContent;
-  if (typeof row.isError === 'boolean') res.isError = row.isError as boolean;
-  if (row._meta !== undefined) res._meta = row._meta;
+}
+
+function isMcpContentBlock(block: Object): boolean {
+  const row = optionalRecord(block);
+  if (!row || typeof row.type !== 'string') return false;
+  const kind = row.type;
+  if (kind === 'text') return typeof row.text === 'string';
+  if (kind === 'image' || kind === 'audio') {
+    return typeof row.data === 'string' && typeof row.mimeType === 'string';
+  }
+  if (kind === 'resource_link') {
+    return typeof row.uri === 'string' && typeof row.name === 'string';
+  }
+  if (kind === 'resource') {
+    const res = optionalRecord(row.resource);
+    return res !== undefined && typeof res.uri === 'string' &&
+      (typeof res.text === 'string' || typeof res.blob === 'string');
+  }
+  return false;
+}
+
+export function normalizeMcpAppToolResult(value: Object | undefined): McpAppCallToolResult | undefined {
+  const row = optionalRecord(value);
+  if (!row) return undefined;
+  const rawContent = Array.isArray(row.content) ? (row.content as Object[]) : [];
+  const filtered: Object[] = [];
+  for (let i = 0; i < rawContent.length; i += 1) {
+    if (isMcpContentBlock(rawContent[i])) {
+      filtered.push(rawContent[i]);
+    }
+  }
+  const res: McpAppCallToolResult = { content: filtered };
+  const structured = optionalRecord(row.structuredContent);
+  if (structured) res.structuredContent = structured;
+  if (row.isError === true) res.isError = true;
+  const meta = optionalRecord(row._meta);
+  if (meta) res._meta = meta;
   return res;
 }
 
+export function parseMcpAppCallToolResult(value: Object): McpAppCallToolResult {
+  const normalized = normalizeMcpAppToolResult(value);
+  return normalized || { content: [] };
+}
+
+export function mcpAppJsonRpcResultObject(id: string | number, result: Object): Record<string, Object> {
+  const envelope: Record<string, Object> = {};
+  envelope['jsonrpc'] = '2.0';
+  envelope['id'] = id;
+  envelope['result'] = result;
+  return envelope;
+}
+
+export function mcpAppJsonRpcErrorObject(id: string | number, code: number, message: string): Record<string, Object> {
+  const errObj: Record<string, Object> = {};
+  errObj['code'] = code;
+  errObj['message'] = message;
+  const envelope: Record<string, Object> = {};
+  envelope['jsonrpc'] = '2.0';
+  envelope['id'] = id;
+  envelope['error'] = errObj;
+  return envelope;
+}
+
+export function mcpAppJsonRpcNotificationObject(method: string, params: Object): Record<string, Object> {
+  const envelope: Record<string, Object> = {};
+  envelope['jsonrpc'] = '2.0';
+  envelope['method'] = method;
+  envelope['params'] = params;
+  return envelope;
+}
+
 export function buildMcpAppJsonRpcResult(id: string | number, result: Object): string {
-  const envelope: Record<string, Object> = {
-    jsonrpc: '2.0',
-    id,
-    result
-  };
-  return JSON.stringify(envelope);
+  return JSON.stringify(mcpAppJsonRpcResultObject(id, result));
 }
 
 export function buildMcpAppJsonRpcError(id: string | number, code: number, message: string): string {
-  const errObj: Record<string, Object> = { code, message };
-  const envelope: Record<string, Object> = {
-    jsonrpc: '2.0',
-    id,
-    error: errObj
-  };
-  return JSON.stringify(envelope);
+  return JSON.stringify(mcpAppJsonRpcErrorObject(id, code, message));
 }
 
 export function buildMcpAppJsonRpcNotification(method: string, params: Object): string {
-  const envelope: Record<string, Object> = {
-    jsonrpc: '2.0',
-    method,
-    params
-  };
-  return JSON.stringify(envelope);
+  return JSON.stringify(mcpAppJsonRpcNotificationObject(method, params));
 }
 
 export function buildMcpAppHostContext(
@@ -293,25 +703,3 @@ export function buildMcpAppHostContext(
   }
   return ctx;
 }
-
-/**
- * Injected into ArkWeb MCP App pages so standard `window.parent.postMessage(...)` calls
- * route directly to the native `window.__t3McpHost.post(json)` bridge.
- */
-export const MCP_APP_BRIDGE_SHIM_JS = '(function(){' +
-  'if(window.__t3McpBridgeInstalled)return;' +
-  'window.__t3McpBridgeInstalled=true;' +
-  'var origParent=window.parent;' +
-  'var forward=function(msg){' +
-  'try{if(window.__t3McpHost&&typeof window.__t3McpHost.post==="function"){' +
-  'window.__t3McpHost.post(typeof msg==="string"?msg:JSON.stringify(msg));}}catch(e){}' +
-  '};' +
-  'try{Object.defineProperty(window,"parent",{configurable:true,value:{postMessage:function(m){forward(m);}}});}catch(e){' +
-  'if(origParent&&origParent===window){window.postMessage=(function(orig){return function(m,o){' +
-  'if(m&&typeof m==="object"&&m.jsonrpc==="2.0"&&typeof m.method==="string"&&!m.__fromHost){forward(m);return;}' +
-  'return orig.call(window,m,o);};})(window.postMessage);}}' +
-  'window.__t3McpReceive=function(raw){' +
-  'try{var data=typeof raw==="string"?JSON.parse(raw):raw;' +
-  'if(data&&typeof data==="object")data.__fromHost=true;' +
-  'window.dispatchEvent(new MessageEvent("message",{data:data,origin:window.location.origin}));}catch(e){}' +
-  '};})();';

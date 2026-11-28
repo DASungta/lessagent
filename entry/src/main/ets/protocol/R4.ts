@@ -47,6 +47,7 @@ export interface ComposerDraft {
   attachments: DraftAttachment[];
   context: ComposerContextRecord[];
   updatedAt: number;
+  worktreeRecoveryThreadId?: string;
 }
 
 export function composerDraftLabel(draft: ComposerDraft): string {
@@ -229,6 +230,8 @@ export function composerDraft(value: Object): ComposerDraft {
     }
     if (repositories.length > 128) throw new Error('工作区仓库数量超限');
   }
+  const worktreeRecoveryThreadId = typeof row.worktreeRecoveryThreadId === 'string' && row.worktreeRecoveryThreadId.trim()
+    ? safeToken(text(row.worktreeRecoveryThreadId), '恢复会话标识', 128) : undefined;
   return {
     version: 1, draftId, localId: safeToken(text(row.localId), '本地环境标识', 128),
     environmentId: safeToken(text(row.environmentId), '环境标识', 128),
@@ -242,7 +245,8 @@ export function composerDraft(value: Object): ComposerDraft {
       ...(repositories !== undefined ? { repositories } : {}) },
     attachments: objects(row.attachments).map(attachmentRecord),
     context: objects(row.context).map(contextRecord),
-    updatedAt: typeof row.updatedAt === 'number' ? row.updatedAt : Date.now()
+    updatedAt: typeof row.updatedAt === 'number' ? row.updatedAt : Date.now(),
+    ...(worktreeRecoveryThreadId !== undefined ? { worktreeRecoveryThreadId } : {})
   };
 }
 

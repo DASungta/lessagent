@@ -322,3 +322,19 @@ test('ShellState supports afterSequence incremental resume, ignores unknown stre
   assert.equal(s.cursor, 13);
   assert.equal(s.threads[0].label, 'Updated via replay');
 });
+
+test('recoveryState validates mcp_message pendingKind alongside standard kinds', async () => {
+  const { recoveryState } = await import(coreUrl);
+  const valid = recoveryState(
+    { base: 'https://test', environmentId: 'env-1', threadId: 'thr-1', pendingId: 'msg-1', pendingKind: 'mcp_message' },
+    'https://test',
+    'env-1'
+  );
+  assert.equal(valid.pendingKind, 'mcp_message');
+  assert.equal(valid.pendingId, 'msg-1');
+  assert.throws(() => recoveryState(
+    { base: 'https://test', environmentId: 'env-1', threadId: 'thr-1', pendingId: 'msg-1', pendingKind: 'unknown_kind' },
+    'https://test',
+    'env-1'
+  ), /恢复记录无效/);
+});

@@ -8,11 +8,14 @@ import {
   htmlRenderOverScrollPolicy,
   htmlRenderThemeFragment,
   htmlRenderThemeMessageJson,
+  isSafeExternalHttpUrl,
   readHtmlRenderOverflow,
   shouldAllowHtmlRenderNavigation,
+  shouldOpenHtmlExternalLink,
   stripUrlFragment
 } from '../protocol/HtmlRender';
 import { currentAppearance } from '../services/Appearance';
+import { validateAssetRelativeUrl } from '../protocol/Markdown';
 import { T3Client } from '../services/T3Client';
 import { FontSize, Radius, Sizes, Space } from '../common/Theme';
 
@@ -178,13 +181,42 @@ export struct HtmlRenderWebView {
 
   private allowWorkspaceFileNavigation(reqUrl: string): boolean {
     if (!reqUrl || !this.uri) return false;
-    if (stripUrlFragment(reqUrl) === stripUrlFragment(this.uri)) return true;
-    const baseSlash = this.uri.indexOf('/', this.uri.indexOf('://') + 3);
-    const reqSlash = reqUrl.indexOf('/', reqUrl.indexOf('://') + 3);
-    if (baseSlash > 0 && reqSlash > 0 && this.uri.slice(0, baseSlash) === reqUrl.slice(0, reqSlash)) {
+    if (!isSafeExternalHttpUrl(reqUrl) || !isSafeExternalHttpUrl(this.uri)) return false;
+    const reqBase = stripUrlFragment(reqUrl.trim());
+    const uriBase = stripUrlFragment(this.uri.trim());
+    if (reqBase === uriBase) return true;
+    if (reqBase.includes('?')) return false;
+    const uriParsed = this.parseOriginAndPath(uriBase);
+    const reqParsed = this.parseOriginAndPath(reqBase);
+    if (!uriParsed || !reqParsed || uriParsed[0] !== reqParsed[0]) return false;
+    try {
+      validateAssetRelativeUrl(reqParsed[1]);
       return true;
+    } catch (_) {
+      return false;
     }
-    return false;
+  }
+
+  private parseOriginAndPath(raw: string): string[] | undefined {
+    const schemeEnd = raw.indexOf('://');
+    if (schemeEnd <= 0) return undefined;
+    const scheme = raw.slice(0, schemeEnd).toLowerCase();
+    if (scheme !== 'http' && scheme !== 'https') return undefined;
+    const rest = raw.slice(schemeEnd + 3);
+    const slashIdx = rest.indexOf('/');
+    const queryIdx = rest.indexOf('?');
+    let authorityEnd = rest.length;
+    if (slashIdx >= 0 && slashIdx < authorityEnd) authorityEnd = slashIdx;
+    if (queryIdx >= 0 && queryIdx < authorityEnd) authorityEnd = queryIdx;
+    const authority = rest.slice(0, authorityEnd);
+    if (!authority || authority.includes('@') || authority.includes('\\')) return undefined;
+    let normalizedAuthority = authority.toLowerCase();
+    if (scheme === 'http' && normalizedAuthority.endsWith(':80')) {
+      normalizedAuthority = normalizedAuthority.slice(0, -3);
+    } else if (scheme === 'https' && normalizedAuthority.endsWith(':443')) {
+      normalizedAuthority = normalizedAuthority.slice(0, -4);
+    }
+    return [scheme + '://' + normalizedAuthority, rest.slice(authorityEnd)];
   }
 
   private bgHex(): string {
@@ -225,27 +257,32 @@ export struct HtmlRenderWebView {
               const req = event.data;
               const reqUrl = req ? req.getRequestUrl() : '';
               const mainFrame = req ? req.isMainFrame() : true;
+              const gesture = req ? req.isRequestGesture() : false;
               if (this.isHtmlRender) {
                 if (shouldAllowHtmlRenderNavigation(reqUrl, this.uri, mainFrame)) {
                   return false;
                 }
-                if (mainFrame && /^https?:\/\//i.test(reqUrl)) {
+                if (shouldOpenHtmlExternalLink(reqUrl, gesture, mainFrame)) {
                   this.onOpenExternalLink(reqUrl);
                 }
                 return true;
               }
-              if (!mainFrame || this.allowWorkspaceFileNavigation(reqUrl)) {
+              if (!mainFrame) {
+                return !shouldAllowHtmlRenderNavigation(reqUrl, this.uri, false);
+              }
+              if (this.allowWorkspaceFileNavigation(reqUrl)) {
                 return false;
               }
-              if (/^https?:\/\//i.test(reqUrl)) {
+              if (shouldOpenHtmlExternalLink(reqUrl, gesture, mainFrame)) {
                 this.onOpenExternalLink(reqUrl);
               }
               return true;
             })
             .onWindowNew((event: OnWindowNewEvent) => {
               event.handler.setWebController(null);
-              if (event.targetUrl && /^https?:\/\//i.test(event.targetUrl)) {
-                this.onOpenExternalLink(event.targetUrl);
+              const targetUrl = event.targetUrl || '';
+              if (shouldOpenHtmlExternalLink(targetUrl, event.isUserTrigger === true, true)) {
+                this.onOpenExternalLink(targetUrl);
               }
             })
             .onPageEnd(() => {

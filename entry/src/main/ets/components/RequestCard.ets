@@ -2,13 +2,20 @@ import { client, T3Client } from '../services/T3Client';
 import {
   ActionCard,
   ApprovalChoice,
+  ApprovalPushHookRow,
+  ApprovalTextPart,
+  ApprovalTextScan,
+  PUSH_HOOKS_APPROVAL_QUESTION,
   Question,
   QuestionDisplay,
   QuestionOption,
   SecretField,
   answerSelected,
+  approvalTextParts,
   inputAnswers,
+  pushHooksApprovalRows,
   questionDisplays,
+  redactUrlForStatus,
   secretRequestErrorMessage,
   secretValuesFromMap
 } from '../protocol/Core';
@@ -34,6 +41,7 @@ export struct RequestCard {
     }
   }
   @Prop card: ActionCard;
+  @Prop @Watch('onSecretReferencePermissionChanged') canUseSecretReferences: boolean = false;
   @State secretValue: string = '';
   @State secretValues: Map<string, string> = new Map();
   @State secretVisible: boolean = false;
@@ -49,6 +57,9 @@ export struct RequestCard {
   @State attachments: Map<string, DraftAttachment[]> = new Map();
   @State uploadBusy: string = '';
   private picker: AttachmentPicker | undefined = undefined;
+  private headScroller: Scroller = new Scroller();
+  private tailScroller: Scroller = new Scroller();
+  private tailScrolledCardId: string = '';
 
   aboutToDisappear(): void {
     this.secretValue = '';
@@ -57,6 +68,7 @@ export struct RequestCard {
     this.fieldVisible = new Map();
     this.answers = new Map();
     this.customAnswers = new Map();
+    this.tailScrolledCardId = '';
   }
   aboutToAppear(): void {
     for (const q of this.card.questions) {
@@ -133,6 +145,184 @@ export struct RequestCard {
     return $r('app.color.danger');
   }
 
+  @Builder
+  private approvalBodyParts(parts: ApprovalTextPart[], fontSize: number, lineHeight: string,
+    color: ResourceColor, weight: number) {
+    Text() {
+      ForEach(parts, (part: ApprovalTextPart, idx: number) => {
+        Span(part.text)
+          .fontColor(part.named ? $r('app.color.warning') : color)
+          .fontWeight(part.named ? Weight.semibold : weight)
+      }, (part: ApprovalTextPart, idx: number) => idx + ':' + (part.named ? 'n' : 'p') + ':' + part.text.length)
+    }
+    .fontSize(fontSize)
+    .lineHeight(lineHeight)
+    .fontWeight(weight)
+    .fontColor(color)
+    .width('100%')
+  }
+
+  @Builder
+  private approvalMonoParts(parts: ApprovalTextPart[]) {
+    Text() {
+      ForEach(parts, (part: ApprovalTextPart, idx: number) => {
+        Span(part.text)
+          .fontColor(part.named ? $r('app.color.warning') : $r('app.color.ink'))
+      }, (part: ApprovalTextPart, idx: number) => idx + ':' + (part.named ? 'n' : 'p') + ':' + part.text.length)
+    }
+    .fontSize(FontSize.mono)
+    .lineHeight(LineHeight.mono)
+    .fontFamily('monospace')
+    .fontColor($r('app.color.ink'))
+    .wordBreak(WordBreak.BREAK_ALL)
+    .copyOption(CopyOptions.InApp)
+    .width('100%')
+  }
+
+  @Builder
+  private approvalDetailBlock(scan: ApprovalTextScan) {
+    if (scan.hiddenLength > 0) {
+      Scroll(this.headScroller) {
+        this.approvalMonoParts(scan.parts)
+      }
+      .width('100%')
+      .constraintSize({ maxHeight: 160 })
+      .scrollable(ScrollDirection.Vertical)
+      .align(Alignment.TopStart)
+      .padding(Space.xs)
+      .backgroundColor($r('app.color.card'))
+      .borderRadius(Radius.tool)
+      .border({ width: Sizes.hairline, color: $r('app.color.border_subtle') })
+      .nestedScroll({
+        scrollForward: NestedScrollMode.SELF_FIRST,
+        scrollBackward: NestedScrollMode.SELF_FIRST
+      })
+      Text('… 中间已隐藏 ' + scan.hiddenLength + ' 个字符（UTF-16 单元），末尾内容如下：')
+        .fontSize(FontSize.caption)
+        .lineHeight(LineHeight.caption)
+        .fontWeight(Weight.medium)
+        .fontColor($r('app.color.warning'))
+        .width('100%')
+      if (scan.tail.length > 0) {
+        Scroll(this.tailScroller) {
+          this.approvalMonoParts(scan.tail)
+        }
+        .width('100%')
+        .constraintSize({ maxHeight: 160 })
+        .scrollable(ScrollDirection.Vertical)
+        .align(Alignment.TopStart)
+        .padding(Space.xs)
+        .backgroundColor($r('app.color.card'))
+        .borderRadius(Radius.tool)
+        .border({ width: Sizes.hairline, color: $r('app.color.border_subtle') })
+        .nestedScroll({
+          scrollForward: NestedScrollMode.SELF_FIRST,
+          scrollBackward: NestedScrollMode.SELF_FIRST
+        })
+        .onAreaChange((_oldArea: Area, _newArea: Area) => {
+          if (this.tailScrolledCardId !== this.card.id) {
+            this.tailScrolledCardId = this.card.id;
+            this.tailScroller.scrollEdge(Edge.Bottom);
+          }
+        })
+      }
+    } else {
+      Scroll(this.headScroller) {
+        this.approvalMonoParts(scan.parts)
+      }
+      .width('100%')
+      .constraintSize({ maxHeight: 240 })
+      .scrollable(ScrollDirection.Vertical)
+      .align(Alignment.TopStart)
+      .padding(Space.xs)
+      .backgroundColor($r('app.color.card'))
+      .borderRadius(Radius.tool)
+      .border({ width: Sizes.hairline, color: $r('app.color.border_subtle') })
+      .nestedScroll({
+        scrollForward: NestedScrollMode.SELF_FIRST,
+        scrollBackward: NestedScrollMode.SELF_FIRST
+      })
+    }
+  }
+
+  @Builder
+  private approvalPushHookCode(scan: ApprovalTextScan) {
+    if (scan.hiddenLength > 0) {
+      Column({ space: Space.xxs }) {
+        Scroll() {
+          this.approvalMonoParts(scan.parts)
+        }
+        .width('100%')
+        .constraintSize({ maxHeight: 120 })
+        .scrollable(ScrollDirection.Vertical)
+        .align(Alignment.TopStart)
+        .nestedScroll({
+          scrollForward: NestedScrollMode.SELF_FIRST,
+          scrollBackward: NestedScrollMode.SELF_FIRST
+        })
+        Text('… 中间已隐藏 ' + scan.hiddenLength + ' 个字符（UTF-16 单元），末尾内容如下：')
+          .fontSize(FontSize.caption)
+          .lineHeight(LineHeight.caption)
+          .fontWeight(Weight.medium)
+          .fontColor($r('app.color.warning'))
+          .width('100%')
+        if (scan.tail.length > 0) {
+          Scroll() {
+            this.approvalMonoParts(scan.tail)
+          }
+          .width('100%')
+          .constraintSize({ maxHeight: 120 })
+          .scrollable(ScrollDirection.Vertical)
+          .align(Alignment.TopStart)
+          .nestedScroll({
+            scrollForward: NestedScrollMode.SELF_FIRST,
+            scrollBackward: NestedScrollMode.SELF_FIRST
+          })
+        }
+      }
+      .width('100%')
+      .padding(Space.xs)
+      .backgroundColor($r('app.color.card'))
+      .borderRadius(Radius.tool)
+      .border({ width: Sizes.hairline, color: $r('app.color.border_subtle') })
+    } else {
+      Scroll() {
+        this.approvalMonoParts(scan.parts)
+      }
+      .width('100%')
+      .constraintSize({ maxHeight: 160 })
+      .scrollable(ScrollDirection.Vertical)
+      .align(Alignment.TopStart)
+      .padding(Space.xs)
+      .backgroundColor($r('app.color.card'))
+      .borderRadius(Radius.tool)
+      .border({ width: Sizes.hairline, color: $r('app.color.border_subtle') })
+      .nestedScroll({
+        scrollForward: NestedScrollMode.SELF_FIRST,
+        scrollBackward: NestedScrollMode.SELF_FIRST
+      })
+    }
+  }
+
+  @Builder
+  private approvalPushHookRow(row: ApprovalPushHookRow) {
+    Column({ space: 4 }) {
+      Text(row.label)
+        .fontSize(FontSize.caption)
+        .lineHeight(LineHeight.caption)
+        .fontWeight(Weight.medium)
+        .fontColor($r('app.color.muted'))
+        .width('100%')
+      if (row.name !== undefined && row.name.length > 0) {
+        this.approvalBodyParts(approvalTextParts(row.name).parts, FontSize.callout, LineHeight.callout,
+          $r('app.color.ink'), Weight.medium)
+      }
+      this.approvalPushHookCode(approvalTextParts(row.code))
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+
   private finalAnswers(): Record<string, Object> {
     const result: Record<string, Object> = {};
     for (const q of this.card.questions) {
@@ -191,11 +381,45 @@ export struct RequestCard {
     return '该值只会保存在一个私密文件中，仅所有者可读，供智能体命令在 24 小时内使用。';
   }
 
+  private secretReferenceAllowed(): boolean {
+    if (!this.card.secretReference || this.hasSecretFields() || !this.canUseSecretReferences) return false;
+    if (!this.connection || !this.connection.config || this.connection.config.secretRequestReferences !== true) return false;
+    return this.connection.canScope('providers:manage') === true;
+  }
+
+  private onSecretReferencePermissionChanged(): void {
+    if (!this.secretReferenceAllowed()) {
+      this.referenceMode = false;
+    }
+  }
+
   private async submit(decision: string): Promise<void> {
     if (this.busy || this.submitted) return;
+    const hasFields = this.hasSecretFields();
+    if (this.card.kind === 'secret' && decision !== 'decline' && this.referenceMode && !hasFields) {
+      if (!this.secretReferenceAllowed()) {
+        this.referenceMode = false;
+        this.status = '当前连接没有管理秘密引用的权限，请直接输入敏感值';
+        return;
+      }
+      this.busy = true;
+      try {
+        await this.connection.secretReference(this.card.id, this.referenceProvider, this.referencePath);
+        this.secretValue = '';
+        this.secretValues = new Map();
+        this.secretVisible = false;
+        this.fieldVisible = new Map();
+        this.submitted = true;
+        this.status = '已提交，等待服务端更新';
+      } catch (error) {
+        this.status = secretRequestErrorMessage(error as Object);
+      } finally {
+        this.busy = false;
+      }
+      return;
+    }
     this.busy = true;
     const value = this.secretValue;
-    const hasFields = this.hasSecretFields();
     const multiValues = this.finalSecretValues();
     const answers = this.card.kind === 'input' ? this.finalAnswers() : inputAnswers(this.answers);
     this.secretValue = '';
@@ -205,7 +429,6 @@ export struct RequestCard {
     try {
       if (this.card.kind === 'secret') {
         if (decision === 'decline') await this.connection.secret(this.card.id, '', true);
-        else if (this.referenceMode && !hasFields) await this.connection.secretReference(this.card.id, this.referenceProvider, this.referencePath);
         else if (hasFields) await this.connection.secretValues(this.card.id, multiValues);
         else await this.connection.secret(this.card.id, value, false);
         this.submitted = true;
@@ -278,7 +501,10 @@ export struct RequestCard {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       await context.startAbility({ action: 'ohos.want.action.viewData', uri: this.card.secretUrl,
         entities: ['entity.system.browsable'] });
-    } catch (_) { this.status = '无法打开请求页面：' + this.card.secretUrl; }
+    } catch (_) {
+      const origin = redactUrlForStatus(this.card.secretUrl);
+      this.status = origin ? '无法打开请求页面（' + origin + '）' : '无法打开请求页面';
+    }
   }
   private secretProviders(): string[] {
     const settings = this.connection.serverSettings;
@@ -316,11 +542,33 @@ export struct RequestCard {
             .width('100%')
         }
         Divider().color($r('app.color.separator')).strokeWidth(Sizes.hairline)
-      } else {
-        Text(this.card.kind === 'secret' ? '安全输入' : '需要审批')
+      } else if (this.card.kind === 'approval') {
+        Text('需要审批')
           .fontSize(FontSize.callout)
           .fontWeight(Weight.semibold)
-          .fontColor(this.card.kind === 'approval' ? $r('app.color.warning') : $r('app.color.muted'))
+          .fontColor($r('app.color.warning'))
+          .width('100%')
+        if (this.card.pushHooks !== undefined) {
+          Text(PUSH_HOOKS_APPROVAL_QUESTION)
+            .fontSize(FontSize.body)
+            .lineHeight(LineHeight.body)
+            .fontColor($r('app.color.ink'))
+            .fontWeight(Weight.medium)
+            .width('100%')
+        } else {
+          this.approvalBodyParts(
+            approvalTextParts(this.card.appName || this.card.requestKind || '需要你的批准').parts,
+            FontSize.body,
+            LineHeight.body,
+            $r('app.color.ink'),
+            Weight.medium
+          )
+        }
+      } else {
+        Text('安全输入')
+          .fontSize(FontSize.callout)
+          .fontWeight(Weight.semibold)
+          .fontColor($r('app.color.muted'))
           .width('100%')
         Text(this.card.label)
           .fontSize(FontSize.body)
@@ -345,13 +593,13 @@ export struct RequestCard {
           if (this.card.secretUrl) {
             AppButton({ label: '打开请求页面', kind: 'text', compact: true, onTap: () => { void this.openSecretUrl(); } })
           }
-          if (this.card.secretReference && !this.hasSecretFields() && this.connection.config.secretRequestReferences === true) {
+          if (this.secretReferenceAllowed()) {
             Row({ space: Space.xs }) {
               AppButton({ label: this.referenceMode ? '使用引用' : '直接输入', kind: 'text', compact: true,
                 onTap: () => { this.referenceMode = !this.referenceMode; } })
             }.width('100%')
           }
-          if (this.referenceMode && !this.hasSecretFields()) {
+          if (this.referenceMode && this.secretReferenceAllowed()) {
             if (this.secretProviders().length) {
               Text('来源').fontSize(FontSize.caption).fontColor($r('app.color.muted')).width('100%')
               Flex({ wrap: FlexWrap.Wrap }) {
@@ -437,20 +685,75 @@ export struct RequestCard {
             onTap: () => { void this.submit('decline'); } })
         }
       } else if (this.card.kind === 'approval') {
-        if (this.card.detail && this.card.detail !== this.card.label) {
-          Text(this.card.detail).fontSize(FontSize.mono).lineHeight(LineHeight.mono).fontFamily('monospace')
-            .fontColor($r('app.color.ink')).width('100%')
+        if (this.card.pushHooks !== undefined) {
+          Column({ space: Space.xs }) {
+            ForEach(pushHooksApprovalRows(this.card.pushHooks), (row: ApprovalPushHookRow) => {
+              this.approvalPushHookRow(row)
+            }, (row: ApprovalPushHookRow, idx: number) => this.card.id + ':hook:' + idx + ':' + row.label)
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+        } else if (this.card.detail) {
+          this.approvalDetailBlock(approvalTextParts(this.card.detail))
+        }
+        if (this.card.reason) {
+          this.approvalBodyParts(
+            approvalTextParts(this.card.reason).parts,
+            FontSize.callout,
+            LineHeight.callout,
+            $r('app.color.warning'),
+            Weight.regular
+          )
+        }
+        if (this.card.fullAccessOverride) {
+          this.approvalBodyParts(
+            approvalTextParts(this.card.fullAccessOverride).parts,
+            FontSize.caption,
+            LineHeight.caption,
+            $r('app.color.warning'),
+            Weight.regular
+          )
         }
         if (this.card.approvalOptions.length) {
-          ForEach(this.card.approvalOptions, (option: ApprovalChoice) => {
-            AppButton({
-              label: option.label + (option.warning ? ' · ' + option.warning : ''),
-              kind: option.decision === 'accept' ? 'confirm' : 'secondary',
-              compact: true, fill: true,
-              disabled: !this.card.enabled || this.card.responseType !== 'live' || this.busy || this.submitted,
-              onTap: () => { void this.submit(option.decision); }
+          ForEach(this.card.approvalOptions, (option: ApprovalChoice, idx: number) => {
+            Column({ space: 4 }) {
+              this.approvalBodyParts(
+                approvalTextParts(option.label).parts,
+                FontSize.body,
+                LineHeight.body,
+                option.decision === 'accept' ? $r('app.color.primary_text') : $r('app.color.ink'),
+                option.decision === 'accept' ? Weight.semibold : Weight.medium
+              )
+              if (option.warning) {
+                this.approvalBodyParts(
+                  approvalTextParts(option.warning).parts,
+                  FontSize.caption,
+                  LineHeight.caption,
+                  $r('app.color.warning'),
+                  Weight.regular
+                )
+              }
+            }
+            .width('100%')
+            .constraintSize({ minHeight: Sizes.buttonHeightCompact })
+            .padding({ left: Space.md, right: Space.md, top: 9, bottom: 9 })
+            .alignItems(HorizontalAlign.Start)
+            .justifyContent(FlexAlign.Center)
+            .borderRadius(Radius.button)
+            .backgroundColor(option.decision === 'accept' ? $r('app.color.info_bg') : $r('app.color.group'))
+            .border({
+              width: option.decision === 'accept' ? 1.5 : Sizes.hairline,
+              color: option.decision === 'accept' ? $r('app.color.primary') : $r('app.color.border_subtle')
             })
-          })
+            .enabled(this.card.enabled && this.card.responseType === 'live' && !this.busy && !this.submitted)
+            .opacity(!this.card.enabled || this.card.responseType !== 'live' || this.busy || this.submitted ? Opacity.disabled : 1)
+            .accessibilityGroup(true)
+            .accessibilityText(option.label + (option.warning ? '，' + option.warning : ''))
+            .onClick(() => {
+              if (!this.card.enabled || this.card.responseType !== 'live' || this.busy || this.submitted) return;
+              void this.submit(option.decision);
+            })
+          }, (option: ApprovalChoice, idx: number) => this.card.id + ':opt:' + idx + ':' + option.decision)
         } else {
           Row({ space: Space.xs }) {
             Column() {

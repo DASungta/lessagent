@@ -1,4 +1,4 @@
-import { record } from './Wire';
+import { optionalRecord, record } from './Wire';
 
 export const BRANCH_NAMING_MODES: string[] = ['static', 'semantic', 'custom'];
 
@@ -106,4 +106,90 @@ export async function writeWorktreeDefault(connection: WorktreeSettingsConnectio
     throw new Error('回读结果与修改不一致，请刷新核对');
   }
   return result;
+}
+
+export interface WorktreeLayoutPolicy {
+  allowed: boolean;
+  organization: string;
+}
+
+export interface WorktreeLayoutCommandView {
+  kind: string;
+  command: string;
+  approved: boolean;
+}
+
+const WORKTREE_LAYOUT_APPROVAL_MESSAGE =
+  '此项目在 t3.json 中配置了尚未批准的工作树布局命令。请在 T3 Code 桌面端或网页端的项目设置（工作树布局）中审阅并批准后再创建工作树，或改用当前工作区启动。';
+const WORKTREE_LAYOUT_PERMISSION_MESSAGE =
+  '当前连接或权限模式无权运行该项目的工作树布局命令（t3.json），请在桌面端/网页端调整权限或改用当前工作区启动。';
+const WORKTREE_LAYOUT_CHANGED_MESSAGE =
+  '项目工作树布局命令在等待期间发生了变更，请确认后重试。';
+
+export function worktreeLayoutPolicy(config: Object | undefined): WorktreeLayoutPolicy {
+  const root = optionalRecord(config);
+  const managed = optionalRecord(root ? root.managedPolicy : undefined);
+  const limits = optionalRecord(managed ? managed.limits : undefined);
+  const allowed = limits ? limits.worktreeLayoutCommands !== false : true;
+  const org = managed && typeof managed.organization === 'string' ? managed.organization.trim() : '';
+  return { allowed, organization: org || '组织' };
+}
+
+function worktreeLayoutPolicyMessage(config: Object | undefined): string {
+  const policy = worktreeLayoutPolicy(config);
+  return policy.organization +
+    ' 的组织策略已禁用项目工作树布局命令（t3.json worktreeLayout）。请改用当前工作区启动，或联系管理员调整策略。';
+}
+
+export function parseWorktreeLayoutCommands(value: Object | undefined): WorktreeLayoutCommandView[] {
+  const root = optionalRecord(value);
+  if (!root || !Array.isArray(root.commands)) return [];
+  const result: WorktreeLayoutCommandView[] = [];
+  for (const entry of root.commands as Object[]) {
+    const row = optionalRecord(entry);
+    if (!row) continue;
+    const command = typeof row.command === 'string' ? row.command.trim() : '';
+    if (!command) continue;
+    const kind = typeof row.kind === 'string' ? row.kind.trim() : '';
+    result.push({
+      kind: kind || 'command',
+      command,
+      approved: row.approved === true
+    });
+  }
+  return result;
+}
+
+export function worktreeLayoutBlockMessage(commands: WorktreeLayoutCommandView[], config: Object | undefined): string {
+  const createCommands = commands.filter((cmd: WorktreeLayoutCommandView) => cmd.kind === 'create');
+  if (createCommands.length === 0) return '';
+  if (!worktreeLayoutPolicy(config).allowed) {
+    return worktreeLayoutPolicyMessage(config);
+  }
+  if (createCommands.some((command: WorktreeLayoutCommandView) => !command.approved)) {
+    return WORKTREE_LAYOUT_APPROVAL_MESSAGE;
+  }
+  return '';
+}
+
+export function formatWorktreeLayoutError(rawError: string, config?: Object): string {
+  const message = (rawError || '').trim();
+  if (!message) return '';
+  const lower = message.toLowerCase();
+  if (!lower.includes('worktreelayout') && !lower.includes('t3.json') && !lower.includes('worktree layout')) {
+    return '';
+  }
+  if (lower.includes('policy does not allow')) {
+    return worktreeLayoutPolicyMessage(config);
+  }
+  if (lower.includes('nobody has approved')) {
+    return WORKTREE_LAYOUT_APPROVAL_MESSAGE;
+  }
+  if (lower.includes('not permitted to run') || lower.includes('full access')) {
+    return WORKTREE_LAYOUT_PERMISSION_MESSAGE;
+  }
+  if (lower.includes('changed while')) {
+    return WORKTREE_LAYOUT_CHANGED_MESSAGE;
+  }
+  return '';
 }

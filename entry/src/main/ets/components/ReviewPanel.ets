@@ -56,15 +56,15 @@ export struct ReviewPanel {
   @StorageProp('t3CodeFontSize') codeFontSize: number = 13;
   @StorageProp('t3HideTestFiles') hideTestFiles: boolean = false;
   connection: T3Client | undefined = undefined;
-  @Prop cwd: string = '';
-  @Prop threadId: string = '';
-  @Prop projectId: string = '';
-  @Prop worktreePath: string = '';
+  @Prop @Watch('targetPropsChanged') cwd: string = '';
+  @Prop @Watch('targetPropsChanged') threadId: string = '';
+  @Prop @Watch('targetPropsChanged') projectId: string = '';
+  @Prop @Watch('targetPropsChanged') worktreePath: string = '';
   @Prop project: ProjectView | undefined = undefined;
   @Prop checkpointScopes: Record<string, Object>[] = [];
   @Prop checkpoints: Record<string, Object>[] = [];
   onBack: () => void = () => {};
-  onCompose: (value: Object, label: string) => void = () => {};
+  onCompose: (context: Object, label: string) => boolean | Promise<boolean> = () => true;
   onCopy: (value: string) => void = () => {};
   onStatus: (value: string) => void = () => {};
 
@@ -84,10 +84,59 @@ export struct ReviewPanel {
   @State end: number = -1;
   @State comment: string = '';
   @State commenting: boolean = false;
+  @State commentError: string = '';
+  @State savingComment: boolean = false;
   private loadGeneration: number = 0;
+  private saveGeneration: number = 0;
+  private pendingCommentId: string = '';
+  private activeTargetKey: string = '';
+  private alive: boolean = true;
   private wordDiffCache: Map<string, Map<number, WordDiffSegment[]>> = new Map();
 
-  aboutToAppear(): void { void this.load(); }
+  aboutToAppear(): void {
+    this.alive = true;
+    this.activeTargetKey = this.currentTargetKey();
+    void this.load();
+  }
+
+  aboutToDisappear(): void {
+    this.alive = false;
+    this.saveGeneration += 1;
+    this.savingComment = false;
+  }
+
+  private currentTargetKey(): string {
+    const sourceId = this.sources[this.sourceIndex]?.id || String(this.sourceIndex);
+    return this.cwd + '\0' + this.threadId + '\0' + this.projectId + '\0' +
+      this.mode + '\0' + this.baseRef.trim() + '\0' + sourceId + '\0' + this.selectedRepoKey;
+  }
+
+  private clearCommentDraft(): void {
+    this.saveGeneration += 1;
+    this.savingComment = false;
+    this.commenting = false;
+    this.comment = '';
+    this.commentError = '';
+    this.pendingCommentId = '';
+    this.start = -1;
+    this.end = -1;
+  }
+
+  private openCommentEditor(): void {
+    if (!this.pendingCommentId) {
+      this.pendingCommentId = 'review_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+    }
+    this.commentError = '';
+    this.commenting = true;
+  }
+
+  private targetPropsChanged(): void {
+    const nextKey = this.currentTargetKey();
+    if (this.activeTargetKey && this.activeTargetKey !== nextKey) {
+      this.clearCommentDraft();
+    }
+    this.activeTargetKey = nextKey;
+  }
 
   private rowWordSegments(hunk: DiffHunk, index: number): WordDiffSegment[] {
     const key = this.selectedFileRepoKey + ':' + this.selectedPath + ':' + hunk.header;
@@ -123,6 +172,11 @@ export struct ReviewPanel {
   private async load(): Promise<void> {
     const connection = this.connection;
     const gen = ++this.loadGeneration;
+    const nextKey = this.currentTargetKey();
+    if (this.activeTargetKey && this.activeTargetKey !== nextKey) {
+      this.clearCommentDraft();
+    }
+    this.activeTargetKey = nextKey;
     if (!connection || !this.cwd) { this.error = '当前会话没有工作目录'; return; }
     if (this.mode === 'branch-range' && !this.baseRef.trim()) { this.error = '请输入对比分支'; return; }
     this.loading = true; this.error = ''; this.selectedPath = ''; this.selectedFileRepoKey = '';
@@ -139,6 +193,7 @@ export struct ReviewPanel {
         if (gen !== this.loadGeneration) return;
         this.sources = preview.sources;
         this.sourceIndex = 0;
+        this.activeTargetKey = this.currentTargetKey();
         this.files = preview.sources.length ? orderParsedDiffFilesForReview(parseDiff(preview.sources[0].diff)) : [];
         if (preview.incomplete) this.error = '部分 Diff 无法读取；已显示可用文件';
         return;
@@ -192,6 +247,7 @@ export struct ReviewPanel {
       }
       this.sources = groups.length > 0 ? groups[0].sources : [];
       this.sourceIndex = 0;
+      this.activeTargetKey = this.currentTargetKey();
       const flat: DiffFile[] = [];
       for (const g of groups) {
         for (const f of g.files) flat.push(f);
@@ -207,7 +263,8 @@ export struct ReviewPanel {
 
   private selectSource(index: number): void {
     this.sourceIndex = index; this.selectedPath = ''; this.selectedFileRepoKey = '';
-    this.start = -1; this.end = -1;
+    this.clearCommentDraft();
+    this.activeTargetKey = this.currentTargetKey();
     this.wordDiffCache.clear();
     this.files = orderParsedDiffFilesForReview(parseDiff(this.sources[index].diff));
   }
@@ -317,16 +374,69 @@ export struct ReviewPanel {
     };
   }
 
-  private submitComment(hunk: DiffHunk): void {
+  private async submitComment(hunk: DiffHunk): Promise<void> {
+    if (this.savingComment) return;
     const selection = this.diffSelection(hunk);
-    if (!selection) { this.onStatus('请先选择 Diff 行'); return; }
+    if (!selection) {
+      this.commentError = '请先选择 Diff 行';
+      this.onStatus(this.commentError);
+      return;
+    }
+    const commentId = this.pendingCommentId ||
+      ('review_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6));
+    this.pendingCommentId = commentId;
+    const submittedTarget = this.activeTargetKey;
+    const submittedPath = this.selectedPath;
+    const submittedRepoKey = this.selectedFileRepoKey;
+    const submittedId = commentId;
+    const submittedText = this.comment;
+    const submittedStart = this.start;
+    const submittedEnd = this.end;
+    const submittedHunk = hunk.header;
+    let context: Object;
     try {
-      const context = reviewCommentContext(selection, this.comment, 'review_' + Date.now().toString(36));
-      this.onCompose(context, selection.filePath);
-      this.commenting = false; this.comment = ''; this.start = -1; this.end = -1;
-      this.onStatus('评论已加入输入上下文');
-      this.onBack();
-    } catch (reason) { this.onStatus((reason as Error).message); }
+      context = reviewCommentContext(selection, submittedText, commentId);
+    } catch (reason) {
+      const msg = (reason as Error).message || '评论内容无效';
+      this.commentError = msg;
+      this.onStatus(msg);
+      return;
+    }
+    const saveSeq = ++this.saveGeneration;
+    this.savingComment = true;
+    this.commentError = '';
+    try {
+      const saved: boolean = await Promise.resolve(this.onCompose(context, selection.filePath));
+      const stillSame = this.alive && this.activeTargetKey === submittedTarget &&
+        this.selectedPath === submittedPath && this.selectedFileRepoKey === submittedRepoKey &&
+        this.pendingCommentId === submittedId && this.start === submittedStart && this.end === submittedEnd &&
+        this.selectedHunk === submittedHunk;
+      if (saved === true) {
+        if (stillSame && this.comment === submittedText) {
+          this.clearCommentDraft();
+          this.onStatus('评论已加入输入上下文');
+          this.onBack();
+        }
+        return;
+      }
+      if (stillSame) {
+        this.commentError = '评论保存失败，请重试（内容已保留）';
+        this.onStatus(this.commentError);
+      }
+    } catch (reason) {
+      const stillSame = this.alive && this.activeTargetKey === submittedTarget &&
+        this.selectedPath === submittedPath && this.selectedFileRepoKey === submittedRepoKey &&
+        this.pendingCommentId === submittedId;
+      if (stillSame) {
+        const msg = (reason as Error).message || '评论保存失败，请重试（内容已保留）';
+        this.commentError = msg;
+        this.onStatus(msg);
+      }
+    } finally {
+      if (this.saveGeneration === saveSeq) {
+        this.savingComment = false;
+      }
+    }
   }
 
   private rowBackground(row: DiffRow): ResourceColor {
@@ -342,6 +452,7 @@ export struct ReviewPanel {
   }
 
   private pickRow(hunk: DiffHunk, index: number): void {
+    if (this.savingComment) return;
     if (this.selectedHunk !== hunk.header) {
       this.selectedHunk = hunk.header; this.start = index; this.end = index; return;
     }
@@ -372,8 +483,7 @@ export struct ReviewPanel {
         if (this.selectedPath) {
           this.selectedPath = '';
           this.selectedFileRepoKey = '';
-          this.start = -1;
-          this.end = -1;
+          this.clearCommentDraft();
           return;
         }
         this.onBack();
@@ -393,14 +503,27 @@ export struct ReviewPanel {
           .fontColor(this.mode === 'working-tree' ? $r('app.color.ink') : $r('app.color.muted'))
           .backgroundColor(this.mode === 'working-tree' ? $r('app.color.card') : Color.Transparent)
           .borderRadius(7).layoutWeight(1).constraintSize({ minHeight: 34 })
-          .onClick(() => { this.mode = 'working-tree'; void this.load(); })
+          .onClick(() => {
+            if (this.mode !== 'working-tree') {
+              this.mode = 'working-tree';
+              this.clearCommentDraft();
+              this.activeTargetKey = this.currentTargetKey();
+            }
+            void this.load();
+          })
         Button('分支范围')
           .fontSize(FontSize.callout)
           .fontWeight(this.mode === 'branch-range' ? Weight.medium : Weight.regular)
           .fontColor(this.mode === 'branch-range' ? $r('app.color.ink') : $r('app.color.muted'))
           .backgroundColor(this.mode === 'branch-range' ? $r('app.color.card') : Color.Transparent)
           .borderRadius(7).layoutWeight(1).constraintSize({ minHeight: 34 })
-          .onClick(() => { this.mode = 'branch-range'; })
+          .onClick(() => {
+            if (this.mode !== 'branch-range') {
+              this.mode = 'branch-range';
+              this.clearCommentDraft();
+              this.activeTargetKey = this.currentTargetKey();
+            }
+          })
       }.width('100%').padding(2).backgroundColor($r('app.color.group'))
         .border({ width: Sizes.hairline, color: $r('app.color.border') }).borderRadius(9)
 
@@ -426,7 +549,13 @@ export struct ReviewPanel {
               .fontColor(!this.selectedRepoKey ? $r('app.color.primary_text') : $r('app.color.ink'))
               .border({ width: Sizes.hairline, color: !this.selectedRepoKey ? $r('app.color.primary') : Color.Transparent, radius: Radius.tool })
               .borderRadius(Radius.tool)
-              .onClick(() => { this.selectedRepoKey = ''; })
+              .onClick(() => {
+                if (this.selectedRepoKey !== '') {
+                  this.selectedRepoKey = '';
+                  this.clearCommentDraft();
+                  this.activeTargetKey = this.currentTargetKey();
+                }
+              })
             ForEach(this.repoGroups, (group: RepoReviewGroup) => {
               Button(group.name + ' · ' + group.files.length, { type: ButtonType.Normal })
                 .fontSize(FontSize.caption)
@@ -440,7 +569,13 @@ export struct ReviewPanel {
                   radius: Radius.tool
                 })
                 .borderRadius(Radius.tool)
-                .onClick(() => { this.selectedRepoKey = group.key; })
+                .onClick(() => {
+                  if (this.selectedRepoKey !== group.key) {
+                    this.selectedRepoKey = group.key;
+                    this.clearCommentDraft();
+                    this.activeTargetKey = this.currentTargetKey();
+                  }
+                })
             }, (group: RepoReviewGroup) => group.key + ':' + group.files.length + ':' + (this.selectedRepoKey === group.key ? '1' : '0'))
           }
         }.scrollable(ScrollDirection.Horizontal).width('100%').align(Alignment.Start)
@@ -508,8 +643,8 @@ export struct ReviewPanel {
     .onClick(() => {
       this.selectedPath = file.path || file.previousPath;
       this.selectedFileRepoKey = repoKey;
-      this.start = -1;
-      this.end = -1;
+      this.selectedHunk = '';
+      this.clearCommentDraft();
     })
   }
 
@@ -658,7 +793,7 @@ export struct ReviewPanel {
             })
             AppButton({
               label: '评论', kind: 'primary', compact: true,
-              onTap: () => { this.commenting = true; }
+              onTap: () => { this.openCommentEditor(); }
             })
           }.width('100%').padding({ left: 12, right: 12, top: Space.xs, bottom: Space.xs })
             .backgroundColor($r('app.color.card')).borderRadius(Radius.card).alignItems(VerticalAlign.Center)
@@ -686,20 +821,37 @@ export struct ReviewPanel {
           GroupCard({ title: '行内评论' }) {
             Column({ space: Space.xs }) {
               TextArea({ placeholder: '说明这段改动的问题或意图', text: this.comment })
+                .enabled(!this.savingComment)
                 .constraintSize({ minHeight: 88 }).width('100%').fontSize(FontSize.body).fontColor($r('app.color.ink'))
                 .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.group')).borderRadius(Radius.tool)
-                .padding(Space.xs).onChange((value: string) => { this.comment = value; })
+                .padding(Space.xs).onChange((value: string) => {
+                  if (this.savingComment) return;
+                  this.comment = value;
+                  if (this.commentError) this.commentError = '';
+                })
+              if (this.commentError) {
+                Text(this.commentError)
+                  .fontSize(FontSize.caption)
+                  .fontColor($r('app.color.danger'))
+                  .width('100%')
+              }
               Row({ space: Space.xs }) {
                 AppButton({
                   label: '取消', kind: 'secondary', compact: true,
-                  onTap: () => { this.commenting = false; this.comment = ''; }
+                  disabled: this.savingComment,
+                  onTap: () => {
+                    this.commenting = false;
+                    this.comment = '';
+                    this.commentError = '';
+                    this.pendingCommentId = '';
+                  }
                 })
                 AppButton({
-                  label: '加入输入', kind: 'primary', compact: true,
-                  disabled: !this.comment.trim(),
+                  label: this.savingComment ? '保存中…' : '加入输入', kind: 'primary', compact: true,
+                  disabled: !this.comment.trim() || this.savingComment,
                   onTap: () => {
                     const hunk = this.currentHunk();
-                    if (hunk) this.submitComment(hunk);
+                    if (hunk) void this.submitComment(hunk);
                   }
                 })
               }.width('100%')
@@ -728,7 +880,8 @@ export struct ReviewPanel {
     if (next === index || next < 0) return;
     this.selectedPath = visible[next].file.path || visible[next].file.previousPath;
     this.selectedFileRepoKey = visible[next].groupKey;
-    this.start = -1; this.end = -1; this.selectedHunk = '';
+    this.selectedHunk = '';
+    this.clearCommentDraft();
   }
 
   build() {

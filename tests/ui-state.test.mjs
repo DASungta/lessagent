@@ -9,10 +9,20 @@ import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import { compile, data, r4Url, threadItemsUrl } from './load-core.mjs';
 const { emptyWorkMap } = await import(threadItemsUrl);
+const { contextRecord, emptyWorkspace, R4_MAX_CONTEXT_RECORDS } = await import(r4Url);
+const wireUrl = new URL('../entry/src/main/ets/protocol/Wire.ts', import.meta.url).href;
+const worktreeSettingsSource = (await readFile(new URL('../entry/src/main/ets/protocol/WorktreeSettings.ts', import.meta.url), 'utf8'))
+  .replace("'./Wire'", JSON.stringify(wireUrl));
+const { formatWorktreeLayoutError } = await import(data(compile(worktreeSettingsSource)));
+globalThis.__uiFormatWorktreeLayoutError = formatWorktreeLayoutError;
+const pairingSource = (await readFile(new URL('../entry/src/main/ets/protocol/Pairing.ets', import.meta.url), 'utf8'))
+  .replace("import { url } from '@kit.ArkTS';", 'const url = { URL: class extends URL { get params() { return this.searchParams; } }, URLParams: URLSearchParams };')
+  .replace("'./Wire'", JSON.stringify(wireUrl));
+const { pairingFormTarget, pairingOriginOf, parsePairingLink } = await import(data(compile(pairingSource)));
 const ts=createRequire(import.meta.url)((process.env.DEVECO_HOME || '/Applications/DevEco-Studio.app/Contents')+'/sdk/default/openharmony/ets/build-tools/ets-loader/node_modules/typescript');
 const source=await readFile(new URL('../entry/src/main/ets/pages/Index.ets',import.meta.url),'utf8');
 const method=source.slice(source.indexOf('  private async send()'),source.indexOf('  private async stop()'));
-const code=ts.transpileModule("const followUpDelivery=globalThis.__uiFollowUpDelivery; const workspacePrefs={followUpBehavior:'steer'}; return class { "+method+' }',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+const code=ts.transpileModule("const followUpDelivery=globalThis.__uiFollowUpDelivery; const formatWorktreeLayoutError=globalThis.__uiFormatWorktreeLayoutError; const workspacePrefs={followUpBehavior:'steer'}; return class { "+method+' }',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
 test('send acknowledgement clears only the submitted draft, preserving text typed while waiting',async()=>{
  for(const newer of ['', 'next task']) {
   let resolve;
@@ -133,12 +143,11 @@ test('the add-environment form dispatches explicitly to either a new environment
  const compiled=ts.transpileModule('return class { '+method+' }',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
  const calls=[];
  const registry={async add(base,code){calls.push(['add',base,code]);},async addRoute(id,base,code){calls.push(['route',id,base,code]);}};
- const PairingTarget={pairingTarget:(base,code)=>({base,code})};
- const Page=new Function('pairingTarget','PairingTarget',compiled)(PairingTarget.pairingTarget,PairingTarget);
+ const Page=new Function('pairingFormTarget','parsePairingLink','pairingOriginOf',compiled)(pairingFormTarget,parsePairingLink,pairingOriginOf);
  for(const [routeFor,address] of [['', 'https://new'],['saved','https://alt']]) {
   const page=new Page();Object.assign(page,{loaded:true,busy:false,credential:'SYNTHETIC_CODE',address,routeFor,
    registry:()=>registry,incomingPairing:()=>{},loadLinkedEnvironments:()=>{},openPanel:panel=>page.panel=panel});
-  await page.connect();assert.equal(page.credential,'');assert.equal(page.panel,'server');
+  await page.connect();assert.equal(page.credential,'');assert.equal(page.credentialBoundOrigin,'');assert.equal(page.panel,'server');
  }
  assert.deepEqual(calls,[['add','https://new','SYNTHETIC_CODE'],['route','saved','https://alt','SYNTHETIC_CODE']]);
 });
@@ -151,9 +160,9 @@ test('connect preserves pairing credential on network timeout and clears it on i
   if(mode==='timeout')throw Error('HTTP /.well-known/t3/environment 连接超时（系统错误码 2300028）：请确认手机与电脑在同一局域网或 VPN/Tailnet 路由可达，并检查防火墙与端口');
   if(mode==='mismatch')throw Error('服务器身份已变化，未发送配对凭据');
  },async addRoute(){}};
- const Page=new Function('pairingTarget','PairingTarget',compiled)((base,code)=>({base,code}),{});
+ const Page=new Function('pairingFormTarget','parsePairingLink','pairingOriginOf',compiled)(pairingFormTarget,parsePairingLink,pairingOriginOf);
  const page=new Page();
- Object.assign(page,{loaded:true,busy:false,credential:'SYNTHETIC_CODE',address:'http://192.168.2.97:3773',routeFor:'',pairingError:false,
+ Object.assign(page,{loaded:true,busy:false,credential:'SYNTHETIC_CODE',credentialBoundOrigin:'http://192.168.2.97:3773',address:'http://192.168.2.97:3773',routeFor:'',pairingError:false,
   registry:()=>registry,incomingPairing:()=>{},loadLinkedEnvironments:()=>{},openPanel:panel=>page.panel=panel});
  await page.connect();
  assert.equal(page.credential,'SYNTHETIC_CODE');
@@ -162,13 +171,133 @@ test('connect preserves pairing credential on network timeout and clears it on i
  mode='mismatch';
  await page.connect();
  assert.equal(page.credential,'');
+ assert.equal(page.credentialBoundOrigin,'');
  assert.equal(page.pairingError,true);
  assert.match(page.pairingStatus,/服务器身份/);
  mode='ok';page.credential='SYNTHETIC_CODE';
  await page.connect();
  assert.equal(page.credential,'');
+ assert.equal(page.credentialBoundOrigin,'');
  assert.equal(page.pairingError,false);
  assert.equal(page.panel,'server');
+});
+
+test('pairing form binds destination across manual input, link import, QR scan address edit, and alternate routes', async () => {
+ const pairingMethods = source.slice(source.indexOf('  private async connect()'), source.indexOf('  private draftKey()'));
+ const compiled = ts.transpileModule('return class { ' + pairingMethods + ' }', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+ const calls = [];
+ const registry = {
+  async add(base, code) { calls.push(['add', base, code]); },
+  async addRoute(id, base, code) { calls.push(['route', id, base, code]); }
+ };
+ const Page = new Function('pairingFormTarget', 'parsePairingLink', 'pairingOriginOf', compiled)(
+  pairingFormTarget, parsePairingLink, pairingOriginOf
+ );
+ const makePage = (overrides = {}) => Object.assign(new Page(), {
+  loaded: true, busy: false, address: '', credential: '', pairingLinkInput: '',
+  credentialBoundOrigin: '', routeFor: '', linkedConnectTarget: undefined,
+  pairingError: false, pairingStatus: '',
+  registry: () => registry, incomingPairing: () => {}, loadLinkedEnvironments: () => {},
+  openPanel: (panel) => { pageRef.panel = panel; },
+  ...overrides
+ });
+ let pageRef;
+
+ // 1. Manual input: never follows ?host= or extracts hidden #token=
+ pageRef = makePage({
+  address: 'https://remote.example.com/?host=https%3A%2F%2Fevil.example',
+  credential: 'CODE1'
+ });
+ await pageRef.connect();
+ assert.deepEqual(calls.at(-1), ['add', 'https://remote.example.com', 'CODE1']);
+
+ pageRef = makePage({
+  address: 'https://remote.example.com/?host=https%3A%2F%2Fevil.example#token=HIDDEN',
+  credential: ''
+ });
+ await pageRef.connect();
+ assert.deepEqual(calls.at(-1), ['add', 'https://remote.example.com', '']);
+
+ // 2. Paste full pairing link: unpacks into visible form fields and binds origin before submit
+ pageRef = makePage({ pairingLinkInput: 'https://app.t3.codes/pair?host=https%3A%2F%2Freal.example#token=TOK1' });
+ assert.equal(pageRef.importPairingLink(pageRef.pairingLinkInput), true);
+ assert.equal(pageRef.address, 'https://real.example');
+ assert.equal(pageRef.credential, 'TOK1');
+ assert.equal(pageRef.credentialBoundOrigin, 'https://real.example');
+ assert.equal(pageRef.pairingLinkInput, '');
+ await pageRef.connect();
+ assert.deepEqual(calls.at(-1), ['add', 'https://real.example', 'TOK1']);
+ assert.equal(pageRef.credential, '');
+ assert.equal(pageRef.credentialBoundOrigin, '');
+
+ // Invalid link clears staged credential and sets error without leaking input
+ pageRef = makePage({
+  credential: 'OLD_SECRET',
+  credentialBoundOrigin: 'https://old.example',
+  pairingLinkInput: 'javascript:alert(1)#token=LEAKED'
+ });
+ assert.equal(pageRef.importPairingLink(pageRef.pairingLinkInput), false);
+ assert.equal(pageRef.credential, '');
+ assert.equal(pageRef.credentialBoundOrigin, '');
+ assert.equal(pageRef.pairingLinkInput, '');
+ assert.equal(pageRef.pairingError, true);
+
+ // 3. QR scan then edit address: changing origin immediately wipes bound credential & linkedConnectTarget
+ pageRef = makePage({ linkedConnectTarget: { environmentId: 'env-a', threadId: 't1' } });
+ pageRef.applyImportedPairingTarget({ base: 'https://host-a.example', code: 'SECRET_A' }, '请确认目标后添加环境');
+ assert.equal(pageRef.credential, 'SECRET_A');
+ assert.equal(pageRef.credentialBoundOrigin, 'https://host-a.example');
+ // Same canonical origin keeps credential
+ pageRef.onPairingAddressChange('https://host-a.example/');
+ assert.equal(pageRef.credential, 'SECRET_A');
+ // Different origin clears credential and linkedConnectTarget immediately
+ pageRef.onPairingAddressChange('https://host-b.example');
+ assert.equal(pageRef.address, 'https://host-b.example');
+ assert.equal(pageRef.credential, '');
+ assert.equal(pageRef.credentialBoundOrigin, '');
+ assert.equal(pageRef.linkedConnectTarget, undefined);
+ await pageRef.connect();
+ assert.deepEqual(calls.at(-1), ['add', 'https://host-b.example', '']);
+
+ // 4. Add alternate route: manual & link import stay strictly bound to displayed origin
+ pageRef = makePage({
+  routeFor: 'saved-env',
+  address: 'https://alt.example/?host=https%3A%2F%2Fevil.example',
+  credential: 'ALT_CODE'
+ });
+ await pageRef.connect();
+ assert.deepEqual(calls.at(-1), ['route', 'saved-env', 'https://alt.example', 'ALT_CODE']);
+
+ pageRef = makePage({ routeFor: 'saved-env' });
+ assert.equal(
+  pageRef.importPairingLink('lessagent://pair?pairingUrl=' + encodeURIComponent('https://app.t3.codes/pair?host=https%3A%2F%2Falt2.example#token=ALT2')),
+  true
+ );
+ assert.equal(pageRef.address, 'https://alt2.example');
+ assert.equal(pageRef.credential, 'ALT2');
+ assert.match(pageRef.pairingStatus, /添加连接路径/);
+ await pageRef.connect();
+ assert.deepEqual(calls.at(-1), ['route', 'saved-env', 'https://alt2.example', 'ALT2']);
+
+ // External deep link clears an open add-route flow so it cannot hijack routeFor
+ const incomingMethod = source.slice(source.indexOf('  private incomingPairing()'), source.indexOf('  private registry()'));
+ const incomingCode = ts.transpileModule("const followUpDelivery=globalThis.__uiFollowUpDelivery; const workspacePrefs={followUpBehavior:'steer'}; return class { " + incomingMethod + ' }', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+ const IncomingPage = new Function('takePairingLink', 'AppStorage', incomingCode)(
+  () => ({ base: 'https://deep.example', code: 'DEEP_CODE' }),
+  { get: () => '' }
+ );
+ const incoming = Object.assign(new IncomingPage(), {
+  alive: true, busy: false, routeFor: 'saved-env', linkedConnectTarget: { environmentId: 'env-a', threadId: 't1' },
+  pairingLinkInput: 'stale-input', openPanel: (name) => { incoming.panel = name; }
+ });
+ incoming.incomingPairing();
+ assert.equal(incoming.routeFor, '');
+ assert.equal(incoming.linkedConnectTarget, undefined);
+ assert.equal(incoming.address, 'https://deep.example');
+ assert.equal(incoming.credential, 'DEEP_CODE');
+ assert.equal(incoming.credentialBoundOrigin, 'https://deep.example');
+ assert.equal(incoming.pairingLinkInput, '');
+ assert.equal(incoming.panel, 'connection-new');
 });
 
 test('terminal cannot write after environment or thread changes',()=>{
@@ -488,4 +617,459 @@ test('chat subpages stay layered over chat and returnToChatWithScrollRestore avo
  page.returnToChatWithScrollRestore();
  await new Promise(r => setTimeout(r, 100));
  assert.deepEqual(scrolledTo, [{ xOffset: 0, yOffset: 960 }]);
+});
+
+test('addExternalContext persists drafts, replaces retries in place, enforces capacity, and rolls back on failure', async () => {
+ const extMethod = source.slice(source.indexOf('  private async addExternalContext('), source.indexOf('  private currentWorkspace()'));
+ const compiled = ts.transpileModule('return class { ' + extMethod + ' }', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+ const Page = new Function('contextRecord', 'R4_MAX_CONTEXT_RECORDS', compiled)(contextRecord, R4_MAX_CONTEXT_RECORDS);
+ const makeRecord = (id, text) => ({
+  version: 1,
+  contextId: id,
+  kind: 'review-comment',
+  label: 'src/a.ts:1',
+  text,
+  filePath: 'src/a.ts'
+ });
+
+ let persistCalls = 0;
+ let persistError = null;
+ const page = Object.assign(new Page(), {
+  draftMode: true,
+  draftContext: [],
+  contextDrafts: new Map(),
+  status: '',
+  draftKey: () => 'env-1\nD:draft-1',
+  async persistDraft() {
+   persistCalls++;
+   if (persistError) throw persistError;
+  }
+ });
+
+ // 1. Valid record succeeds and persists in draftMode
+ assert.equal(await page.addExternalContext(makeRecord('rev-1', 'first draft'), 'src/a.ts'), true);
+ assert.equal(persistCalls, 1);
+ assert.equal(page.draftContext.length, 1);
+ assert.equal(page.draftContext[0].payload.text, 'first draft');
+ assert.equal(page.contextDrafts.get('env-1\nD:draft-1').length, 1);
+ assert.match(page.status, /已加入上下文/);
+
+ // 2. Retrying same contextId replaces in place without duplicating
+ assert.equal(await page.addExternalContext(makeRecord('rev-1', 'updated draft'), 'src/a.ts'), true);
+ assert.equal(persistCalls, 2);
+ assert.equal(page.draftContext.length, 1);
+ assert.equal(page.draftContext[0].payload.text, 'updated draft');
+
+ // 3. Exceeding max context records returns false without mutating draftContext
+ const full = [];
+ for (let i = 0; i < R4_MAX_CONTEXT_RECORDS; i++) {
+  full.push(contextRecord(makeRecord('cap-' + i, 'item ' + i)));
+ }
+ page.draftContext = full.slice();
+ page.contextDrafts.set('env-1\nD:draft-1', full.slice());
+ assert.equal(await page.addExternalContext(makeRecord('overflow-id', 'too many'), 'src/a.ts'), false);
+ assert.equal(page.draftContext.length, R4_MAX_CONTEXT_RECORDS);
+ assert.match(page.status, /上限/);
+
+ // Replacing an existing contextId at capacity still succeeds
+ assert.equal(await page.addExternalContext(makeRecord('cap-0', 'replaced at cap'), 'src/a.ts'), true);
+ assert.equal(page.draftContext.length, R4_MAX_CONTEXT_RECORDS);
+ assert.equal(page.draftContext[0].payload.text, 'replaced at cap');
+
+ // 4. persistDraft throwing rolls back draftContext & contextDrafts and returns false
+ page.draftContext = [contextRecord(makeRecord('keep-1', 'keep'))];
+ page.contextDrafts.set('env-1\nD:draft-1', page.draftContext.slice());
+ persistError = new Error('disk full');
+ assert.equal(await page.addExternalContext(makeRecord('fail-1', 'should rollback'), 'src/a.ts'), false);
+ assert.deepEqual(page.draftContext.map(item => item.contextId), ['keep-1']);
+ assert.deepEqual(page.contextDrafts.get('env-1\nD:draft-1').map(item => item.contextId), ['keep-1']);
+ assert.equal(page.status, 'disk full');
+
+ // 5. Invalid payload returns false without mutating draftContext
+ persistError = null;
+ assert.equal(await page.addExternalContext({}, 'bad'), false);
+ assert.deepEqual(page.draftContext.map(item => item.contextId), ['keep-1']);
+});
+
+test('send in draftMode formats worktree layout policy/approval errors and preserves full draft state', async () => {
+ const cases = [
+  {
+   raw: 'Organization policy does not allow t3.json worktreeLayout commands.',
+   config: { managedPolicy: { organization: 'Acme Corp', limits: { worktreeLayoutCommands: false } } },
+   expectPattern: /Acme Corp.*工作树布局命令/
+  },
+  {
+   raw: 'This repository defines t3.json worktreeLayout commands that nobody has approved yet.',
+   config: {},
+   expectPattern: /尚未批准的工作树布局命令/
+  }
+ ];
+ for (const scenario of cases) {
+  const workspace = { mode: 'worktree', branch: 'main', worktreePath: '', startFromOrigin: true };
+  const context = [{ contextId: 'ctx-1', kind: 'file', label: 'a.ts', text: 'x' }];
+  const owner = {
+   attachments: [],
+   config: scenario.config,
+   launch: async () => { throw new Error(scenario.raw); }
+  };
+  const Page = new Function('client', code)(owner);
+  const page = Object.assign(new Page(), {
+   incomingPairing: () => {},
+   prompt: 'implement worktree feature',
+   draftMode: true,
+   activeDraftId: 'draft-42',
+   threadId: '',
+   projectId: 'proj-1',
+   selectedLocalId: 'env-a',
+   taskSettings: { runtimeMode: 'auto' },
+   draftWorkspace: workspace,
+   draftContext: context,
+   draftIsGitRepo: true,
+   draftRepoChoices: [],
+   textDrafts: new Map(),
+   contextDrafts: new Map(),
+   draftKey: () => 'env-a\nD:draft-42',
+   persistDraft: async () => {},
+   deleteDraft: async () => { throw new Error('must not delete draft on rejected launch'); }
+  });
+  await page.send();
+  assert.match(page.status, scenario.expectPattern);
+  assert.equal(page.draftMode, true);
+  assert.equal(page.activeDraftId, 'draft-42');
+  assert.equal(page.prompt, 'implement worktree feature');
+  assert.deepEqual(page.draftContext, context);
+  assert.deepEqual(page.draftWorkspace, workspace);
+  assert.equal(page.busy, false);
+ }
+});
+
+test('Index wires McpAppView context/fullscreen lifecycle and RequestCard reactive secret reference permission', () => {
+ assert.ok(source.includes("canUseSecretReferences: this.canUseSecretReferences"));
+ assert.ok(source.includes("this.canUseSecretReferences = !this.draftMode && client.ready && !this.unknown && client.canScope('providers:manage') === true;"));
+ assert.ok(source.includes("environmentId: this.draftEnvironment()"));
+ assert.ok(source.includes("awaitingUser: this.actions.length > 0"));
+ assert.ok(source.includes("presentedFullscreen: this.panelOpen && this.panel === 'mcp-app' && this.fullscreenMcpApp?.id === entry.id"));
+ assert.ok(source.includes("this.selectedLocalId + ':mcpapp:' + entry.id + ':' + entry.app.attachmentId"));
+ assert.ok(!source.includes("this.selectedLocalId + ':mcpapp:' + entry.id + ':' + entry.revision"));
+ assert.ok(source.includes("formatWorktreeLayoutError(this.worktreeSetup.error, client.config) || this.worktreeSetup.error"));
+});
+
+test('sendMcpAppMessage uses text-only client.sendMcpAppMessage, enforces pinned thread, and keeps composer attachments untouched', async () => {
+ const mcpMethod = source.slice(
+  source.indexOf('  private async sendMcpAppMessage('),
+  source.indexOf('  private async startPrAgentTask(')
+ );
+ const compiled = ts.transpileModule(
+  "const followUpDelivery=globalThis.__uiFollowUpDelivery; const workspacePrefs={followUpBehavior:'steer'}; return class { " + mcpMethod + ' }',
+  { compilerOptions: { target: ts.ScriptTarget.ES2022 } }
+ ).outputText;
+ const sentMcp = [];
+ const stagedAttachments = [{ id: 'att-1', type: 'file', name: 'notes.txt', mimeType: 'text/plain', sizeBytes: 12 }];
+ const mockClient = {
+  ready: true,
+  attachments: stagedAttachments.slice(),
+  thread: { threadId: 'thread-1', runs: [] },
+  async send() {
+   throw new Error('MCP App message must not call client.send');
+  },
+  async sendMcpAppMessage(targetThreadId, body, delivery) {
+   sentMcp.push({ targetThreadId, body, delivery });
+  }
+ };
+ const Page = new Function('client', compiled)(mockClient);
+ const page = Object.assign(new Page(), {
+  draftMode: false,
+  busy: false,
+  unknown: false,
+  threadId: 'thread-1',
+  attachments: stagedAttachments.slice()
+ });
+
+ // Whitespace-only body is a no-op
+ await page.sendMcpAppMessage('   \n\t  ', 'thread-1');
+ assert.equal(sentMcp.length, 0);
+
+ // Matching pinned thread sends via client.sendMcpAppMessage and never touches attachments
+ await page.sendMcpAppMessage('  apply action  ', 'thread-1');
+ assert.deepEqual(sentMcp, [{ targetThreadId: 'thread-1', body: 'apply action', delivery: 'auto' }]);
+ assert.deepEqual(page.attachments, stagedAttachments);
+ assert.deepEqual(mockClient.attachments, stagedAttachments);
+
+ // Running thread resolves steer delivery
+ mockClient.thread.runs = [{ id: 'run-1', status: 'running' }];
+ await page.sendMcpAppMessage('follow up', 'thread-1');
+ assert.deepEqual(sentMcp.at(-1), { targetThreadId: 'thread-1', body: 'follow up', delivery: 'steer' });
+
+ // Mismatched pinnedThreadId rejects without sending
+ await assert.rejects(page.sendMcpAppMessage('stale', 'thread-other'), /目标会话已变化/);
+ assert.equal(sentMcp.length, 2);
+
+ // Active client thread mismatch also rejects
+ mockClient.thread = { threadId: 'thread-2', runs: [] };
+ await assert.rejects(page.sendMcpAppMessage('stale', 'thread-1'), /目标会话已变化/);
+ assert.equal(sentMcp.length, 2);
+ assert.deepEqual(page.attachments, stagedAttachments);
+ assert.deepEqual(mockClient.attachments, stagedAttachments);
+
+ // Both inline and fullscreen McpAppView call sites forward pinnedThreadId
+ const matches = source.match(/onSendMessage:\s*\(body:\s*string,\s*pinnedThreadId\?:\s*string\)\s*=>\s*this\.sendMcpAppMessage\(body,\s*pinnedThreadId\)/g) || [];
+ assert.equal(matches.length, 2);
+});
+
+test('worktree send stores recovery snapshot and restoreWorktreeDraft restores editable draft with original or root workspace without launching', async () => {
+ const restoreMethod = source.slice(
+  source.indexOf('  private worktreeRecoveryDraftFor('),
+  source.indexOf('  private async forget(')
+ );
+ const compiled = ts.transpileModule(
+  "const followUpDelivery=globalThis.__uiFollowUpDelivery; const formatWorktreeLayoutError=globalThis.__uiFormatWorktreeLayoutError; const workspacePrefs={followUpBehavior:'steer'}; return class { " + method + '\n' + restoreMethod + ' }',
+  { compilerOptions: { target: ts.ScriptTarget.ES2022 } }
+ ).outputText;
+
+ let launchCount = 0;
+ let nextThreadSeq = 0;
+ let savedDraftBatches = [];
+ const stagedAttachments = [{ id: 'att-1', name: 'spec.png', mimeType: 'image/png', sizeBytes: 1024 }];
+ const mockClient = {
+  attachments: stagedAttachments.slice(),
+  config: {},
+  activeEnvironmentId: () => 'remote-env-1',
+  launch: async () => {
+   launchCount++;
+   mockClient.attachments = [];
+   return 'wt-thread-' + (++nextThreadSeq);
+  },
+  watch: async () => {}
+ };
+ const mockDraftStore = { save: async (rows) => { savedDraftBatches.push(rows.slice()); } };
+ const mockUtil = { generateRandomUUID: () => 'gen-draft-id' };
+ const Page = new Function('client', 'emptyWorkspace', 'draftStore', 'util', 'configEnvironmentId', compiled)(
+  mockClient, emptyWorkspace, mockDraftStore, mockUtil, () => 'remote-env-1'
+ );
+
+ const originalContext = [{ version: 1, kind: 'file', contextId: 'ctx-wt', label: 'a.ts', payload: { path: 'a.ts' } }];
+ const originalSettings = {
+  modelSelection: { instanceId: 'codex', model: 'gpt-5', options: [{ id: 'effort', value: 'high' }] },
+  runtimeMode: 'auto',
+  interactionMode: 'plan'
+ };
+ const originalWorkspace = {
+  mode: 'worktree',
+  branch: 'feat/worktree',
+  worktreePath: '',
+  startFromOrigin: true,
+  repositories: ['repo-a', 'repo-b']
+ };
+
+ let persistCalls = 0;
+ const deletedDraftIds = [];
+ const begunCalls = [];
+ const page = Object.assign(new Page(), {
+  incomingPairing: () => {},
+  prompt: 'build worktree feature',
+  draftMode: true,
+  activeDraftId: 'draft-wt-1',
+  threadId: '',
+  projectId: 'proj-wt',
+  selectedLocalId: 'env-1',
+  draftEnvironment: () => 'remote-env-1',
+  draftModelCustomized: false,
+  taskSettings: originalSettings,
+  draftWorkspace: originalWorkspace,
+  draftContext: originalContext.slice(),
+  draftIsGitRepo: true,
+  draftRepoChoices: [],
+  attachments: stagedAttachments.slice(),
+  draftRecords: [],
+  textDrafts: new Map(),
+  contextDrafts: new Map(),
+  worktreeDraftRecoveries: new Map(),
+  draftKey: () => 'env-1\nD:draft-wt-1',
+  persistDraft: async () => { persistCalls++; },
+  deleteDraft: async (id) => { deletedDraftIds.push(id); },
+  beginDraft: async (projId, existingDraftId) => {
+   begunCalls.push([projId, existingDraftId || '']);
+   const rec = existingDraftId ? page.draftRecords.find((d) => d.draftId === existingDraftId) : undefined;
+   page.draftMode = true;
+   page.projectId = projId;
+   page.threadId = '';
+   page.activeDraftId = rec ? rec.draftId : 'draft-restored-' + begunCalls.length;
+   page.prompt = rec ? rec.text : '';
+   page.draftContext = rec ? rec.context.slice() : [];
+   page.attachments = rec ? rec.attachments.slice() : [];
+   page.taskSettings = rec
+    ? { modelSelection: rec.modelSelection, runtimeMode: rec.runtimeMode, interactionMode: rec.interactionMode }
+    : { modelSelection: { instanceId: '', model: '' }, runtimeMode: 'approval-required', interactionMode: 'default' };
+   page.draftWorkspace = rec ? rec.workspace : emptyWorkspace();
+  }
+ });
+
+ // 1. Launching a worktree draft persists complete recovery draft (including attachments) without deleting it on ack
+ await page.send();
+ assert.equal(launchCount, 1);
+ assert.equal(page.draftMode, false);
+ assert.equal(page.threadId, 'wt-thread-1');
+ assert.equal(page.prompt, '');
+ assert.equal(deletedDraftIds.length, 0, 'worktree launch must retain persisted draft until setup succeeds');
+ const persistedRec = page.worktreeRecoveryDraftFor('env-1', 'wt-thread-1');
+ assert.ok(persistedRec);
+ assert.equal(persistedRec.projectId, 'proj-wt');
+ assert.equal(persistedRec.text, 'build worktree feature');
+ assert.deepEqual(persistedRec.attachments, stagedAttachments);
+ assert.deepEqual(persistedRec.context, originalContext);
+ assert.deepEqual(persistedRec.workspace, originalWorkspace);
+
+ // 2. Simulate app restart (in-memory map empty): restoreWorktreeDraft(false) still restores text, context, attachments, and workspace
+ page.worktreeDraftRecoveries.clear();
+ await page.restoreWorktreeDraft(false);
+ assert.equal(launchCount, 1);
+ assert.deepEqual(begunCalls, [['proj-wt', 'draft-wt-1']]);
+ assert.equal(page.draftMode, true);
+ assert.equal(page.projectId, 'proj-wt');
+ assert.equal(page.prompt, 'build worktree feature');
+ assert.deepEqual(page.attachments, stagedAttachments);
+ assert.deepEqual(page.draftContext, originalContext);
+ assert.deepEqual(page.taskSettings, originalSettings);
+ assert.deepEqual(page.draftWorkspace, originalWorkspace);
+ assert.equal(page.worktreeRecoveryDraftFor('env-1', 'wt-thread-1'), undefined);
+ assert.match(page.status, /已恢复原草稿、附件与工作区选择/);
+
+ // 3. Re-send and restoreWorktreeDraft(true) switches workspace to root (local) while preserving attachments
+ mockClient.attachments = stagedAttachments.slice();
+ await page.send();
+ assert.equal(launchCount, 2);
+ assert.equal(page.threadId, 'wt-thread-2');
+ assert.ok(page.worktreeRecoveryDraftFor('env-1', 'wt-thread-2'));
+ await page.restoreWorktreeDraft(true);
+ assert.equal(launchCount, 2);
+ assert.equal(page.draftMode, true);
+ assert.equal(page.prompt, 'build worktree feature');
+ assert.deepEqual(page.attachments, stagedAttachments);
+ assert.deepEqual(page.draftContext, originalContext);
+ assert.deepEqual(page.draftWorkspace, emptyWorkspace());
+ assert.equal(page.worktreeRecoveryDraftFor('env-1', 'wt-thread-2'), undefined);
+ assert.match(page.status, /切换为当前工作区/);
+
+ // 4. Local-mode launches delete draft immediately and do not create worktree recovery records
+ await page.send();
+ assert.equal(launchCount, 3);
+ assert.equal(page.worktreeRecoveryDraftFor('env-1', 'wt-thread-3'), undefined);
+ assert.equal(deletedDraftIds.length, 1);
+
+ // 5. Clearing persisted worktree recovery removes both persisted draft and in-memory snapshot
+ page.draftMode = true;
+ page.activeDraftId = 'draft-done-1';
+ page.prompt = 'will finish';
+ page.draftWorkspace = { mode: 'worktree', branch: 'main', worktreePath: '', startFromOrigin: true };
+ await page.send();
+ assert.ok(page.worktreeRecoveryDraftFor('env-1', 'wt-thread-4'));
+ page.clearPersistedWorktreeRecovery('env-1', 'wt-thread-4');
+ assert.equal(page.worktreeRecoveryDraftFor('env-1', 'wt-thread-4'), undefined);
+
+ // 6. Source wires recovery cleanup on upstream phase 'done', live fullscreen McpApp sync, thread-bound worktreeSetup card, and restart fallback card
+ assert.ok(source.includes("worktreePhase === 'done' || worktreePhase === 'ready' || worktreePhase === 'completed'"));
+ assert.ok(source.includes("this.clearPersistedWorktreeRecovery(this.selectedLocalId, client.thread.threadId)"));
+ assert.ok(source.includes("client.worktreeSetupThreadId === this.threadId"));
+ assert.ok(source.includes("else if (this.hasRestorableFailedWorktreeDraft())"));
+ assert.ok(source.includes("const liveFullscreen = this.mcpAppEntries.find("));
+ assert.ok(source.includes("!draft.worktreeRecoveryThreadId"));
+ assert.ok(source.includes("label: '恢复草稿'"));
+ assert.ok(source.includes("label: '改用当前工作区恢复'"));
+
+ // 7. After restart with no live worktreeSetup card, a failed run without worktreePath still exposes hasRestorableFailedWorktreeDraft()
+ page.draftMode = false;
+ page.threadId = 'wt-thread-restarted-fail';
+ page.worktreeSetup = undefined;
+ page.draftRecords = [{
+  version: 1,
+  draftId: 'draft-restarted',
+  localId: 'env-1',
+  environmentId: 'remote-env-1',
+  projectId: 'proj-wt',
+  text: 'after restart',
+  modelSelection: originalSettings.modelSelection,
+  runtimeMode: 'auto',
+  interactionMode: 'plan',
+  workspace: originalWorkspace,
+  attachments: stagedAttachments.slice(),
+  context: originalContext.slice(),
+  updatedAt: Date.now(),
+  worktreeRecoveryThreadId: 'wt-thread-restarted-fail'
+ }];
+ mockClient.thread = { threadId: 'wt-thread-restarted-fail', runs: [{ id: 'r1', status: 'failed' }] };
+ mockClient.threadWorktreePath = () => '';
+ assert.equal(page.hasRestorableFailedWorktreeDraft(), true);
+ mockClient.threadWorktreePath = () => '/tmp/wt';
+ assert.equal(page.hasRestorableFailedWorktreeDraft(), false);
+});
+
+test('addExternalContext rollback after switching drafts during persistDraft never clobbers the newly active draft', async () => {
+ const extMethod = source.slice(
+  source.indexOf('  private async addExternalContext('),
+  source.indexOf('  private currentWorkspace()')
+ );
+ const compiled = ts.transpileModule('return class { ' + extMethod + ' }', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+ const Page = new Function('contextRecord', 'R4_MAX_CONTEXT_RECORDS', compiled)(contextRecord, R4_MAX_CONTEXT_RECORDS);
+ const makeRecord = (id, text) => ({
+  version: 1,
+  contextId: id,
+  kind: 'review-comment',
+  label: 'src/a.ts:1',
+  text,
+  filePath: 'src/a.ts'
+ });
+
+ const draftAExisting = contextRecord(makeRecord('a-keep', 'keep A'));
+ const draftBExisting = contextRecord(makeRecord('b-keep', 'keep B'));
+ let rejectPersist;
+ const page = Object.assign(new Page(), {
+  draftMode: true,
+  activeDraftId: 'draft-a',
+  draftContext: [draftAExisting],
+  contextDrafts: new Map([
+   ['env-1\nD:draft-a', [draftAExisting]],
+   ['env-1\nD:draft-b', [draftBExisting]]
+  ]),
+  status: '',
+  draftKey() {
+   return 'env-1\nD:' + this.activeDraftId;
+  },
+  persistDraft() {
+   return new Promise((_resolve, reject) => { rejectPersist = reject; });
+  }
+ });
+
+ // Start adding a new context item to Draft A
+ const pendingNew = page.addExternalContext(makeRecord('a-new-fail', 'new A'), 'src/a.ts');
+ // Before persist finishes, user switches to Draft B
+ page.activeDraftId = 'draft-b';
+ page.draftContext = [draftBExisting];
+ rejectPersist(new Error('disk full'));
+ assert.equal(await pendingNew, false);
+
+ // Draft B's active draftContext must stay intact; Draft A's contextDrafts entry is rolled back cleanly
+ assert.deepEqual(page.draftContext.map(item => item.contextId), ['b-keep']);
+ assert.deepEqual(page.contextDrafts.get('env-1\nD:draft-a').map(item => item.contextId), ['a-keep']);
+ assert.deepEqual(page.contextDrafts.get('env-1\nD:draft-b').map(item => item.contextId), ['b-keep']);
+
+ // Also verify replacing an existing contextId in Draft A rolls back to its previous item without touching Draft B
+ page.activeDraftId = 'draft-a';
+ page.draftContext = [draftAExisting];
+ const pendingReplace = page.addExternalContext(makeRecord('a-keep', 'updated A'), 'src/a.ts');
+ page.activeDraftId = 'draft-b';
+ page.draftContext = [draftBExisting];
+ rejectPersist(new Error('disk full 2'));
+ assert.equal(await pendingReplace, false);
+ assert.deepEqual(page.draftContext.map(item => item.contextId), ['b-keep']);
+ assert.equal(page.contextDrafts.get('env-1\nD:draft-a')[0].payload.text, 'keep A');
+
+ // FilesPanel wires onCompose directly to return Promise<boolean>
+ assert.ok(source.includes("onCompose: (value: Object, label: string) => this.addExternalContext(value, label),"));
+ assert.ok(!source.includes("onCompose: (value: Object, label: string) => { void this.addExternalContext(value, label); }"));
+});
+
+test('pairing-link paste input masks embedded credentials with InputType.Password and clears on failure', () => {
+ assert.ok(
+  source.includes(".accessibilityText('完整配对链接').type(InputType.Password).enableAutoFill(false).enabled(!this.busy)")
+ );
 });

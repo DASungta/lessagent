@@ -438,14 +438,75 @@ export function stripUrlFragment(url: string): string {
   return hash >= 0 ? url.slice(0, hash) : url;
 }
 
+export function isSafeExternalHttpUrl(url: string): boolean {
+  if (typeof url !== 'string') return false;
+  if (/[\u0000-\u001f\u007f]/.test(url)) return false;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.length > 4096) return false;
+  if (!/^https?:\/\/[^\s]+$/i.test(trimmed)) return false;
+  const schemeEnd = trimmed.indexOf('://');
+  const rest = trimmed.slice(schemeEnd + 3);
+  let authorityEnd = rest.length;
+  for (const sep of ['/', '?', '#']) {
+    const idx = rest.indexOf(sep);
+    if (idx >= 0 && idx < authorityEnd) authorityEnd = idx;
+  }
+  const authority = rest.slice(0, authorityEnd);
+  if (!authority || authority.includes('\\')) return false;
+  const at = authority.lastIndexOf('@');
+  const hostPort = at >= 0 ? authority.slice(at + 1) : authority;
+  if (!hostPort) return false;
+  if (hostPort.startsWith('[')) {
+    const close = hostPort.indexOf(']');
+    if (close <= 1) return false;
+    const host = hostPort.slice(1, close);
+    if (!/^[a-fA-F0-9:]+$/.test(host)) return false;
+    const after = hostPort.slice(close + 1);
+    if (after) {
+      if (!/^:\d{1,5}$/.test(after)) return false;
+      const port = Number(after.slice(1));
+      if (port < 1 || port > 65535) return false;
+    }
+    return true;
+  }
+  const colon = hostPort.indexOf(':');
+  if (colon >= 0 && hostPort.indexOf(':', colon + 1) >= 0) return false;
+  const host = colon >= 0 ? hostPort.slice(0, colon) : hostPort;
+  if (!host || host === '.' || host === '..' || /[\\/@?#<>"{}|^`\[\]\s]/.test(host)) return false;
+  if (colon >= 0) {
+    const portStr = hostPort.slice(colon + 1);
+    if (!/^\d{1,5}$/.test(portStr)) return false;
+    const port = Number(portStr);
+    if (port < 1 || port > 65535) return false;
+  }
+  return true;
+}
+
+export function shouldOpenHtmlExternalLink(
+  url: string,
+  isUserGesture: boolean,
+  isMainFrame: boolean = true
+): boolean {
+  return isUserGesture === true && isMainFrame === true && isSafeExternalHttpUrl(url);
+}
+
 export function shouldAllowHtmlRenderNavigation(
   requestUrl: string,
-  allowedUrl: string,
+  currentUri: string,
   isMainFrame: boolean
 ): boolean {
-  if (!isMainFrame) return true;
-  if (!requestUrl || !allowedUrl) return false;
-  return stripUrlFragment(requestUrl) === stripUrlFragment(allowedUrl);
+  if (typeof requestUrl !== 'string' || !requestUrl) return false;
+  if (/[\u0000-\u001f\u007f]/.test(requestUrl)) return false;
+  if (!isMainFrame) {
+    const trimmed = requestUrl.trim();
+    if (!trimmed) return false;
+    const lower = trimmed.toLowerCase();
+    if (stripUrlFragment(lower) === 'about:blank') return true;
+    if (lower.startsWith('data:') || lower.startsWith('blob:')) return true;
+    return isSafeExternalHttpUrl(trimmed);
+  }
+  if (typeof currentUri !== 'string' || !currentUri) return false;
+  return stripUrlFragment(requestUrl) === stripUrlFragment(currentUri);
 }
 
 export function readHtmlRenderOverflow(raw: string): { x: boolean; y: boolean; contentHeight: number } | undefined {

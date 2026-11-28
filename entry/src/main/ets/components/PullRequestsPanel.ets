@@ -16,16 +16,17 @@ import {
 import { CodeLine } from './CodeLine';
 import { DiffLineNumber } from './DiffLineNumber';
 import { detectCodeLanguage, WordDiffSegment } from '../protocol/FilePreview';
-import { computeHunkWordDiffs, DiffFile, DiffHunk, DiffRow, filterDiffTestFiles, firstPullRequestCursor, hasPullRequestCursors,
-  isPullRequestFileViewed, LabelCandidateView, mergePullRequestRows, normalizePullRequestCursors, orderParsedDiffFilesForReview,
-  parseDiff, PullRequestActionExtra, PullRequestAgentTask, PullRequestAgentTaskOption, pullRequestAgentPrompt,
-  pullRequestAgentTaskOptions, PullRequestDetailView, PullRequestGuideView, PullRequestListFilterOptions, PullRequestPage,
-  pullRequestPatch, PullRequestProjectChoice, pullRequestProjectChoices, PullRequestProjectSource, pullRequestRef,
-  PullRequestRow, PullRequestSavedView, pullRequestSavedViewSignature, PullRequestStackHead, PullRequestStackLayer,
-  pullRequestStateLabel, ReviewerCandidateView, reviewCommentDraft, ReviewGuideExcerpt, ReviewGuideFile, ReviewGuideNote,
-  ReviewGuideStop, PullRequestActivityView, PullRequestCommentView, PullRequestThreadCommentView, PullRequestThreadView,
-  PullRequestCheckView, tagPullRequestRows } from '../protocol/R5';
-import { record, text } from '../protocol/Wire';
+import { buildStackMergeHeads, computeHunkWordDiffs, DiffFile, DiffHunk, DiffRow, filterDiffTestFiles, firstPullRequestCursor,
+  hasPullRequestCursors, isPullRequestFileViewed, isStalePullRequestHeadError, LabelCandidateView, mergePullRequestRows,
+  normalizePullRequestCursors, orderParsedDiffFilesForReview, parseDiff, parsePullRequestStack, pinPullRequestMutation,
+  PullRequestActionExtra, PullRequestAgentTask, PullRequestAgentTaskOption, pullRequestAgentPrompt, pullRequestAgentTaskOptions,
+  PullRequestDetailView, pullRequestErrorDetail, PullRequestGuideView, PullRequestListFilterOptions, PullRequestMutationPin,
+  PullRequestPage, pullRequestPatch, pullRequestPinMatches, PullRequestProjectChoice, pullRequestProjectChoices,
+  PullRequestProjectSource, pullRequestRef, PullRequestRow, PullRequestSavedView, pullRequestSavedViewSignature,
+  PullRequestStackHead, PullRequestStackLayer, pullRequestStateLabel, ReviewerCandidateView, reviewCommentDraft,
+  ReviewGuideExcerpt, ReviewGuideFile, ReviewGuideNote, ReviewGuideStop, PullRequestActivityView, PullRequestCommentView,
+  PullRequestThreadCommentView, PullRequestThreadView, PullRequestCheckView, tagPullRequestRows } from '../protocol/R5';
+import { configEnvironmentId, record, text } from '../protocol/Wire';
 import { MarkdownView } from './MarkdownView';
 
 interface PullRequestListTarget {
@@ -115,10 +116,15 @@ export struct PullRequestsPanel {
   @State viewedOptimistic: Record<string, boolean> = {};
   @State viewedError: string = '';
   @State stackLayers: PullRequestStackLayer[] = [];
+  @State stackNumber: number | undefined = undefined;
+  @State reviewedHeadSha: string = '';
+  @State draftsStaleHead: boolean = false;
 
   private alive: boolean = false;
   private readRevision: number = 0;
   private readingDetail: boolean = false;
+  private loadedEnvironmentId: string = '';
+  private draftsHeadSha: string = '';
   private nextCursorsByTarget: Map<string, Record<string, string>> = new Map<string, Record<string, string>>();
   private lastTargetsSignature: string = '';
   private detailConnection: T3Client | undefined = undefined;
@@ -461,9 +467,48 @@ export struct PullRequestsPanel {
     } finally { if (this.readRevision === revision) this.loading = false; }
   }
 
+  private prKeyFor(row: PullRequestRow | undefined): string {
+    if (!row) return '';
+    return (row.localId || '') + ':' + (row.host || row.provider || '') + ':' +
+      (row.projectId || this.projectId || '') + ':' + (row.repository || '') + ':' + String(row.number || 0);
+  }
+
+  private currentPrKey(): string {
+    return this.prKeyFor(this.selected);
+  }
+
+  private currentEnvId(): string {
+    const client = this.activeDetailClient();
+    const liveEnv = client ? configEnvironmentId(client.config) : '';
+    if (liveEnv) return liveEnv;
+    if (this.loadedEnvironmentId) return this.loadedEnvironmentId;
+    if (this.selected && this.selected.localId) return this.selected.localId;
+    return this.activeLocalId || '';
+  }
+
+  private clearReviewDrafts(): void {
+    this.drafts = [];
+    this.draftsHeadSha = '';
+    this.draftsStaleHead = false;
+    this.lineComment = '';
+    this.commenting = false;
+    this.lineStart = -1;
+    this.lineEnd = -1;
+    this.reviewBody = '';
+    this.reviewedHeadSha = '';
+    this.commentBody = '';
+    this.replyThread = '';
+    this.replyBody = '';
+    this.editing = false;
+  }
+
   private async open(row: PullRequestRow): Promise<void> {
     const connection = this.clientForRow(row);
     if (!this.alive || !connection || (this.busy && !this.readingDetail)) return;
+    const previousKey = this.currentPrKey();
+    const nextKey = this.prKeyFor(row);
+    const isDifferentPr = !previousKey || previousKey !== nextKey;
+    const previousReviewedHead = isDifferentPr ? '' : this.reviewedHeadSha.trim();
     const revision = ++this.readRevision;
     const generation = connection.generationValue();
     const projectId = this.projectId;
@@ -474,13 +519,22 @@ export struct PullRequestsPanel {
     const current = (): boolean => this.readCurrent(connection, generation, revision, projectId) &&
       !!this.selected && (this.selected.projectId || this.projectId) === rowProjectId &&
       this.selected.repository === repository && this.selected.number === number;
-    this.selected = row; this.tab = 'overview'; this.detail = undefined; this.activity = undefined; this.patchFiles = []; this.diffError = '';
-    this.selectedFile = ''; this.selectedHunk = ''; this.lineStart = -1; this.lineEnd = -1;
-    this.drafts = []; this.error = ''; this.notice = '';
+    this.selected = row;
+    if (isDifferentPr) {
+      this.clearReviewDrafts();
+      this.tab = 'overview';
+    } else {
+      this.lineStart = -1;
+      this.lineEnd = -1;
+    }
+    this.detail = undefined; this.activity = undefined; this.patchFiles = []; this.diffError = '';
+    this.selectedFile = ''; this.selectedHunk = '';
+    this.error = ''; this.notice = '';
     this.guide = undefined; this.guideError = ''; this.guideBusy = false; this.activityError = '';
     this.liveChecks = []; this.liveChecksState = '';
     this.viewedServerStates = {}; this.viewedOptimistic = {}; this.viewedError = '';
     this.stackLayers = [];
+    this.stackNumber = undefined;
     this.hunkWordDiffCache.clear();
     this.readingDetail = true; this.busy = true; this.loading = true;
     try {
@@ -489,7 +543,23 @@ export struct PullRequestsPanel {
       if (!current()) return;
       if (detail.number !== number || detail.repository !== repository ||
         (rowProjectId && detail.projectId !== rowProjectId)) throw new Error('PR 详情与所选页面不匹配');
+      const nextHead = (detail.headSha || '').trim();
       this.detail = detail;
+      this.reviewedHeadSha = nextHead;
+      if (!isDifferentPr && this.drafts.length > 0) {
+        const baseDraftHead = this.draftsHeadSha.trim() || previousReviewedHead;
+        if (baseDraftHead && !this.draftsHeadSha) {
+          this.draftsHeadSha = baseDraftHead;
+        }
+        if (this.draftsHeadSha && nextHead && nextHead !== this.draftsHeadSha) {
+          this.draftsStaleHead = true;
+          this.error = '远端 PR 已推送新提交（' + nextHead.slice(0, 7) + '），原有行内评论基于旧提交 ' +
+            this.draftsHeadSha.slice(0, 7) + '，请核对代码行或清空旧草稿后再提交。';
+        } else if (this.draftsHeadSha && nextHead && nextHead === this.draftsHeadSha) {
+          this.draftsStaleHead = false;
+        }
+      }
+      this.loadedEnvironmentId = configEnvironmentId(connection.config) || row.localId || this.activeLocalId || '';
       try {
         const activity = await connection.pullRequestActivity(ref);
         if (!current()) return;
@@ -522,12 +592,19 @@ export struct PullRequestsPanel {
           this.viewedServerStates = nextMap;
         } catch (_) { if (!current()) return; }
       }
-      if (row.stackSize > 1) {
+      if (row.stackSize > 1 || detail.stacks === true || detail.stackActions === true ||
+        detail.capabilities?.stacks === true || detail.capabilities?.stackActions === true) {
         try {
-          const layers = await connection.pullRequestStackLayers(ref);
+          const rawStack = await connection.pullRequestStack(ref);
           if (!current()) return;
-          this.stackLayers = layers;
-        } catch (_) { if (!current()) return; }
+          const stackInfo = parsePullRequestStack(rawStack);
+          this.stackNumber = stackInfo.number;
+          this.stackLayers = stackInfo.layers;
+        } catch (_) {
+          if (!current()) return;
+          this.stackNumber = undefined;
+          this.stackLayers = [];
+        }
       }
       try {
         const guide = await connection.pullRequestReviewGuide(ref);
@@ -539,20 +616,29 @@ export struct PullRequestsPanel {
       }
       this.editTitle = detail.title; this.editBody = detail.body;
     } catch (reason) {
-      if (current()) { this.error = (reason as Error).message; this.selected = undefined; this.detailConnection = undefined; }
+      if (current()) {
+        this.error = (reason as Error).message;
+        this.selected = undefined;
+        this.detailConnection = undefined;
+        this.loadedEnvironmentId = '';
+        if (isDifferentPr) this.reviewedHeadSha = '';
+      }
     } finally { if (this.readRevision === revision) this.finishDetailRead(); }
   }
 
   private closeDetail(): void {
     this.readRevision++;
     this.detailConnection = undefined;
+    this.loadedEnvironmentId = '';
     this.finishDetailRead();
+    this.clearReviewDrafts();
     this.selected = undefined; this.detail = undefined; this.activity = undefined;
     this.patchFiles = []; this.panelMode = ''; this.notice = ''; this.error = '';
     this.guide = undefined; this.guideError = ''; this.guideBusy = false;
     this.liveChecks = []; this.liveChecksState = '';
     this.viewedServerStates = {}; this.viewedOptimistic = {}; this.viewedError = '';
     this.stackLayers = [];
+    this.stackNumber = undefined;
     this.hunkWordDiffCache.clear();
     void this.loadList();
   }
@@ -587,26 +673,234 @@ export struct PullRequestsPanel {
     this.onDetailChange(!!this.selected);
   }
 
-  private async runAction(action: string, mergeMethod: string = '', extra?: PullRequestActionExtra): Promise<void> {
+  private shortSha(sha: string): string {
+    const trimmed = sha.trim();
+    return trimmed ? trimmed.slice(0, 7) : '未知提交';
+  }
+
+  private supportsStackActions(): boolean {
+    if (!this.detail) return false;
+    return this.detail.stackActions === true || this.detail.capabilities?.stackActions === true;
+  }
+
+  private stackMergeHeads(): PullRequestStackHead[] | undefined {
+    if (!this.detail) return undefined;
+    if (!this.supportsStackActions()) return undefined;
+    if (this.stackNumber === undefined || !Number.isSafeInteger(this.stackNumber) || this.stackNumber <= 0) {
+      return undefined;
+    }
+    const headSha = (this.detail.headSha || '').trim();
+    if (!headSha) return undefined;
+    return buildStackMergeHeads(this.stackLayers, this.detail.number);
+  }
+
+  private stackMergeLayerCount(): number {
+    const heads = this.stackMergeHeads();
+    return heads ? heads.length : 0;
+  }
+
+  private revalidateDraftsForCurrentHead(): void {
+    const currentHead = (this.detail?.headSha || this.reviewedHeadSha || '').trim();
+    if (!currentHead) {
+      this.error = '当前 PR 缺少提交 SHA，请先刷新核对最新提交后再操作。';
+      return;
+    }
+    this.draftsHeadSha = currentHead;
+    this.draftsStaleHead = false;
+    this.error = '';
+  }
+
+  private clearStaleLineDrafts(): void {
+    this.drafts = [];
+    this.draftsHeadSha = '';
+    this.draftsStaleHead = false;
+    this.error = '';
+  }
+
+  private confirmMerge(method: string): void {
+    if (!this.detail || this.busy) return;
+    const headSha = (this.detail.headSha || '').trim();
+    if (!headSha) {
+      this.error = '当前 PR 缺少提交 SHA，请先刷新核对最新提交后再操作。';
+      return;
+    }
+    const pin = pinPullRequestMutation(this.currentEnvId(), this.currentPrKey(), headSha);
+    const shaLabel = '，目标提交：' + this.shortSha(pin.expectedHeadSha);
+    AlertDialog.show({
+      title: '合并 PR？',
+      message: '方式：' + method + shaLabel,
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: {
+        value: '合并',
+        action: () => {
+          if (!pullRequestPinMatches(pin, this.currentEnvId(), this.currentPrKey())) {
+            this.error = '当前 PR 或环境已切换，已取消合并操作。';
+            return;
+          }
+          void this.runAction('merge', method, { expectedHeadSha: pin.expectedHeadSha }, pin);
+        }
+      }
+    });
+  }
+
+  private confirmAutoMerge(): void {
+    if (!this.detail || this.busy) return;
+    const headSha = (this.detail.headSha || '').trim();
+    if (!headSha) {
+      this.error = '当前 PR 缺少提交 SHA，请先刷新核对最新提交后再操作。';
+      return;
+    }
+    const method = this.detail.mergeMethods.length > 0 ? this.detail.mergeMethods[0] : '';
+    const pin = pinPullRequestMutation(this.currentEnvId(), this.currentPrKey(), headSha);
+    const methodLabel = method ? ('方式：' + method) : '使用默认合并方式';
+    const shaLabel = '，目标提交：' + this.shortSha(pin.expectedHeadSha);
+    AlertDialog.show({
+      title: '开启自动合并？',
+      message: methodLabel + shaLabel,
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: {
+        value: '确认开启',
+        action: () => {
+          if (!pullRequestPinMatches(pin, this.currentEnvId(), this.currentPrKey())) {
+            this.error = '当前 PR 或环境已切换，已取消自动合并操作。';
+            return;
+          }
+          void this.runAction('enable-auto-merge', method, { expectedHeadSha: pin.expectedHeadSha }, pin);
+        }
+      }
+    });
+  }
+
+  private confirmStackMerge(): void {
+    if (!this.detail || this.busy) return;
+    const headSha = (this.detail.headSha || '').trim();
+    if (!headSha) {
+      this.error = '当前 PR 缺少提交 SHA，请先刷新核对最新提交后再操作。';
+      return;
+    }
+    if (!this.supportsStackActions()) {
+      this.error = '当前服务端或仓库不支持 Stack 合并操作。';
+      return;
+    }
+    if (this.stackNumber === undefined || !Number.isSafeInteger(this.stackNumber) || this.stackNumber <= 0) {
+      this.error = '缺少有效的 Stack 编号，请刷新核对后再操作。';
+      return;
+    }
+    const heads = buildStackMergeHeads(this.stackLayers, this.detail.number);
+    if (!heads || heads.length < 2) {
+      this.error = 'Stack 层级信息不完整或缺少提交 SHA，请刷新核对后再合并。';
+      return;
+    }
+    const method = this.detail.mergeMethods.length > 0 ? this.detail.mergeMethods[0] : 'squash';
+    const pin = pinPullRequestMutation(
+      this.currentEnvId(),
+      this.currentPrKey(),
+      headSha,
+      this.stackNumber,
+      heads
+    );
+    const shaLabel = '，目标提交：' + this.shortSha(pin.expectedHeadSha);
+    AlertDialog.show({
+      title: '合并整个 Stack？',
+      message: '将按顺序合并 ' + heads.map((h: PullRequestStackHead) => '#' + h.number).join(' → ') +
+        '（方式：' + method + shaLabel + '）。',
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: {
+        value: '确认合并',
+        action: () => {
+          if (!pullRequestPinMatches(pin, this.currentEnvId(), this.currentPrKey())) {
+            this.error = '当前 PR 或环境已切换，已取消 Stack 合并操作。';
+            return;
+          }
+          void this.runAction('merge', method, {
+            expectedHeadSha: pin.expectedHeadSha,
+            stackNumber: pin.stackNumber,
+            expectedStackHeads: pin.expectedStackHeads
+          }, pin);
+        }
+      }
+    });
+  }
+
+  private confirmSubmitReview(verdict: string): void {
+    if (!this.detail || this.busy) return;
+    if (this.drafts.length > 0 && this.draftsStaleHead) {
+      this.error = '原有行内评论基于旧提交，请先核对确认或清空旧草稿后再提交审阅。';
+      return;
+    }
+    const targetSha = (this.reviewedHeadSha || this.detail.headSha || '').trim();
+    if (!targetSha) {
+      this.error = '当前 PR 缺少提交 SHA，请先刷新核对最新提交后再操作。';
+      return;
+    }
+    const pin = pinPullRequestMutation(this.currentEnvId(), this.currentPrKey(), targetSha);
+    const verdictLabel = verdict === 'approve' ? '批准' : verdict === 'request-changes' ? '请求修改' : '评论';
+    const shaPart = '，审阅提交：' + this.shortSha(pin.expectedHeadSha);
+    const draftPart = '，行内草稿 ' + this.drafts.length + ' 条';
+    AlertDialog.show({
+      title: '提交评审？',
+      message: '结论：' + verdictLabel + shaPart + draftPart,
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: {
+        value: '确认提交',
+        action: () => {
+          if (!pullRequestPinMatches(pin, this.currentEnvId(), this.currentPrKey())) {
+            this.error = '当前 PR 或环境已切换，已取消评审提交。';
+            return;
+          }
+          void this.submitReview(verdict, pin);
+        }
+      }
+    });
+  }
+
+  private async runAction(action: string, mergeMethod: string = '', extra?: PullRequestActionExtra,
+    pin?: PullRequestMutationPin): Promise<void> {
     const connection = this.activeDetailClient();
     if (!connection || this.busy) return;
+    if (pin && !pullRequestPinMatches(pin, this.currentEnvId(), this.currentPrKey())) {
+      this.error = '当前 PR 或环境已切换，已取消操作。';
+      return;
+    }
+    const guarded = action === 'merge' || action === 'enable-auto-merge' || action === 'merge-stack';
+    if (guarded) {
+      const expectedSha = ((pin ? pin.expectedHeadSha : '') || (extra && extra.expectedHeadSha ? extra.expectedHeadSha : '')).trim();
+      if (!expectedSha) {
+        this.error = '当前 PR 缺少提交 SHA，请先刷新核对最新提交后再操作。';
+        return;
+      }
+      const isStackOp = action === 'merge-stack' || (extra !== undefined && extra.stackNumber !== undefined) ||
+        (pin !== undefined && pin.stackNumber !== undefined);
+      if (isStackOp) {
+        const stackNum = pin?.stackNumber !== undefined ? pin.stackNumber : extra?.stackNumber;
+        const stackHeads = pin?.expectedStackHeads !== undefined ? pin.expectedStackHeads : extra?.expectedStackHeads;
+        if (!this.supportsStackActions() || stackNum === undefined || !Number.isSafeInteger(stackNum) || stackNum <= 0 ||
+          !stackHeads || stackHeads.length < 2 ||
+          stackHeads.some((item: PullRequestStackHead) => !item.headSha || !item.headSha.trim())) {
+          this.error = 'Stack 合并参数不完整或服务端不支持 Stack 操作，请刷新核对后再操作。';
+          return;
+        }
+      }
+    }
     this.busy = true; this.error = ''; this.notice = '正在执行 ' + action + '…';
     try {
       await connection.pullRequestAction(this.ref(), action, mergeMethod, '', extra);
       this.notice = '操作已提交；请刷新核对服务端状态';
       const row = this.selected;
-      if (row) await this.open(row);
+      if (row) {
+        this.busy = false;
+        await this.open(row);
+      }
     } catch (reason) {
-      this.error = 'PR 操作失败：' + (reason as Error).message + '。不会自动重试。';
+      const detail = pullRequestErrorDetail(reason as Object);
+      const msg = detail || (reason as Error).message || '';
+      if (isStalePullRequestHeadError(detail) || isStalePullRequestHeadError(msg)) {
+        this.error = '远端 PR 已推送新提交（目标提交与当前已变更），已保留您的输入，请刷新核对最新代码后再操作。';
+      } else {
+        this.error = 'PR 操作失败：' + msg + '。不会自动重试。';
+      }
       this.notice = '';
     } finally { this.busy = false; }
-  }
-
-  private openStackLayersForMerge(): PullRequestStackLayer[] {
-    if (!this.detail || this.stackLayers.length < 2) return [];
-    const currentIndex = this.stackLayers.findIndex((layer: PullRequestStackLayer) => layer.number === this.detail!.number);
-    const slice = currentIndex >= 0 ? this.stackLayers.slice(0, currentIndex + 1) : this.stackLayers;
-    return slice.filter((layer: PullRequestStackLayer) => layer.state === 'open' && !!layer.headSha);
   }
 
   private async toggleFileViewed(path: string): Promise<void> {
@@ -669,31 +963,84 @@ export struct PullRequestsPanel {
       await connection.pullRequestComment(this.ref(), this.commentBody);
       this.commentBody = ''; this.notice = '评论已提交';
       const row = this.selected;
-      if (row) await this.open(row);
+      if (row) {
+        this.busy = false;
+        await this.open(row);
+      }
     } catch (reason) { this.error = '评论失败：' + (reason as Error).message; }
     finally { this.busy = false; }
   }
 
-  private async submitReview(verdict: string): Promise<void> {
+  private async submitReview(verdict: string, pin?: PullRequestMutationPin): Promise<void> {
     const connection = this.activeDetailClient();
     if (!connection || this.busy) return;
+    if (this.drafts.length > 0 && this.draftsStaleHead) {
+      this.error = '原有行内评论基于旧提交，请先核对确认或清空旧草稿后再提交审阅。';
+      return;
+    }
+    const targetSha = (pin ? pin.expectedHeadSha : (this.reviewedHeadSha || this.detail?.headSha || '')).trim();
+    if (!targetSha) {
+      this.error = '当前 PR 缺少提交 SHA，请先刷新核对最新提交后再操作。';
+      return;
+    }
+    const effectivePin = pin || pinPullRequestMutation(
+      this.currentEnvId(),
+      this.currentPrKey(),
+      targetSha
+    );
+    if (!pullRequestPinMatches(effectivePin, this.currentEnvId(), this.currentPrKey())) {
+      this.error = '当前 PR 或环境已切换，已取消评审提交。';
+      return;
+    }
     this.busy = true; this.error = '';
     try {
-      await connection.pullRequestReview(this.ref(), verdict, this.reviewBody, this.drafts);
-      this.reviewBody = ''; this.drafts = []; this.notice = '审阅已提交';
+      await connection.pullRequestReview(
+        this.ref(),
+        verdict,
+        this.reviewBody,
+        this.drafts,
+        effectivePin.expectedHeadSha
+      );
+      this.reviewBody = ''; this.drafts = []; this.draftsHeadSha = ''; this.draftsStaleHead = false;
+      this.lineComment = ''; this.commenting = false;
+      this.notice = '审阅已提交';
       const row = this.selected;
-      if (row) await this.open(row);
-    } catch (reason) { this.error = '审阅提交失败：' + (reason as Error).message + '。草稿仍保留。'; }
-    finally { this.busy = false; }
+      if (row) {
+        this.busy = false;
+        await this.open(row);
+      }
+    } catch (reason) {
+      const detail = pullRequestErrorDetail(reason as Object);
+      const msg = detail || (reason as Error).message || '';
+      if (isStalePullRequestHeadError(detail) || isStalePullRequestHeadError(msg)) {
+        this.error = '远端 PR 已推送新提交（目标提交与当前已变更），已保留您的输入，请刷新核对最新代码后再操作。';
+      } else {
+        this.error = '审阅提交失败：' + msg + '。草稿仍保留。';
+      }
+    } finally { this.busy = false; }
   }
 
   private addLineDraft(hunk: DiffHunk): void {
     if (!this.lineComment.trim() || this.lineStart < 0) return;
+    const currentHead = (this.reviewedHeadSha || this.detail?.headSha || '').trim();
+    if (!currentHead) {
+      this.error = '当前 PR 缺少提交 SHA，请先刷新核对最新提交后再操作。';
+      return;
+    }
+    if (this.drafts.length > 0 && this.draftsStaleHead) {
+      this.error = '原有行内评论基于旧提交，请先核对确认或清空旧草稿后再添加新行内评论。';
+      return;
+    }
     const file = this.patchFiles.find((item: DiffFile) => item.path === this.selectedFile);
     if (!file || hunk.rows.length === 0) return;
     const index = Math.min(this.lineStart, hunk.rows.length - 1);
     try {
+      const wasEmpty = this.drafts.length === 0;
       this.drafts = this.drafts.concat([reviewCommentDraft(file.path, hunk.rows[index], this.lineComment.trim())]);
+      if (wasEmpty) {
+        this.draftsHeadSha = currentHead;
+        this.draftsStaleHead = false;
+      }
       this.lineComment = ''; this.commenting = false; this.lineStart = -1; this.lineEnd = -1;
       this.notice = '已加入审阅草稿（' + this.drafts.length + '）';
     } catch (reason) { this.error = (reason as Error).message; }
@@ -1572,10 +1919,7 @@ export struct PullRequestsPanel {
                     .backgroundColor($r('app.color.info_bg')).fontColor($r('app.color.primary_text')).borderRadius(Radius.button)
                     .constraintSize({ minHeight: 38 }).padding({ left: Space.sm, right: Space.sm }).margin({ right: 6, bottom: 6 })
                     .enabled(!this.busy)
-                    .onClick(() => {
-                      const method = this.detail && this.detail.mergeMethods.length > 0 ? this.detail.mergeMethods[0] : '';
-                      void this.runAction('enable-auto-merge', method, { expectedHeadSha: this.detail?.headSha || '' });
-                    })
+                    .onClick(() => { this.confirmAutoMerge(); })
                 }
                 if (this.detail.actions.includes('disable-auto-merge')) {
                   Button('取消自动合并').fontSize(FontSize.callout).fontWeight(Weight.medium)
@@ -1596,39 +1940,14 @@ export struct PullRequestsPanel {
                       .borderRadius(Radius.button).constraintSize({ minHeight: 38 })
                       .padding({ left: Space.sm, right: Space.sm }).margin({ right: 6, bottom: 6 })
                       .enabled(this.detail?.mergeable === 'mergeable' && !this.busy)
-                      .onClick(() => {
-                        AlertDialog.show({ title: '合并 PR？', message: '方式：' + method,
-                          primaryButton: { value: '取消', action: () => {} },
-                          secondaryButton: { value: '合并', action: () => {
-                            void this.runAction('merge', method, { expectedHeadSha: this.detail?.headSha || '' });
-                          } } });
-                      })
+                      .onClick(() => { this.confirmMerge(method); })
                   }, (method: string) => method)
                 }.width('100%')
-                if (this.openStackLayersForMerge().length >= 2) {
+                if (this.stackMergeLayerCount() >= 2) {
                   AppButton({
-                    label: '合并整个 Stack（' + this.openStackLayersForMerge().length + ' 个 PR）',
+                    label: '合并整个 Stack（' + this.stackMergeLayerCount() + ' 个 PR）',
                     kind: 'secondary', compact: true, fill: true, disabled: this.busy,
-                    onTap: () => {
-                      const layers = this.openStackLayersForMerge();
-                      const method = this.detail && this.detail.mergeMethods.length > 0 ? this.detail.mergeMethods[0] : 'squash';
-                      const heads: PullRequestStackHead[] = layers.map((layer: PullRequestStackLayer): PullRequestStackHead => ({
-                        number: layer.number,
-                        headSha: layer.headSha
-                      }));
-                      AlertDialog.show({
-                        title: '合并整个 Stack？',
-                        message: '将按顺序合并 ' + layers.map((l: PullRequestStackLayer) => '#' + l.number).join(' → ') + '（方式：' + method + '）。',
-                        primaryButton: { value: '取消', action: () => {} },
-                        secondaryButton: { value: '确认合并', action: () => {
-                          void this.runAction('merge', method, {
-                            expectedHeadSha: this.detail?.headSha || '',
-                            stackNumber: this.detail?.number,
-                            expectedStackHeads: heads
-                          });
-                        } }
-                      });
-                    }
+                    onTap: () => { this.confirmStackMerge(); }
                   })
                 }
               }
@@ -1712,6 +2031,27 @@ export struct PullRequestsPanel {
         }.width('100%').padding({ left: Space.xs, right: Space.sm }).alignItems(VerticalAlign.Center)
         if (this.viewedError) {
           Text(this.viewedError).fontSize(FontSize.caption).fontColor($r('app.color.danger')).width('100%')
+        }
+        if (this.draftsStaleHead && this.drafts.length > 0) {
+          Column({ space: Space.xs }) {
+            Text('原有行内评论基于旧提交 ' + this.shortSha(this.draftsHeadSha) + '，当前提交为 ' +
+              this.shortSha(this.detail?.headSha || this.reviewedHeadSha) + '，请核对代码行后再提交。')
+              .fontSize(FontSize.caption).fontColor($r('app.color.danger')).width('100%')
+            Flex({ wrap: FlexWrap.Wrap }) {
+              Column() {
+                AppButton({
+                  label: '已核对，应用到当前提交', kind: 'secondary', compact: true,
+                  onTap: () => { this.revalidateDraftsForCurrentHead(); }
+                })
+              }.margin({ right: Space.xs, bottom: Space.xs })
+              Column() {
+                AppButton({
+                  label: '清空旧行内草稿', kind: 'secondary', compact: true,
+                  onTap: () => { this.clearStaleLineDrafts(); }
+                })
+              }.margin({ bottom: Space.xs })
+            }.width('100%')
+          }.width('100%').padding(Space.xs).backgroundColor($r('app.color.danger_bg')).borderRadius(Radius.tool)
         }
         List({ space: Space.xs }) {
           ListItem() {
@@ -1816,6 +2156,27 @@ export struct PullRequestsPanel {
         }.width('100%').alignItems(VerticalAlign.Center)
         if (this.viewedError) {
           Text(this.viewedError).fontSize(FontSize.caption).fontColor($r('app.color.danger')).width('100%')
+        }
+        if (this.draftsStaleHead && this.drafts.length > 0) {
+          Column({ space: Space.xs }) {
+            Text('原有行内评论基于旧提交 ' + this.shortSha(this.draftsHeadSha) + '，当前提交为 ' +
+              this.shortSha(this.detail?.headSha || this.reviewedHeadSha) + '，请核对代码行后再提交。')
+              .fontSize(FontSize.caption).fontColor($r('app.color.danger')).width('100%')
+            Flex({ wrap: FlexWrap.Wrap }) {
+              Column() {
+                AppButton({
+                  label: '已核对，应用到当前提交', kind: 'secondary', compact: true,
+                  onTap: () => { this.revalidateDraftsForCurrentHead(); }
+                })
+              }.margin({ right: Space.xs, bottom: Space.xs })
+              Column() {
+                AppButton({
+                  label: '清空旧行内草稿', kind: 'secondary', compact: true,
+                  onTap: () => { this.clearStaleLineDrafts(); }
+                })
+              }.margin({ bottom: Space.xs })
+            }.width('100%')
+          }.width('100%').padding(Space.xs).backgroundColor($r('app.color.danger_bg')).borderRadius(Radius.tool)
         }
         if (this.patchFiles.length > 0 && this.visiblePatchFiles().length === 0) {
           GroupCard() {
@@ -1994,6 +2355,27 @@ export struct PullRequestsPanel {
           GroupCard({ title: '提交评审' }) {
             Column({ space: Space.xs }) {
               Text('行内草稿 ' + this.drafts.length + ' 条').fontSize(FontSize.caption).fontColor($r('app.color.muted')).width('100%')
+              if (this.draftsStaleHead && this.drafts.length > 0) {
+                Column({ space: Space.xs }) {
+                  Text('原有行内评论基于旧提交 ' + this.shortSha(this.draftsHeadSha) + '，当前提交为 ' +
+                    this.shortSha(this.detail.headSha || this.reviewedHeadSha) + '，请核对代码行后再决定是否应用。')
+                    .fontSize(FontSize.caption).fontColor($r('app.color.danger')).width('100%')
+                  Flex({ wrap: FlexWrap.Wrap }) {
+                    Column() {
+                      AppButton({
+                        label: '已核对，应用到当前提交', kind: 'secondary', compact: true,
+                        onTap: () => { this.revalidateDraftsForCurrentHead(); }
+                      })
+                    }.margin({ right: Space.xs, bottom: Space.xs })
+                    Column() {
+                      AppButton({
+                        label: '清空旧行内草稿', kind: 'secondary', compact: true,
+                        onTap: () => { this.clearStaleLineDrafts(); }
+                      })
+                    }.margin({ bottom: Space.xs })
+                  }.width('100%')
+                }.width('100%').padding(Space.xs).backgroundColor($r('app.color.danger_bg')).borderRadius(Radius.tool)
+              }
               TextArea({ placeholder: '审阅说明（可留空）', text: this.reviewBody }).constraintSize({ minHeight: 100 }).width('100%')
                 .fontSize(FontSize.body).fontColor($r('app.color.ink')).backgroundColor($r('app.color.group'))
                 .borderRadius(Radius.tool).padding(Space.xs).onChange((value: string) => { this.reviewBody = value; })
@@ -2005,7 +2387,8 @@ export struct PullRequestsPanel {
                     .fontColor(verdict === 'approve' ? $r('app.color.on_prominent') : $r('app.color.ink'))
                     .borderRadius(Radius.button).constraintSize({ minHeight: 38 })
                     .padding({ left: Space.sm, right: Space.sm }).margin({ right: 6, bottom: 6 })
-                    .enabled(!this.busy).onClick(() => { void this.submitReview(verdict); })
+                    .enabled(!this.busy && !(this.draftsStaleHead && this.drafts.length > 0))
+                    .onClick(() => { this.confirmSubmitReview(verdict); })
                 }, (verdict: string) => verdict)
               }.width('100%')
             }.width('100%').padding(14).alignItems(HorizontalAlign.Start)

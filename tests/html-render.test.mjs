@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { htmlRenderUrl, threadItemsUrl } from './load-core.mjs';
+import { readFile } from 'node:fs/promises';
+import { compile, data, htmlRenderUrl, markdownUrl, threadItemsUrl } from './load-core.mjs';
 
 const hr = await import(htmlRenderUrl);
 const ti = await import(threadItemsUrl);
@@ -203,4 +204,123 @@ test('htmlRender scroll policies isolate standalone previews and delegate non-ov
 
   assert.equal(hr.htmlRenderOverScrollPolicy(false), 'always');
   assert.equal(hr.htmlRenderOverScrollPolicy(true), 'never');
+});
+
+test('6A-6 #41767/#41974: isSafeExternalHttpUrl and shouldOpenHtmlExternalLink block auto-redirects, popups, and dangerous schemes', () => {
+  assert.equal(hr.isSafeExternalHttpUrl('https://example.com/docs?q=1#top'), true);
+  assert.equal(hr.isSafeExternalHttpUrl('http://localhost:8080/page'), true);
+  assert.equal(hr.isSafeExternalHttpUrl('https://[::1]:8443/app'), true);
+  assert.equal(hr.isSafeExternalHttpUrl('  https://example.com  '), true);
+
+  for (const unsafe of [
+    '',
+    '   ',
+    'http://',
+    'https://',
+    'http:///path',
+    'http://?query=1',
+    'http://:8080',
+    'http://user@',
+    'http://example.com:99999',
+    'http://example.com:0',
+    'http://evil.com\\path',
+    'https://example.com/a b',
+    'https://example.com/a\nb',
+    'https://example.com/a\u0000b',
+    'https://example.com/a\u007fb',
+    'https://example.com/' + 'a'.repeat(4096),
+    'javascript:alert(1)',
+    'file:///etc/passwd',
+    'intent://scan/#Intent;end',
+    'tel:+123456',
+    'mailto:user@example.com',
+    'lessagent://open',
+    't3code://pair',
+    'data:text/html,<script>alert(1)</script>'
+  ]) {
+    assert.equal(hr.isSafeExternalHttpUrl(unsafe), false, 'expected unsafe URL rejected: ' + JSON.stringify(unsafe));
+  }
+
+  // Only main-frame user-gesture safe HTTP(S) links may open the external browser
+  assert.equal(hr.shouldOpenHtmlExternalLink('https://example.com', true, true), true);
+  assert.equal(hr.shouldOpenHtmlExternalLink('https://example.com', true), true);
+  assert.equal(hr.shouldOpenHtmlExternalLink('https://example.com', false, true), false);
+  assert.equal(hr.shouldOpenHtmlExternalLink('https://example.com', true, false), false);
+  assert.equal(hr.shouldOpenHtmlExternalLink('javascript:alert(1)', true, true), false);
+  assert.equal(hr.shouldOpenHtmlExternalLink('file:///etc/passwd', true, true), false);
+  assert.equal(hr.shouldOpenHtmlExternalLink('intent://app', true, true), false);
+  assert.equal(hr.shouldOpenHtmlExternalLink('https://example.com\r\nX-Inject: 1', true, true), false);
+});
+
+test('6A-6 #41767/#41974: shouldAllowHtmlRenderNavigation blocks dangerous subframe schemes while keeping safe subframes and main-frame fragments', () => {
+  const current = 'https://host.example/api/assets/tok123';
+  // Main frame
+  assert.equal(hr.shouldAllowHtmlRenderNavigation(current + '#section', current, true), true);
+  assert.equal(hr.shouldAllowHtmlRenderNavigation('https://other.example/x', current, true), false);
+  assert.equal(hr.shouldAllowHtmlRenderNavigation(current + '\n', current, true), false);
+
+  // Subframes allowed
+  for (const allowed of [
+    'about:blank',
+    'about:blank#frame',
+    'data:text/html,<h1>ok</h1>',
+    'blob:https://host.example/1234-5678',
+    'https://cdn.example/widget',
+    'http://127.0.0.1:4000/embed'
+  ]) {
+    assert.equal(hr.shouldAllowHtmlRenderNavigation(allowed, current, false), true, 'expected subframe allowed: ' + allowed);
+  }
+
+  // Subframes blocked
+  for (const blocked of [
+    '',
+    'javascript:alert(1)',
+    'file:///etc/passwd',
+    'intent://scan/#Intent;end',
+    'tel:10086',
+    'mailto:a@b.com',
+    'lessagent://deep',
+    't3code://pair',
+    'https://cdn.example/widget\nX: 1',
+    'data:text/html,\x00bad',
+    'http://'
+  ]) {
+    assert.equal(hr.shouldAllowHtmlRenderNavigation(blocked, current, false), false, 'expected subframe blocked: ' + blocked);
+  }
+});
+
+test('6A-6 #41767/#41974: HtmlRenderView gates external links on user gesture and tightens workspace file navigation', async () => {
+  const source = await readFile(new URL('../entry/src/main/ets/components/HtmlRenderView.ets', import.meta.url), 'utf8');
+  assert.match(source, /onLoadIntercept[\s\S]*?req\.isRequestGesture\(\)/);
+  assert.match(source, /onLoadIntercept[\s\S]*?shouldOpenHtmlExternalLink\(reqUrl,\s*gesture,\s*mainFrame\)/);
+  assert.match(source, /onWindowNew[\s\S]*?event\.handler\.setWebController\(null\)/);
+  assert.match(source, /onWindowNew[\s\S]*?shouldOpenHtmlExternalLink\(targetUrl,\s*event\.isUserTrigger === true,\s*true\)/);
+
+  // Compile and verify allowWorkspaceFileNavigation directly
+  const methodStart = source.indexOf('  private allowWorkspaceFileNavigation(');
+  const methodEnd = source.indexOf('  private bgHex(');
+  const methodSrc = source.slice(methodStart, methodEnd);
+  const { NavHarness } = await import(data(compile(`
+    import { isSafeExternalHttpUrl, stripUrlFragment } from ${JSON.stringify(htmlRenderUrl)};
+    import { validateAssetRelativeUrl } from ${JSON.stringify(markdownUrl)};
+    export class NavHarness {
+      uri = 'https://srv.example:8443/api/assets/tok-a/index.html';
+      ${methodSrc}
+    }
+  `)));
+  const nav = new NavHarness();
+  assert.equal(nav.allowWorkspaceFileNavigation('https://srv.example:8443/api/assets/tok-a/index.html#sec'), true);
+  assert.equal(nav.allowWorkspaceFileNavigation('https://srv.example:8443/api/assets/tok-b/other.html'), true);
+  assert.equal(nav.allowWorkspaceFileNavigation('https://srv.example:8443/api/assets/tok-b/foo%2e%2ebar.html'), true);
+  assert.equal(nav.allowWorkspaceFileNavigation('HTTPS://SRV.EXAMPLE:8443/api/assets/tok-b/other.html'), true);
+  assert.equal(nav.allowWorkspaceFileNavigation('https://srv.example:8443/api/assets/tok-b/a/b.html'), false);
+  assert.equal(nav.allowWorkspaceFileNavigation('https://srv.example:8443/api/assets/tok-b/a.html?x=1'), false);
+  assert.equal(nav.allowWorkspaceFileNavigation('https://srv.example:8443/api/assets/tok-b/%2e%2e'), false);
+  assert.equal(nav.allowWorkspaceFileNavigation('https://srv.example:8443/api/auth/bootstrap'), false);
+  assert.equal(nav.allowWorkspaceFileNavigation('https://srv.example:8443/api/assets/../auth/bootstrap'), false);
+  assert.equal(nav.allowWorkspaceFileNavigation('https://srv.example:8443/api/assets/%2e%2e/auth/bootstrap'), false);
+  assert.equal(nav.allowWorkspaceFileNavigation('https://user@srv.example:8443/api/assets/tok-b/other.html'), false);
+  assert.equal(nav.allowWorkspaceFileNavigation('http://srv.example:8443/api/assets/tok-b/other.html'), false);
+  assert.equal(nav.allowWorkspaceFileNavigation('https://evil.example/api/assets/tok-a/index.html'), false);
+  assert.equal(nav.allowWorkspaceFileNavigation('javascript:alert(1)'), false);
 });

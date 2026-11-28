@@ -199,7 +199,7 @@ export class RpcFailure extends Error {
   }
 }
 
-interface FailureCode {
+export interface FailureCode {
   tag: string;
   reason: string;
   message: string;
@@ -211,7 +211,7 @@ function emptyFailureCode(): FailureCode {
   return { tag: '', reason: '', message: '', label: '', answeredAs: '' };
 }
 
-function inspectFailureReason(entry: Object | undefined): FailureCode {
+export function inspectFailureReason(entry: Object | undefined): FailureCode {
   if (entry === undefined || entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
     return emptyFailureCode();
   }
@@ -224,7 +224,10 @@ function inspectFailureReason(entry: Object | undefined): FailureCode {
   const errObj = err as Record<string, Object>;
   const tag = typeof errObj._tag === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(errObj._tag) ? errObj._tag : '';
   const reason = typeof errObj.reason === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(errObj.reason) ? errObj.reason : '';
-  const message = typeof errObj.message === 'string' ? errObj.message.slice(0, 512) : '';
+  const rawMessage = typeof errObj.message === 'string' ? errObj.message : '';
+  const message = rawMessage.trim()
+    ? rawMessage.slice(0, 512)
+    : (typeof errObj.detail === 'string' ? errObj.detail.trim().slice(0, 512) : '');
   const label = typeof errObj.label === 'string' ? errObj.label.slice(0, 256) : '';
   const answeredAs = typeof errObj.answeredAs === 'string' ? errObj.answeredAs.slice(0, 256) : '';
   return { tag, reason, message, label, answeredAs };

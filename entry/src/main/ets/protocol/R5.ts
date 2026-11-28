@@ -1,4 +1,4 @@
-import { compactArray, compactObjects, objects, record, text } from './Wire';
+import { compactArray, compactObjects, objects, record, RpcFailure, text } from './Wire';
 import { computeWordDiff, WordDiffSegment } from './FilePreview';
 
 function textList(value: Object | undefined): string[] {
@@ -1150,6 +1150,12 @@ export function pullRequestRef(projectId: string, repository: string, number: nu
   return ref;
 }
 
+export interface PullRequestCapabilitiesView {
+  stacks: boolean;
+  stackActions: boolean;
+  stackAutoMerge: boolean;
+}
+
 export interface PullRequestDetailView {
   number: number;
   title: string;
@@ -1178,6 +1184,10 @@ export interface PullRequestDetailView {
   headSha?: string;
   autoMergeEnabled?: boolean;
   viewedFilesSupported?: boolean;
+  stacks?: boolean;
+  stackActions?: boolean;
+  stackAutoMerge?: boolean;
+  capabilities?: PullRequestCapabilitiesView;
   activity: PullRequestActivityView;
 }
 
@@ -1322,6 +1332,14 @@ export function pullRequestDetail(value: Object): PullRequestDetailView {
     headSha: typeof row.headSha === 'string' ? row.headSha : '',
     autoMergeEnabled: row.autoMerge !== undefined && row.autoMerge !== null && row.autoMerge !== false,
     viewedFilesSupported: typeof caps.viewedFiles === 'string' && (caps.viewedFiles === 'host' || caps.viewedFiles === 'environment'),
+    stacks: caps.stacks === true,
+    stackActions: caps.stackActions === true,
+    stackAutoMerge: caps.stackAutoMerge === true,
+    capabilities: {
+      stacks: caps.stacks === true,
+      stackActions: caps.stackActions === true,
+      stackAutoMerge: caps.stackAutoMerge === true
+    },
     activity: pullRequestActivity(row)
   };
 }
@@ -1388,10 +1406,20 @@ export function pullRequestPatch(value: Object): { patch: string; truncated: boo
 }
 
 export function reviewSubmitInput(ref: Object, verdict: string, body: string,
-  comments: Object[] = []): Object {
+  comments: Object[] = [], expectedHeadSha: string = ''): Object {
   if (!['comment', 'approve', 'request-changes'].includes(verdict)) throw new Error('审阅结论无效');
   if (body.length > 65536) throw new Error('审阅内容过长');
-  return Object.assign({}, ref, { verdict, body, comments });
+  if (/[\u0000-\u001f\u007f]/.test(expectedHeadSha)) throw new Error('PR 提交哈希格式无效');
+  const sha = expectedHeadSha.trim();
+  if (sha && (sha.length > 256 || /\s/.test(sha))) throw new Error('PR 提交哈希格式无效');
+  const source = record(ref);
+  const input: Record<string, Object> = {};
+  for (const key of Object.keys(source)) input[key] = source[key];
+  input.verdict = verdict;
+  input.body = body;
+  input.comments = comments;
+  if (sha) input.expectedHeadSha = sha;
+  return input;
 }
 
 export function reviewCommentDraft(path: string, row: DiffRow, body: string): Object {
@@ -1416,6 +1444,75 @@ export interface PullRequestActionExtra {
   expectedHeadSha?: string;
   stackNumber?: number;
   expectedStackHeads?: PullRequestStackHead[];
+}
+
+export interface PullRequestMutationPin {
+  environmentId: string;
+  prKey: string;
+  expectedHeadSha: string;
+  stackNumber?: number;
+  expectedStackHeads?: PullRequestStackHead[];
+}
+
+export function pinPullRequestMutation(
+  environmentId: string,
+  prKey: string,
+  expectedHeadSha: string,
+  stackNumber?: number,
+  expectedStackHeads?: PullRequestStackHead[]
+): PullRequestMutationPin {
+  const pin: PullRequestMutationPin = {
+    environmentId: environmentId.trim(),
+    prKey: prKey.trim(),
+    expectedHeadSha: expectedHeadSha.trim()
+  };
+  if (stackNumber !== undefined && Number.isSafeInteger(stackNumber) && stackNumber > 0) {
+    pin.stackNumber = stackNumber;
+  }
+  if (expectedStackHeads && expectedStackHeads.length > 0) {
+    const copied: PullRequestStackHead[] = [];
+    for (const item of expectedStackHeads) {
+      copied.push({ number: item.number, headSha: item.headSha.trim() });
+    }
+    pin.expectedStackHeads = copied;
+  }
+  return pin;
+}
+
+export function pullRequestPinMatches(
+  pin: PullRequestMutationPin,
+  environmentId: string,
+  prKey: string
+): boolean {
+  const env = environmentId.trim();
+  const key = prKey.trim();
+  if (!pin.prKey || !key) return false;
+  return pin.environmentId === env && pin.prKey === key;
+}
+
+export function pullRequestErrorDetail(reason: Object | undefined): string {
+  if (reason === undefined || reason === null) return '';
+  if (reason instanceof RpcFailure) {
+    const detail = typeof reason.errorMessage === 'string' ? reason.errorMessage.trim() : '';
+    if (detail) return detail;
+    return typeof reason.message === 'string' ? reason.message.trim() : '';
+  }
+  if (typeof reason === 'object' && !Array.isArray(reason)) {
+    const row = reason as Record<string, Object>;
+    const errorMessage = typeof row.errorMessage === 'string' ? row.errorMessage.trim() : '';
+    if (errorMessage) return errorMessage;
+    const message = typeof row.message === 'string' ? row.message.trim() : '';
+    if (message) return message;
+  }
+  if (reason instanceof Error) {
+    return typeof reason.message === 'string' ? reason.message.trim() : '';
+  }
+  return '';
+}
+
+export function isStalePullRequestHeadError(message: string): boolean {
+  if (typeof message !== 'string' || !message.trim()) return false;
+  return /head is now|review the new commits|expectedHeadSha|expectedStackHeads|head.*(?:changed|stale|mismatch|out of date)|commit.*(?:changed|pushed|updated)|sha.*(?:mismatch|changed|stale)|最新提交|已变更|已过期/i.test(message);
 }
 
 export function actionInput(ref: Object, action: string, mergeMethod: string = '',
@@ -1498,6 +1595,11 @@ export interface PullRequestStackLayer {
   position: number;
 }
 
+export interface PullRequestStackInfo {
+  number: number | undefined;
+  layers: PullRequestStackLayer[];
+}
+
 export function parsePullRequestStackLayers(value: Object): PullRequestStackLayer[] {
   const row = record(value);
   const stackObj = row.stack !== undefined && row.stack !== null ? record(row.stack) : row;
@@ -1513,6 +1615,43 @@ export function parsePullRequestStackLayers(value: Object): PullRequestStackLaye
       position: typeof item.position === 'number' ? item.position : 0
     };
   });
+}
+
+export function parsePullRequestStack(value: Object): PullRequestStackInfo {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return { number: undefined, layers: [] };
+  }
+  const row = record(value);
+  if (row.stack === null) {
+    return { number: undefined, layers: [] };
+  }
+  const stackObj = row.stack !== undefined ? record(row.stack) : row;
+  const rawNumber = stackObj.number;
+  const stackNumber = typeof rawNumber === 'number' && Number.isSafeInteger(rawNumber) && rawNumber > 0
+    ? rawNumber : undefined;
+  return {
+    number: stackNumber,
+    layers: parsePullRequestStackLayers(value)
+  };
+}
+
+export function buildStackMergeHeads(layers: PullRequestStackLayer[], targetNumber: number): PullRequestStackHead[] | undefined {
+  if (!Number.isSafeInteger(targetNumber) || targetNumber <= 0) return undefined;
+  const targetIndex = layers.findIndex((layer: PullRequestStackLayer) => layer.number === targetNumber);
+  if (targetIndex < 0) return undefined;
+  if (layers[targetIndex].state !== 'open') return undefined;
+  const unmerged = layers.slice(0, targetIndex + 1)
+    .filter((layer: PullRequestStackLayer) => layer.state !== 'merged');
+  if (unmerged.length < 2 || unmerged.some((layer: PullRequestStackLayer) => layer.state !== 'open')) {
+    return undefined;
+  }
+  const heads: PullRequestStackHead[] = [];
+  for (const layer of unmerged) {
+    const sha = typeof layer.headSha === 'string' ? layer.headSha.trim() : '';
+    if (!sha || !Number.isSafeInteger(layer.number) || layer.number <= 0) return undefined;
+    heads.push({ number: layer.number, headSha: sha });
+  }
+  return heads;
 }
 
 export type PullRequestAgentTask = 'ask' | 'explain' | 'feedback' | 'conflicts' | 'watch';

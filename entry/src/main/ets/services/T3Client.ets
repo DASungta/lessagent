@@ -2,7 +2,7 @@ import { DeviceStreamAccess, safeDeviceHubBase } from '../protocol/DevicePreview
 import { composeMessageWithContexts, MentionFileEntry } from '../protocol/Mentions';
 import { ModelFavoriteEntry, modelFavoriteUpdatePatch, ModelSelection, TaskSettings, launchTask, validateTaskSettings, queueCommand } from '../protocol/Composer';
 import { AgentFeedbackAnswer, agentFeedbackAnswerPayload } from '../protocol/AgentFeedback';
-import { clearServerClock, observeServerIsoTime, recordServerClock } from '../protocol/ServerClock';
+import { clearServerClock, observeServerIsoTime, recordServerClock, serverClockOffset } from '../protocol/ServerClock';
 import { BranchView, branches, branchListInput, ComposerContextRecord, ComposerDraft, contextPayload,
   DraftAttachment, DraftWorkspace, draftSettings, emptyWorkspace, forceStopCommand, forkThreadCommand,
   guestShare, GuestShareView, launchWorkspace, promoteCommand, refreshStatusInput, switchBranchInput,
@@ -51,8 +51,10 @@ import {
 } from '../protocol/McpApp';
 import { htmlRenderFileName } from '../protocol/HtmlRender';
 import { classifyMarkdownMediaSource, markdownMediaAssetResource, ResolvedMarkdownMedia,
-  safeAssetUrl } from '../protocol/Markdown';
+  resolveAssetCacheExpiresAt, safeAssetUrl } from '../protocol/Markdown';
 import { MarkdownMediaCache } from './MarkdownMediaCache';
+import { WorktreeLayoutCommandView, formatWorktreeLayoutError, parseWorktreeLayoutCommands,
+  worktreeLayoutBlockMessage } from '../protocol/WorktreeSettings';
 import { actionInput, applyVcsStatus, commentInput, emptyVcs, firstPullRequestCursor, gitActionInput, listRefs,
   parsePullRequestCursors, parsePullRequestFilesViewed, parsePullRequestStackLayers, pullInput, pullRequestActivity, PullRequestActivityView,
   PullRequestActionExtra, pullRequestDetail, PullRequestDetailView, PullRequestFilesViewedResult, PullRequestFileViewedWrite,
@@ -235,6 +237,7 @@ interface ProviderAuthCancelPayload { instanceId: string; flowId: string; }
 interface CommandOutputPayload { threadId: string; itemId: string; }
 interface AttachmentResource { _tag: string; attachmentId: string; fileName?: string; mimeType?: string; disposition?: string; }
 interface AssetUrlInput { resource: AttachmentResource; }
+interface ParsedSignedAssetUrl { url: string; expiresAt: number; }
 
 interface ServerConfigSubscribePayload {
   workspaceSnapshotsOnDemand: boolean;
@@ -358,6 +361,7 @@ export class T3Client {
   private shellChunk: ((value: Object) => void) | undefined = undefined;
   private configChunk: ((value: Object) => void) | undefined = undefined;
   private worktreeChunk: ((value: Object) => void) | undefined = undefined;
+  worktreeSetupThreadId: string = '';
   private shellRetryTimer: number = 0;
   private shellRetryDelay: number = 250;
   private threadRetryTimer: number = 0;
@@ -1085,8 +1089,12 @@ export class T3Client {
       this.recovery = { base: pending.base, environmentId: pending.environmentId, threadId: pending.threadId, pendingId: '', pendingKind: '' };
       try { await this.saveRecovery(); } catch (error) { this.recovery = pending; throw error as Error; }
     } catch (error) {
-      // An explicit launch rejection proves the server accepted no first run; keep transport failures unknown.
-      if (sent && method === 'orchestration.launchThread' && error instanceof RpcFailure && error.known && this.recovery) {
+      // An explicit launch or secret-answer refusal proves the server did not accept the request;
+      // keep transport failures and ambiguous post-write `record_failed` errors pending for reconciliation.
+      if (sent && error instanceof RpcFailure && error.known && this.recovery &&
+        (method === 'orchestration.launchThread' ||
+          (method === 'secrets.answerRequest' && this.recovery.pendingId === id &&
+            error.errorReason !== 'record_failed'))) {
         const rejected = this.recovery;
         this.recovery = { base: rejected.base, environmentId: rejected.environmentId, threadId: rejected.threadId, pendingId: '', pendingKind: '' };
         try { await this.saveRecovery(); } catch (_) { this.recovery = rejected; }
@@ -2393,6 +2401,7 @@ export class T3Client {
     this.configChunk = undefined;
     this.worktreeChunk = undefined;
     this.worktreeSetup = undefined;
+    this.worktreeSetupThreadId = '';
     if (clearShell) {
       this.shell.clear();
       this.cachedCapabilities = {};
@@ -2429,10 +2438,20 @@ export class T3Client {
     if (!keepBackoff) this.notifySessionWaiters();
   }
 
+  async workspaceLayoutCommands(projectId: string): Promise<WorktreeLayoutCommandView[]> {
+    const rpc = this.requireRpc();
+    if (this.canScope('filesystem:read') !== true) return [];
+    const payload: Record<string, Object> = {};
+    payload['projectId'] = projectId;
+    const value = await rpc.request('workspace.layoutCommands', payload, undefined, 10000, false);
+    if (rpc !== this.rpc) throw new Error('连接已变更');
+    return parseWorktreeLayoutCommands(value);
+  }
+
   async launch(projectId: string, prompt: string, settings: TaskSettings,
     workspace: DraftWorkspace = emptyWorkspace(), context: ComposerContextRecord[] = [],
     isGitRepo: boolean = true): Promise<string> {
-    this.requireRpc();
+    const rpc = this.requireRpc();
     if (this.mutationPending) throw new Error('请先核对上次提交结果');
     validateTaskSettings(this.config, projectId, settings);
     const draft: ComposerDraft = { version: 1, draftId: 'launch', localId: '', environmentId: this.activeEnvironmentId(),
@@ -2446,6 +2465,19 @@ export class T3Client {
     const messageId = util.generateRandomUUID();
     const input = record(launchTask(util.generateRandomUUID(), threadId, messageId, projectId, composed.text, settings,
       attachments, composed.context.length ? contextPayload(composed.context) : undefined, launchWorkspace(draft, isGitRepo)));
+    if (workspace.mode === 'worktree' && this.canScope('filesystem:read') === true) {
+      let commands: WorktreeLayoutCommandView[] = [];
+      try {
+        commands = await this.workspaceLayoutCommands(projectId);
+      } catch (_) {
+        if (rpc !== this.rpc) throw new Error('连接已变更');
+      }
+      if (rpc !== this.rpc) throw new Error('连接已变更');
+      if (commands.length > 0) {
+        const blocked = worktreeLayoutBlockMessage(commands, this.config);
+        if (blocked) throw new Error(blocked);
+      }
+    }
     this.launching = true;
     try {
       await this.selectRecovery(threadId);
@@ -2465,6 +2497,10 @@ export class T3Client {
         if (this.recoveryStore) {
           try { await this.recoveryStore.clear(); } catch (_) {}
         }
+      }
+      if (error instanceof RpcFailure) {
+        const layoutMessage = formatWorktreeLayoutError(error.errorMessage, this.config);
+        if (layoutMessage) throw new Error(layoutMessage);
       }
       throw error as Error;
     } finally { this.launching = false; this.onUpdate(); }
@@ -2555,6 +2591,9 @@ export class T3Client {
     const previousChunk = this.threadChunk;
     this.threadChunk = undefined;
     if (previousChunk) rpc.cancelStream(previousChunk);
+    if (this.worktreeSetupThreadId && this.worktreeSetupThreadId !== normalizedId) {
+      this.clearWorktreeSetup();
+    }
     this.recoveredMessageId = '';
     await this.selectRecovery(normalizedId);
     if (rpc !== this.rpc || generation !== this.generation) return;
@@ -2638,10 +2677,19 @@ export class T3Client {
       if (kind === 'snapshot' && this.recovery?.pendingId && !this.mutating &&
         this.recovery.threadId === state.threadId) {
         this.reconciled = true;
-        const found = this.recovery.pendingKind === 'message' && state.messages.some((m) => m.id === this.recovery?.pendingId);
-        if (found) this.recoveredMessageId = this.recovery.pendingId;
+        const isComposerMessage = this.recovery.pendingKind === 'message';
+        const isMcpMessage = this.recovery.pendingKind === 'mcp_message';
+        const found = (isComposerMessage || isMcpMessage) && state.messages.some((m) => m.id === this.recovery?.pendingId);
+        if (found && isComposerMessage) this.recoveredMessageId = this.recovery.pendingId;
         this.status = found ? '已核实上次指令已接收；请确认核对，不会重复发送' :
           '上次提交结果未知；已同步完整快照，请核对后确认，禁止自动重发';
+      }
+      const needsWorktreeSetup = state.runs.some((run: Record<string, Object>) =>
+        String(run.status) === 'preparing' ||
+        (String(run.status) === 'failed' && !this.threadWorktreePath()));
+      if (needsWorktreeSetup && !this.worktreeChunk && this.worktreeSetupThreadId !== state.threadId &&
+        this.thread === state) {
+        this.watchWorktreeSetup(state.threadId);
       }
       this.notify();
     };
@@ -2718,6 +2766,29 @@ export class T3Client {
     this.onUpdate();
   }
 
+  async sendMcpAppMessage(threadId: string, prompt: string, delivery: string = 'auto'): Promise<void> {
+    this.requireRpc();
+    if (!this.thread || this.thread.cursor < 0) throw new Error('请先同步会话');
+    if (!threadId || !threadId.trim() || this.thread.threadId !== threadId) {
+      throw new Error('目标会话已变化，未发送应用消息');
+    }
+    if (!['auto', 'start', 'queue', 'steer'].includes(delivery)) throw new Error('无效发送方式');
+    const body = prompt.trim();
+    if (!body) throw new Error('请输入指令');
+    const messageId = util.generateRandomUUID();
+    const command = record(sendMessage(util.generateRandomUUID(), threadId, messageId, body));
+    const emptyAttachments: Attachment[] = [];
+    command.attachments = emptyAttachments;
+    if (delivery === 'queue') { const mode: MessageDispatchMode = { type: 'queue_after_active' }; command.dispatchMode = mode; }
+    if (delivery === 'steer' || delivery === 'auto') command.deliveryIntent = delivery;
+
+    this.status = '正在提交';
+    this.onUpdate();
+    await this.mutate('orchestration.dispatchCommand', command, messageId, 'mcp_message', false, true);
+    this.status = '指令已确认，请等待回复';
+    this.onUpdate();
+  }
+
   async listBranches(cwd: string, query: string = ''): Promise<BranchView[]> {
     const rpc = this.requireRpc();
     const value = await rpc.request('vcs.listRefs', branchListInput(cwd, query), undefined, 15000, false);
@@ -2776,12 +2847,14 @@ export class T3Client {
     return this.thread && typeof this.thread.details.worktreePath === 'string' ? this.thread.details.worktreePath.trim() : '';
   }
   private resolveAssetExpiresAt(raw: Object | undefined, errorMessage: string = '文件链接已过期'): number {
-    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
-      throw new Error(errorMessage);
-    }
-    const now = Date.now();
-    // Remote host clocks can lag behind the phone; keep a freshly minted URL valid locally.
-    return raw <= now + 60000 ? now + 300000 : raw;
+    // Convert server expiry into local epoch using calibrated ServerClock offset; near-expiry links are not cached.
+    return resolveAssetCacheExpiresAt(raw, Date.now(), errorMessage, serverClockOffset(this.activeEnvironmentId()));
+  }
+  private parseSignedAssetUrl(value: Record<string, Object>, expiredMessage: string = '文件链接已过期'): ParsedSignedAssetUrl {
+    const relative = text(value.relativeUrl);
+    const expiresAt = this.resolveAssetExpiresAt(value.expiresAt, expiredMessage);
+    const url = safeAssetUrl(this.activeBase(), relative);
+    return { url, expiresAt };
   }
   threadProject(): ProjectView | undefined {
     const projectId = this.thread && typeof this.thread.details.projectId === 'string' ? this.thread.details.projectId : '';
@@ -2819,9 +2892,7 @@ export class T3Client {
     payload.resource = resource;
     const value = record(await rpc.request('assets.createUrl', payload, undefined, 15000, false));
     if (rpc !== this.rpc) throw new Error('连接已变更');
-    const relative = text(value.relativeUrl);
-    this.resolveAssetExpiresAt(value.expiresAt, '文件链接已过期');
-    return safeAssetUrl(this.activeBase(), relative);
+    return this.parseSignedAssetUrl(value, '文件链接已过期').url;
   }
   async filePreviewUrl(cwd: string, path: string, inline: boolean = true): Promise<string> {
     const rpc = this.requireRpc();
@@ -2830,9 +2901,7 @@ export class T3Client {
     payload.resource = resource;
     const value = record(await rpc.request('assets.createUrl', payload, undefined, 15000, false));
     if (rpc !== this.rpc) throw new Error('连接已变更');
-    const relative = text(value.relativeUrl);
-    this.resolveAssetExpiresAt(value.expiresAt, '文件链接已过期');
-    return safeAssetUrl(this.activeBase(), relative);
+    return this.parseSignedAssetUrl(value, '文件链接已过期').url;
   }
   async fileMetadataKind(path: string): Promise<string> {
     const trimmed = (path || '').trim();
@@ -2878,9 +2947,7 @@ export class T3Client {
       payload.resource = resource;
       const value = record(await rpc.request('assets.createUrl', payload, undefined, 15000, false));
       if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
-      const relative = text(value.relativeUrl);
-      const expiresAt = this.resolveAssetExpiresAt(value.expiresAt, '文件链接已过期');
-      const url = safeAssetUrl(this.activeBase(), relative);
+      const parsed = this.parseSignedAssetUrl(value, '文件链接已过期');
       let width = 0;
       let height = 0;
       if (value.imageDimensions && typeof value.imageDimensions === 'object') {
@@ -2891,14 +2958,17 @@ export class T3Client {
         }
       }
       return {
-        url,
+        url: parsed.url,
         kind: classified.kind,
         displayPath: classified.displayPath,
-        expiresAt,
+        expiresAt: parsed.expiresAt,
         width,
         height
       };
     }, refresh);
+  }
+  evictMarkdownMediaUrl(url: string): boolean {
+    return this.mediaCache.evictUrl(url);
   }
   async downloadUrlBytes(url: string, maxBytes: number = 100 * 1024 * 1024): Promise<ArrayBuffer> {
     const request = http.createHttp();
@@ -2910,7 +2980,13 @@ export class T3Client {
         expectDataType: http.HttpDataType.ARRAY_BUFFER
       });
       const response = await request.request(url, options);
-      if (response.responseCode !== 200) throw new Error('媒体下载失败（' + response.responseCode + '）');
+      if (response.responseCode !== 200) {
+        if (response.responseCode === 401 || response.responseCode === 403 ||
+          response.responseCode === 404 || response.responseCode === 410) {
+          this.mediaCache.evictUrl(url);
+        }
+        throw new Error('媒体下载失败（' + response.responseCode + '）');
+      }
       if (!(response.result instanceof ArrayBuffer)) throw new Error('媒体响应不是二进制数据');
       if (response.result.byteLength === 0 || response.result.byteLength > maxBytes) {
         throw new Error('媒体文件大小超出预览限制');
@@ -2945,7 +3021,7 @@ export class T3Client {
     body['resource'] = resource;
     const result = record(await rpc.request('assets.createUrl', body, undefined, 15000, false));
     if (rpc !== this.rpc) return undefined;
-    const url = safeAssetUrl(this.activeBase(), text(result.url));
+    const url = this.parseSignedAssetUrl(result, '文件链接已过期').url;
     const request = http.createHttp();
     try {
       const options: http.HttpRequestOptions = withDirectProxyPolicy(url, {
@@ -3104,8 +3180,10 @@ export class T3Client {
   async pullRequestComment(ref: Object, body: string): Promise<Object> {
     return this.rpcRequest('pullRequests.comment', commentInput(ref, body), 60000, false);
   }
-  async pullRequestReview(ref: Object, verdict: string, body: string, comments: Object[] = []): Promise<Object> {
-    return this.rpcRequest('pullRequests.submitReview', reviewSubmitInput(ref, verdict, body, comments), 60000, false);
+  async pullRequestReview(ref: Object, verdict: string, body: string, comments: Object[] = [],
+    expectedHeadSha: string = ''): Promise<Object> {
+    return this.rpcRequest('pullRequests.submitReview',
+      reviewSubmitInput(ref, verdict, body, comments, expectedHeadSha), 60000, false);
   }
   async pullRequestAction(ref: Object, action: string, mergeMethod: string = '',
     updateMethod: string = '', extra?: PullRequestActionExtra): Promise<Object> {
@@ -3145,7 +3223,7 @@ export class T3Client {
     body['resource'] = mcpAppAssetResource(app);
     const result = record(await rpc.request('assets.createUrl', body, undefined, 15000, false));
     if (rpc !== this.rpc) throw new Error('连接已变更');
-    return safeAssetUrl(this.activeBase(), text(result.url));
+    return this.parseSignedAssetUrl(result, '应用链接已过期').url;
   }
   async mcpAppToolInfo(threadId: string, itemId: string, name: string): Promise<McpAppToolInfoResult> {
     const rpc = this.requireRpc();
@@ -3559,9 +3637,7 @@ export class T3Client {
     const input: AssetUrlInput = { resource };
     const value = record(await rpc.request('assets.createUrl', input, undefined, 15000, false));
     if (rpc !== this.rpc) throw new Error('连接已变更');
-    const relative = text(value.relativeUrl);
-    this.resolveAssetExpiresAt(value.expiresAt, '附件链接已过期');
-    return safeAssetUrl(this.activeBase(), relative);
+    return this.parseSignedAssetUrl(value, '附件链接已过期').url;
   }
   async htmlRenderUrl(attachmentId: string, title: string): Promise<string> {
     return this.attachmentUrl(attachmentId, htmlRenderFileName(title), 'text/html', true);
@@ -3581,21 +3657,29 @@ export class T3Client {
       throw new Error('附件响应不是二进制数据');
     } finally { request.destroy(); }
   }
-  async cancelWorktreeSetup(): Promise<void> {
+  clearWorktreeSetup(): void {
+    const previous = this.worktreeChunk;
+    this.worktreeChunk = undefined;
+    this.worktreeSetup = undefined;
+    this.worktreeSetupThreadId = '';
+    if (previous && this.rpc) this.rpc.cancelStream(previous);
+  }
+  async cancelWorktreeSetup(expectedThreadId: string = ''): Promise<void> {
     if (!this.thread) throw new Error('请先选择会话');
-    const payload: ThreadIdPayload = { threadId: this.thread.threadId };
+    const target = expectedThreadId.trim() || this.thread.threadId;
+    if (this.thread.threadId !== target) throw new Error('当前会话已变化，未取消工作树准备');
+    const payload: ThreadIdPayload = { threadId: target };
     await this.rpcRequest('worktreeSetup.cancel', payload, 10000, false);
   }
 
-  watchWorktreeSetup(): void {
-    if (!this.thread) return;
+  watchWorktreeSetup(targetThreadId: string = ''): void {
+    const threadId = targetThreadId.trim() || (this.thread ? this.thread.threadId : '');
+    if (!threadId || !this.thread || this.thread.threadId !== threadId) return;
     const rpc = this.requireRpc();
-    const previous = this.worktreeChunk;
-    if (previous) rpc.cancelStream(previous);
-    this.worktreeSetup = undefined;
-    const threadId = this.thread.threadId;
+    this.clearWorktreeSetup();
+    this.worktreeSetupThreadId = threadId;
     const chunk = (value: Object): void => {
-      if (rpc !== this.rpc) return;
+      if (rpc !== this.rpc || this.worktreeChunk !== chunk || !this.thread || this.thread.threadId !== threadId) return;
       if (typeof value !== 'object' || value === null || Array.isArray(value)) {
         this.worktreeSetup = undefined; return;
       }
@@ -3604,7 +3688,11 @@ export class T3Client {
     };
     this.worktreeChunk = chunk;
     void rpc.request('subscribeWorktreeSetup', { threadId }, chunk, 600000, false).catch(() => {
-      if (rpc === this.rpc && this.worktreeChunk === chunk) this.worktreeSetup = undefined;
+      if (rpc === this.rpc && this.worktreeChunk === chunk) {
+        this.worktreeChunk = undefined;
+        this.worktreeSetup = undefined;
+        this.worktreeSetupThreadId = '';
+      }
     });
   }
 
@@ -3764,6 +3852,9 @@ export class T3Client {
     if (!item || item.type !== 'secret_request' || item.secretStatus !== 'pending' ||
       (item.visibility !== undefined && item.visibility !== 'local')) throw new Error('敏感输入请求已失效或需在原会话回答');
     if (item.fields !== undefined) throw new Error('多字段敏感输入不支持秘密引用');
+    if (this.canScope('providers:manage') !== true) {
+      throw new Error('当前连接没有管理秘密引用的权限，请直接输入敏感值');
+    }
     if (this.config.secretRequestReferences !== true) throw new Error('服务端不支持秘密引用');
     const providers = this.serverSettings.secretProviders;
     if (!providers || typeof providers !== 'object' || Array.isArray(providers) ||
@@ -3774,6 +3865,9 @@ export class T3Client {
       await this.mutate('secrets.answerRequest',
         secretReferenceAnswer(this.thread.threadId, itemId, provider, reference), util.generateRandomUUID(), 'secret');
     } catch (error) {
+      if (error instanceof RpcFailure && error.errorTag === 'EnvironmentAuthorizationError') {
+        void this.refreshSessionAccess();
+      }
       throw mapSecretRequestError(error as Object);
     }
   }
@@ -3849,7 +3943,7 @@ export class T3Client {
     if (this.recovery?.threadId === threadId) return;
     if (!this.draftScope) this.attachmentScopeRevision++;
     this.attachment = undefined; this.attachments = []; this.attachmentThread = '';
-    this.worktreeSetup = undefined;
+    this.clearWorktreeSetup();
     this.recovery = { base: this.recoveryBase || this.activeBase(), environmentId: this.activeEnvironmentId(), threadId,
       pendingId: '', pendingKind: '' };
     await this.saveRecovery();

@@ -973,14 +973,55 @@ export function markdownMediaAssetResource(threadId: string, cwd: string, source
   throw new Error('缺少会话或工作目录');
 }
 
-/** Safely combines an active server base URL and an `assets.createUrl` `relativeUrl`. */
-export function safeAssetUrl(base: string, relativeUrl: string): string {
-  const root = base.trim().replace(/\/+$/, '');
-  const relative = relativeUrl.trim();
-  if (!root || !relative.startsWith('/') || relative.startsWith('//') || /[\x00-\x1f\s]/.test(relative)) {
+export const ASSET_RELATIVE_URL_MAX_LENGTH = 4096;
+const ASSET_RELATIVE_URL_PATTERN = /^\/api\/assets\/(?!\.{1,2}\/)[\w.-]+\/(?!(?:\.|%2[eE]){1,2}$)[^/\\?#\s]+$/u;
+const ASSET_URL_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+const ASSET_BASE_PATTERN = /^https?:\/\/[^/\s?#\\@]+(?:\/[^\s?#\\]*)?$/;
+
+export function isValidAssetRelativeUrl(relativeUrl: string): boolean {
+  if (typeof relativeUrl !== 'string' || ASSET_URL_CONTROL_CHARS.test(relativeUrl)) {
+    return false;
+  }
+  const trimmed = relativeUrl.trim();
+  if (!trimmed || trimmed.length > ASSET_RELATIVE_URL_MAX_LENGTH) {
+    return false;
+  }
+  return ASSET_RELATIVE_URL_PATTERN.test(trimmed);
+}
+
+export function validateAssetRelativeUrl(relativeUrl: string): string {
+  if (!isValidAssetRelativeUrl(relativeUrl)) {
     throw new Error('资源链接无效');
   }
+  return relativeUrl.trim();
+}
+
+/** Safely combines an active server base URL and an `assets.createUrl` `relativeUrl`. */
+export function safeAssetUrl(base: string, relativeUrl: string): string {
+  if (typeof base !== 'string' || ASSET_URL_CONTROL_CHARS.test(base)) {
+    throw new Error('资源链接无效');
+  }
+  const root = base.trim().replace(/\/+$/, '');
+  if (!root || !ASSET_BASE_PATTERN.test(root)) {
+    throw new Error('资源链接无效');
+  }
+  const relative = validateAssetRelativeUrl(relativeUrl);
   return root + relative;
+}
+
+// Converts a server-issued asset expiry timestamp into the local clock domain via serverOffsetMs.
+export function resolveAssetCacheExpiresAt(
+  raw: Object | undefined,
+  now: number = Date.now(),
+  expiredMessage: string = '资源链接已过期',
+  serverOffsetMs: number = 0
+): number {
+  void now;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
+    throw new Error(expiredMessage);
+  }
+  const offset = Number.isFinite(serverOffsetMs) ? serverOffsetMs : 0;
+  return raw - offset;
 }
 
 export interface CodeToken {

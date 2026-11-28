@@ -386,3 +386,122 @@ test('U4: Settings scheduled task uses project default branch for new worktrees 
   assert.equal(panel.pending.threadMode, 'continue');
   assert.match(panel.targetConfirmation, /解除当前会话绑定/);
 });
+
+test('#43973: A 项目选工作树 → 切 B 项目 → A 的异步选项迟到返回 → 保存 B 仍为 B 根工作区', async () => {
+  const ScheduledTasksPanel = await loadSchedulePanel();
+  const panel = new ScheduledTasksPanel();
+  const projects = [
+    { id: 'proj-a', label: 'Project A', workspaceRoot: '/repo-a' },
+    { id: 'proj-b', label: 'Project B', workspaceRoot: '/repo-b' }
+  ];
+  const pendingByCwd = new Map();
+  const enqueueRefRequest = (cwd) => new Promise((resolve) => {
+    const queue = pendingByCwd.get(cwd) || [];
+    queue.push(resolve);
+    pendingByCwd.set(cwd, queue);
+  });
+  const resolveNextRef = (cwd, response) => {
+    const queue = pendingByCwd.get(cwd) || [];
+    const next = queue.shift();
+    assert.ok(next, 'expected pending vcs.listRefs resolver for ' + cwd);
+    next(response);
+  };
+  const connection = {
+    ready: true,
+    generationValue: () => 1,
+    canScope: () => true,
+    supports: () => true,
+    config: {
+      environment: { environmentId: 'env' },
+      providers: [{ instanceId: 'codex', installed: true, enabled: true, models: [{ slug: 'm' }] }]
+    },
+    shell: { threads: [], projects },
+    watchRpcStream(_method, _payload, callback) {
+      queueMicrotask(() => callback({ kind: 'snapshot', snapshot: { projects, threads: [] } }));
+      return callback;
+    },
+    stopRpcStream() {},
+    async rpcRequest(method, payload) {
+      assert.equal(method, 'vcs.listRefs');
+      return enqueueRefRequest(payload.cwd);
+    }
+  };
+  Object.assign(panel, {
+    connection,
+    environmentId: 'env',
+    activeLocalId: 'local',
+    alive: true,
+    loadedOwner: connection,
+    loadedGeneration: 1,
+    needsRefresh: false,
+    timeZone: 'Asia/Shanghai',
+    providers: [{ id: 'codex', name: 'Codex', models: [{ id: 'm', name: 'M' }] }],
+    scopedProjects: projects.map((project) => ({ ...project, localId: 'local', environmentId: 'env' }))
+  });
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  const refsA = (name, worktreePath) => ({
+    isRepo: true,
+    nextCursor: null,
+    refs: [{ name, current: false, isDefault: true, isRemote: false, worktreePath }]
+  });
+
+  // 1. Open new task editor and select Project A
+  panel.edit();
+  panel.titleInput = 'B Root Task';
+  panel.prompt = 'Run check in Project B root';
+  panel.instanceId = 'codex';
+  panel.model = 'm';
+  panel.selectProject(1);
+  assert.equal(panel.projectId, 'proj-a');
+
+  // 2. Select worktree + existing_worktree in Project A so Project A branch and worktreePath are populated
+  panel.selectWorkspace(2);
+  await tick();
+  resolveNextRef('/repo-a', refsA('feat-a', '/wt/proj-a'));
+  await tick();
+  panel.selectWorkspacePath(1);
+  assert.equal(panel.workspacePath, '/wt/proj-a');
+
+  panel.selectWorkspace(1);
+  await tick();
+  resolveNextRef('/repo-a', refsA('feat-a', '/wt/proj-a'));
+  await tick();
+  assert.equal(panel.workspaceType, 'worktree');
+  assert.equal(panel.workspaceBaseRef, 'feat-a');
+
+  // 3. Kick off another async vcs.listRefs request for Project A that will arrive late
+  panel.workspaceBaseRef = '';
+  const lateProjectALoad = panel.loadWorkspaceOptions();
+  await tick();
+  assert.equal((pendingByCwd.get('/repo-a') || []).length, 1);
+
+  // 4. Switch to Project B (defaults to root workspace)
+  panel.selectProject(2);
+  assert.equal(panel.projectId, 'proj-b');
+  assert.equal(panel.workspaceType, 'root');
+  assert.equal(panel.workspaceBaseRef, '');
+  assert.equal(panel.workspacePath, '');
+
+  // 5. Project A's late async vcs.listRefs resolves AFTER switching to Project B
+  resolveNextRef('/repo-a', refsA('late-branch-a', '/wt/late-proj-a'));
+  await lateProjectALoad;
+  await tick();
+
+  // Assert zero state leak from Project A's late response
+  assert.equal(panel.projectId, 'proj-b');
+  assert.equal(panel.workspaceType, 'root');
+  assert.equal(panel.workspaceBaseRef, '');
+  assert.equal(panel.workspacePath, '');
+  assert.equal(panel.workspaceOptions, undefined);
+  assert.equal(panel.workspaceLoading, false);
+
+  // 6. Save Project B via prepareSave() -> scheduledTaskInput and verify Project B root workspace
+  panel.prepareSave();
+  assert.equal(panel.error, '');
+  assert.equal(panel.confirmation, 'upsert');
+  assert.equal(panel.pending.projectId, 'proj-b');
+  assert.deepEqual(panel.pending.workspaceStrategy, { type: 'root' });
+  assert.equal('baseRef' in panel.pending.workspaceStrategy, false);
+  assert.equal('worktreePath' in panel.pending.workspaceStrategy, false);
+  assert.match(panel.targetConfirmation, /项目根工作区/);
+});

@@ -145,6 +145,249 @@ test('resolveRelativeMarkdownPath and safeAssetUrl handle doc-relative paths and
   assert.throws(() => md.safeAssetUrl('', '/api/assets/tok/a.jpeg'));
 });
 
+test('signed asset relativeUrl contract validates upstream pattern, rejects traversal/smuggling and never leaks tokens', () => {
+  assert.equal(md.ASSET_RELATIVE_URL_MAX_LENGTH, 4096);
+
+  for (const valid of [
+    '/api/assets/token.sig/my%20file.png',
+    '/api/assets/abc_123-xyz/report%20%281%29.pdf',
+    '/api/assets/tok/%E4%B8%AD%E6%96%87.txt',
+    '  /api/assets/tok-1/shot.webp  '
+  ]) {
+    assert.equal(md.isValidAssetRelativeUrl(valid), true, 'expected valid: ' + valid);
+    assert.equal(md.validateAssetRelativeUrl(valid), valid.trim());
+    assert.equal(md.safeAssetUrl('https://t3-mac.dasungta.cn/', valid), 'https://t3-mac.dasungta.cn' + valid.trim());
+  }
+
+  const secretToken = 'secret-sig-token-999';
+  const tooLong = '/api/assets/' + secretToken + '/' + 'a'.repeat(4096);
+  for (const invalid of [
+    '',
+    '   ',
+    tooLong,
+    '/api/assets/single',
+    '/api/assets/../secret.txt',
+    '/api/assets/./a.png',
+    '/api/assets/tok/..',
+    '/api/assets/tok/.',
+    '/api/assets/tok/%2e',
+    '/api/assets/tok/%2E%2e',
+    '/api/assets/tok/a/../b',
+    '/api/assets/tok/a\\b',
+    '/api/assets/tok/a?x=1',
+    '/api/assets/tok/a#frag',
+    '/api/assets/tok/a b',
+    '//other.example/api/assets/t/f',
+    'https://other.example/api/assets/t/f',
+    'data:text/plain,hi',
+    'file:///etc/passwd',
+    '/api/auth/session',
+    '/api/assets/' + secretToken + '/bad?sig=' + secretToken,
+    '\n/api/assets/' + secretToken + '/a.png',
+    '/api/assets/' + secretToken + '/a.png\r\n',
+    '/api/assets/' + secretToken + '/a\u0000.png'
+  ]) {
+    assert.equal(md.isValidAssetRelativeUrl(invalid), false, 'expected invalid: ' + JSON.stringify(invalid));
+    assert.throws(
+      () => md.validateAssetRelativeUrl(invalid),
+      (err) => err.message === '资源链接无效' && !err.message.includes(secretToken) && !err.message.includes(invalid.trim() || '__never__')
+    );
+    assert.throws(
+      () => md.safeAssetUrl('https://t3-mac.dasungta.cn', invalid),
+      (err) => err.message === '资源链接无效' && !err.message.includes(secretToken)
+    );
+  }
+
+  for (const badBase of [
+    '',
+    '   ',
+    'javascript:alert(1)',
+    'ftp://host.example',
+    'https://',
+    'https://user:' + secretToken + '@host.example',
+    'https://host.example?x=1',
+    'https://host.example#frag',
+    'https://host.example\n'
+  ]) {
+    assert.throws(
+      () => md.safeAssetUrl(badBase, '/api/assets/' + secretToken + '/a.png'),
+      (err) => err.message === '资源链接无效' && !err.message.includes(secretToken)
+    );
+  }
+
+  // resolveAssetCacheExpiresAt converts server timestamp via serverOffsetMs without fabricating +5min extension
+  const now = 1000000;
+  assert.equal(md.resolveAssetCacheExpiresAt(now - 5000, now, '已过期'), now - 5000);
+  assert.equal(md.resolveAssetCacheExpiresAt(now + 30000, now, '已过期'), now + 30000);
+  assert.equal(md.resolveAssetCacheExpiresAt(now + 120000, now, '已过期'), now + 120000);
+  // Server ahead by 120s -> local expiry shifts earlier by 120s
+  assert.equal(md.resolveAssetCacheExpiresAt(now + 180000, now, '已过期', 120000), now + 60000);
+  // Server behind by 120s -> local expiry shifts later by 120s
+  assert.equal(md.resolveAssetCacheExpiresAt(now + 180000, now, '已过期', -120000), now + 300000);
+  // Non-finite offset falls back to 0
+  assert.equal(md.resolveAssetCacheExpiresAt(now + 45000, now, '已过期', Number.NaN), now + 45000);
+  assert.equal(md.resolveAssetCacheExpiresAt(now + 45000, now, '已过期', Number.POSITIVE_INFINITY), now + 45000);
+  for (const invalidExpiry of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, undefined, '123']) {
+    assert.throws(() => md.resolveAssetCacheExpiresAt(invalidExpiry, now, '链接已过期'), /链接已过期/);
+  }
+});
+
+test('MarkdownMediaCache skips caching near-expiry URLs while caching healthy URLs and supporting evictUrl', async () => {
+  const cache = new MarkdownMediaCache();
+  const key = cache.key(1, 't1', '/repo', '/Users/me/near-expiry.png');
+  const now = 1000000;
+  let calls = 0;
+
+  // 30s remaining (<= EXPIRY_MARGIN_MS=60s) -> returned immediately, NOT cached
+  const first = await cache.resolve(1, key, async () => {
+    calls += 1;
+    return {
+      url: 'https://host/api/assets/short-' + calls + '/near-expiry.png',
+      kind: 'image',
+      displayPath: '/Users/me/near-expiry.png',
+      expiresAt: now + 30000,
+      width: 100,
+      height: 100
+    };
+  }, false, now);
+  assert.equal(first.url, 'https://host/api/assets/short-1/near-expiry.png');
+  assert.equal(cache.peek(key, now), undefined);
+
+  // Second resolve re-fetches instead of serving stale near-expiry URL
+  const second = await cache.resolve(1, key, async () => {
+    calls += 1;
+    return {
+      url: 'https://host/api/assets/short-' + calls + '/near-expiry.png',
+      kind: 'image',
+      displayPath: '/Users/me/near-expiry.png',
+      expiresAt: now + 30000,
+      width: 100,
+      height: 100
+    };
+  }, false, now);
+  assert.equal(calls, 2);
+  assert.equal(second.url, 'https://host/api/assets/short-2/near-expiry.png');
+  assert.equal(cache.peek(key, now), undefined);
+
+  // Healthy lifetime (>60s) IS cached and reused without re-fetching
+  const healthy = await cache.resolve(1, key, async () => {
+    calls += 1;
+    return {
+      url: 'https://host/api/assets/healthy-' + calls + '/near-expiry.png',
+      kind: 'image',
+      displayPath: '/Users/me/near-expiry.png',
+      expiresAt: now + 180000,
+      width: 100,
+      height: 100
+    };
+  }, false, now);
+  assert.equal(calls, 3);
+  assert.equal(healthy.url, 'https://host/api/assets/healthy-3/near-expiry.png');
+  assert.equal(cache.peek(key, now)?.url, healthy.url);
+
+  const cachedHit = await cache.resolve(1, key, async () => {
+    calls += 1;
+    throw new Error('should serve cached healthy URL');
+  }, false, now);
+  assert.equal(calls, 3);
+  assert.equal(cachedHit.url, healthy.url);
+
+  // Refresh returning near-expiry deletes the previously cached entry instead of keeping stale cache
+  const refreshedShort = await cache.resolve(1, key, async () => {
+    calls += 1;
+    return {
+      url: 'https://host/api/assets/short-refresh/near-expiry.png',
+      kind: 'image',
+      displayPath: '/Users/me/near-expiry.png',
+      expiresAt: now + 10000,
+      width: 100,
+      height: 100
+    };
+  }, true, now);
+  assert.equal(refreshedShort.url, 'https://host/api/assets/short-refresh/near-expiry.png');
+  assert.equal(cache.peek(key, now), undefined);
+
+  // Real-clock resolve (default now = Date.now()) also skips caching URLs within 60s
+  const realKey = cache.key(1, 't1', '/repo', '/Users/me/real-clock.png');
+  let realCalls = 0;
+  await cache.resolve(1, realKey, async () => {
+    realCalls += 1;
+    return {
+      url: 'https://host/api/assets/real-' + realCalls + '/real-clock.png',
+      kind: 'image',
+      displayPath: '/Users/me/real-clock.png',
+      expiresAt: Date.now() + 30000,
+      width: 50,
+      height: 50
+    };
+  });
+  await cache.resolve(1, realKey, async () => {
+    realCalls += 1;
+    return {
+      url: 'https://host/api/assets/real-' + realCalls + '/real-clock.png',
+      kind: 'image',
+      displayPath: '/Users/me/real-clock.png',
+      expiresAt: Date.now() + 180000,
+      width: 50,
+      height: 50
+    };
+  });
+  assert.equal(realCalls, 2);
+  assert.equal(cache.evictUrl('https://host/api/assets/real-2/real-clock.png'), true);
+  assert.equal(cache.peek(realKey), undefined);
+});
+
+test('MarkdownMediaCache evict and evictUrl drop rejected signed URLs so the next resolve mints a fresh link', async () => {
+  const cache = new MarkdownMediaCache();
+  const key = cache.key(1, 't1', '/repo', '/Users/me/shot.png');
+  const otherKey = cache.key(1, 't1', '/repo', '/Users/me/other.png');
+  let mints = 0;
+
+  const first = await cache.resolve(1, key, async () => {
+    mints += 1;
+    return {
+      url: 'https://host/api/assets/tok-' + mints + '/shot.png',
+      kind: 'image',
+      displayPath: '/Users/me/shot.png',
+      expiresAt: 2000000,
+      width: 100,
+      height: 100
+    };
+  }, false, 500000);
+  await cache.resolve(1, otherKey, async () => ({
+    url: 'https://host/api/assets/tok-other/other.png',
+    kind: 'image',
+    displayPath: '/Users/me/other.png',
+    expiresAt: 2000000,
+    width: 100,
+    height: 100
+  }), false, 500000);
+
+  assert.equal(first.url, 'https://host/api/assets/tok-1/shot.png');
+  assert.equal(cache.evictUrl('https://host/api/assets/missing/shot.png'), false);
+  assert.equal(cache.evictUrl(''), false);
+  assert.equal(cache.evictUrl(first.url), true);
+  assert.equal(cache.peek(key, 500000), undefined);
+  assert.ok(cache.peek(otherKey, 500000));
+
+  const refreshed = await cache.resolve(1, key, async () => {
+    mints += 1;
+    return {
+      url: 'https://host/api/assets/tok-' + mints + '/shot.png',
+      kind: 'image',
+      displayPath: '/Users/me/shot.png',
+      expiresAt: 2500000,
+      width: 100,
+      height: 100
+    };
+  }, false, 500000);
+  assert.equal(mints, 2);
+  assert.equal(refreshed.url, 'https://host/api/assets/tok-2/shot.png');
+
+  cache.evict(otherKey);
+  assert.equal(cache.peek(otherKey, 500000), undefined);
+});
+
 test('MarkdownMediaCache deduplicates in-flight requests, refreshes near expiry, prunes generations and never caches errors', async () => {
   const cache = new MarkdownMediaCache();
   const key = cache.key(1, 't1', '/repo', '/Users/me/a.jpeg');
