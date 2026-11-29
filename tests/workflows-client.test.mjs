@@ -2,7 +2,7 @@ import {
   coreUrl, projectsUrl, composerUrl, r4Url, mentionsUrl, filesUrl, r5Url,
   floatingStatusUrl, markdownUrl, htmlRenderUrl, threadRepositoriesUrl,
   linkedThreadUrl, linkBatchUrl, serverClockUrl, agentFeedbackUrl,
-  filePreviewUrl, mcpAppUrl, powerPolicyUrl
+  filePreviewUrl, mcpAppUrl, powerPolicyUrl, issuesUrl
 } from './load-core.mjs';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -253,7 +253,8 @@ async function setup(options = {}) {
     .replace("'../protocol/PowerPolicy'", JSON.stringify(powerPolicyUrl))
     .replace("'../protocol/R5'", JSON.stringify(r5Url))
     .replace("'../protocol/R4'", JSON.stringify(r4Url))
-    .replace("'../protocol/Mentions'", JSON.stringify(mentionsUrl));
+    .replace("'../protocol/Mentions'", JSON.stringify(mentionsUrl))
+    .replace("'../protocol/Issues'", JSON.stringify(issuesUrl));
 
   const compiled = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 }

@@ -102,3 +102,7 @@ export const powerPolicyUrl = data(compile(powerPolicySource));
 
 const pdfPreviewSource = (await readFile(new URL('../entry/src/main/ets/protocol/PdfPreview.ts', import.meta.url), 'utf8'));
 export const pdfPreviewUrl = data(compile(pdfPreviewSource));
+
+const issuesSource = (await readFile(new URL('../entry/src/main/ets/protocol/Issues.ts', import.meta.url), 'utf8'))
+  .replace("'./Wire'", JSON.stringify(wireUrl));
+export const issuesUrl = data(compile(issuesSource));

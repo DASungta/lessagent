@@ -16,7 +16,7 @@ function refreshSkew(): number { return 5000; }
 export class CloudEnvironmentTransport {
   environmentId: string;
   label: string;
-  private accountId: string;
+  readonly accountId: string;
   private deviceId: string;
   private relay: CloudRelay;
   private signer: DpopSigner;

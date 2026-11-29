@@ -86,10 +86,12 @@ export struct PullRequestsPanel {
   @Prop projectLabel: string = '';
   @Prop embedded: boolean = false;
   @Prop bottomInset: number = 0;
+  @Prop showIssuesSwitch: boolean = false;
   @Prop @Watch('onRefreshTick') refreshTick: number = 0;
   @Prop @Watch('openTargetChanged') openTarget: PullRequestOpenTarget | undefined = undefined;
   onConsumeOpenTarget: (token: number) => void = () => {};
   onDetailChange: (open: boolean) => void = () => {};
+  onSwitchToIssues: () => void = () => {};
   onBack: () => void = () => {};
   onStatus: (value: string) => void = () => {};
   onCopy: (value: string) => void = () => {};
@@ -2538,9 +2540,51 @@ export struct PullRequestsPanel {
     } else {
       Row({ space: Space.xs }) {
         Column({ space: 2 }) {
-          Text('拉取请求')
-            .fontSize(FontSize.title).lineHeight(LineHeight.title).fontWeight(Weight.semibold)
-            .fontColor($r('app.color.ink')).width('100%')
+          if (this.showIssuesSwitch) {
+            Row({ space: 2 }) {
+              Button({ type: ButtonType.Normal }) {
+                Text('拉取请求')
+                  .fontSize(FontSize.callout)
+                  .lineHeight(LineHeight.callout)
+                  .fontWeight(Weight.semibold)
+                  .fontColor($r('app.color.ink'))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .backgroundColor($r('app.color.card'))
+              .borderRadius(Radius.full)
+              .constraintSize({ minHeight: 30 })
+              .padding({ left: 12, right: 12, top: 4, bottom: 4 })
+              .accessibilityText('拉取请求，当前已选中')
+              Button({ type: ButtonType.Normal }) {
+                Text('议题')
+                  .fontSize(FontSize.callout)
+                  .lineHeight(LineHeight.callout)
+                  .fontWeight(Weight.medium)
+                  .fontColor($r('app.color.muted'))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .backgroundColor(Color.Transparent)
+              .borderRadius(Radius.full)
+              .constraintSize({ minHeight: 30 })
+              .padding({ left: 12, right: 12, top: 4, bottom: 4 })
+              .accessibilityText('切换到议题')
+              .onClick(() => this.onSwitchToIssues())
+            }
+            .padding(2)
+            .backgroundColor($r('app.color.group'))
+            .borderRadius(Radius.full)
+            .border({ width: Sizes.hairline, color: $r('app.color.border'), radius: Radius.full })
+            .constraintSize({ maxWidth: '100%' })
+            .clip(true)
+            .alignItems(VerticalAlign.Center)
+          } else {
+            Text('拉取请求')
+              .fontSize(FontSize.title).lineHeight(LineHeight.title).fontWeight(Weight.semibold)
+              .fontColor($r('app.color.ink')).width('100%')
+              .onClick(() => { if (this.canFilterScope()) this.filterSheetOpen = true; })
+          }
           Row({ space: 4 }) {
             Text(this.scopeSummary())
               .fontSize(FontSize.caption).lineHeight(LineHeight.caption)
@@ -2551,8 +2595,8 @@ export struct PullRequestsPanel {
               Image($r('app.media.ui_chevron_down')).width(10).height(10).opacity(0.6).accessibilityLevel('no')
             }
           }.alignItems(VerticalAlign.Center)
+            .onClick(() => { if (this.canFilterScope()) this.filterSheetOpen = true; })
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-          .onClick(() => { if (this.canFilterScope()) this.filterSheetOpen = true; })
         if (this.canFilterScope() || true) {
           Stack({ alignContent: Alignment.TopEnd }) {
             IconButton({

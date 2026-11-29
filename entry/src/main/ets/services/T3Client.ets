@@ -109,6 +109,52 @@ import {
   PeerLinkRemoveResult
 } from '../protocol/LinkedThread';
 import { PeerLinkCreateInput } from '../protocol/LinkBatch';
+import {
+  enrichVerifiedSessionAccess,
+  IssueCandidates,
+  IssueCommentAudience,
+  issueCandidatesPayload,
+  issueCommentPayload,
+  issueCommentsPagePayload,
+  IssueCommentsPage,
+  issueCreatePayload,
+  IssueCreateRequest,
+  IssueCreateResult,
+  IssueDetail,
+  issueDetailPayload,
+  IssueLinkedThreadsResult,
+  issueLinkedThreadsPayload,
+  issueListPayload,
+  IssueListRequest,
+  IssueListResult,
+  issueReactPayload,
+  IssueRef,
+  IssueScopeRef,
+  issueSetStatePayload,
+  IssueTemplateList,
+  issueTemplatesPayload,
+  IssueTrackerBindProjectRequest,
+  issueTrackerBindProjectPayload,
+  IssueTrackerConnectRequest,
+  issueTrackerConnectPayload,
+  IssueTrackerConnection,
+  IssueTrackerConnectionList,
+  IssueUpdatePatch,
+  issueUpdatePayload,
+  parseIssueCandidates,
+  parseIssueCommentsPage,
+  parseIssueCreateResult,
+  parseIssueDetail,
+  parseIssueLinkedThreadsResult,
+  parseIssueListResult,
+  parseIssueTemplateList,
+  parseIssueTrackerConnection,
+  parseIssueTrackerConnectionList,
+  ThreadIssueKey,
+  threadIssueLinkCommand,
+  ThreadIssueLinkInput,
+  threadIssueUnlinkCommand
+} from '../protocol/Issues';
 
 class NativeSender implements RpcSender {
   private socket: webSocket.WebSocket;
@@ -374,6 +420,7 @@ export interface CloudEndpoint { httpBaseUrl: string; wsBaseUrl: string; provide
 export interface CloudTransport {
   environmentId: string;
   label: string;
+  accountId?: string;
   endpoint(): Promise<CloudEndpoint>;
   cachedEndpoint?(): Promise<CloudEndpoint | undefined>;
   tokenExpiresAt?(): number;
@@ -449,6 +496,7 @@ export class T3Client {
   private configChunk: ((value: Object) => void) | undefined = undefined;
   private worktreeChunk: ((value: Object) => void) | undefined = undefined;
   private workflowSubscriptions: Set<(sendInterrupt: boolean, error?: Error) => void> = new Set();
+  private linkedThreadRefreshSubscriptions: Set<(sendInterrupt: boolean, notifyError?: Error) => void> = new Set();
   worktreeSetupThreadId: string = '';
   private shellRetryTimer: number = 0;
   private shellRetryDelay: number = 250;
@@ -549,18 +597,32 @@ export class T3Client {
   canWriteSourceControl(): boolean {
     return this.ready && this.canScope('source-control:write') !== false;
   }
+  supportsIssues(): boolean { return this.supports('issues'); }
+  supportsIssueLinkedThreads(): boolean { return this.supports('issueLinkedThreads'); }
+  supportsIssueTrackerAccounts(): boolean { return this.supports('issueTrackerAccounts'); }
+  supportsLinkedThreadRefreshes(): boolean { return this.supports('linkedThreadRefreshes'); }
+  canReadIssues(): boolean { return this.canScope('orchestration:read') === true; }
+  canWriteIssues(): boolean { return this.canScope('source-control:write') === true; }
+  canManageIssueTrackers(): boolean { return this.canScope('settings:write') === true; }
   async refreshSessionAccess(): Promise<void> {
     if (!this.ready || !this.activeBase()) return;
     const rpc = this.rpc;
     const generation = this.generation;
     const revision = ++this.sessionAccessRevision;
+    const authToken = this.saved?.token || '';
+    const cloudAccount = this.cloud?.accountId || '';
     let access: Object | undefined = undefined;
     try {
       access = record(await this.httpJson(this.activeBase(), '/api/auth/session', http.RequestMethod.GET,
-        '', this.saved?.token || '', false, !!this.cloud));
+        '', authToken, false, !!this.cloud));
     } catch (_) {}
     if (rpc !== this.rpc || generation !== this.generation || revision !== this.sessionAccessRevision) return;
-    this.sessionAccess = access;
+    this.sessionAccess = enrichVerifiedSessionAccess(
+      access,
+      this.activeEnvironmentId(),
+      this.saved?.token || authToken,
+      this.cloud?.accountId || cloudAccount
+    );
     this.onUpdate();
   }
   async rpcRequest(method: string, payload: Object, timeoutMs: number = 15000,
@@ -725,6 +787,15 @@ export class T3Client {
     if (this.workflowSubscriptions.size === 0) return;
     const stops = Array.from(this.workflowSubscriptions);
     this.workflowSubscriptions.clear();
+    for (const stop of stops) {
+      try { stop(sendInterrupt, notifyError); } catch (_) {}
+    }
+  }
+
+  private stopLinkedThreadRefreshSubscriptions(sendInterrupt: boolean, notifyError?: Error): void {
+    if (this.linkedThreadRefreshSubscriptions.size === 0) return;
+    const stops = Array.from(this.linkedThreadRefreshSubscriptions);
+    this.linkedThreadRefreshSubscriptions.clear();
     for (const stop of stops) {
       try { stop(sendInterrupt, notifyError); } catch (_) {}
     }
@@ -1069,6 +1140,7 @@ export class T3Client {
     clearTimeout(this.shellRetryTimer); this.shellRetryTimer = 0;
     clearTimeout(this.threadRetryTimer); this.threadRetryTimer = 0;
     this.stopWorkflowSubscriptions(true);
+    this.stopLinkedThreadRefreshSubscriptions(true);
   }
 
   suspend(): void {
@@ -2868,6 +2940,7 @@ export class T3Client {
     clearTimeout(this.threadRetryTimer); this.threadRetryTimer = 0;
     this.generation++;
     this.stopWorkflowSubscriptions(false, recover ? new Error(message) : undefined);
+    this.stopLinkedThreadRefreshSubscriptions(false, recover ? new Error(message) : undefined);
     this.heartbeat = createHeartbeatState(0);
     this.mediaCache.clear();
     this.runtimeModeLimitsCache.clear();
@@ -4138,6 +4211,255 @@ export class T3Client {
   }
   async pullRequestLabelCandidates(ref: Object): Promise<Object> {
     return this.rpcRequest('pullRequests.labelCandidates', ref, 30000, false);
+  }
+
+  private requireIssueScope(
+    scope: 'orchestration:read' | 'source-control:write' | 'settings:write' | 'orchestration:operate'
+  ): void {
+    const allowed = this.canScope(scope);
+    if (allowed === true) return;
+    if (allowed === undefined) {
+      if (scope === 'orchestration:read') throw new Error('会话权限尚未确认，暂无法访问议题');
+      if (scope === 'source-control:write') throw new Error('会话权限尚未确认，暂无法修改议题');
+      if (scope === 'settings:write') throw new Error('会话权限尚未确认，暂无法管理议题源');
+      throw new Error('会话权限尚未确认，暂无法关联会话议题');
+    }
+    if (scope === 'orchestration:read') throw new Error('此连接没有查看议题的权限');
+    if (scope === 'source-control:write') throw new Error('此连接没有修改议题的权限');
+    if (scope === 'settings:write') throw new Error('此连接没有管理议题源的权限');
+    throw new Error('此连接没有关联会话议题的权限');
+  }
+
+  async listIssues(input: IssueListRequest): Promise<IssueListResult> {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    this.requireIssueScope('orchestration:read');
+    const payload = issueListPayload(input);
+    const value = await rpc.request('issues.list', payload, undefined, 30000, false);
+    if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
+    return parseIssueListResult(value);
+  }
+
+  async issueDetail(ref: IssueRef, refresh: boolean = false): Promise<IssueDetail> {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    this.requireIssueScope('orchestration:read');
+    const payload = issueDetailPayload(ref, refresh);
+    const value = await rpc.request('issues.detail', payload, undefined, 30000, false);
+    if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
+    return parseIssueDetail(value);
+  }
+
+  async issueComments(ref: IssueRef, cursor: string): Promise<IssueCommentsPage> {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    this.requireIssueScope('orchestration:read');
+    const payload = issueCommentsPagePayload(ref, cursor);
+    const value = await rpc.request('issues.comments', payload, undefined, 30000, false);
+    if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
+    return parseIssueCommentsPage(value);
+  }
+
+  async issueTemplates(scopeRef: IssueScopeRef): Promise<IssueTemplateList> {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    this.requireIssueScope('orchestration:read');
+    const payload = issueTemplatesPayload(scopeRef);
+    const value = await rpc.request('issues.templates', payload, undefined, 30000, false);
+    if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
+    return parseIssueTemplateList(value);
+  }
+
+  async issueCandidates(scopeRef: IssueScopeRef, query?: string): Promise<IssueCandidates> {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    this.requireIssueScope('orchestration:read');
+    const payload = issueCandidatesPayload(scopeRef, query);
+    const value = await rpc.request('issues.candidates', payload, undefined, 30000, false);
+    if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
+    return parseIssueCandidates(value);
+  }
+
+  async issueLinkedThreads(key: ThreadIssueKey): Promise<IssueLinkedThreadsResult> {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    this.requireIssueScope('orchestration:read');
+    const payload = issueLinkedThreadsPayload(key);
+    const value = await rpc.request('issues.linkedThreads', payload, undefined, 20000, false);
+    if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
+    return parseIssueLinkedThreadsResult(value);
+  }
+
+  async createIssue(input: IssueCreateRequest): Promise<IssueCreateResult> {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    this.requireIssueScope('source-control:write');
+    const payload = issueCreatePayload(input);
+    const value = await rpc.request('issues.create', payload, undefined, 60000, false);
+    if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
+    return parseIssueCreateResult(value);
+  }
+
+  async commentOnIssue(ref: IssueRef, body: string, audience?: IssueCommentAudience): Promise<void> {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    this.requireIssueScope('source-control:write');
+    const payload = issueCommentPayload(ref, body, audience);
+    await rpc.request('issues.comment', payload, undefined, 60000, false);
+    if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
+  }
+
+  async updateIssue(ref: IssueRef, patch: IssueUpdatePatch): Promise<void> {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    this.requireIssueScope('source-control:write');
+    const payload = issueUpdatePayload(ref, patch);
+    await rpc.request('issues.update', payload, undefined, 60000, false);
+    if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
+  }
+
+  async setIssueState(ref: IssueRef, state: string): Promise<void> {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    this.requireIssueScope('source-control:write');
+    const payload = issueSetStatePayload(ref, state);
+    await rpc.request('issues.setState', payload, undefined, 30000, false);
+    if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
+  }
+
+  async reactToIssue(ref: IssueRef, content: string, reacted: boolean, subjectId?: string): Promise<void> {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    this.requireIssueScope('source-control:write');
+    const payload = issueReactPayload(ref, content, reacted, subjectId);
+    await rpc.request('issues.react', payload, undefined, 30000, false);
+    if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
+  }
+
+  async listIssueTrackers(): Promise<IssueTrackerConnectionList> {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    this.requireIssueScope('orchestration:read');
+    const payload: EmptyPayload = {};
+    const value = await rpc.request('issueTrackers.list', payload, undefined, 30000, false);
+    if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
+    return parseIssueTrackerConnectionList(value);
+  }
+
+  async connectIssueTracker(input: IssueTrackerConnectRequest): Promise<IssueTrackerConnection> {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    this.requireIssueScope('settings:write');
+    const payload: Object = issueTrackerConnectPayload(input);
+    const value = await rpc.request('issueTrackers.connect', payload, undefined, 60000, false);
+    if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
+    return parseIssueTrackerConnection(value);
+  }
+
+  async bindIssueTrackerProject(input: IssueTrackerBindProjectRequest): Promise<void> {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    this.requireIssueScope('settings:write');
+    const payload: Object = issueTrackerBindProjectPayload(input);
+    await rpc.request('issueTrackers.bindProject', payload, undefined, 30000, false);
+    if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
+  }
+
+  subscribeLinkedThreadRefreshes(
+    onRefresh: (revision: number) => void,
+    onError?: (error: Error) => void,
+    onEnded?: () => void
+  ): () => void {
+    const rpc = this.requireRpc();
+    this.requireIssueScope('orchestration:read');
+    const generation = this.generation;
+    const payload: EmptyPayload = {};
+    let active = true;
+    let endedNotified = false;
+    let stop: (sendInterrupt: boolean, notifyError?: Error, notifyEnded?: boolean) => void = () => {};
+    const stopExternal = (sendInterrupt: boolean, notifyError?: Error): void => {
+      stop(sendInterrupt, notifyError, true);
+    };
+    const chunk = (value: Object): void => {
+      if (!active) return;
+      if (rpc !== this.rpc || generation !== this.generation) {
+        stop(false, undefined, true);
+        return;
+      }
+      let revision = 0;
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        revision = value;
+      } else if (typeof value === 'string' && value.trim().length > 0) {
+        const parsed = Number(value);
+        revision = Number.isFinite(parsed) ? parsed : 0;
+      }
+      try {
+        onRefresh(revision);
+      } catch (error) {
+        if (!active) return;
+        if (rpc !== this.rpc || generation !== this.generation) {
+          stop(false, undefined, true);
+          return;
+        }
+        stop(true, error instanceof Error ? error : new Error('处理关联会话刷新失败'), true);
+      }
+    };
+    stop = (sendInterrupt: boolean, notifyError?: Error, notifyEnded: boolean = true): void => {
+      if (!active) return;
+      active = false;
+      this.linkedThreadRefreshSubscriptions.delete(stopExternal);
+      if (sendInterrupt && this.rpc === rpc && generation === this.generation) {
+        rpc.cancelStream(chunk);
+      }
+      if (notifyEnded && !endedNotified && onEnded) {
+        endedNotified = true;
+        try { onEnded(); } catch (_) {}
+      }
+      if (notifyError && onError) {
+        try { onError(notifyError); } catch (_) {}
+      }
+    };
+    this.linkedThreadRefreshSubscriptions.add(stopExternal);
+    void rpc.request(
+      'pullRequests.subscribeLinkedThreadRefreshes',
+      payload,
+      chunk,
+      STREAM_SUBSCRIBE_TIMEOUT_MS,
+      false
+    ).then(() => {
+      if (!active) return;
+      if (rpc !== this.rpc || generation !== this.generation) {
+        stop(false, undefined, true);
+        return;
+      }
+      stop(false, new Error('关联会话刷新订阅已结束'), true);
+    }).catch((error: Error) => {
+      if (!active) return;
+      if (rpc !== this.rpc || generation !== this.generation) {
+        stop(false, undefined, true);
+        return;
+      }
+      stop(false, error instanceof Error ? error : new Error('关联会话刷新订阅失败'), true);
+    });
+    return (): void => { stop(true, undefined, false); };
+  }
+
+  async linkThreadIssue(threadId: string, link: ThreadIssueLinkInput): Promise<void> {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    this.requireIssueScope('orchestration:operate');
+    const command = threadIssueLinkCommand(util.generateRandomUUID(), threadId, link);
+    await rpc.request('orchestration.dispatchCommand', command, undefined, 30000, false);
+    if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
+  }
+
+  async unlinkThreadIssue(threadId: string, key: ThreadIssueKey): Promise<void> {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    this.requireIssueScope('orchestration:operate');
+    const command = threadIssueUnlinkCommand(util.generateRandomUUID(), threadId, key);
+    await rpc.request('orchestration.dispatchCommand', command, undefined, 30000, false);
+    if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
   }
   providerSkills(): string[] {
     const result: string[] = [];

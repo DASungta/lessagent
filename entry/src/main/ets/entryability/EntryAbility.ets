@@ -42,6 +42,7 @@ export default class EntryAbility extends UIAbility {
     const privacyAccepted = isPrivacyConsentAccepted();
     AppStorage.setOrCreate('t3PrivacyAccepted', privacyAccepted);
     prepareEnvironments(this.context.filesDir);
+    const prefsReady = prepareWorkspacePreferences(this.context.filesDir).catch(() => {});
     if (privacyAccepted) {
       startNetworkMonitor({
         onOffline: () => { environments?.handleNetworkStatus(true); },
@@ -60,7 +61,7 @@ export default class EntryAbility extends UIAbility {
     }
     void prepareAppearance(this.context).catch(() => {
       hilog.warn(0x0000, 'Appearance', 'Unable to restore appearance');
-    }).then(() => prepareWorkspacePreferences(this.context.filesDir)).catch(() => {}).then(() => {
+    }).then(() => prefsReady).then(() => {
       AppStorage.setOrCreate('t3SystemColorMode', this.context.config?.colorMode ?? -1);
       stage.loadContent('pages/Index').then(() => {
         this.mainWindow = stage.getMainWindowSync(); this.applyKeepAwake();

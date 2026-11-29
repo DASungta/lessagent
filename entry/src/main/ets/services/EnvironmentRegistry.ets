@@ -1,6 +1,7 @@
 import { util, url } from '@kit.ArkTS';
 import { directHostKind } from '../protocol/Hosts';
 import { T3Client, CloudTransport, RouteProbeResult } from './T3Client';
+import { pruneIssueSavedViewsForRemovedEnvironment } from './WorkspacePrefs';
 import { SessionStore } from '../storage/SessionStore';
 import { EnvironmentStore, ProtectedEnvironmentAssets } from '../storage/EnvironmentStore';
 import { ShellCacheStore, ShellCacheStorage } from '../storage/ShellCacheStore';
@@ -90,11 +91,13 @@ export class EnvironmentRegistry {
   private wakeGeneration: number = 0;
   private settlePending: boolean = false;
   private wakeInFlight: Map<string, WakeInFlightEntry> = new Map();
+  private filesDir: string;
   private writes: Promise<void> = Promise.resolve();
   constructor(filesDir: string, assets: EnvironmentAssets = new ProtectedEnvironmentAssets(),
     legacySession: SessionStorage = new SessionStore(),
     legacyRecovery: RecoveryStorage = new SessionStore<RecoveryState>('t3-harmony-recovery-v1'),
     shellCache: ShellCacheStorage = new ShellCacheStore(filesDir)) {
+    this.filesDir = filesDir;
     this.store = new EnvironmentStore(filesDir); this.assets = assets;
     this.legacySession = legacySession; this.legacyRecovery = legacyRecovery;
     this.shellCache = shellCache;
@@ -643,6 +646,10 @@ export class EnvironmentRegistry {
     this.wakeInFlight.delete(localId);
     const next = this.copy(); next.entries = next.entries.filter((e: EnvironmentEntry) => e.localId !== localId);
     if (next.selectedLocalId === localId) next.selectedLocalId = next.entries.find((e: EnvironmentEntry) => !e.deleting)?.localId || '';
+    const remainingLocalIds = next.entries
+      .filter((e: EnvironmentEntry) => !e.deleting)
+      .map((e: EnvironmentEntry) => e.localId);
+    await pruneIssueSavedViewsForRemovedEnvironment(localId, remainingLocalIds, this.filesDir);
     await this.commit(next);
     this.scheduleShellCacheSave();
   }

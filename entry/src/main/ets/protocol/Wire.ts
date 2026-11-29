@@ -226,8 +226,8 @@ export function inspectFailureReason(entry: Object | undefined): FailureCode {
   }
   const errObj = err as Record<string, Object>;
   const tag = typeof errObj._tag === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(errObj._tag) ? errObj._tag : '';
-  const reason = typeof errObj.reason === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(errObj.reason) ? errObj.reason : '';
-  const failure = typeof errObj.failure === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(errObj.failure) ? errObj.failure : '';
+  const reason = typeof errObj.reason === 'string' && /^[a-z][a-z0-9_-]{0,63}$/.test(errObj.reason) ? errObj.reason : '';
+  const failure = typeof errObj.failure === 'string' && /^[a-z][a-z0-9_-]{0,63}$/.test(errObj.failure) ? errObj.failure : '';
   const rawMessage = typeof errObj.message === 'string' ? errObj.message : '';
   const message = rawMessage.trim()
     ? rawMessage.slice(0, 512)
@@ -685,6 +685,7 @@ export class ThreadState {
       'thread.pin-reordered', 'thread.active-reordered',
       'thread.archived', 'thread.unarchived', 'thread.deleted',
       'thread.provider-switched', 'thread.guest-share-updated', 'thread.pull-request-synced',
+      'thread.issue-synced',
       'thread.visited', 'thread.tags-updated', 'thread.marked-unread'
     ].includes(type)) {
       const payload = record(event.payload);

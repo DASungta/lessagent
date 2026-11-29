@@ -41,12 +41,13 @@ async function setup(){
   exportShellCache(){if(!this.shellSynced)return undefined;return {environmentId:this.expectedEnvironmentId||identity,savedAt:Date.now(),scratchWorkspaceRoot:'',capabilities:{threadSettlement:true},projects:this.shell.projects.slice(),threads:this.shell.threads.slice()}}
   disconnect(msg,recover,clearShell){this.ready=false;if(msg)this.status=msg;if(clearShell){this.shell.projects=[];this.shell.threads=[];this.shell.hasSnapshot=false;this.shell.liveSynced=false;this.shellSynced=false}}
  }
- globalThis.__registryKit={T3Client:Client,SessionStore:Store,EnvironmentStore:Directory,ShellCacheStore:ShellCache,ProtectedEnvironmentAssets:Assets,url:{URL},util:{generateRandomUUID:()=>String(++serial)},pairingTarget:(base,code)=>({base,code})};
+ const prunedViewCalls=[];let failPruneViews=false;
+ globalThis.__registryKit={T3Client:Client,SessionStore:Store,EnvironmentStore:Directory,ShellCacheStore:ShellCache,ProtectedEnvironmentAssets:Assets,url:{URL},util:{generateRandomUUID:()=>String(++serial)},pairingTarget:(base,code)=>({base,code}),pruneIssueSavedViewsForRemovedEnvironment:async(id,remaining)=>{prunedViewCalls.push({id,remaining:Array.isArray(remaining)?remaining.slice():undefined});if(failPruneViews){failPruneViews=false;throw new Error('prefs-disk');}return [];}};
  const source=original.replace(/^import .*? from .*?;\n/gm,line=>line.includes("'../protocol/Environment'")?line.replace("'../protocol/Environment'",JSON.stringify(environment)):line.includes("'../protocol/Core'")?line.replace("'../protocol/Core'",JSON.stringify(coreUrl)):line.includes("'../protocol/Hosts'")?line.replace("'../protocol/Hosts'",JSON.stringify(hosts)):line.includes("'../protocol/PowerPolicy'")?line.replace("'../protocol/PowerPolicy'",JSON.stringify(powerPolicy)):'')
- .replace('class ScopedRecovery','const {T3Client,SessionStore,EnvironmentStore,ShellCacheStore,ProtectedEnvironmentAssets,util,url,pairingTarget}=globalThis.__registryKit;\nclass ScopedRecovery');
+ .replace('class ScopedRecovery','const {T3Client,SessionStore,EnvironmentStore,ShellCacheStore,ProtectedEnvironmentAssets,util,url,pairingTarget,pruneIssueSavedViewsForRemovedEnvironment}=globalThis.__registryKit;\nclass ScopedRecovery');
  const {EnvironmentRegistry}=await import(data(compile(source)+'\n//'+Math.random()));
  const registry=new EnvironmentRegistry('/synthetic');await registry.initialize();
- return {registry,records,Store,Assets,Directory,offline,slowRoutes,attempts,probes,backgrounds,getShellCache:()=>structuredClone(shellCacheData),setShellCache:v=>shellCacheData=structuredClone(v),getDirectory:()=>structuredClone(directory),setIdentity:v=>identity=v,fail:v=>failCommit=v};
+ return {registry,records,Store,Assets,Directory,offline,slowRoutes,attempts,probes,backgrounds,prunedViewCalls,failPruneViewsOnce:()=>{failPruneViews=true;},getShellCache:()=>structuredClone(shellCacheData),setShellCache:v=>shellCacheData=structuredClone(v),getDirectory:()=>structuredClone(directory),setIdentity:v=>identity=v,fail:v=>failCommit=v};
 }
 test('directory reuses known addresses, rejects duplicate identities at new addresses, and survives initialization',async()=>{
  const s=await setup();const a=await s.registry.add('https://a','code');
@@ -512,4 +513,27 @@ test('Finding #5: rapid FG -> BG -> FG while first resume() is pending chains a 
  resolvers[0]();
  await fgSlow;
  assert.equal(foregrounded,true);
+});
+
+test('Batch 7B Round 20 P2 #4: Failed saved-view prune during remove preserves deleting tombstone and retries cleanly on restart',async()=>{
+ const s=await setup();
+ const a=await s.registry.add('https://a','code');
+ s.setIdentity('env-b');
+ const b=await s.registry.add('https://b','code');
+ const aId=typeof a==='string'?a:a.localId;
+ const bId=typeof b==='string'?b:b.localId;
+
+ s.failPruneViewsOnce();
+ await assert.rejects(()=>s.registry.remove(aId),/prefs-disk/);
+ const dirAfterFail=s.getDirectory();
+ assert.equal(dirAfterFail.entries.some(e=>e.localId===aId&&e.deleting===true),true,'deleting tombstone must remain when saved-view prune fails');
+ assert.equal(s.prunedViewCalls.length,1);
+ assert.deepEqual(s.prunedViewCalls[0],{id:aId,remaining:[bId]});
+
+ // Restarting (reloading) retries finishRemoval and commits cleanly
+ await s.registry.reload();
+ const dirAfterRetry=s.getDirectory();
+ assert.equal(dirAfterRetry.entries.some(e=>e.localId===aId),false,'startup retry must finish removal after transient prune failure');
+ assert.equal(s.prunedViewCalls.length,2);
+ assert.deepEqual(s.prunedViewCalls[1],{id:aId,remaining:[bId]});
 });

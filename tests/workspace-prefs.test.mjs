@@ -2,16 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { DEFAULT_TERMINAL_FONT_SIZE } from '../entry/src/main/ets/protocol/Terminal.ts';
-import { composerUrl, r5Url } from './load-core.mjs';
+import { composerUrl, issuesUrl, r5Url } from './load-core.mjs';
 import { createRequire } from 'node:module';
 const ts = createRequire(import.meta.url)((process.env.DEVECO_HOME || '/Applications/DevEco-Studio.app/Contents') +
   '/sdk/default/openharmony/ets/build-tools/ets-loader/node_modules/typescript');
 const published = new Map();
 globalThis.AppStorage = { setOrCreate: (key, value) => published.set(key, value) };
 const source = (await readFile(new URL('../entry/src/main/ets/services/WorkspacePrefs.ets', import.meta.url), 'utf8'))
-  .replace("import { fileIo } from '@kit.CoreFileKit';", 'const fileIo = {};')
+  .replace("import { fileIo } from '@kit.CoreFileKit';", "const fileIo = { readTextSync: () => { const e = new Error('enoent'); e.code = 13900002; throw e; } };")
   .replace("import { BusinessError } from '@kit.BasicServicesKit';", '')
   .replace("'../protocol/Composer'", JSON.stringify(composerUrl))
+  .replace("'../protocol/Issues'", JSON.stringify(issuesUrl))
   .replace("'../protocol/R5'", JSON.stringify(r5Url))
   .replace("'../protocol/Terminal'", JSON.stringify(new URL('../entry/src/main/ets/protocol/Terminal.ts', import.meta.url).href));
 const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -25,7 +26,7 @@ test('R3 preferences validate grouping, sort, filter bounds and default omitted 
     projectFilterGroupingMode: 'repository_path',
     threadSortOrder: 'created_at', archivedSortOrder: 'oldest', workingShelfEnabled: true,
     useLastProjectForNewThreads: true, lastThreadProject: undefined,
-    workingShelfExpanded: false, snoozedShelfExpanded: false, settledShelfExpanded: false, followUpBehavior: 'steer', terminalFontSize: DEFAULT_TERMINAL_FONT_SIZE, codeFontSize: null, codeWordBreak: false, pullRequestHideTestFiles: false, sideThreadOpenTarget: 'panel', modelFavorites: [], pullRequestSavedViews: []
+    workingShelfExpanded: false, snoozedShelfExpanded: false, settledShelfExpanded: false, followUpBehavior: 'steer', terminalFontSize: DEFAULT_TERMINAL_FONT_SIZE, codeFontSize: null, codeWordBreak: false, pullRequestHideTestFiles: false, sideThreadOpenTarget: 'panel', modelFavorites: [], pullRequestSavedViews: [], issueSavedViews: [], homeReviewSubTab: 'pulls'
   });
   assert.throws(() => P.workspacePreferences({ schemaVersion: 2 }), /版本/);
   assert.throws(() => P.workspacePreferences({ schemaVersion: 1, projectGroupingMode: 'bad',
@@ -188,4 +189,71 @@ test('L3: sideThreadOpenTarget defaults panel, migrates legacy records, validate
   P.workspacePrefsStore.save = async () => { throw Error('disk'); };
   await assert.rejects(P.setSideThreadOpenTarget('panel'), /disk/);
   assert.equal(P.workspacePrefs.sideThreadOpenTarget, 'main');
+});
+
+test('saveIssueSavedView enforces the 32-view limit, allows updating existing views at capacity, and rejects invalid views', async () => {
+  const makeView = (id, name = `View ${id}`) => ({
+    id,
+    name,
+    query: '',
+    state: 'open',
+    involvement: 'all',
+    sort: 'updated',
+    labels: [],
+    assignee: null
+  });
+
+  await P.prepareWorkspacePreferences('/synthetic');
+  let saveCount = 0;
+  P.workspacePrefsStore.save = async () => { saveCount += 1; };
+
+  for (let i = 1; i <= 32; i += 1) {
+    await P.saveIssueSavedView(makeView(`iv-${i}`));
+  }
+  assert.equal(P.localIssueSavedViews().length, 32);
+  assert.equal(saveCount, 32);
+
+  // Saving a 33rd distinct view throws with limit 32 and touches neither memory nor disk.
+  await assert.rejects(
+    P.saveIssueSavedView(makeView('iv-33', 'Overflow View')),
+    /32/
+  );
+  assert.equal(saveCount, 32);
+  assert.equal(P.workspacePrefs.issueSavedViews.length, 32);
+  assert.deepEqual(
+    P.localIssueSavedViews().map(v => v.id),
+    Array.from({ length: 32 }, (_, i) => `iv-${i + 1}`)
+  );
+
+  // Updating an existing view (same id) at 32-view capacity still succeeds.
+  const updated = await P.saveIssueSavedView({
+    ...makeView('iv-1', 'Renamed View 1'),
+    query: 'regression',
+    labels: ['p1']
+  });
+  assert.equal(saveCount, 33);
+  assert.equal(updated.length, 32);
+  const found = P.localIssueSavedViews().find(v => v.id === 'iv-1');
+  assert.equal(found?.name, 'Renamed View 1');
+  assert.equal(found?.query, 'regression');
+  assert.deepEqual(found?.labels, ['p1']);
+
+  // Invalid view (e.g. blank name dropped by parser) throws without overwriting memory or disk.
+  await assert.rejects(
+    P.saveIssueSavedView(makeView('iv-1', '   ')),
+    /无效/
+  );
+  assert.equal(saveCount, 33);
+  assert.equal(P.localIssueSavedViews().length, 32);
+  assert.equal(P.localIssueSavedViews().find(v => v.id === 'iv-1')?.name, 'Renamed View 1');
+
+  await P.deleteIssueSavedView('iv-32');
+  assert.equal(P.localIssueSavedViews().length, 31);
+  const savesBeforeInvalidNew = saveCount;
+  await assert.rejects(
+    P.saveIssueSavedView(makeView('iv-invalid', '   ')),
+    /无效/
+  );
+  assert.equal(saveCount, savesBeforeInvalidNew);
+  assert.equal(P.localIssueSavedViews().length, 31);
 });

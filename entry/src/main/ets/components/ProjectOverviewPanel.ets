@@ -321,10 +321,12 @@ export struct ProjectOverviewPanel {
   @Prop @Watch('sync') groupKey: string = '';
   @Prop canOrganize: boolean = false;
   @Prop busy: boolean = false;
+  @Prop showIssuesEntry: boolean = false;
   @State draftName: string = '';
   connectionFor: (localId: string) => T3Client | undefined = () => undefined;
   onBack: () => void = () => {};
   onAddProject: () => void = () => {};
+  onOpenIssues: (localId: string, projectId: string, projectLabel: string) => void = () => {};
   onSelectGroup: (key: string) => void = () => {};
   onRename: (group: ProjectGroup, title: string) => void = () => {};
   onPin: (group: ProjectGroup, pinned: boolean) => void = () => {};
@@ -393,6 +395,28 @@ export struct ProjectOverviewPanel {
               .alignItems(VerticalAlign.Center)
               .padding({ left: 14, right: 14, top: Space.xs, bottom: Space.xs })
               .constraintSize({ minHeight: Sizes.formRowMin })
+            }
+
+            if (this.showIssuesEntry && this.group()?.representative) {
+              GroupCard({ title: '快捷入口' }) {
+                FormRow({
+                  kind: 'value',
+                  label: '查看项目议题',
+                  subtitle: '浏览、筛选与新建此项目的议题',
+                  value: '',
+                  valueMuted: true,
+                  chevron: true,
+                  disabled: this.busy,
+                  isFirst: true,
+                  onTap: () => {
+                    const group = this.group();
+                    const rep = group?.representative;
+                    if (group && rep) {
+                      this.onOpenIssues(rep.localId, rep.id, group.label);
+                    }
+                  }
+                })
+              }
             }
 
             GroupCard({ title: '名称' }) {

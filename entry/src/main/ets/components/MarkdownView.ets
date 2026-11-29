@@ -607,7 +607,7 @@ export struct MarkdownView {
                 Span(token.text).fontColor(this.tokenColor(token.kind))
               }, (token: CodeToken, tokenIndex: number) => tokenIndex + ':' + token.kind)
             }.fontFamily('monospace').fontSize(FontSize.mono).lineHeight(LineHeight.mono).width('100%')
-              .copyOption(CopyOptions.InApp)
+              .copyOption(this.selectable ? CopyOptions.InApp : CopyOptions.None)
           }, (tokens: CodeToken[], lineIndex: number) => String(lineIndex))
         }.width('100%').alignItems(HorizontalAlign.Start)
       } else {
@@ -619,7 +619,7 @@ export struct MarkdownView {
                   Span(token.text).fontColor(this.tokenColor(token.kind))
                 }, (token: CodeToken, tokenIndex: number) => tokenIndex + ':' + token.kind)
               }.fontFamily('monospace').fontSize(FontSize.mono).lineHeight(LineHeight.mono).constraintSize({ minHeight: LineHeight.mono })
-                .copyOption(CopyOptions.InApp)
+                .copyOption(this.selectable ? CopyOptions.InApp : CopyOptions.None)
             }, (tokens: CodeToken[], lineIndex: number) => String(lineIndex))
           }.alignItems(HorizontalAlign.Start)
         }.scrollable(ScrollDirection.Horizontal).align(Alignment.Start).width('100%')
@@ -754,7 +754,7 @@ export struct MarkdownView {
     } else if (block.kind === 'math') {
       Scroll() {
         Text(mathText(block.text)).fontFamily('monospace').fontSize(FontSize.body).padding(Space.sm)
-          .copyOption(CopyOptions.InApp)
+          .copyOption(this.selectable ? CopyOptions.InApp : CopyOptions.None)
       }.scrollable(ScrollDirection.Horizontal).align(Alignment.Start).width('100%')
         .backgroundColor($r('app.color.card')).borderRadius(Radius.tool).border({ width: 1, color: $r('app.color.border') })
     } else if (block.kind === 'hr') {

@@ -5,6 +5,7 @@ import { AppButton } from './ui/AppButton';
 import { FontSize, LineHeight, Radius, Sizes, Space, Weight } from '../common/Theme';
 import { WorktreeStoragePanel } from './WorktreeStoragePanel';
 import { SourceControlSettingsPanel } from './SourceControlSettingsPanel';
+import { IssueTrackerSettingsPanel } from './IssueTrackerSettingsPanel';
 import { systemShare } from '@kit.ShareKit';
 import { ServiceMaintenancePanel } from './ServiceMaintenancePanel';
 import { LabsSettingsPanel } from './LabsSettingsPanel';
@@ -37,6 +38,7 @@ const CODE_APPEARANCE_SEARCH = '外观 代码 字号 字体 差异 自动换行 
 const WORKTREE_SEARCH = '工作树 worktree 远程起点 远程分支 子模块 分支命名 前缀';
 const WORKTREE_STORAGE_SEARCH = '工作树存储 目录位置 自动清理规则 本地文件保护 worktree storage';
 const SOURCE_CONTROL_SEARCH = '源码管理 Git 克隆目录 布局 ghq 默认添加项目目录 自动拉取 Agent 署名 合并';
+const ISSUE_TRACKERS_SEARCH = '议题追踪器 议题 Issue Tracker Linear Jira API Token 凭证 项目绑定';
 
 @Component
 export struct SettingsPanel {
@@ -177,6 +179,7 @@ export struct SettingsPanel {
   onProjects: () => void = () => {};
   onArchive: () => void = () => {};
   onGrouping: (mode: string) => void = () => {};
+  onOpenExternalLink: (url: string) => void = () => {};
 
   private isFirstVisible(keywords: string[], index: number): boolean {
     for (let i = 0; i < index; i++) {
@@ -199,7 +202,8 @@ export struct SettingsPanel {
       '自动归整 Settle 闲置 合并 会话',
       '新任务 默认 权限 工作区 流式 浏览器',
       '最近项目 上次 使用项目 新任务 默认 last project',
-      '子会话 侧聊 子智能体 链接会话 打开方式 面板 主视图 sideThreadOpenTarget'
+      '子会话 侧聊 子智能体 链接会话 打开方式 面板 主视图 sideThreadOpenTarget',
+      ISSUE_TRACKERS_SEARCH
     ];
   }
 
@@ -284,6 +288,14 @@ export struct SettingsPanel {
         environmentLabel: this.connection ?
           this.environments.find((entry: EnvironmentEntry) => this.connectionFor(entry.localId) === this.connection)?.label || '' : '',
         onBack: () => this.section = '' })
+    } else if (this.section === 'issue-trackers') {
+      IssueTrackerSettingsPanel({
+        environments: this.environments,
+        projects: this.projects,
+        connectionFor: this.connectionFor,
+        onOpenExternalLink: this.onOpenExternalLink,
+        onBack: () => this.section = ''
+      })
     } else if (this.section === 'worktree-storage') {
       WorktreeStoragePanel({ connection: this.connection, settingsWriteAllowed: this.settingsWriteAllowed, onBack: () => this.section = '' })
     } else if (this.section === 'maintenance') {
@@ -582,6 +594,11 @@ export struct SettingsPanel {
                     this.isFirstVisible(this.workspaceSectionKeywords(), 8),
                     () => this.section = 'side-thread-open')
                 }
+                if (settingsMatch(this.query, ISSUE_TRACKERS_SEARCH)) {
+                  this.row('议题追踪器', 'Linear、Jira 凭证连接与项目绑定', '',
+                    this.isFirstVisible(this.workspaceSectionKeywords(), 9),
+                    () => this.section = 'issue-trackers')
+                }
               }.width('100%').backgroundColor($r('app.color.card')).borderRadius(Radius.card).clip(true)
             }
 
@@ -691,6 +708,7 @@ export struct SettingsPanel {
               !settingsMatch(this.query, '新任务 默认 权限 工作区 流式 浏览器') &&
               !settingsMatch(this.query, '最近项目 上次 使用项目 新任务 默认 last project') &&
               !settingsMatch(this.query, '子会话 侧聊 子智能体 链接会话 打开方式 面板 主视图 sideThreadOpenTarget') &&
+              !settingsMatch(this.query, ISSUE_TRACKERS_SEARCH) &&
               !settingsMatch(this.query, WORKTREE_SEARCH) && !settingsMatch(this.query, '通知 提醒 完成 任务 在线') &&
               !settingsMatch(this.query, 'Provider 模型 账号 登录') && !settingsMatch(this.query, '会话 后续消息 排队 引导') &&
               !settingsMatch(this.query, '键盘 快捷键') && !settingsMatch(this.query, '用量 限额 费用 usage') &&
