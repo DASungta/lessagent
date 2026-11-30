@@ -14,8 +14,8 @@
 <p>
   <img src="https://img.shields.io/badge/HarmonyOS_API-20%2B-0C4146?style=flat-square" alt="HarmonyOS API 20+" />
   <img src="https://img.shields.io/badge/ArkTS_%2B_ArkUI-Native-166B64?style=flat-square" alt="ArkTS + ArkUI Native" />
-  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.12-preview"><img src="https://img.shields.io/badge/Preview-v0.1.12--preview-22C9A8?style=flat-square" alt="Preview v0.1.12-preview" /></a>
-  <img src="https://img.shields.io/badge/Tests-774_passing-16A34A?style=flat-square" alt="774 Tests Passing" />
+  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.13-preview"><img src="https://img.shields.io/badge/Preview-v0.1.13--preview-22C9A8?style=flat-square" alt="Preview v0.1.13-preview" /></a>
+  <img src="https://img.shields.io/badge/Tests-1138_passing-16A34A?style=flat-square" alt="1138 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -60,15 +60,18 @@
 
 - **Multi-Environment Workbench & Thread Management**
   - Direct pairing over LAN, SSH, Tailnet, or loopback (manual entry, QR code scan, `lessagent://` and compatible `t3code://` deep links), peer-linked multi-environment management, plus optional T3 Connect (email / OTP / 2FA / SSO login, `OAuth + PKCE + DPoP`) or custom self-hosted Cloud Relay compatibility.
-  - Floating bottom bar (`Chats / Pull Requests / Usage / Settings`) paired with a quick **New Task** action; repository/path/flat thread grouping, search, environment & project filters, pin, snooze, settle, archive, multi-draft restoration, and model search / favorites / provider & legacy filters.
+  - Floating 5-tab bottom bar (`Chats / Pull Requests / Workflows / Usage / Settings`) with deduplicated needs-you workflow badge and quick **New Task** action; repository/path/flat thread grouping, search, environment & project filters, pin, snooze, settle, archive, multi-draft restoration, and model search / favorites / provider & legacy filters.
+- **Durable Workflows & Issue Tracking**
+  - Native **Workflows** tab with live multi-environment subscriptions (`workflows.subscribe`), `Needs You / Running / All` views, question-kind filtering, full step timeline (`quick` collapsible steps, `agent` summaries & fact pills, parallel groups, queue steps, nested child runs, draft-preserving interactive prompts, pause recovery, and cancellation), plus bidirectional Pull Request links.
+  - Native **Issues** workspace with cross-environment/project filtering (state, labels, assignees, search, and persisted Saved Views), issue creation/editing/comment threads, agent task launching, linked thread/PR/workflow navigation, and **Issue Trackers** account/binding settings.
 - **Native Chat, Composer & Rich Media Rendering**
-  - Pure ArkUI message timeline with turn-grouped collapsible work logs & checkpoints, subagent thread inspection, and tool approval / Agent feedback / secret request cards; bottom **floating status capsule** surfaces live run progress, subagents, queued prompts, and **browser-preview control status** with one-tap jump to the remote preview controller.
+  - Pure ArkUI message timeline with turn-grouped collapsible work logs & checkpoints, subagent thread inspection, and tool approval (with invisible/bidi anti-spoofing highlights & structured push hooks) / Agent feedback / secret request cards; bottom **floating status capsule** surfaces live run progress, subagents, queued prompts, and **browser-preview control status** with one-tap jump to the remote preview controller.
   - **1–6 line auto-growing scrollable composer** with unified **`@` context mentions** (recent & global threads, workspace files, connected environments, models, with clickable `t3-context://` references in messages), attachment thumbnail & file card preview strip, and built-in offline Chinese voice dictation.
-  - Native Markdown rendering (including nested/mixed ordered list numbering and chunked long-document rendering), syntax-highlighted code blocks (`8–18` font size and word wrap), LaTeX math, native ArkUI Mermaid diagrams (flowchart, sequence, class, and state diagrams), inline & fullscreen **HTML (`html_render`)** and **MCP App** sandbox views, plus media save & share.
+  - Native Markdown rendering (including nested/mixed ordered list numbering and chunked long-document rendering), syntax-highlighted code blocks (`8–18` font size and word wrap), LaTeX math, native ArkUI Mermaid diagrams (flowchart, sequence, class, and state diagrams), inline & fullscreen **HTML (`html_render`)** and **document-bound sandboxed MCP App** views, plus media save & share.
 - **Mobile Developer Toolbox**
-  - Workspace file browser and full-text search with multi-format preview (**Markdown, live/source HTML toggle, PDF, ZIP archive browsing, CSV/TSV tables, RTF, images/video/audio**) and background loading up to `8 MiB`; isolated preview scrolling prevents background scroll bleed and preserves chat scroll position upon return.
+  - Workspace file browser and full-text search with multi-format preview (**Markdown, live/source HTML toggle, encrypted PDF native password unlock, ZIP archive browsing, CSV/TSV tables, RTF, UTF-8 / GB18030 encoding switch, images/video/audio**) and streaming large-file loading; isolated preview scrolling prevents background scroll bleed and preserves chat scroll position upon return.
   - Line-selectable Diff viewer with word-level highlights and inline review comments, plus full Git workflows (status, stage, commit, branches, push/pull).
-  - GitHub Pull Requests reader / review / guide tour (`Viewed` tracking, Saved Views, auto-merge & stack merge, PR Agent actions), one-tap remote ANSI terminal in the chat top bar (with scrollback & copy), MCP OAuth sign-in, remote browser preview, and iOS Simulator / Android Emulator device preview.
+  - GitHub Pull Requests reader / review / guide tour (`Viewed` tracking, Saved Views, `headSha`-pinned guards, auto-merge & stack auto-merge, linked workflow runs & PR Agent actions), one-tap remote ANSI terminal in the chat top bar (with scrollback & copy), MCP OAuth sign-in, remote browser preview (with HTTP Auth & native `<select>` picker), and iOS Simulator / Android Emulator device preview.
 - **Design System & Native System Integration**
   - 112 symmetric Light/Dark semantic color tokens (`base/element/color.json` & `dark/element/color.json`) guarded by automated WCAG AA (`>= 4.5:1`) contrast tests.
   - Localized app identity (`简码` in Simplified Chinese, `LessAgent` in English), system share sheet integration to import images and files into task drafts, plus a `2×2` home-screen shortcut widget and launcher quick actions.
@@ -84,18 +87,20 @@
 | **Files, Diff, Git, PRs, Terminal & Preview** | Inside a chat, tap the terminal icon in the top bar for direct shell access, or open **More** (`···`) for Files (Markdown / HTML / PDF / ZIP / CSV / media), Diff, Git, Pull Requests, Browser Preview, and Device Preview. When an agent is driving a web page, tap the bottom **floating status capsule** to jump straight to the preview controller. |
 | **Import via system share sheet** | Pick an image or file in Gallery / Files → Share → **LessAgent** (`简码` in Chinese), verify the preview and target project, and save it as a draft. |
 | **Dictate drafts in Chinese** | Open **Tools → Voice Input** in the chat composer to transcribe spoken Chinese directly into the input box. |
-| **Code typography, projects, worktrees & schedules** | Switch to the **Settings** tab at the bottom to configure code font size (`8–18`) / word wrap, add projects, manage source control, override per-project worktree settings, create scheduled tasks, and switch themes. |
+| **Workflows & Issues** | Switch to the **Workflows** tab to track live runs and answer prompts; browse and manage **Issues** from project overview, PR/workflow links, or **Settings → Issue Trackers**. |
+| **Code typography, projects, worktrees & schedules** | Switch to the **Settings** tab at the bottom to configure code font size (`8–18`) / word wrap, Labs flags, Issue Trackers, add projects, manage source control, override per-project worktree settings, create scheduled tasks, and switch themes. |
 
 ## Development & Build
 
 ### Download Preview Sideload Package
 
-This project is currently in **Preview**. You can download the prebuilt **unsigned debug-mode HAP** (`lessagent-v0.1.12-preview-unsigned.hap`, with its `.sha256` checksum, bundle `com.dasungta.lessagent`, compatible with `HarmonyOS API 20+`) from [GitHub Releases (`v0.1.12-preview`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.12-preview). The corresponding `0.1.12 (13)` release package is also submitted to Huawei AppGallery Connect (AGC) invite testing.
+This project is currently in **Preview**. You can download the prebuilt **unsigned debug-mode HAP** (`lessagent-v0.1.13-preview-unsigned.hap`, with its `.sha256` checksum, bundle `com.dasungta.lessagent`, compatible with `HarmonyOS API 20+`) from [GitHub Releases (`v0.1.13-preview`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.13-preview). The corresponding `0.1.13 (14)` API 20+ signed release package is also built and verified locally.
 
-**Highlights in `v0.1.12-preview` (including `v0.1.11`):**
-- **Floating Capsule Browser-Control Indicator**: The bottom status capsule displays live remote browser preview / agent control state with one-tap jump to the preview controller.
-- **Scroll-Isolated File & HTML Previews**: Eliminated scroll bleed from Markdown, code, and HTML previews into the underlying chat list, restored native overscroll bounce, and preserved chat scroll position when returning from subpages.
-- **Upgraded Composer & Unified `@` Mentions**: Added a 1–6 line auto-growing scrollable composer with an attachment thumbnail/card preview strip, unified `@` mentions (`threads / files / environments / models` + clickable `t3-context://` links), accurate Markdown nested list numbering, and clean idle subagent dismissal.
+**Highlights in `v0.1.13-preview` (synced with upstream T3 Code Mobile v2.4.0):**
+- **Durable Workflows**: New 5th **Workflows** bottom tab with deduplicated needs-you badge, live multi-environment subscriptions, `Needs You / Running / All` & question-kind filters, full step timeline (`quick`, `agent`, `together`, `queue`, `ask`, child runs), draft-preserving verbatim answers, pause recovery, cancellation, Labs toggle, and bidirectional Pull Request links.
+- **Issues & Tracker Management**: Full issue lists, multi-axis filters & persisted Saved Views, issue details & comment threads, create/edit/labels/assignees flows, agent task launch, workflow/PR cross-links, and Settings → Issue Trackers management.
+- **Rich Previews, Power Policy & PR Enhancements**: Native password unlock for encrypted PDFs, UTF-8 / GB18030 Chinese text decoding & manual switcher, client-side idle heartbeat & foreground wake-up power policy, PR Stack auto-merge & safe cancellation, remote browser HTTP Auth & native `<select>` picker, and gesture-guarded HTML image zoom.
+- **Security & Isolation Hardening**: Unified signed-asset `relativeUrl` validation, document-bound `MessageChannel` MCP App iframe sandbox, anti-spoofing approval rendering & structured push hooks, `providers:manage` secret gating, and dialog-pinned PR `headSha` guards.
 
 > **Sideloading Note**: Devices reject unsigned HAPs as well as debug packages signed for another device's UDID. Sign unsigned packages with your own developer certificate/profile, or clone the repo and build with automatic signing for `com.dasungta.lessagent` in DevEco Studio.
 
@@ -111,7 +116,7 @@ This project is currently in **Preview**. You can download the prebuilt **unsign
 git clone https://github.com/DASungta/lessagent.git
 cd lessagent
 
-# Run all host unit tests and theme contrast checks (774/774)
+# Run all host unit tests and theme contrast checks (1138/1138)
 node --experimental-strip-types --test tests/*.test.mjs
 
 # Build the Debug HAP (override DevEco Studio path via DEVECO_HOME if needed)

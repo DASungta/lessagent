@@ -14,8 +14,8 @@
 <p>
   <img src="https://img.shields.io/badge/HarmonyOS_API-20%2B-0C4146?style=flat-square" alt="HarmonyOS API 20+" />
   <img src="https://img.shields.io/badge/ArkTS_%2B_ArkUI-Native-166B64?style=flat-square" alt="ArkTS + ArkUI Native" />
-  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.12-preview"><img src="https://img.shields.io/badge/Preview-v0.1.12--preview-22C9A8?style=flat-square" alt="Preview v0.1.12-preview" /></a>
-  <img src="https://img.shields.io/badge/Tests-774_passing-16A34A?style=flat-square" alt="774 Tests Passing" />
+  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.13-preview"><img src="https://img.shields.io/badge/Preview-v0.1.13--preview-22C9A8?style=flat-square" alt="Preview v0.1.13-preview" /></a>
+  <img src="https://img.shields.io/badge/Tests-1138_passing-16A34A?style=flat-square" alt="1138 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -60,15 +60,18 @@
 
 - **多环境工作台与会话管理**
   - 支持局域网 / SSH / Tailnet / 回环地址直连配对（手动输入、扫码、`lessagent://` 及兼容 `t3code://` 深链），支持多环境互链管理，并兼容接入上游 T3 Connect（邮箱 / OTP / 2FA / SSO 登录、`OAuth + PKCE + DPoP`）或自建云中继。
-  - 底部悬浮四栏（`会话 / 拉取请求 / 用量 / 设置`）与新建任务快捷入口；支持仓库、路径与平铺分组、全文搜索、环境与项目筛选、置顶、稍后提醒（Snooze）、Settle、归档、多草稿恢复，以及模型搜索、收藏与按 Provider / 旧模型筛选。
+  - 底部悬浮五栏（`会话 / 拉取请求 / 工作流 / 用量 / 设置`）与新建任务快捷入口，内置待处理工作流角标汇总；支持仓库、路径与平铺分组、全文搜索、环境与项目筛选、置顶、稍后提醒（Snooze）、Settle、归档、多草稿恢复，以及模型搜索、收藏与按 Provider / 旧模型筛选。
+- **持久化工作流（Durable Workflows）与议题系统（Issues）**
+  - 原生 **工作流** 标签页支持多环境实时订阅（`workflows.subscribe`）、`待你处理 / 运行中 / 全部` 三段视图、问题类型筛选、完整运行时间线（快速步折叠、`agent` 摘要与事实胶囊、并行组、排队、子运行下钻、开放提问交互与草稿保护、暂停恢复、取消运行），以及与 PR 详情双向关联跳转。
+  - 原生 **议题（Issues）** 系统支持跨环境/项目浏览与筛选（状态、标签、经办人、搜索与持久化已保存视图）、议题新建/编辑/评论流、发起智能体任务与关联会话/PR/工作流跳转，以及设置页中的 **议题追踪器（Issue Trackers）** 账号与项目绑定管理。
 - **原生会话、输入体验与富媒体渲染**
-  - 纯 ArkUI 对话消息流、按轮次分组的可折叠工作日志与检查点、子 Agent 线程查看、工具审批 / Agent 反馈 / 密钥请求卡片；底部**悬浮状态胶囊**实时展示运行进度、子智能体、消息队列与**网页操控状态**，支持一键跳转远端浏览器控制页。
+  - 纯 ArkUI 对话消息流、按轮次分组的可折叠工作日志与检查点、子 Agent 线程查看、工具审批（含不可见/控制字符反欺骗高亮与推送钩子展示）/ Agent 反馈 / 密钥请求卡片；底部**悬浮状态胶囊**实时展示运行进度、子智能体、消息队列与**网页操控状态**，支持一键跳转远端浏览器控制页。
   - 支持 **1–6 行自适应滚动输入框**、统一 **`@` 上下文提及**（近期与全局会话、工作区文件、已连环境、模型，支持气泡内点击跳转 `t3-context://`）、图片缩略图与文件卡片附件预览条，以及内置中文离线语音口述草稿。
-  - 原生支持 Markdown（含嵌套/混排列表标号与长文档分块渲染）、代码语法高亮（8–18 号字号与长行自动换行）、LaTeX 数学公式、原生 ArkUI Mermaid 图表（流程图、时序图、类图、状态图）、内联与全屏 **HTML（`html_render`）** 与 **MCP App** 沙箱预览，以及富媒体保存与分享。
+  - 原生支持 Markdown（含嵌套/混排列表标号与长文档分块渲染）、代码语法高亮（8–18 号字号与长行自动换行）、LaTeX 数学公式、原生 ArkUI Mermaid 图表（流程图、时序图、类图、状态图）、内联与全屏 **HTML（`html_render`）** 与 **文档绑定隔离沙箱 MCP App** 预览，以及富媒体保存与分享。
 - **移动端研发工具箱**
-  - 随时浏览工作区文件与全文检索，支持 **Markdown、HTML 实时/源码切换预览、PDF、ZIP 目录浏览、CSV/TSV 表格、RTF、图片 / 视频 / 音频** 等多格式预览与大文件（≤ 8 MiB）后台加载；文件与 HTML 预览支持独立原生滚动隔离，返回会话时保持原有阅读位置不跳顶。
+  - 随时浏览工作区文件与全文检索，支持 **Markdown、HTML 实时/源码切换预览、加密 PDF 原生密码解锁、ZIP 目录浏览、CSV/TSV 表格、RTF、GB18030 / UTF-8 中文编码切换、图片 / 视频 / 音频** 等多格式预览与大文件流式加载；文件与 HTML 预览支持独立原生滚动隔离，返回会话时保持原有阅读位置不跳顶。
   - 查看支持选行、行内词级高亮与行级评论的 Diff；执行 Git 状态检查 / 暂存 / 提交 / 分支切换 / 推送拉取。
-  - 支持 GitHub Pull Requests 阅读 / 评审 / Guide 导览（`Viewed` 已阅标记、Saved Views、自动合并与 Stack 整栈合并、PR Agent 快捷任务）、会话顶栏直达的远端 ANSI 终端（含回滚与复制）、MCP OAuth 登录、远端浏览器预览与 iOS Simulator / Android Emulator 设备预览。
+  - 支持 GitHub Pull Requests 阅读 / 评审 / Guide 导览（`Viewed` 已阅标记、Saved Views、`headSha` 钉扎防漂移、自动合并与 Stack 整栈自动合并、PR 关联工作流与 Agent 快捷任务）、会话顶栏直达的远端 ANSI 终端（含回滚与复制）、MCP OAuth 登录、远端浏览器预览（支持 HTTP 认证与原生下拉选择）与 iOS Simulator / Android Emulator 设备预览。
 - **设计系统与原生系统集成**
   - 内置 112 组深浅色对称语义颜色令牌（`base/element/color.json` 与 `dark/element/color.json`），WCAG AA（≥ 4.5:1）对比度由自动化测试守门。
   - 支持中英文多语言应用名（简体中文「简码」/ 英文 `LessAgent`）、系统分享面板直接导入图片与文本为任务草稿，并提供 `2×2` 桌面快捷卡片与图标长按快捷入口。
@@ -84,18 +87,20 @@
 | **文件、Diff、Git、PR、终端与预览** | 进入会话后，顶栏可直接打开「终端」，右上角「更多」可进入文件（含 HTML / PDF / ZIP / CSV / 音视频预览）、Diff、Git、拉取请求、浏览器预览与设备预览；Agent 操控网页时，点击底部**悬浮状态胶囊**即可一键跳转控制页。 |
 | **从系统分享导入附件** | 在相册或文件管理中选择文件 → 分享 →「简码」（英文环境为 **LessAgent**），核对预览并选择目标项目后存为草稿。 |
 | **中文语音口述草稿** | 在会话输入区打开「工具 → 语音输入」，语音识别完成后自动写入输入框。 |
-| **代码阅读、项目、工作树与定时任务** | 切换到底部「设置」标签页，按分组配置代码字号（8–18）/ 自动换行、添加项目、源码管理、工作树项目级覆盖、定时任务与深浅色主题。 |
+| **工作流与议题协作** | 切换到底部「工作流」标签页查看实时进度与回复待确认提问；在项目概览、PR / 工作流关联卡片或设置页「议题追踪器」中管理与跟进议题（Issues）。 |
+| **代码阅读、项目、工作树与定时任务** | 切换到底部「设置」标签页，按分组配置代码字号（8–18）/ 自动换行、实验功能（Labs）、议题追踪器、添加项目、源码管理、工作树项目级覆盖、定时任务与深浅色主题。 |
 
 ## 本地开发与构建
 
 ### 下载预览侧载包
 
-当前项目处于 **Preview** 阶段，可直接前往 [GitHub Releases (`v0.1.12-preview`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.12-preview) 下载预编译的 **未签名调试模式 HAP**（`lessagent-v0.1.12-preview-unsigned.hap`，附 `.sha256` 校验文件，包名 `com.dasungta.lessagent`，兼容 `HarmonyOS API 20+`）；同步构建的 `0.1.12 (13)` 正式发布包已提交至华为应用市场（AGC）邀请测试。
+当前项目处于 **Preview** 阶段，可直接前往 [GitHub Releases (`v0.1.13-preview`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.13-preview) 下载预编译的 **未签名调试模式 HAP**（`lessagent-v0.1.13-preview-unsigned.hap`，附 `.sha256` 校验文件，包名 `com.dasungta.lessagent`，兼容 `HarmonyOS API 20+`）；同步完成 `0.1.13 (14)` API 20+ 正式签名包验证。
 
-**`v0.1.12-preview` 近期更新要点（含 `v0.1.11`）：**
-- **悬浮胶囊网页操控标识**：会话底部悬浮状态胶囊实时展示远端浏览器预览与 Agent 操控状态，点击即可一键跳转浏览器控制页。
-- **文件与 HTML 预览滚动隔离**：修复 Markdown、代码、HTML 等预览页滚动穿透到底层会话列表及边缘阻尼异常，返回会话后完整保留当前浏览位置不再闪回顶部。
-- **输入体验与 `@` 提及升级**：支持 1–6 行自适应滚动输入与附件缩略图/文件卡片预览；新增会话 / 文件 / 环境 / 模型全量 `@` 提及与 `t3-context://` 点击跳转；修复 Markdown 嵌套列表标号与空闲子智能体状态残留。
+**`v0.1.13-preview` 近期更新要点（对齐上游 T3 Code Mobile v2.4.0）：**
+- **持久化工作流（Durable Workflows）**：新增五栏底栏「工作流」Tab 与待处理角标，支持多环境实时订阅、三段视图与问题类型筛选、完整 7 类步骤时间线、交互提问草稿保活与原样提交、暂停恢复/取消运行、实验室开关以及 PR 详情双向联动。
+- **议题系统（Issues）与追踪器管理**：完整接入议题列表、多维筛选与已保存视图、详情正文/评论流、新建与编辑、标签/经办人管理、一键发起 Agent 任务及设置页议题追踪器绑定管理。
+- **文件预览、省电与 PR 能力增强**：支持加密 PDF 原生密码解锁、UTF-8 / GB18030 中文文件编码切换、端侧空闲心跳与前景唤醒省电策略、PR Stack 自动合并与安全取消、远端浏览器 HTTP 认证与原生下拉选择，以及 HTML 大图手势点击缩放。
+- **安全与权限边界加固**：统一签名资产 `relativeUrl` 契约校验、MCP App 文档绑定 `MessageChannel` 隔离沙箱、审批卡不可见字符反欺骗高亮与推送钩子展示、`providers:manage` 密钥引用门禁与 PR `headSha` 钉扎防护。
 
 > **侧载说明**：出于系统安全机制，真机拒绝直接安装未签名包，而调试签名强绑定单台设备 UDID 与个人证书。下载未签名包后，请使用您自己的开发者账号注入调试签名后安装，或直接克隆源码在 DevEco Studio 中为 `com.dasungta.lessagent` 开启自动签名编译安装。
 
@@ -111,7 +116,7 @@
 git clone https://github.com/DASungta/lessagent.git
 cd lessagent
 
-# 运行全部宿主单元测试与主题对比度校验（774/774）
+# 运行全部宿主单元测试与主题对比度校验（1138/1138）
 node --experimental-strip-types --test tests/*.test.mjs
 
 # 构建 Debug HAP（可通过 DEVECO_HOME 指定 DevEco Studio 安装路径）
