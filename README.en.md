@@ -14,8 +14,8 @@
 <p>
   <img src="https://img.shields.io/badge/HarmonyOS_API-20%2B-0C4146?style=flat-square" alt="HarmonyOS API 20+" />
   <img src="https://img.shields.io/badge/ArkTS_%2B_ArkUI-Native-166B64?style=flat-square" alt="ArkTS + ArkUI Native" />
-  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.13-preview"><img src="https://img.shields.io/badge/Preview-v0.1.13--preview-22C9A8?style=flat-square" alt="Preview v0.1.13-preview" /></a>
-  <img src="https://img.shields.io/badge/Tests-1138_passing-16A34A?style=flat-square" alt="1138 Tests Passing" />
+  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.14-preview"><img src="https://img.shields.io/badge/Preview-v0.1.14--preview-22C9A8?style=flat-square" alt="Preview v0.1.14-preview" /></a>
+  <img src="https://img.shields.io/badge/Tests-1174_passing-16A34A?style=flat-square" alt="1174 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -66,7 +66,7 @@
   - Native **Issues** workspace with cross-environment/project filtering (state, labels, assignees, search, and persisted Saved Views), issue creation/editing/comment threads, agent task launching, linked thread/PR/workflow navigation, and **Issue Trackers** account/binding settings.
 - **Native Chat, Composer & Rich Media Rendering**
   - Pure ArkUI message timeline with turn-grouped collapsible work logs & checkpoints, subagent thread inspection, and tool approval (with invisible/bidi anti-spoofing highlights & structured push hooks) / Agent feedback / secret request cards; bottom **floating status capsule** surfaces live run progress, subagents, queued prompts, and **browser-preview control status** with one-tap jump to the remote preview controller.
-  - **1–6 line auto-growing scrollable composer** with unified **`@` context mentions** (recent & global threads, workspace files, connected environments, models, with clickable `t3-context://` references in messages), attachment thumbnail & file card preview strip, and built-in offline Chinese voice dictation.
+  - **1–6 line auto-growing scrollable composer** with unified **`@` context mentions** (recent & global threads, workspace files, connected environments, models, with clickable `t3-context://` references in messages), attachment thumbnail & file card preview strip, and **inline voice dictation** (live waveform, timer & captions, cross-page floating pill, smart caret insertion, on-device offline default plus optional authorized host batch/streaming models, cloud speech, and draft text cleanup).
   - Native Markdown rendering (including nested/mixed ordered list numbering and chunked long-document rendering), syntax-highlighted code blocks (`8–18` font size and word wrap), LaTeX math, native ArkUI Mermaid diagrams (flowchart, sequence, class, and state diagrams), inline & fullscreen **HTML (`html_render`)** and **document-bound sandboxed MCP App** views, plus media save & share.
 - **Mobile Developer Toolbox**
   - Workspace file browser and full-text search with multi-format preview (**Markdown, live/source HTML toggle, encrypted PDF native password unlock, ZIP archive browsing, CSV/TSV tables, RTF, UTF-8 / GB18030 encoding switch, images/video/audio**) and streaming large-file loading; isolated preview scrolling prevents background scroll bleed and preserves chat scroll position upon return.
@@ -86,21 +86,21 @@
 | **Search & filter threads** | Use the search or filter icon in the home top-right bar to search across threads or scope by environment and project. |
 | **Files, Diff, Git, PRs, Terminal & Preview** | Inside a chat, tap the terminal icon in the top bar for direct shell access, or open **More** (`···`) for Files (Markdown / HTML / PDF / ZIP / CSV / media), Diff, Git, Pull Requests, Browser Preview, and Device Preview. When an agent is driving a web page, tap the bottom **floating status capsule** to jump straight to the preview controller. |
 | **Import via system share sheet** | Pick an image or file in Gallery / Files → Share → **LessAgent** (`简码` in Chinese), verify the preview and target project, and save it as a draft. |
-| **Dictate drafts in Chinese** | Open **Tools → Voice Input** in the chat composer to transcribe spoken Chinese directly into the input box. |
+| **Inline voice dictation** | Tap the mic button directly in the chat composer to dictate without leaving context (auto-collapses into a floating pill when switching pages); configure host models, cloud providers, and text cleanup in **Settings → Voice Input** — results always stay editable drafts and never auto-send. |
 | **Workflows & Issues** | Switch to the **Workflows** tab to track live runs and answer prompts; browse and manage **Issues** from project overview, PR/workflow links, or **Settings → Issue Trackers**. |
-| **Code typography, projects, worktrees & schedules** | Switch to the **Settings** tab at the bottom to configure code font size (`8–18`) / word wrap, Labs flags, Issue Trackers, add projects, manage source control, override per-project worktree settings, create scheduled tasks, and switch themes. |
+| **Code typography, projects, worktrees & schedules** | Switch to the **Settings** tab at the bottom to configure code font size (`8–18`) / word wrap, Voice Input, Labs flags, Issue Trackers, add projects, manage source control, override per-project worktree settings, create scheduled tasks, and switch themes. |
 
 ## Development & Build
 
 ### Download Preview Sideload Package
 
-This project is currently in **Preview**. You can download the prebuilt **unsigned debug-mode HAP** (`lessagent-v0.1.13-preview-unsigned.hap`, with its `.sha256` checksum, bundle `com.dasungta.lessagent`, compatible with `HarmonyOS API 20+`) from [GitHub Releases (`v0.1.13-preview`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.13-preview). The corresponding `0.1.13 (14)` API 20+ signed release package is also built and verified locally.
+This project is currently in **Preview**. You can download the prebuilt **unsigned debug-mode HAP** (`lessagent-v0.1.14-preview-unsigned.hap`, with its `.sha256` checksum, bundle `com.dasungta.lessagent`, compatible with `HarmonyOS API 20+`) from [GitHub Releases (`v0.1.14-preview`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.14-preview). The corresponding `0.1.14 (15)` API 20+ signed release package is also built and verified locally.
 
-**Highlights in `v0.1.13-preview` (synced with upstream T3 Code Mobile v2.4.0):**
-- **Durable Workflows**: New 5th **Workflows** bottom tab with deduplicated needs-you badge, live multi-environment subscriptions, `Needs You / Running / All` & question-kind filters, full step timeline (`quick`, `agent`, `together`, `queue`, `ask`, child runs), draft-preserving verbatim answers, pause recovery, cancellation, Labs toggle, and bidirectional Pull Request links.
-- **Issues & Tracker Management**: Full issue lists, multi-axis filters & persisted Saved Views, issue details & comment threads, create/edit/labels/assignees flows, agent task launch, workflow/PR cross-links, and Settings → Issue Trackers management.
-- **Rich Previews, Power Policy & PR Enhancements**: Native password unlock for encrypted PDFs, UTF-8 / GB18030 Chinese text decoding & manual switcher, client-side idle heartbeat & foreground wake-up power policy, PR Stack auto-merge & safe cancellation, remote browser HTTP Auth & native `<select>` picker, and gesture-guarded HTML image zoom.
-- **Security & Isolation Hardening**: Unified signed-asset `relativeUrl` validation, document-bound `MessageChannel` MCP App iframe sandbox, anti-spoofing approval rendering & structured push hooks, `providers:manage` secret gating, and dialog-pinned PR `headSha` guards.
+**Highlights in `v0.1.14-preview` (End-to-End Voice Input Redesign):**
+- **Inline Recording Bar & Cross-Page Floating Pill**: Retires the fullscreen voice modal in favor of one-tap inline composer dictation with isolated waveform/timer/live-caption subscriptions, smart cursor/selection insertion, submission blocking across touch and hardware keyboards, a cross-page floating control pill, and token-based keep-awake across recording, remote transcription, and post-processing.
+- **Host Batch & `/ws/voice` Live Streaming Transcription**: Full T3 Code server speech protocol integration (single-allocation `DataView` binary PCM framing, per-endpoint timeouts, race-safe cancellation, 5-point multi-environment grant verification, no silent fallback to on-device when offline); supports 2-in-flight `/ws/voice` streaming captions with automatic S16 shadow-buffer fallback to batch upload on drop and 10-minute TTL no-re-record retry.
+- **Cloud Transcription, Text Cleanup & Voice Settings**: New **Settings → Voice Input** panel covering on-device / host / cloud (OpenAI, xAI, OpenRouter) selection, host model download & switching (`settings:write` fail-closed gated), per-provider privacy disclosures & API key/model setup, and draft-environment-scoped optional text cleanup (skip anytime or auto-fallback to raw transcript on error).
+- **Privacy Consent v2 & Real-Device Verification**: Upgraded privacy disclosure to v2 with updated 3-locale `microphone_reason` copy, verified through two rounds of Claude Opus 5.5 review, 1174/1174 host unit tests, and full end-to-end Huawei Mate 60 Pro testing.
 
 > **Sideloading Note**: Devices reject unsigned HAPs as well as debug packages signed for another device's UDID. Sign unsigned packages with your own developer certificate/profile, or clone the repo and build with automatic signing for `com.dasungta.lessagent` in DevEco Studio.
 
@@ -116,7 +116,7 @@ This project is currently in **Preview**. You can download the prebuilt **unsign
 git clone https://github.com/DASungta/lessagent.git
 cd lessagent
 
-# Run all host unit tests and theme contrast checks (1138/1138)
+# Run all host unit tests and theme contrast checks (1174/1174)
 node --experimental-strip-types --test tests/*.test.mjs
 
 # Build the Debug HAP (override DevEco Studio path via DEVECO_HOME if needed)

@@ -14,8 +14,8 @@
 <p>
   <img src="https://img.shields.io/badge/HarmonyOS_API-20%2B-0C4146?style=flat-square" alt="HarmonyOS API 20+" />
   <img src="https://img.shields.io/badge/ArkTS_%2B_ArkUI-Native-166B64?style=flat-square" alt="ArkTS + ArkUI Native" />
-  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.13-preview"><img src="https://img.shields.io/badge/Preview-v0.1.13--preview-22C9A8?style=flat-square" alt="Preview v0.1.13-preview" /></a>
-  <img src="https://img.shields.io/badge/Tests-1138_passing-16A34A?style=flat-square" alt="1138 Tests Passing" />
+  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.14-preview"><img src="https://img.shields.io/badge/Preview-v0.1.14--preview-22C9A8?style=flat-square" alt="Preview v0.1.14-preview" /></a>
+  <img src="https://img.shields.io/badge/Tests-1174_passing-16A34A?style=flat-square" alt="1174 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -66,7 +66,7 @@
   - 原生 **议题（Issues）** 系统支持跨环境/项目浏览与筛选（状态、标签、经办人、搜索与持久化已保存视图）、议题新建/编辑/评论流、发起智能体任务与关联会话/PR/工作流跳转，以及设置页中的 **议题追踪器（Issue Trackers）** 账号与项目绑定管理。
 - **原生会话、输入体验与富媒体渲染**
   - 纯 ArkUI 对话消息流、按轮次分组的可折叠工作日志与检查点、子 Agent 线程查看、工具审批（含不可见/控制字符反欺骗高亮与推送钩子展示）/ Agent 反馈 / 密钥请求卡片；底部**悬浮状态胶囊**实时展示运行进度、子智能体、消息队列与**网页操控状态**，支持一键跳转远端浏览器控制页。
-  - 支持 **1–6 行自适应滚动输入框**、统一 **`@` 上下文提及**（近期与全局会话、工作区文件、已连环境、模型，支持气泡内点击跳转 `t3-context://`）、图片缩略图与文件卡片附件预览条，以及内置中文离线语音口述草稿。
+  - 支持 **1–6 行自适应滚动输入框**、统一 **`@` 上下文提及**（近期与全局会话、工作区文件、已连环境、模型，支持气泡内点击跳转 `t3-context://`）、图片缩略图与文件卡片附件预览条，以及**原地内联语音输入**（实时波形、计时与字幕、跨页悬浮胶囊、光标精准插入，默认本机离线识别，可选授权宿主机本地模型批量/流式转写、云端转写与文本润色）。
   - 原生支持 Markdown（含嵌套/混排列表标号与长文档分块渲染）、代码语法高亮（8–18 号字号与长行自动换行）、LaTeX 数学公式、原生 ArkUI Mermaid 图表（流程图、时序图、类图、状态图）、内联与全屏 **HTML（`html_render`）** 与 **文档绑定隔离沙箱 MCP App** 预览，以及富媒体保存与分享。
 - **移动端研发工具箱**
   - 随时浏览工作区文件与全文检索，支持 **Markdown、HTML 实时/源码切换预览、加密 PDF 原生密码解锁、ZIP 目录浏览、CSV/TSV 表格、RTF、GB18030 / UTF-8 中文编码切换、图片 / 视频 / 音频** 等多格式预览与大文件流式加载；文件与 HTML 预览支持独立原生滚动隔离，返回会话时保持原有阅读位置不跳顶。
@@ -86,21 +86,21 @@
 | **搜索与筛选会话** | 点击首页右上角搜索图标检索会话，或点击筛选图标按环境与项目过滤。 |
 | **文件、Diff、Git、PR、终端与预览** | 进入会话后，顶栏可直接打开「终端」，右上角「更多」可进入文件（含 HTML / PDF / ZIP / CSV / 音视频预览）、Diff、Git、拉取请求、浏览器预览与设备预览；Agent 操控网页时，点击底部**悬浮状态胶囊**即可一键跳转控制页。 |
 | **从系统分享导入附件** | 在相册或文件管理中选择文件 → 分享 →「简码」（英文环境为 **LessAgent**），核对预览并选择目标项目后存为草稿。 |
-| **中文语音口述草稿** | 在会话输入区打开「工具 → 语音输入」，语音识别完成后自动写入输入框。 |
+| **原地语音口述草稿** | 在会话输入框右侧直接点击麦克风图标即可原地录音（不遮挡对话，切页自动收起为悬浮胶囊）；可在「设置 → 语音输入」按需切换宿主机模型、云端转写与文本润色，结果仅写入可编辑草稿。 |
 | **工作流与议题协作** | 切换到底部「工作流」标签页查看实时进度与回复待确认提问；在项目概览、PR / 工作流关联卡片或设置页「议题追踪器」中管理与跟进议题（Issues）。 |
-| **代码阅读、项目、工作树与定时任务** | 切换到底部「设置」标签页，按分组配置代码字号（8–18）/ 自动换行、实验功能（Labs）、议题追踪器、添加项目、源码管理、工作树项目级覆盖、定时任务与深浅色主题。 |
+| **代码阅读、项目、工作树与定时任务** | 切换到底部「设置」标签页，按分组配置代码字号（8–18）/ 自动换行、语音输入、实验功能（Labs）、议题追踪器、添加项目、源码管理、工作树项目级覆盖、定时任务与深浅色主题。 |
 
 ## 本地开发与构建
 
 ### 下载预览侧载包
 
-当前项目处于 **Preview** 阶段，可直接前往 [GitHub Releases (`v0.1.13-preview`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.13-preview) 下载预编译的 **未签名调试模式 HAP**（`lessagent-v0.1.13-preview-unsigned.hap`，附 `.sha256` 校验文件，包名 `com.dasungta.lessagent`，兼容 `HarmonyOS API 20+`）；同步完成 `0.1.13 (14)` API 20+ 正式签名包验证。
+当前项目处于 **Preview** 阶段，可直接前往 [GitHub Releases (`v0.1.14-preview`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.14-preview) 下载预编译的 **未签名调试模式 HAP**（`lessagent-v0.1.14-preview-unsigned.hap`，附 `.sha256` 校验文件，包名 `com.dasungta.lessagent`，兼容 `HarmonyOS API 20+`）；同步完成 `0.1.14 (15)` API 20+ 正式签名包构建与验证。
 
-**`v0.1.13-preview` 近期更新要点（对齐上游 T3 Code Mobile v2.4.0）：**
-- **持久化工作流（Durable Workflows）**：新增五栏底栏「工作流」Tab 与待处理角标，支持多环境实时订阅、三段视图与问题类型筛选、完整 7 类步骤时间线、交互提问草稿保活与原样提交、暂停恢复/取消运行、实验室开关以及 PR 详情双向联动。
-- **议题系统（Issues）与追踪器管理**：完整接入议题列表、多维筛选与已保存视图、详情正文/评论流、新建与编辑、标签/经办人管理、一键发起 Agent 任务及设置页议题追踪器绑定管理。
-- **文件预览、省电与 PR 能力增强**：支持加密 PDF 原生密码解锁、UTF-8 / GB18030 中文文件编码切换、端侧空闲心跳与前景唤醒省电策略、PR Stack 自动合并与安全取消、远端浏览器 HTTP 认证与原生下拉选择，以及 HTML 大图手势点击缩放。
-- **安全与权限边界加固**：统一签名资产 `relativeUrl` 契约校验、MCP App 文档绑定 `MessageChannel` 隔离沙箱、审批卡不可见字符反欺骗高亮与推送钩子展示、`providers:manage` 密钥引用门禁与 PR `headSha` 钉扎防护。
+**`v0.1.14-preview` 近期更新要点（语音输入全链路改造）：**
+- **原地内联录音与跨页悬浮胶囊**：下线旧版全屏语音页，直接在会话输入区一键启动内联录音条（独立订阅波形、计时与实时字幕，不遮挡上下文、不锁输入框、精准落位光标），切页自动切换为底部悬浮胶囊，全入口拦截录音期间误发，并自动管理录音与长转写期屏幕常亮。
+- **宿主机批量与 `/ws/voice` 实时流式转写**：完整接入上游 T3 Code 宿主机本地语音模型协议（单次分配 `DataView` 二进制帧、分端点超时、可中止取消、5 条件多环境授权隔离与离线不静默降级）；支持 `/ws/voice` 2-in-flight 实时流式字幕，录中或收尾断连自动以 S16 影子缓冲回退批量上传，切后台或失败保留 10 分钟 TTL 内存缓冲支持免重录重试。
+- **云端转写、文本润色与语音设置中心**：在「设置 → 语音输入」新增本机/宿主机/云端（OpenAI、xAI、OpenRouter）切换、宿主机模型下载与切换（`settings:write` 门控）、逐服务商隐私披露与 API Key/模型配置，以及仅发往草稿所属环境的定向文本润色（支持随时跳过或失败自动回退原文）。
+- **隐私合规升级（v2）与真机闭环验证**：隐私声明升级至 v2 并同步中英文麦克风用途说明，完成两轮跨模型代码严审、1174/1174 宿主单测以及华为 Mate 60 Pro 全链路真机实测。
 
 > **侧载说明**：出于系统安全机制，真机拒绝直接安装未签名包，而调试签名强绑定单台设备 UDID 与个人证书。下载未签名包后，请使用您自己的开发者账号注入调试签名后安装，或直接克隆源码在 DevEco Studio 中为 `com.dasungta.lessagent` 开启自动签名编译安装。
 
@@ -116,7 +116,7 @@
 git clone https://github.com/DASungta/lessagent.git
 cd lessagent
 
-# 运行全部宿主单元测试与主题对比度校验（1138/1138）
+# 运行全部宿主单元测试与主题对比度校验（1174/1174）
 node --experimental-strip-types --test tests/*.test.mjs
 
 # 构建 Debug HAP（可通过 DEVECO_HOME 指定 DevEco Studio 安装路径）
