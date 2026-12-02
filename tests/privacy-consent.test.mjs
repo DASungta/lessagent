@@ -85,8 +85,8 @@ test('privacy consent defaults to false, persists atomically on accept, and reje
     assert.equal(Privacy.preparePrivacyConsent(dir), true);
     assert.equal(Privacy.isPrivacyConsentAccepted(), true);
 
-    // Older version forces re-consent
-    fs.writeFileSync(savedPath, JSON.stringify({ schemaVersion: 1, acceptedVersion: 0, acceptedAt: '2025-01-01T00:00:00Z' }));
+    // Older version (including v1 from Phase 1) forces re-consent
+    fs.writeFileSync(savedPath, JSON.stringify({ schemaVersion: 1, acceptedVersion: 1, acceptedAt: '2025-01-01T00:00:00Z' }));
     assert.equal(Privacy.preparePrivacyConsent(dir), false);
     assert.equal(Privacy.isPrivacyConsentAccepted(), false);
 
@@ -99,7 +99,7 @@ test('privacy consent defaults to false, persists atomically on accept, and reje
   }
 });
 
-test('privacy consent text uses independent LessAgent / 简码 branding and explicit non-affiliation notice', () => {
+test('privacy consent text uses independent LessAgent / 简码 branding, upgrades to v2, and discloses host/cloud/cleanup voice flows', async () => {
   assert.match(Privacy.PRIVACY_POLICY_SUMMARY, /简码（LessAgent）/);
   assert.match(Privacy.PRIVACY_POLICY_DETAIL, /简码（LessAgent）/);
   assert.match(Privacy.PRIVACY_POLICY_DETAIL, /T3 Tools Inc\./);
@@ -107,4 +107,29 @@ test('privacy consent text uses independent LessAgent / 简码 branding and expl
   assert.match(Privacy.PRIVACY_POLICY_DETAIL, /非官方第三方/);
   assert.doesNotMatch(Privacy.PRIVACY_POLICY_SUMMARY, /T3 Harmony|T3 Code Harmony/);
   assert.doesNotMatch(Privacy.PRIVACY_POLICY_DETAIL, /T3 Harmony|T3 Code Harmony/);
+  assert.equal(Privacy.PRIVACY_CONSENT_VERSION, 2);
+  assert.match(Privacy.PRIVACY_POLICY_SUMMARY, /设备端离线/);
+  assert.match(Privacy.PRIVACY_POLICY_SUMMARY, /OpenAI.*xAI.*OpenRouter/);
+  assert.match(Privacy.PRIVACY_POLICY_SUMMARY, /文本润色/);
+  assert.match(Privacy.PRIVACY_POLICY_SUMMARY, /切回本机/);
+  assert.match(Privacy.PRIVACY_POLICY_DETAIL, /点击语音输入按钮并开始录音后/);
+  assert.match(Privacy.PRIVACY_POLICY_DETAIL, /默认使用本机设备端离线识别/);
+  assert.match(Privacy.PRIVACY_POLICY_DETAIL, /已配对宿主机环境/);
+  assert.match(Privacy.PRIVACY_POLICY_DETAIL, /OpenAI \/ xAI \/ OpenRouter/);
+  assert.match(Privacy.PRIVACY_POLICY_DETAIL, /文本润色/);
+  assert.match(Privacy.PRIVACY_POLICY_DETAIL, /随时切回/);
+  assert.doesNotMatch(Privacy.PRIVACY_POLICY_DETAIL, /进入「语音输入」页面/);
+
+  for (const locale of ['base', 'zh_CN', 'en_US']) {
+    const raw = JSON.parse(await readFile(new URL(`../entry/src/main/resources/${locale}/element/string.json`, import.meta.url), 'utf8'));
+    const mic = raw.string.find((item) => item.name === 'microphone_reason');
+    assert.ok(mic, `${locale} must define microphone_reason`);
+    if (locale === 'en_US') {
+      assert.match(mic.value, /on-device/i);
+      assert.match(mic.value, /paired environment/i);
+    } else {
+      assert.match(mic.value, /设备端离线/);
+      assert.match(mic.value, /已配对环境/);
+    }
+  }
 });

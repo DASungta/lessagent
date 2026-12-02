@@ -8,6 +8,8 @@ interface DraftFile { version: number; drafts: ComposerDraft[]; }
 // Draft bodies are not credentials, but they can contain user text; the file stays app-private.
 export class DraftStore {
   private path: string;
+  private saveTail: Promise<void> = Promise.resolve();
+  private saving: boolean = false;
   constructor(filesDir: string) { this.path = filesDir + '/r4-drafts-v1.json'; }
   async load(): Promise<ComposerDraft[]> {
     try {
@@ -19,7 +21,28 @@ export class DraftStore {
       throw new Error('草稿记录不可读或损坏，未覆盖原记录');
     }
   }
-  async save(drafts: ComposerDraft[]): Promise<void> {
+  save(drafts: ComposerDraft[]): Promise<void> {
+    const snapshot = drafts.slice();
+    const run = async (): Promise<void> => {
+      this.writeSync(snapshot);
+    };
+    const next = this.saving
+      ? this.saveTail.then(run)
+      : run();
+    this.saving = true;
+    const settled = next.then(
+      () => {
+        if (this.saveTail === settled) this.saving = false;
+      },
+      () => {
+        if (this.saveTail === settled) this.saving = false;
+      }
+    );
+    this.saveTail = settled;
+    return next;
+  }
+
+  private writeSync(drafts: ComposerDraft[]): void {
     const file: DraftFile = { version: 1, drafts: drafts.map(composerDraft) };
     const content = JSON.stringify(file);
     const temporary = this.path + '.tmp';

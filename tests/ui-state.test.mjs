@@ -24,7 +24,7 @@ const { pairingFormTarget, pairingOriginOf, parsePairingLink } = await import(da
 const ts=createRequire(import.meta.url)((process.env.DEVECO_HOME || '/Applications/DevEco-Studio.app/Contents')+'/sdk/default/openharmony/ets/build-tools/ets-loader/node_modules/typescript');
 const source=await readFile(new URL('../entry/src/main/ets/pages/Index.ets',import.meta.url),'utf8');
 const method=source.slice(source.indexOf('  private async send()'),source.indexOf('  private async stop()'));
-const code=ts.transpileModule("const followUpDelivery=globalThis.__uiFollowUpDelivery; const runStopRequested=globalThis.__uiRunStopRequested; const formatWorktreeLayoutError=globalThis.__uiFormatWorktreeLayoutError; const workspacePrefs={followUpBehavior:'steer'}; return class { "+method+' }',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+const code=ts.transpileModule("const followUpDelivery=globalThis.__uiFollowUpDelivery; const runStopRequested=globalThis.__uiRunStopRequested; const formatWorktreeLayoutError=globalThis.__uiFormatWorktreeLayoutError; const workspacePrefs={followUpBehavior:'steer'}; const voiceSession={blocksSubmission:()=>false}; return class { "+method+' }',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
 test('send acknowledgement clears only the submitted draft, preserving text typed while waiting',async()=>{
  for(const newer of ['', 'next task']) {
   let resolve;
@@ -414,17 +414,52 @@ test('preview reopens only a server tab belonging to the current thread',async()
  Object.assign(page,{ready:true,threadId:'t',selectedLocalId:'env',previewTabs:new Map(),panelOpen:true});
  await page.openPreview();assert.equal(page.page,'preview');assert.equal(page.previewTabs.get('env:t'),'good');assert.equal(page.previewAddress,'http://localhost:1234');assert.equal(page.previewAutoConnect,true);
 });
-test('voice only appends to the still-bound draft and never sends',()=>{
- const method=source.slice(source.indexOf('  private insertVoice('),source.indexOf('  private shareChanged('));
+test('voice draft host routes active prompt, background thread textDrafts without touching DraftStore, and background new-task drafts safely without sending',async()=>{
+ const { parseVoiceOwnerKey } = await import('../entry/src/main/ets/protocol/Voice.ts');
+ const method=source.slice(source.indexOf('  private readVoiceDraft('),source.indexOf('  private async startInlineVoiceInput('));
  const compiled=ts.transpileModule('return class { '+method+' }',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
- const Page=new Function('MAX_SHARED_TEXT_CHARS',compiled)(20);const page=new Page();let saves=0;
- Object.assign(page,{voiceTarget:'e:d',draftKey:()=> 'e:d',prompt:'old',page:'voice',scheduleDraftSave:()=>saves++,send(){throw Error('must not send')}});
- page.insertVoice('new');assert.equal(page.prompt,'old\nnew');assert.equal(saves,1);assert.equal(page.page,'chat');
- page.voiceTarget='other';page.insertVoice('bad');assert.equal(page.prompt,'old\nnew');assert.equal(saves,1);
- page.voiceTarget='e:d';page.insertVoice('x'.repeat(30));assert.equal(page.prompt,'old\nnew');assert.equal(saves,1);
+ const draftStoreSaves=[];
+ const mockDraftStore={async save(next){draftStoreSaves.push(next)}};
+ const Page=new Function('MAX_SHARED_TEXT_CHARS','parseVoiceOwnerKey','draftStore',compiled)(20,parseVoiceOwnerKey,mockDraftStore);
+ const page=new Page();
+ let saves=0; let caretPos=-1;
+ const bgContext=[{kind:'mention',contextId:'c1'}];
+ const bgDraftRecord={version:1,draftId:'d2',localId:'e',environmentId:'env1',projectId:'p1',text:'init',modelSelection:{instanceId:'c',model:'m'},runtimeMode:'auto',interactionMode:'default',workspace:{mode:'local',branch:'',worktreePath:'',startFromOrigin:true},attachments:[],context:[],updatedAt:1};
+ Object.assign(page,{
+  selectedLocalId:'e',draftMode:false,threadId:'t1',activeDraftId:'',
+  draftKey:()=> 'e\nT:t1',prompt:'old',composerCursor:3,composerSelectionEnd:3,
+  composerController:{caretPosition:(n)=>{caretPos=n}},
+  busy:false,unknown:false,
+  environmentEntries:[{localId:'e',deleting:false}],
+  scopedThreads:[{localId:'e',id:'t1'},{localId:'e',id:'t2'}],
+  textDrafts:new Map([['e\nT:t2','bg']]),
+  contextDrafts:new Map([['e\nT:t2',bgContext]]),
+  draftRecords:[bgDraftRecord],
+  scheduleDraftSave:()=>saves++,
+  send(){throw Error('must not send')}
+ });
+ // Active composer commit updates prompt + caret + scheduleDraftSave
+ assert.equal(page.commitVoiceDraft('e\nT:t1','old new',{start:7,end:7}),'committed');
+ assert.equal(page.prompt,'old new');assert.equal(page.composerCursor,7);assert.equal(caretPos,7);assert.equal(saves,1);
+ // Over-limit & busy/unknown guard
+ assert.equal(page.commitVoiceDraft('e\nT:t1','x'.repeat(30),{start:30,end:30}),'over-limit');
+ assert.equal(page.prompt,'old new');
+ page.busy=true;assert.equal(page.commitVoiceDraft('e\nT:t1','blocked',{start:7,end:7}),'busy');page.busy=false;
+ // Background thread draft writes ONLY textDrafts, preserves contextDrafts, never touches DraftStore
+ assert.equal(page.commitVoiceDraft('e\nT:t2','bg spoken',{start:9,end:9}),'committed');
+ assert.equal(page.textDrafts.get('e\nT:t2'),'bg spoken');
+ assert.equal(page.contextDrafts.get('e\nT:t2'),bgContext);
+ assert.equal(draftStoreSaves.length,0);
+ // Background new-task draft updates draftRecords and calls draftStore.save
+ assert.equal(page.commitVoiceDraft('e\nD:d2','init spoken',{start:11,end:11}),'committed');
+ assert.equal(page.draftRecords[0].text,'init spoken');
+ assert.equal(draftStoreSaves.length,1);
+ // Missing/deleted targets fail safely with draft-unavailable
+ assert.equal(page.commitVoiceDraft('e\nT:deleted','lost',{start:4,end:4}),'draft-unavailable');
+ assert.equal(page.commitVoiceDraft('e\nD:deleted','lost',{start:4,end:4}),'draft-unavailable');
 });
 test('notification click waits for initialization and rejects an old environment identity',async()=>{
- const method=source.slice(source.indexOf('  private async openNotificationTarget('),source.indexOf('  private insertVoice('));
+ const method=source.slice(source.indexOf('  private async openNotificationTarget('),source.indexOf('  private currentVoiceOwnerKey('));
  const compiled=ts.transpileModule('return class { '+method+' }',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
  const target={localId:'e',environmentId:'env',threadId:'t'};let clears=0,opened=0;
  const Page=new Function('peekNotificationTarget','clearNotificationTarget',compiled)(()=>target,()=>clears++);
@@ -825,7 +860,7 @@ test('worktree send stores recovery snapshot and restoreWorktreeDraft restores e
   source.indexOf('  private async forget(')
  );
  const compiled = ts.transpileModule(
-  "const followUpDelivery=globalThis.__uiFollowUpDelivery; const formatWorktreeLayoutError=globalThis.__uiFormatWorktreeLayoutError; const workspacePrefs={followUpBehavior:'steer'}; return class { " + method + '\n' + restoreMethod + ' }',
+  "const followUpDelivery=globalThis.__uiFollowUpDelivery; const formatWorktreeLayoutError=globalThis.__uiFormatWorktreeLayoutError; const workspacePrefs={followUpBehavior:'steer'}; const voiceSession={blocksSubmission:()=>false}; return class { " + method + '\n' + restoreMethod + ' }',
   { compilerOptions: { target: ts.ScriptTarget.ES2022 } }
  ).outputText;
 

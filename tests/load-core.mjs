@@ -106,3 +106,7 @@ export const pdfPreviewUrl = data(compile(pdfPreviewSource));
 const issuesSource = (await readFile(new URL('../entry/src/main/ets/protocol/Issues.ts', import.meta.url), 'utf8'))
   .replace("'./Wire'", JSON.stringify(wireUrl));
 export const issuesUrl = data(compile(issuesSource));
+
+const voiceProtocolSource = (await readFile(new URL('../entry/src/main/ets/protocol/VoiceProtocol.ts', import.meta.url), 'utf8'))
+  .replace("'./Wire'", JSON.stringify(wireUrl));
+export const voiceProtocolUrl = data(compile(voiceProtocolSource));

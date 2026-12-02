@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { cloudUrl } from './load-cloud.mjs';
-import { compile, data } from './load-core.mjs';
+import { compile, data, voiceProtocolUrl } from './load-core.mjs';
 const powerPolicyUrl = data(compile(await readFile(new URL('../entry/src/main/ets/protocol/PowerPolicy.ts', import.meta.url), 'utf8')));
 
 const endpoint = { httpBaseUrl: 'https://env.example.test', wsBaseUrl: 'wss://env.example.test/',
@@ -11,17 +11,39 @@ const endpoint = { httpBaseUrl: 'https://env.example.test', wsBaseUrl: 'wss://en
 async function load(handler) {
   const calls = [];
   class Failure extends Error {
-    constructor(status, value) { super('http ' + status); this.status = status; this.value = value; }
+    constructor(status, value, headers = {}, rawBody = '') {
+      super('http ' + status);
+      this.status = status;
+      this.value = value;
+      this.headers = headers;
+      this.rawBody = rawBody;
+    }
   }
   globalThis.__cloudConnection = {
     http: { RequestMethod: { GET: 'GET', POST: 'POST' } },
     url: { URL },
     cloudHttpFailure: Failure,
-    cloudHttp: async (url, method, headers, body, contentType) => {
-      calls.push({ url, method, headers: { ...headers }, body, contentType });
+    cloudHttp: async (url, method, headers, body, contentType, readTimeoutMs) => {
+      calls.push({ url, method, headers: { ...headers }, body, contentType, readTimeoutMs });
       const response = await handler(url, method, headers, body, calls);
-      if (response.error) throw new Failure(response.error.status, response.error.value);
+      if (response.error) throw new Failure(response.error.status, response.error.value, {}, response.error.rawBody || '');
       return { status: response.status || 200, value: response.value, headers: {} };
+    },
+    cloudHttpRaw: async (url, method, headers, body, contentType, readTimeoutMs, signal) => {
+      calls.push({ url, method, headers: { ...headers }, body, contentType, readTimeoutMs, signal, raw: true });
+      const response = await handler(url, method, headers, body, calls);
+      if (response.error) {
+        const rawBody = response.error.rawBody !== undefined
+          ? response.error.rawBody
+          : JSON.stringify(response.error.value || {});
+        throw new Failure(response.error.status, response.error.value || {}, {}, rawBody);
+      }
+      return {
+        status: response.status || 200,
+        value: response.value ?? {},
+        headers: {},
+        rawBody: response.rawBody ?? JSON.stringify(response.value ?? {})
+      };
     }
   };
   const source = (await readFile(new URL('../entry/src/main/ets/services/CloudConnection.ets', import.meta.url), 'utf8'))
@@ -29,8 +51,9 @@ async function load(handler) {
     .replace("import { url } from '@kit.ArkTS';", 'const { url } = globalThis.__cloudConnection;')
     .replace("from '../protocol/Wire';", 'from ' + JSON.stringify(new URL('../entry/src/main/ets/protocol/Wire.ts', import.meta.url).href) + ';')
     .replace("from '../protocol/Cloud';", 'from ' + JSON.stringify(cloudUrl) + ';')
-    .replace("import { CloudHttpFailure, CloudHttpResult, cloudHttp } from './CloudHttp';",
-      'const { CloudHttpFailure, cloudHttp } = { CloudHttpFailure: globalThis.__cloudConnection.cloudHttpFailure, cloudHttp: globalThis.__cloudConnection.cloudHttp };')
+    .replace("import { CloudHttpFailure, CloudHttpResult, cloudHttp, cloudHttpRaw } from './CloudHttp';",
+      'const { CloudHttpFailure, cloudHttp, cloudHttpRaw } = { CloudHttpFailure: globalThis.__cloudConnection.cloudHttpFailure, cloudHttp: globalThis.__cloudConnection.cloudHttp, cloudHttpRaw: globalThis.__cloudConnection.cloudHttpRaw };')
+    .replace("from '../protocol/VoiceProtocol';", 'from ' + JSON.stringify(voiceProtocolUrl) + ';')
     .replace("import { CloudRelay } from './CloudRelay';", 'const CloudRelay = Object;')
     .replace("import { CloudEnvironmentTokenStore } from '../storage/CloudStores';", 'const CloudEnvironmentTokenStore = Object;')
     .replace("import { DpopSigner } from './Dpop';", 'const DpopSigner = Object;')
@@ -241,4 +264,104 @@ test('CloudEnvironmentTransport.renew skips redundant exchange while cached toke
   } finally {
     Date.now = realNow;
   }
+});
+
+test('CloudEnvironmentTransport requestVoiceJson & requestBinary preserve structured EnvironmentHttpError, propagate readTimeoutMs, retry 401 once, and honor abort', async () => {
+  const VP = await import(voiceProtocolUrl);
+  let attempts = 0;
+  const ctx = await load(async (url, method, headers, body) => {
+    if (url.endsWith('/oauth/token')) {
+      return { value: { access_token: 'ENV_DPOP_' + (++attempts), token_type: 'DPoP', expires_in: 300 } };
+    }
+    if (url.endsWith('/api/voice/transcribe')) {
+      if (headers.Authorization === 'DPoP ENV_DPOP_1') {
+        return { error: { status: 401, value: { _tag: 'EnvironmentAuthInvalidError', code: 'auth_invalid', reason: 'invalid_credential' } } };
+      }
+      assert.ok(body instanceof ArrayBuffer);
+      return { value: { text: '云中继批量成功' } };
+    }
+    if (url.endsWith('/api/voice/cloud/openai/transcribe')) {
+      return {
+        error: {
+          status: 422,
+          value: { _tag: 'CloudSpeechError', provider: 'openai', reason: 'rejected-key' }
+        }
+      };
+    }
+    if (url.endsWith('/api/voice/cloud/openai/key')) {
+      return { status: 204, value: {}, rawBody: '' };
+    }
+    throw Error('unexpected ' + url);
+  });
+
+  // Binary upload retries 401 once and forwards 1,800,000ms readTimeoutMs
+  const pcm = new Uint8Array([1, 2, 3, 4]).buffer;
+  const res = await ctx.transport.requestBinary('/api/voice/transcribe', 'POST', pcm, 'application/octet-stream', VP.VOICE_ENV_INFERENCE_TIMEOUT_MS);
+  assert.deepEqual(res, { text: '云中继批量成功' });
+  const binaryCalls = ctx.calls.filter((c) => c.url.endsWith('/api/voice/transcribe'));
+  assert.equal(binaryCalls.length, 2);
+  assert.equal(binaryCalls[0].readTimeoutMs, 1800000);
+  assert.equal(binaryCalls[0].contentType, 'application/octet-stream');
+
+  // 422 CloudSpeechError preserved structurally
+  await assert.rejects(
+    ctx.transport.requestBinary('/api/voice/cloud/openai/transcribe', 'POST', pcm, 'application/octet-stream', VP.VOICE_CLOUD_TRANSCRIBE_TIMEOUT_MS),
+    (err) => {
+      assert.ok(err instanceof VP.EnvironmentHttpError);
+      assert.equal(err.status, 422);
+      assert.equal(err.tag, 'CloudSpeechError');
+      assert.equal(err.provider, 'openai');
+      assert.equal(err.reason, 'rejected-key');
+      return true;
+    }
+  );
+
+  // 204 No Content succeeds cleanly
+  const noContent = await ctx.transport.requestVoiceJson('/api/voice/cloud/openai/key', 'POST', JSON.stringify({ key: 'sk-123' }), VP.VOICE_CONTROL_TIMEOUT_MS);
+  assert.deepEqual(noContent, {});
+
+  // Already-aborted signal fails immediately with VoiceCancelledError
+  const abort = new VP.VoiceAbortController();
+  abort.abort();
+  await assert.rejects(
+    ctx.transport.requestVoiceJson('/api/voice/status', 'GET', '', VP.VOICE_CONTROL_TIMEOUT_MS, abort.signal),
+    (err) => err instanceof VP.VoiceCancelledError
+  );
+});
+
+test('P2-2: T3Client.httpJson preserves cloud relay 15000ms default timeout unless custom timeoutMs is explicitly passed', async () => {
+  const clientSource = await readFile(new URL('../entry/src/main/ets/services/T3Client.ets', import.meta.url), 'utf8');
+  const startIdx = clientSource.indexOf('  private async httpJson(');
+  const endIdx = clientSource.indexOf('  private async rawVoiceHttp(', startIdx);
+  assert.ok(startIdx > 0 && endIdx > startIdx);
+  const httpJsonMethod = clientSource.slice(startIdx, endIdx);
+
+  const cloudCalls = [];
+  const rawCalls = [];
+  const TestClient = new Function(compile('return class { ' + httpJsonMethod + ' }'))();
+  const instance = Object.assign(new TestClient(), {
+    cloud: {
+      async requestJson(path, method, body, json, extraHeaders, retry, readTimeoutMs = 15000) {
+        cloudCalls.push({ path, method, readTimeoutMs });
+        return { ok: true };
+      }
+    },
+    saved: undefined,
+    async rawHttpJson(base, path, method, body, auth, json, timeoutMs) {
+      rawCalls.push({ base, path, timeoutMs });
+      return { ok: true };
+    }
+  });
+
+  // Cloud call without explicit timeoutMs keeps CloudEnvironmentTransport's 15000ms default
+  await instance.httpJson('https://env.example.test', '/api/auth/session', 'GET', '', '', false, true);
+  assert.equal(cloudCalls[0].readTimeoutMs, 15000);
+
+  // Cloud call with explicit custom timeoutMs (e.g. 60000 for PR diff) forwards 60000ms
+  await instance.httpJson('https://env.example.test', '/api/pull-requests/diff', 'POST', '{}', '', true, true, 60000);
+  assert.equal(cloudCalls[1].readTimeoutMs, 60000);
+
+  // Direct call without explicit timeoutMs keeps direct 10000ms default
+  await instance.httpJson('http://127.0.0.1:3773', '/api/auth/session', 'GET', '', '', false, false);
+  assert.equal(rawCalls[0].timeoutMs, 10000);
 });

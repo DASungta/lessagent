@@ -103,9 +103,12 @@ test('resolveCompactEditorGeometry prefers measured slot and handles badge and z
  );
  const fallbackPlain=resolveCompactEditorGeometry({rowWidthVp:360,measuredSlotLeftVp:0,measuredSlotWidthVp:0,hasSendModeBadge:false});
  const fallbackBadge=resolveCompactEditorGeometry({rowWidthVp:360,measuredSlotLeftVp:0,measuredSlotWidthVp:0,hasSendModeBadge:true});
+ const fallbackExtraRight=resolveCompactEditorGeometry({rowWidthVp:360,measuredSlotLeftVp:0,measuredSlotWidthVp:0,hasSendModeBadge:false,hasExtraRightAction:true});
  assert.equal(fallbackPlain.leftVp,48);
  assert.ok(fallbackBadge.leftVp>fallbackPlain.leftVp);
  assert.ok(fallbackBadge.widthVp<fallbackPlain.widthVp);
+ assert.ok(fallbackExtraRight.widthVp<fallbackPlain.widthVp);
+ assert.equal(resolveCompactEditorGeometry({rowWidthVp:360,measuredSlotLeftVp:48,measuredSlotWidthVp:216,hasSendModeBadge:false,hasExtraRightAction:true}).widthVp,216);
  assert.equal(resolveCompactEditorGeometry({rowWidthVp:0,measuredSlotLeftVp:0,measuredSlotWidthVp:0,hasSendModeBadge:false}).widthVp,140);
 });
 

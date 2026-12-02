@@ -1,4 +1,15 @@
 import { DeviceStreamAccess, safeDeviceHubBase } from '../protocol/DevicePreview';
+import {
+  buildVoiceStreamUrl,
+  environmentHasTextGenerationModel,
+  EnvironmentHttpError,
+  parseEnvironmentHttpError,
+  VOICE_CONTROL_TIMEOUT_MS,
+  VoiceAbortSignal,
+  VoiceCancelledError,
+  VoiceHttpClient,
+  VoiceHttpMethod
+} from '../protocol/VoiceProtocol';
 import { composeMessageWithContexts, MentionFileEntry } from '../protocol/Mentions';
 import { ModelFavoriteEntry, modelFavoriteUpdatePatch, ModelSelection, parseProviderRuntimeModeLimits,
   ProviderRuntimeModeLimit, sameModelSelection, TaskSettings, launchTask, validateTaskSettings, queueCommand } from '../protocol/Composer';
@@ -425,13 +436,17 @@ export interface CloudTransport {
   cachedEndpoint?(): Promise<CloudEndpoint | undefined>;
   tokenExpiresAt?(): number;
   requestJson(path: string, method: http.RequestMethod, body?: string, json?: boolean,
-    extraHeaders?: Record<string, string>): Promise<Object>;
+    extraHeaders?: Record<string, string>, retry?: boolean, readTimeoutMs?: number): Promise<Object>;
+  requestVoiceJson?(path: string, method: http.RequestMethod, body?: string,
+    timeoutMs?: number, signal?: VoiceAbortSignal): Promise<Object>;
+  requestBinary?(path: string, method: http.RequestMethod, body: ArrayBuffer, contentType?: string,
+    timeoutMs?: number, signal?: VoiceAbortSignal): Promise<Object>;
   socketUrl(): Promise<string>;
   renew(): Promise<number>;
   reset(): Promise<void>;
 }
 
-export class T3Client {
+export class T3Client implements VoiceHttpClient {
   status: string = '未连接';
   lastConnectionError: string = '';
   networkOffline: boolean = false;
@@ -458,6 +473,7 @@ export class T3Client {
   private sessionAccessRevision: number = 0;
   cloud: CloudTransport | undefined = undefined;
   private cloudBase: string = '';
+  private cloudWsBase: string = '';
   private cloudEnvironmentId: string = '';
   private cloudRenewal: number = 0;
   private cloudRenewalFailures: number = 0;
@@ -1797,13 +1813,208 @@ export class T3Client {
 
   private async httpJson(base: string, path: string, method: http.RequestMethod,
     body: string = '', token: string = '', json: boolean = false,
-    cloudAuth: boolean = false, timeoutMs: number = 10000,
+    cloudAuth: boolean = false, timeoutMs?: number,
     extraHeaders?: Record<string, string>): Promise<Object> {
-    if (cloudAuth && this.cloud) return this.cloud.requestJson(path, method, body, json, extraHeaders);
-    if (token && this.saved && this.saved.kind === 'dpop' && this.saved.base === base) {
-      return this.directDpopHttpJson(base, path, method, body, json, timeoutMs, extraHeaders);
+    if (cloudAuth && this.cloud) {
+      return timeoutMs !== undefined
+        ? this.cloud.requestJson(path, method, body, json, extraHeaders, true, timeoutMs)
+        : this.cloud.requestJson(path, method, body, json, extraHeaders, true);
     }
-    return this.rawHttpJson(base, path, method, body, token ? 'Bearer ' + token : '', json, timeoutMs, extraHeaders);
+    const directTimeoutMs = timeoutMs !== undefined ? timeoutMs : 10000;
+    if (token && this.saved && this.saved.kind === 'dpop' && this.saved.base === base) {
+      return this.directDpopHttpJson(base, path, method, body, json, directTimeoutMs, extraHeaders);
+    }
+    return this.rawHttpJson(base, path, method, body, token ? 'Bearer ' + token : '', json, directTimeoutMs, extraHeaders);
+  }
+
+  private async rawVoiceHttp(
+    base: string,
+    path: string,
+    method: http.RequestMethod,
+    body: string | ArrayBuffer | undefined,
+    authorization: string,
+    contentType: string,
+    timeoutMs: number,
+    extraHeaders?: Record<string, string>,
+    signal?: VoiceAbortSignal
+  ): Promise<Object> {
+    if (signal && signal.aborted) throw new VoiceCancelledError();
+    const request = http.createHttp();
+    let unsubscribeAbort: (() => void) | undefined = undefined;
+    let destroyed = false;
+    const destroyOnce = (): void => {
+      if (destroyed) return;
+      destroyed = true;
+      try { request.destroy(); } catch (_) {}
+    };
+    try {
+      const headers: Record<string, string> = { 'Accept': 'application/json' };
+      if (authorization) headers['Authorization'] = authorization;
+      if (extraHeaders) {
+        for (const key of Object.keys(extraHeaders)) headers[key] = extraHeaders[key];
+      }
+      const options: http.HttpRequestOptions = withDirectProxyPolicy(base, {
+        method,
+        header: headers,
+        connectTimeout: Math.min(timeoutMs, 15000),
+        readTimeout: timeoutMs,
+        usingCache: false,
+        maxRedirects: 0,
+        expectDataType: http.HttpDataType.STRING
+      });
+      if (body !== undefined) {
+        if (typeof body === 'string') {
+          if (body.length > 0) {
+            options.extraData = body;
+            if (contentType) headers['Content-Type'] = contentType;
+          }
+        } else {
+          options.extraData = body;
+          headers['Content-Type'] = contentType || 'application/octet-stream';
+        }
+      }
+      const pending = request.request(base + path, options);
+      let response: http.HttpResponse;
+      if (signal) {
+        void pending.catch(() => {});
+        let rejectAbort: ((reason: Error) => void) | undefined = undefined;
+        const abortPromise = new Promise<http.HttpResponse>((_resolve, reject) => {
+          rejectAbort = reject;
+        });
+        unsubscribeAbort = signal.onAbort(() => {
+          destroyOnce();
+          if (rejectAbort) rejectAbort(new VoiceCancelledError() as Error);
+        });
+        response = await Promise.race([pending, abortPromise]);
+      } else {
+        response = await pending;
+      }
+      if (signal && signal.aborted) throw new VoiceCancelledError();
+      const rawBody = typeof response.result === 'string' ? response.result : '';
+      if (response.responseCode < 200 || response.responseCode >= 300) {
+        throw parseEnvironmentHttpError(response.responseCode, rawBody);
+      }
+      if (response.responseCode === 204 || !rawBody.trim()) {
+        const empty: Record<string, Object> = {};
+        return empty;
+      }
+      return JSON.parse(rawBody) as Object;
+    } catch (error) {
+      if (error instanceof VoiceCancelledError) throw error as VoiceCancelledError;
+      if (error instanceof EnvironmentHttpError) throw error as EnvironmentHttpError;
+      const code = (error as BusinessError).code;
+      throw new Error(formatHttpNetworkError(path, base, typeof code === 'number' ? code : undefined));
+    } finally {
+      if (unsubscribeAbort) {
+        unsubscribeAbort();
+        unsubscribeAbort = undefined;
+      }
+      destroyOnce();
+    }
+  }
+
+  private async directDpopVoiceHttp(
+    base: string,
+    path: string,
+    method: http.RequestMethod,
+    body: string | ArrayBuffer | undefined,
+    contentType: string,
+    timeoutMs: number,
+    signal?: VoiceAbortSignal
+  ): Promise<Object> {
+    if (signal && signal.aborted) throw new VoiceCancelledError();
+    const initial = this.saved;
+    if (!initial || initial.kind !== 'dpop' || initial.base !== base) {
+      throw new Error('没有此服务器的有效会话，请输入新配对凭据');
+    }
+    let session = await this.ensureDirectDpopToken(initial, undefined, true);
+    if (signal && signal.aborted) throw new VoiceCancelledError();
+    const send = async (current: SavedSession): Promise<Object> => {
+      const proof = await this.signDirectDpopProof(method as string, base + path, current.token);
+      if (signal && signal.aborted) throw new VoiceCancelledError();
+      const headers: Record<string, string> = { 'DPoP': proof };
+      return this.rawVoiceHttp(base, path, method, body, 'DPoP ' + current.token, contentType, timeoutMs, headers, signal);
+    };
+    try {
+      return await send(session);
+    } catch (error) {
+      if (error instanceof VoiceCancelledError) throw error as VoiceCancelledError;
+      if (!(error instanceof EnvironmentHttpError) || error.status !== 401) throw error as Error;
+      session = await this.ensureDirectDpopToken(session, session.token, true);
+      return send(session);
+    }
+  }
+
+  async voiceHttpJson(
+    path: string,
+    method: VoiceHttpMethod,
+    body: string = '',
+    timeoutMs: number = VOICE_CONTROL_TIMEOUT_MS,
+    signal?: VoiceAbortSignal
+  ): Promise<Object> {
+    if (signal && signal.aborted) throw new VoiceCancelledError();
+    const requestMethod = method === 'POST' ? http.RequestMethod.POST : http.RequestMethod.GET;
+    if (this.cloud) {
+      if (this.cloud.requestVoiceJson) {
+        return this.cloud.requestVoiceJson(path, requestMethod, body, timeoutMs, signal);
+      }
+      return this.cloud.requestJson(path, requestMethod, body, body.length > 0, undefined, true, timeoutMs);
+    }
+    const base = this.activeBase();
+    if (!base) throw new Error('环境未连接');
+    const token = this.saved?.token || '';
+    const contentType = body.length > 0 ? 'application/json' : '';
+    const bodyValue = body.length > 0 ? body : undefined;
+    if (token && this.saved && this.saved.kind === 'dpop' && this.saved.base === base) {
+      return this.directDpopVoiceHttp(base, path, requestMethod, bodyValue, contentType, timeoutMs, signal);
+    }
+    return this.rawVoiceHttp(base, path, requestMethod, bodyValue, token ? 'Bearer ' + token : '',
+      contentType, timeoutMs, undefined, signal);
+  }
+
+  async httpBinary(
+    path: string,
+    body: ArrayBuffer,
+    contentType: string = 'application/octet-stream',
+    timeoutMs: number = VOICE_CONTROL_TIMEOUT_MS,
+    signal?: VoiceAbortSignal
+  ): Promise<Object> {
+    if (signal && signal.aborted) throw new VoiceCancelledError();
+    if (this.cloud) {
+      if (this.cloud.requestBinary) {
+        return this.cloud.requestBinary(path, http.RequestMethod.POST, body, contentType, timeoutMs, signal);
+      }
+      throw new Error('当前中继连接不支持二进制语音上传');
+    }
+    const base = this.activeBase();
+    if (!base) throw new Error('环境未连接');
+    const token = this.saved?.token || '';
+    if (token && this.saved && this.saved.kind === 'dpop' && this.saved.base === base) {
+      return this.directDpopVoiceHttp(base, path, http.RequestMethod.POST, body, contentType, timeoutMs, signal);
+    }
+    return this.rawVoiceHttp(base, path, http.RequestMethod.POST, body, token ? 'Bearer ' + token : '',
+      contentType, timeoutMs, undefined, signal);
+  }
+
+  async voiceStreamUrl(signal?: VoiceAbortSignal): Promise<string> {
+    this.requireRpc();
+    if (signal && signal.aborted) throw new VoiceCancelledError();
+    const generation = this.generation;
+    const base = this.activeBase();
+    const result = record(await this.voiceHttpJson('/api/auth/websocket-ticket/media',
+      'POST', '', VOICE_CONTROL_TIMEOUT_MS, signal));
+    if (generation !== this.generation || base !== this.activeBase()) {
+      throw new Error('环境连接已变化，请重试');
+    }
+    const ticket = text(result.ticket);
+    let wsBase = this.cloudWsBase;
+    if (this.cloud && !wsBase && this.cloud.cachedEndpoint) {
+      try {
+        const cached = await this.cloud.cachedEndpoint();
+        if (cached && cached.wsBaseUrl) wsBase = cached.wsBaseUrl;
+      } catch (_) {}
+    }
+    return buildVoiceStreamUrl(base, this.cloud ? wsBase : undefined, ticket);
   }
 
   private captureDirectAddresses(config: Record<string, Object>): void {
@@ -1817,7 +2028,11 @@ export class T3Client {
     this.directAddresses = addresses;
   }
   private activeBase(): string { return this.saved?.base || this.cloudBase; }
-  private activeEnvironmentId(): string { return this.saved?.environmentId || this.cloudEnvironmentId; }
+  activeEnvironmentId(): string { return this.saved?.environmentId || this.cloudEnvironmentId; }
+  activeWsBase(): string { return this.cloudWsBase; }
+  hasConfiguredTextGenerationModel(): boolean {
+    return environmentHasTextGenerationModel(this.config, this.serverSettings);
+  }
   canListPeerLinks(): boolean { return this.ready && this.offersPeerLinks && peerAccessGranted(this.peerAccessState, false); }
   async refreshPeerAccess(): Promise<void> {
     const rpc = this.requireRpc(); const saved = this.saved;
@@ -2381,6 +2596,7 @@ export class T3Client {
     this.connectionsPending++;
     try {
       let base = '';
+      let wsBase = '';
       let descriptor: Record<string, Object> | undefined = undefined;
       if (transport.cachedEndpoint) {
         try {
@@ -2395,6 +2611,7 @@ export class T3Client {
             if (candidateEnv === transport.environmentId &&
               (!this.expectedEnvironmentId || candidateEnv === this.expectedEnvironmentId)) {
               base = candidateBase;
+              wsBase = cached.wsBaseUrl || '';
               descriptor = candidateDescriptor;
             }
           }
@@ -2406,6 +2623,7 @@ export class T3Client {
         const endpoint = await transport.endpoint();
         if (generation !== this.generation) return;
         base = serverBase(endpoint.httpBaseUrl);
+        wsBase = endpoint.wsBaseUrl || '';
         descriptor = validateDescriptor(await this.httpJson(base, '/.well-known/t3/environment', http.RequestMethod.GET));
         if (generation !== this.generation) return;
       }
@@ -2422,6 +2640,9 @@ export class T3Client {
       const target = await transport.socketUrl();
       if (generation !== this.generation) return;
       await this.finishConnection(target, environmentId, base, undefined, generation, false);
+      if (generation === this.generation && this.ready) {
+        this.cloudWsBase = wsBase || target;
+      }
     } catch (error) {
       if (generation === this.generation) {
         if (error instanceof ConnectApprovalPendingError) {
@@ -2985,6 +3206,7 @@ export class T3Client {
     this.sessionAccess = undefined;
     this.thread = undefined;
     this.cloudBase = '';
+    this.cloudWsBase = '';
     this.cloudEnvironmentId = '';
     clearInterval(this.timer);
     this.timer = 0;

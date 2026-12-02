@@ -22,7 +22,7 @@
     },
     {
       "name": "microphone_reason",
-      "value": "Used to transcribe speech on-device into an editable draft only after tapping start"
+      "value": "Used to record speech into an editable draft after tapping start; defaults to on-device offline recognition, or optionally sends audio to your authorized paired environment or cloud provider"
     }
   ]
 }

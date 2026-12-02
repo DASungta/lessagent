@@ -1,0 +1,1377 @@
+import { TopBar } from './ui/TopBar';
+import { GroupCard } from './ui/GroupCard';
+import { FormRow } from './ui/FormRow';
+import { AppButton } from './ui/AppButton';
+import { FontSize, LineHeight, Radius, Space } from '../common/Theme';
+import { EnvironmentEntry } from '../protocol/Environment';
+import { T3Client } from '../services/T3Client';
+import { voicePrefsStore } from '../storage/VoicePrefsStore';
+import {
+  CLOUD_SPEECH_PROVIDERS,
+  CloudSpeechKeys,
+  CloudSpeechModel,
+  CloudSpeechProvider,
+  cloudSpeechDisclosureText,
+  cloudSpeechLabel,
+  cloudSpeechProviderName,
+  defaultVoicePrefs,
+  EnvironmentHttpError,
+  EnvironmentSpeechModel,
+  EnvironmentSpeechStatus,
+  formatSpeechModelSize,
+  getSpeechModelDownloadOutcome,
+  isValidCloudSpeechApiKey,
+  isValidCloudSpeechModelId,
+  VoiceAbortController,
+  VoiceCancelledError,
+  VoiceCloudDestination,
+  VoiceEnvironmentDestination,
+  VoiceGrant,
+  VoicePrefs
+} from '../protocol/VoiceProtocol';
+import {
+  cancelVoiceModelDownload,
+  downloadVoiceModel,
+  fetchCloudSpeechKeys,
+  fetchCloudSpeechModels,
+  fetchVoiceModels,
+  fetchVoiceStatus,
+  selectVoiceModel,
+  setCloudSpeechKey
+} from '../services/VoiceTransporters';
+
+const MODEL_POLL_INTERVAL_MS: number = 1500;
+const OPENROUTER_MODEL_PREVIEW_COUNT: number = 8;
+
+@Component
+export struct VoiceSettingsPanel {
+  @Prop environments: EnvironmentEntry[] = [];
+  @Prop activeLocalId: string = '';
+  @Prop @Watch('onEnvStateChanged') envStateKey: string = '';
+  @StorageLink('t3Foreground') @Watch('onForegroundChanged') appForeground: boolean = true;
+  connectionFor: (localId: string) => T3Client | undefined = () => undefined;
+  onBack: () => void = () => {};
+
+  @State private subPage: string = '';
+  @State private audioGrant: VoiceGrant | null = null;
+  @State private cleanupGrant: string | null = null;
+  @State private cleanupSwitchOn: boolean = false;
+  @State private prefs: VoicePrefs = defaultVoicePrefs();
+  @State private accessRevision: number = 0;
+  @State private notice: string = '';
+  @State private error: string = '';
+
+  // Host voice status & model management (Phase 2a / 2b)
+  @State private hostLoading: boolean = false;
+  @State private hostStatus: EnvironmentSpeechStatus | null = null;
+  @State private hostModels: EnvironmentSpeechModel[] = [];
+  @State private hostError: string = '';
+  @State private busyModelId: string = '';
+  @State private downloadingModelId: string = '';
+
+  // Cloud voice configuration (Phase 3)
+  @State private cloudTargetLocalId: string = '';
+  @State private cloudKeysLoading: boolean = false;
+  @State private cloudKeys: CloudSpeechKeys | null = null;
+  @State private cloudError: string = '';
+  @State private editingProvider: CloudSpeechProvider = 'openai';
+  @State private apiKeyDraft: string = '';
+  @State private cloudSaving: boolean = false;
+  @State private openRouterModelsLoading: boolean = false;
+  @State private openRouterModels: CloudSpeechModel[] = [];
+  @State private openRouterQuery: string = '';
+  @State private openRouterSelectedModel: string = '';
+  @State private openRouterShowAll: boolean = false;
+
+  private unsubscribePrefs: (() => void) | undefined = undefined;
+  private hostTargetRev: number = 0;
+  private hostTargetKey: string = '';
+  private hostRequestRev: number = 0;
+  private cloudRequestRev: number = 0;
+  private openRouterRequestRev: number = 0;
+  private pollTimer: number = -1;
+  private pollingInFlight: boolean = false;
+  private downloadAbort: VoiceAbortController | undefined = undefined;
+  private cleanupPromptOpen: boolean = false;
+  private alive: boolean = false;
+
+  aboutToAppear(): void {
+    this.alive = true;
+    this.syncFromStore();
+    if (voicePrefsStore) {
+      this.unsubscribePrefs = voicePrefsStore.subscribe(() => {
+        if (!this.alive) return;
+        this.syncFromStore();
+      });
+    }
+    this.refreshSelectedHostData();
+  }
+
+  aboutToDisappear(): void {
+    this.alive = false;
+    this.invalidateHostTarget();
+    if (this.unsubscribePrefs) {
+      this.unsubscribePrefs();
+      this.unsubscribePrefs = undefined;
+    }
+  }
+
+  private grantTargetKey(grant: VoiceGrant | null): string {
+    if (!grant) return '';
+    return grant.destination.kind + ':' + grant.destination.localId + ':' + grant.destination.environmentId;
+  }
+
+  private invalidateHostTarget(): void {
+    ++this.hostTargetRev;
+    ++this.hostRequestRev;
+    this.stopPolling();
+    if (this.downloadAbort) {
+      this.downloadAbort.abort();
+      this.downloadAbort = undefined;
+    }
+    this.busyModelId = '';
+    this.downloadingModelId = '';
+  }
+
+  private isHostTargetCurrent(targetRev: number, localId: string, environmentId: string): boolean {
+    if (!this.alive || targetRev !== this.hostTargetRev) return false;
+    const current = this.grantedEntry();
+    return !!current && current.localId === localId && current.environmentId === environmentId &&
+      this.audioGrant !== null && this.audioGrant.destination.kind === 'environment';
+  }
+
+  private syncFromStore(): void {
+    const prevKey = this.hostTargetKey;
+    if (!voicePrefsStore) {
+      this.audioGrant = null;
+      this.cleanupGrant = null;
+      this.prefs = defaultVoicePrefs();
+    } else {
+      this.audioGrant = voicePrefsStore.getAudioGrant();
+      this.cleanupGrant = voicePrefsStore.getCleanupGrant();
+      this.prefs = voicePrefsStore.getPrefs();
+    }
+    this.cleanupSwitchOn = this.cleanupGrant !== null || this.cleanupPromptOpen;
+    const nextKey = this.grantTargetKey(this.audioGrant);
+    if (nextKey !== prevKey) {
+      this.hostTargetKey = nextKey;
+      this.invalidateHostTarget();
+      this.hostStatus = null;
+      this.hostModels = [];
+      this.hostError = '';
+      this.hostLoading = false;
+    }
+  }
+
+  private envReactiveStamp(): string {
+    return this.envStateKey + ':' + String(this.accessRevision);
+  }
+
+  private refreshSessionAccessFor(conn: T3Client | undefined): void {
+    if (!conn || !conn.ready || typeof conn.refreshSessionAccess !== 'function') return;
+    void conn.refreshSessionAccess().then(() => {
+      if (this.alive) this.accessRevision += 1;
+    }).catch(() => {});
+  }
+
+  private onEnvStateChanged(): void {
+    if (!this.alive) return;
+    const entry = this.grantedEntry();
+    if (!entry || !this.supportsHostLocal(entry)) {
+      if (this.hostStatus !== null || this.hostModels.length > 0) {
+        this.stopPolling();
+        this.hostStatus = null;
+        this.hostModels = [];
+        this.hostError = '';
+        this.hostLoading = false;
+      }
+      return;
+    }
+    if (this.subPage === '' && this.audioGrant !== null && this.audioGrant.destination.kind === 'environment' &&
+      this.hostStatus === null && !this.hostLoading && this.hostError.length === 0) {
+      this.refreshSelectedHostData();
+    }
+  }
+
+  private onForegroundChanged(): void {
+    if (!this.alive) return;
+    if (!this.appForeground) {
+      this.stopPolling();
+      return;
+    }
+    const granted = this.grantedEntry();
+    if (granted) this.refreshSessionAccessFor(this.clientForEntry(granted));
+    if (this.subPage === 'cloud' || this.subPage === 'cloud-detail') {
+      const target = this.cloudTargetEntry();
+      if (target) this.refreshSessionAccessFor(this.clientForEntry(target));
+    } else if (this.audioGrant !== null && this.audioGrant.destination.kind === 'environment') {
+      this.refreshSelectedHostData();
+    }
+  }
+
+  private visibleEnvironments(): EnvironmentEntry[] {
+    return this.environments.filter((entry: EnvironmentEntry) => !entry.deleting && !entry.pendingBase);
+  }
+
+  private entryByLocalId(localId: string): EnvironmentEntry | undefined {
+    if (!localId) return undefined;
+    return this.visibleEnvironments().find((entry: EnvironmentEntry) => entry.localId === localId);
+  }
+
+  private grantedEntry(): EnvironmentEntry | undefined {
+    if (!this.audioGrant) return undefined;
+    const dest = this.audioGrant.destination;
+    return this.visibleEnvironments().find(
+      (entry: EnvironmentEntry) => entry.localId === dest.localId && entry.environmentId === dest.environmentId
+    );
+  }
+
+  private clientForEntry(entry: EnvironmentEntry | undefined): T3Client | undefined {
+    const _stamp = this.envReactiveStamp();
+    if (_stamp.length < 0) return undefined;
+    if (!entry || !entry.enabled) return undefined;
+    const conn = this.connectionFor(entry.localId);
+    if (!conn || !conn.ready) return undefined;
+    if (conn.activeEnvironmentId() !== entry.environmentId) return undefined;
+    return conn;
+  }
+
+  private supportsHostLocal(entry: EnvironmentEntry): boolean {
+    const conn = this.clientForEntry(entry);
+    return !!conn && conn.canScope('orchestration:operate') !== false && conn.supports('voiceTranscription');
+  }
+
+  private supportsHostCloud(entry: EnvironmentEntry): boolean {
+    const conn = this.clientForEntry(entry);
+    return !!conn && conn.canScope('orchestration:operate') !== false && conn.supports('cloudVoiceTranscription');
+  }
+
+  private canManageSettings(entry: EnvironmentEntry | undefined): boolean {
+    const conn = this.clientForEntry(entry);
+    if (!conn) return false;
+    // Fail closed until settings:write is explicitly granted.
+    return conn.canScope('settings:write') === true;
+  }
+
+  private environmentSubtitle(entry: EnvironmentEntry): string {
+    const _stamp = this.envReactiveStamp();
+    if (_stamp.length < 0) return '';
+    if (!entry.enabled) return '环境已禁用';
+    const conn = this.connectionFor(entry.localId);
+    if (!conn || !conn.ready) return '未连接';
+    if (conn.activeEnvironmentId() !== entry.environmentId) return '环境身份校验中';
+    if (conn.canScope('orchestration:operate') === false) return '缺少操作权限（orchestration:operate）';
+    const localOk = conn.supports('voiceTranscription');
+    const cloudOk = conn.supports('cloudVoiceTranscription');
+    if (localOk && cloudOk) return '已连接 · 支持宿主机本地模型与云端转写';
+    if (localOk) return '已连接 · 支持宿主机本地模型';
+    if (cloudOk) return '已连接 · 仅支持云端转写';
+    return '当前服务端版本暂不支持语音转写';
+  }
+
+  private isEntryGranted(entry: EnvironmentEntry): boolean {
+    if (!this.audioGrant) return false;
+    return this.audioGrant.destination.localId === entry.localId &&
+      this.audioGrant.destination.environmentId === entry.environmentId;
+  }
+
+  private async chooseOnDevice(): Promise<void> {
+    if (!voicePrefsStore) return;
+    this.error = '';
+    this.notice = '';
+    this.hostTargetKey = '';
+    this.invalidateHostTarget();
+    try {
+      await voicePrefsStore.setAudioDestination(null);
+      this.hostStatus = null;
+      this.hostModels = [];
+      this.hostError = '';
+      this.notice = '已切回本机（端侧离线）';
+    } catch (err) {
+      this.error = err instanceof Error ? err.message : '保存转写位置失败';
+    }
+  }
+
+  private confirmAndSelectHost(entry: EnvironmentEntry): void {
+    const dest = this.audioGrant ? this.audioGrant.destination : null;
+    if (dest && dest.kind === 'environment' && dest.localId === entry.localId &&
+      dest.environmentId === entry.environmentId) {
+      return;
+    }
+    const alreadyAuthorizedHost = dest !== null &&
+      dest.localId === entry.localId &&
+      dest.environmentId === entry.environmentId;
+    if (alreadyAuthorizedHost) {
+      void this.applyEnvironmentDestination(entry);
+      return;
+    }
+    AlertDialog.show({
+      title: '将语音发送至「' + entry.label + '」？',
+      message: '录音将通过加密通道发送至已配对宿主机「' + entry.label + '」进行语音转写，不经开发者后台，结果仅写入草稿、永不自动发送。您可随时切回「本机（端侧离线）」。',
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: {
+        value: '使用此环境',
+        action: () => { void this.applyEnvironmentDestination(entry); }
+      }
+    });
+  }
+
+  private async applyEnvironmentDestination(entry: EnvironmentEntry): Promise<void> {
+    if (!voicePrefsStore) return;
+    const currentDest = this.audioGrant ? this.audioGrant.destination : null;
+    if (currentDest && currentDest.kind === 'environment' &&
+      currentDest.localId === entry.localId &&
+      currentDest.environmentId === entry.environmentId) {
+      this.refreshSelectedHostData();
+      return;
+    }
+    this.error = '';
+    this.notice = '';
+    this.invalidateHostTarget();
+    try {
+      const dest: VoiceEnvironmentDestination = {
+        kind: 'environment',
+        localId: entry.localId,
+        environmentId: entry.environmentId
+      };
+      await voicePrefsStore.setAudioDestination(dest);
+      this.notice = '已切换至宿主机「' + entry.label + '」';
+      this.refreshSelectedHostData();
+    } catch (err) {
+      this.error = err instanceof Error ? err.message : '保存转写目标失败';
+    }
+  }
+
+  private refreshSelectedHostData(): void {
+    this.stopPolling();
+    const nextKey = this.grantTargetKey(this.audioGrant);
+    if (nextKey !== this.hostTargetKey) {
+      this.hostTargetKey = nextKey;
+      this.invalidateHostTarget();
+    }
+    const targetRev = this.hostTargetRev;
+    const rev = ++this.hostRequestRev;
+    const entry = this.grantedEntry();
+    const conn = this.clientForEntry(entry);
+    if (!entry || !conn || !conn.supports('voiceTranscription') ||
+      !this.audioGrant || this.audioGrant.destination.kind !== 'environment') {
+      this.hostStatus = null;
+      this.hostModels = [];
+      this.hostError = '';
+      this.hostLoading = false;
+      return;
+    }
+    this.refreshSessionAccessFor(conn);
+    this.hostLoading = true;
+    this.hostError = '';
+    void this.loadHostData(conn, targetRev, rev, entry.localId, entry.environmentId);
+  }
+
+  private async loadHostData(
+    conn: T3Client,
+    targetRev: number,
+    rev: number,
+    localId: string,
+    environmentId: string
+  ): Promise<void> {
+    const statusPromise = fetchVoiceStatus(conn);
+    const modelsPromise = fetchVoiceModels(conn, false);
+    void modelsPromise.catch(() => {});
+    try {
+      const status = await statusPromise;
+      const models = await modelsPromise;
+      if (!this.isHostTargetCurrent(targetRev, localId, environmentId) || rev !== this.hostRequestRev) return;
+      this.hostStatus = status;
+      this.hostModels = models.models;
+      this.hostLoading = false;
+      this.hostError = '';
+      this.syncPollingFromModels(models.models);
+    } catch (err) {
+      if (!this.isHostTargetCurrent(targetRev, localId, environmentId) || rev !== this.hostRequestRev) return;
+      this.hostLoading = false;
+      this.hostError = err instanceof EnvironmentHttpError
+        ? err.message
+        : (err instanceof Error && err.message ? err.message : '无法读取宿主机语音状态');
+    }
+  }
+
+  private syncPollingFromModels(models: EnvironmentSpeechModel[]): void {
+    const activeDownload = models.find(
+      (item: EnvironmentSpeechModel) => item.state === 'downloading' || item.state === 'verifying'
+    );
+    if (activeDownload) {
+      this.downloadingModelId = activeDownload.id;
+      this.startPolling();
+    } else if (!this.downloadAbort) {
+      this.downloadingModelId = '';
+      this.stopPolling();
+    }
+  }
+
+  private startPolling(): void {
+    if (this.pollTimer >= 0) return;
+    this.pollTimer = setInterval(() => {
+      if (!this.alive || this.pollingInFlight) return;
+      const entry = this.grantedEntry();
+      const conn = this.clientForEntry(entry);
+      if (!entry || !conn || !this.audioGrant || this.audioGrant.destination.kind !== 'environment') {
+        this.stopPolling();
+        return;
+      }
+      const targetRev = this.hostTargetRev;
+      const pollRev = this.hostRequestRev;
+      const localId = entry.localId;
+      const environmentId = entry.environmentId;
+      this.pollingInFlight = true;
+      void fetchVoiceModels(conn, false).then((res) => {
+        if (!this.isHostTargetCurrent(targetRev, localId, environmentId) || pollRev !== this.hostRequestRev) return;
+        this.hostModels = res.models;
+        const stillDownloading = res.models.some(
+          (item: EnvironmentSpeechModel) => item.state === 'downloading' || item.state === 'verifying'
+        );
+        if (!stillDownloading && !this.downloadAbort) {
+          this.downloadingModelId = '';
+          this.stopPolling();
+          this.refreshSelectedHostData();
+        }
+      }).catch(() => {}).finally(() => {
+        if (targetRev === this.hostTargetRev && pollRev === this.hostRequestRev) {
+          this.pollingInFlight = false;
+        }
+      });
+    }, MODEL_POLL_INTERVAL_MS) as number;
+  }
+
+  private stopPolling(): void {
+    if (this.pollTimer >= 0) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = -1;
+    }
+    this.pollingInFlight = false;
+  }
+
+  private async selectHostModel(model: EnvironmentSpeechModel): Promise<void> {
+    const entry = this.grantedEntry();
+    const conn = this.clientForEntry(entry);
+    if (!entry || !conn || !this.canManageSettings(entry) || this.busyModelId.length > 0) return;
+    const targetRev = this.hostTargetRev;
+    const localId = entry.localId;
+    const environmentId = entry.environmentId;
+    this.busyModelId = model.id;
+    this.hostError = '';
+    this.notice = '';
+    try {
+      const result = await selectVoiceModel(conn, model.id);
+      if (!this.isHostTargetCurrent(targetRev, localId, environmentId)) return;
+      this.hostModels = result.models;
+      this.notice = '已切换宿主机模型：' + model.name;
+      this.refreshSelectedHostData();
+    } catch (err) {
+      if (!this.isHostTargetCurrent(targetRev, localId, environmentId)) return;
+      this.hostError = err instanceof Error ? err.message : '切换模型失败';
+    } finally {
+      if (this.alive && targetRev === this.hostTargetRev) this.busyModelId = '';
+    }
+  }
+
+  private async startHostModelDownload(model: EnvironmentSpeechModel): Promise<void> {
+    const entry = this.grantedEntry();
+    const conn = this.clientForEntry(entry);
+    if (!entry || !conn || !this.canManageSettings(entry) || this.downloadingModelId.length > 0) return;
+    if (this.downloadAbort) {
+      this.downloadAbort.abort();
+      this.downloadAbort = undefined;
+    }
+    const targetRev = this.hostTargetRev;
+    const localId = entry.localId;
+    const environmentId = entry.environmentId;
+    const abort = new VoiceAbortController();
+    this.downloadAbort = abort;
+    this.downloadingModelId = model.id;
+    this.hostError = '';
+    this.notice = '正在宿主机下载模型「' + model.name + '」…';
+    this.startPolling();
+    try {
+      const downloaded = await downloadVoiceModel(conn, model.id, abort.signal);
+      if (!this.isHostTargetCurrent(targetRev, localId, environmentId)) return;
+      if (this.downloadAbort === abort) this.downloadAbort = undefined;
+      this.hostModels = downloaded.models;
+      const outcome = getSpeechModelDownloadOutcome(downloaded, model.id);
+      if (outcome === 'needs-selection') {
+        const selected = await selectVoiceModel(conn, model.id);
+        if (!this.isHostTargetCurrent(targetRev, localId, environmentId)) return;
+        this.hostModels = selected.models;
+        this.notice = '模型下载并启用完成：' + model.name;
+      } else if (outcome === 'already-selected') {
+        this.notice = '模型已安装并启用：' + model.name;
+      } else {
+        this.notice = '模型下载未完成或已取消';
+      }
+      this.downloadingModelId = '';
+      this.stopPolling();
+      this.refreshSelectedHostData();
+    } catch (err) {
+      if (!this.isHostTargetCurrent(targetRev, localId, environmentId)) return;
+      if (this.downloadAbort === abort) this.downloadAbort = undefined;
+      this.downloadingModelId = '';
+      this.stopPolling();
+      if (err instanceof VoiceCancelledError) {
+        this.notice = '已取消模型下载';
+        return;
+      }
+      this.hostError = err instanceof Error ? err.message : '模型下载失败，请检查宿主机网络与空间';
+      this.refreshSelectedHostData();
+    }
+  }
+
+  private async cancelHostModelDownload(modelId: string): Promise<void> {
+    const entry = this.grantedEntry();
+    const conn = this.clientForEntry(entry);
+    if (!entry || !conn || !this.canManageSettings(entry)) return;
+    const targetRev = this.hostTargetRev;
+    const localId = entry.localId;
+    const environmentId = entry.environmentId;
+    if (this.downloadAbort) {
+      this.downloadAbort.abort();
+      this.downloadAbort = undefined;
+    }
+    this.stopPolling();
+    this.hostError = '';
+    try {
+      const res = await cancelVoiceModelDownload(conn, modelId);
+      if (!this.isHostTargetCurrent(targetRev, localId, environmentId)) return;
+      this.hostModels = res.models;
+      this.downloadingModelId = '';
+      this.notice = '已取消模型下载';
+    } catch (err) {
+      if (!this.isHostTargetCurrent(targetRev, localId, environmentId)) return;
+      this.hostError = err instanceof Error ? err.message : '取消下载失败';
+    }
+  }
+
+  private modelSubtitle(model: EnvironmentSpeechModel): string {
+    const parts: string[] = [];
+    const sizeText = formatSpeechModelSize(model.size);
+    if (sizeText) parts.push(sizeText);
+    if (model.recommended) parts.push('推荐');
+    if (model.supportsStreaming) parts.push('流式');
+    if (model.state === 'installed') {
+      parts.push(model.active ? '当前使用中' : '已安装');
+    } else if (model.state === 'downloading') {
+      const pct = model.size > 0 && model.downloaded !== undefined
+        ? Math.min(100, Math.round((model.downloaded / model.size) * 100))
+        : 0;
+      parts.push('下载中 ' + String(pct) + '%');
+    } else if (model.state === 'verifying') {
+      parts.push('校验中…');
+    } else {
+      parts.push('未安装');
+    }
+    return parts.join(' · ');
+  }
+
+  private async toggleStreaming(nextValue: boolean): Promise<void> {
+    if (!voicePrefsStore) return;
+    this.error = '';
+    try {
+      await voicePrefsStore.updatePrefs({ streamingEnabled: nextValue });
+    } catch (err) {
+      this.error = err instanceof Error ? err.message : '保存流式设置失败';
+    }
+  }
+
+  private toggleCleanup(nextValue: boolean): void {
+    if (!voicePrefsStore) return;
+    if (!nextValue) {
+      this.cleanupPromptOpen = false;
+      this.cleanupSwitchOn = false;
+      void voicePrefsStore.setCleanupEnabled(false).then(() => {
+        if (this.alive) this.notice = '已关闭文本润色';
+      }).catch((err: Error) => {
+        if (this.alive) {
+          this.cleanupSwitchOn = this.cleanupGrant !== null;
+          this.error = err.message || '关闭润色失败';
+        }
+      });
+      return;
+    }
+    if (this.cleanupGrant !== null) {
+      this.cleanupSwitchOn = true;
+      return;
+    }
+    if (this.cleanupPromptOpen) return;
+    this.cleanupPromptOpen = true;
+    this.cleanupSwitchOn = true;
+    const dismissCancel = (): void => {
+      this.cleanupPromptOpen = false;
+      if (this.alive) this.cleanupSwitchOn = this.cleanupGrant !== null;
+    };
+    AlertDialog.show({
+      title: '开启语音文本润色？',
+      message: '语音转写完成后，将把转写文本及光标前后最多 1024 字符的草稿上下文发往「当前草稿所属的已配对环境」配置的文本生成模型进行标点与口语整理。每次润色可跳过，失败自动回退原文，永不自动发送。',
+      cancel: dismissCancel,
+      primaryButton: { value: '取消', action: dismissCancel },
+      secondaryButton: {
+        value: '开启润色',
+        action: () => {
+          this.cleanupPromptOpen = false;
+          void voicePrefsStore?.setCleanupEnabled(true).then(() => {
+            if (this.alive) {
+              this.cleanupSwitchOn = true;
+              this.notice = '已开启文本润色（独立授权已生效）';
+            }
+          }).catch((err: Error) => {
+            if (this.alive) {
+              this.cleanupSwitchOn = this.cleanupGrant !== null;
+              this.error = err.message || '开启润色失败';
+            }
+          });
+        }
+      }
+    });
+  }
+
+  private cleanupReadinessHint(): string {
+    const activeEntry = this.entryByLocalId(this.activeLocalId);
+    const activeClient = this.clientForEntry(activeEntry);
+    if (!activeEntry || !activeClient) {
+      return '润色在草稿所属的已配对环境执行；当前未连接活跃环境，将在草稿环境可用时生效。';
+    }
+    const voiceCap = activeClient.supports('voiceTranscription') || activeClient.supports('cloudVoiceTranscription');
+    if (!voiceCap) {
+      return '当前环境「' + activeEntry.label + '」版本暂不支持文本润色接口，转写时将自动跳过润色。';
+    }
+    if (!activeClient.hasConfiguredTextGenerationModel()) {
+      return '当前环境「' + activeEntry.label + '」尚未配置可用的文本生成模型，转写时将自动跳过润色。';
+    }
+    return '当前环境「' + activeEntry.label + '」已具备文本生成模型，转写后将自动整理标点与口语停顿。';
+  }
+
+  private openCloudProviders(entry: EnvironmentEntry): void {
+    this.cloudTargetLocalId = entry.localId;
+    this.subPage = 'cloud';
+    this.cloudError = '';
+    this.notice = '';
+    this.loadCloudKeys(entry);
+  }
+
+  private cloudTargetEntry(): EnvironmentEntry | undefined {
+    return this.entryByLocalId(this.cloudTargetLocalId);
+  }
+
+  private loadCloudKeys(entry: EnvironmentEntry): void {
+    const conn = this.clientForEntry(entry);
+    if (!conn || !conn.supports('cloudVoiceTranscription')) {
+      this.cloudKeys = null;
+      this.cloudKeysLoading = false;
+      this.cloudError = '目标环境未连接或不支持云端转写';
+      return;
+    }
+    this.refreshSessionAccessFor(conn);
+    const rev = ++this.cloudRequestRev;
+    const localId = entry.localId;
+    const environmentId = entry.environmentId;
+    this.cloudKeysLoading = true;
+    this.cloudError = '';
+    void fetchCloudSpeechKeys(conn).then((keys: CloudSpeechKeys) => {
+      const current = this.cloudTargetEntry();
+      if (!this.alive || rev !== this.cloudRequestRev ||
+        !current || current.localId !== localId || current.environmentId !== environmentId) {
+        return;
+      }
+      this.cloudKeys = keys;
+      this.cloudKeysLoading = false;
+    }).catch((err: Error) => {
+      const current = this.cloudTargetEntry();
+      if (!this.alive || rev !== this.cloudRequestRev ||
+        !current || current.localId !== localId || current.environmentId !== environmentId) {
+        return;
+      }
+      this.cloudKeysLoading = false;
+      this.cloudError = err instanceof Error ? err.message : '无法加载云端 API Key 状态';
+    });
+  }
+
+  private cloudKeyPresent(provider: CloudSpeechProvider): boolean | undefined {
+    if (!this.cloudKeys) return undefined;
+    if (provider === 'openai') return this.cloudKeys.openai;
+    if (provider === 'xai') return this.cloudKeys.xai;
+    return this.cloudKeys.openrouter;
+  }
+
+  private openCloudProviderDetail(provider: CloudSpeechProvider): void {
+    const entry = this.cloudTargetEntry();
+    if (!entry) return;
+    this.editingProvider = provider;
+    this.apiKeyDraft = '';
+    this.cloudError = '';
+    this.openRouterQuery = '';
+    this.openRouterShowAll = false;
+    const existingDest = this.audioGrant ? this.audioGrant.destination : null;
+    this.openRouterSelectedModel = existingDest && existingDest.kind === 'cloud' &&
+      existingDest.localId === entry.localId &&
+      existingDest.environmentId === entry.environmentId &&
+      existingDest.provider === provider &&
+      existingDest.model
+      ? existingDest.model
+      : '';
+    this.subPage = 'cloud-detail';
+    if (provider === 'openrouter') {
+      this.loadOpenRouterModels(entry);
+    }
+  }
+
+  private loadOpenRouterModels(entry: EnvironmentEntry): void {
+    const conn = this.clientForEntry(entry);
+    if (!conn) return;
+    const rev = ++this.openRouterRequestRev;
+    const localId = entry.localId;
+    const environmentId = entry.environmentId;
+    this.openRouterModelsLoading = true;
+    this.cloudError = '';
+    void fetchCloudSpeechModels(conn).then((models: CloudSpeechModel[]) => {
+      const current = this.cloudTargetEntry();
+      if (!this.alive || rev !== this.openRouterRequestRev ||
+        !current || current.localId !== localId || current.environmentId !== environmentId) {
+        return;
+      }
+      this.openRouterModels = models;
+      this.openRouterModelsLoading = false;
+    }).catch((err: Error) => {
+      const current = this.cloudTargetEntry();
+      if (!this.alive || rev !== this.openRouterRequestRev ||
+        !current || current.localId !== localId || current.environmentId !== environmentId) {
+        return;
+      }
+      this.openRouterModelsLoading = false;
+      this.cloudError = err instanceof Error ? err.message : '无法加载 OpenRouter 转写模型列表';
+    });
+  }
+
+  private filteredOpenRouterModels(): CloudSpeechModel[] {
+    const needle = this.openRouterQuery.trim().toLowerCase();
+    if (!needle) return this.openRouterModels;
+    return this.openRouterModels.filter((item: CloudSpeechModel) =>
+      item.name.toLowerCase().includes(needle) || item.id.toLowerCase().includes(needle)
+    );
+  }
+
+  private isCloudProviderActive(entry: EnvironmentEntry, provider: CloudSpeechProvider): boolean {
+    const dest = this.audioGrant ? this.audioGrant.destination : null;
+    if (!dest || dest.kind !== 'cloud') return false;
+    return dest.localId === entry.localId &&
+      dest.environmentId === entry.environmentId &&
+      dest.provider === provider;
+  }
+
+  private canSubmitCloudConfig(entry: EnvironmentEntry): boolean {
+    if (this.cloudSaving) return false;
+    const provider = this.editingProvider;
+    const keySaved = this.cloudKeyPresent(provider) === true;
+    const canManage = this.canManageSettings(entry);
+    const trimmedKey = this.apiKeyDraft.trim();
+    const hasNewValidKey = trimmedKey.length > 0 && isValidCloudSpeechApiKey(trimmedKey);
+    if (trimmedKey.length > 0 && (!canManage || !hasNewValidKey)) return false;
+    if (!keySaved && !hasNewValidKey) return false;
+    if (provider === 'openrouter') {
+      const modelId = this.openRouterSelectedModel.trim();
+      if (!isValidCloudSpeechModelId(modelId)) return false;
+      if (this.openRouterModels.length > 0 &&
+        !this.openRouterModels.some((item: CloudSpeechModel) => item.id === modelId)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private confirmAndSaveCloudConfig(entry: EnvironmentEntry): void {
+    if (!this.canSubmitCloudConfig(entry)) return;
+    const provider = this.editingProvider;
+    const label = cloudSpeechLabel(provider);
+    AlertDialog.show({
+      title: '使用 ' + label + ' 进行语音转写？',
+      message: cloudSpeechDisclosureText(provider, entry.label),
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: {
+        value: '确认使用',
+        action: () => { void this.executeSaveCloudConfig(entry); }
+      }
+    });
+  }
+
+  private async executeSaveCloudConfig(entry: EnvironmentEntry): Promise<void> {
+    const conn = this.clientForEntry(entry);
+    if (!conn || !voicePrefsStore || this.cloudSaving) return;
+    const provider = this.editingProvider;
+    const trimmedKey = this.apiKeyDraft.trim();
+    const canManage = this.canManageSettings(entry);
+    this.cloudSaving = true;
+    this.cloudError = '';
+    try {
+      if (trimmedKey.length > 0) {
+        if (!canManage) throw new Error('当前连接缺少 settings:write 权限，无法保存 API Key');
+        if (!isValidCloudSpeechApiKey(trimmedKey)) throw new Error('API Key 格式无效');
+        await setCloudSpeechKey(conn, provider, trimmedKey);
+        if (!this.alive) return;
+      }
+      let dest: VoiceCloudDestination;
+      if (provider === 'openrouter') {
+        dest = {
+          kind: 'cloud',
+          localId: entry.localId,
+          environmentId: entry.environmentId,
+          provider,
+          model: this.openRouterSelectedModel.trim()
+        };
+      } else {
+        dest = {
+          kind: 'cloud',
+          localId: entry.localId,
+          environmentId: entry.environmentId,
+          provider
+        };
+      }
+      await voicePrefsStore.setAudioDestination(dest);
+      if (!this.alive) return;
+      this.apiKeyDraft = '';
+      this.notice = '已启用云端转写：' + cloudSpeechLabel(provider);
+      this.subPage = '';
+    } catch (err) {
+      if (!this.alive) return;
+      this.cloudError = err instanceof Error ? err.message : '保存云端转写配置失败';
+    } finally {
+      if (this.alive) this.cloudSaving = false;
+    }
+  }
+
+  private confirmRemoveCloudKey(entry: EnvironmentEntry): void {
+    const provider = this.editingProvider;
+    const providerName = cloudSpeechProviderName(provider);
+    AlertDialog.show({
+      title: '移除 ' + providerName + ' API Key？',
+      message: '将从宿主机「' + entry.label + '」移除该 API Key，所有使用它的语音转写都将失效。',
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: {
+        value: '移除 Key',
+        fontColor: $r('app.color.danger'),
+        action: () => { void this.executeRemoveCloudKey(entry, provider); }
+      }
+    });
+  }
+
+  private async executeRemoveCloudKey(entry: EnvironmentEntry, provider: CloudSpeechProvider): Promise<void> {
+    const conn = this.clientForEntry(entry);
+    if (!conn || !this.canManageSettings(entry) || this.cloudSaving) return;
+    this.cloudSaving = true;
+    this.cloudError = '';
+    try {
+      await setCloudSpeechKey(conn, provider, null);
+      if (!this.alive) return;
+      this.apiKeyDraft = '';
+      this.notice = '已从「' + entry.label + '」移除 ' + cloudSpeechProviderName(provider) + ' API Key';
+      this.loadCloudKeys(entry);
+      this.subPage = 'cloud';
+    } catch (err) {
+      if (!this.alive) return;
+      this.cloudError = err instanceof Error ? err.message : '移除 API Key 失败';
+    } finally {
+      if (this.alive) this.cloudSaving = false;
+    }
+  }
+
+  private activeCloudSummary(entry: EnvironmentEntry): string {
+    const dest = this.audioGrant ? this.audioGrant.destination : null;
+    if (dest && dest.kind === 'cloud' &&
+      dest.localId === entry.localId &&
+      dest.environmentId === entry.environmentId) {
+      const label = cloudSpeechLabel(dest.provider);
+      return dest.provider === 'openrouter' && dest.model
+        ? label + ' · ' + dest.model
+        : label;
+    }
+    return '配置 API Key';
+  }
+
+  private hostStatusSubtitle(): string {
+    if (this.hostLoading) return '正在读取宿主机语音状态…';
+    if (this.hostError) return this.hostError;
+    if (!this.hostStatus) return '点击查看或配置宿主机本地语音模型';
+    if (!this.hostStatus.supported) return this.hostStatus.reason;
+    if (this.hostStatus.state === 'missing-model') return '尚未安装语音模型，请在下方列表下载';
+    return '已就绪 · ' + (this.hostStatus.model || this.hostStatus.modelId);
+  }
+
+  private handleBack(): void {
+    if (this.subPage === 'cloud-detail') {
+      this.subPage = 'cloud';
+      this.cloudError = '';
+      return;
+    }
+    if (this.subPage === 'cloud') {
+      this.subPage = '';
+      this.cloudError = '';
+      return;
+    }
+    this.onBack();
+  }
+
+  private topBarTitle(): string {
+    if (this.subPage === 'cloud-detail') return cloudSpeechLabel(this.editingProvider);
+    if (this.subPage === 'cloud') return '云端转写';
+    return '语音输入';
+  }
+
+  build() {
+    Column({ space: 0 }) {
+      TopBar({
+        title: this.topBarTitle(),
+        showBack: true,
+        backLabel: this.subPage ? '返回' : '返回设置',
+        onBack: () => this.handleBack()
+      })
+      Scroll() {
+        Column({ space: 0 }) {
+          if (this.notice.length > 0) {
+            Text(this.notice)
+              .fontSize(FontSize.callout)
+              .lineHeight(LineHeight.callout)
+              .fontColor($r('app.color.primary_text'))
+              .padding({ left: Space.xxs, right: Space.xxs, top: Space.xs, bottom: Space.xxs })
+              .width('100%')
+          }
+          if (this.error.length > 0) {
+            Text(this.error)
+              .fontSize(FontSize.callout)
+              .lineHeight(LineHeight.callout)
+              .fontColor($r('app.color.danger'))
+              .padding({ left: Space.xxs, right: Space.xxs, top: Space.xs, bottom: Space.xxs })
+              .width('100%')
+          }
+
+          if (this.subPage === 'cloud') {
+            this.CloudProviderListView()
+          } else if (this.subPage === 'cloud-detail') {
+            this.CloudProviderDetailView()
+          } else {
+            this.MainVoiceView()
+          }
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .padding({ left: Space.sm, right: Space.sm, top: Space.xxs, bottom: 28 })
+      }
+      .width('100%')
+      .layoutWeight(1)
+      .align(Alignment.TopStart)
+      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+    }
+    .width('100%')
+    .height('100%')
+    .foregroundColor($r('app.color.ink'))
+    .backgroundColor($r('app.color.group'))
+  }
+
+  @Builder
+  MainVoiceView() {
+    GroupCard({
+      title: '转写位置',
+      footnote: '默认在本机离线识别，音频不离开本机。选择宿主机后若环境离线，不会静默切回端侧，避免与您的预期不符。'
+    }) {
+      FormRow({
+        kind: 'choice',
+        label: '本机（端侧离线）',
+        subtitle: '使用系统离线中文识别（单次最长 60 秒），音频不离开本机',
+        checked: this.audioGrant === null,
+        isFirst: true,
+        onTap: () => { void this.chooseOnDevice(); }
+      })
+      ForEach(this.visibleEnvironments(), (entry: EnvironmentEntry) => {
+        FormRow({
+          kind: 'choice',
+          label: entry.label,
+          subtitle: this.environmentSubtitle(entry),
+          checked: this.isEntryGranted(entry),
+          disabled: !this.supportsHostLocal(entry) && !this.supportsHostCloud(entry),
+          onTap: () => {
+            if (this.supportsHostLocal(entry)) {
+              this.confirmAndSelectHost(entry);
+            } else if (this.supportsHostCloud(entry)) {
+              this.openCloudProviders(entry);
+            }
+          }
+        })
+      }, (entry: EnvironmentEntry) => entry.localId + ':' + entry.environmentId + ':' + entry.label + ':' +
+        String(this.isEntryGranted(entry)) + ':' + this.environmentSubtitle(entry) + ':' + this.envReactiveStamp())
+      if (this.audioGrant !== null && this.grantedEntry() === undefined) {
+        FormRow({
+          kind: 'choice',
+          label: '先前选择的环境',
+          subtitle: '已取消配对或已移除，请切回本机或重选环境',
+          checked: true,
+          disabled: true
+        })
+      }
+    }
+
+    if (this.grantedEntry() !== undefined) {
+      this.GrantedEnvironmentSection(this.grantedEntry()!)
+    }
+
+    GroupCard({
+      title: '文本润色（可选）',
+      footnote: this.cleanupReadinessHint()
+    }) {
+      FormRow({
+        kind: 'switch',
+        label: '转写后自动润色',
+        subtitle: '调用当前草稿所属环境的文本生成模型整理标点与口语停顿；支持跳过，失败自动回退原文',
+        checked: this.cleanupSwitchOn,
+        isFirst: true,
+        onToggle: (on: boolean) => this.toggleCleanup(on)
+      })
+    }
+  }
+
+  @Builder
+  GrantedEnvironmentSection(entry: EnvironmentEntry) {
+    GroupCard({ title: '「' + entry.label + '」的转写方式' }) {
+      if (this.supportsHostLocal(entry)) {
+        FormRow({
+          kind: 'choice',
+          label: '宿主机本地模型',
+          subtitle: this.hostStatusSubtitle(),
+          checked: this.audioGrant !== null && this.audioGrant.destination.kind === 'environment',
+          isFirst: true,
+          onTap: () => { void this.applyEnvironmentDestination(entry); }
+        })
+      }
+      if (this.supportsHostCloud(entry)) {
+        FormRow({
+          kind: 'value',
+          label: '云端转写',
+          subtitle: '使用该环境保存的 OpenAI / xAI / OpenRouter API Key',
+          value: this.activeCloudSummary(entry),
+          valueMuted: true,
+          isFirst: !this.supportsHostLocal(entry),
+          onTap: () => this.openCloudProviders(entry)
+        })
+      }
+    }
+
+    if (this.audioGrant !== null && this.audioGrant.destination.kind === 'environment' && this.supportsHostLocal(entry)) {
+      GroupCard({
+        title: '宿主机流式与模型',
+        footnote: this.canManageSettings(entry)
+          ? '下载模型最长可能需要 30 分钟，期间请尽量保持前台；切出后返回可自动恢复进度轮询。'
+          : '当前连接缺少 settings:write 权限，仅可查看宿主机模型状态。'
+      }) {
+        FormRow({
+          kind: 'switch',
+          label: '实时流式转写',
+          subtitle: '控制原生流式实时字幕；缓冲流式模型仍会边录边传，断连回退整段转写',
+          checked: this.prefs.streamingEnabled,
+          isFirst: true,
+          onToggle: (on: boolean) => { void this.toggleStreaming(on); }
+        })
+        FormRow({
+          kind: 'value',
+          label: '刷新宿主机语音状态',
+          value: this.hostLoading ? '加载中…' : '刷新',
+          valueMuted: true,
+          chevron: false,
+          disabled: this.hostLoading,
+          onTap: () => this.refreshSelectedHostData()
+        })
+      }
+
+      if (this.hostError.length > 0) {
+        Text(this.hostError)
+          .fontSize(FontSize.caption)
+          .lineHeight(LineHeight.caption)
+          .fontColor($r('app.color.danger'))
+          .padding({ left: Space.xxs, right: Space.xxs, top: Space.xs })
+          .width('100%')
+      }
+
+      if (this.hostModels.length > 0) {
+        GroupCard({ title: '可用模型列表' }) {
+          ForEach(this.hostModels, (model: EnvironmentSpeechModel, index: number) => {
+            Column({ space: 0 }) {
+              FormRow({
+                kind: 'choice',
+                label: model.name,
+                subtitle: this.modelSubtitle(model),
+                checked: model.active,
+                isFirst: index === 0,
+                disabled: !this.canManageSettings(entry) ||
+                  this.busyModelId.length > 0 ||
+                  (this.downloadingModelId.length > 0 && this.downloadingModelId !== model.id) ||
+                  model.state === 'downloading' ||
+                  model.state === 'verifying',
+                onTap: () => {
+                  if (model.state === 'installed' && !model.active) {
+                    void this.selectHostModel(model);
+                  } else if (model.state === 'downloadable') {
+                    void this.startHostModelDownload(model);
+                  }
+                }
+              })
+              if ((model.state === 'downloading' || model.state === 'verifying') && this.canManageSettings(entry)) {
+                Row() {
+                  AppButton({
+                    label: '取消下载',
+                    kind: 'danger',
+                    compact: true,
+                    onTap: () => { void this.cancelHostModelDownload(model.id); }
+                  })
+                }
+                .width('100%')
+                .padding({ left: 14, right: 14, bottom: Space.xs })
+                .justifyContent(FlexAlign.End)
+              }
+            }
+            .width('100%')
+          }, (model: EnvironmentSpeechModel) => model.id + ':' + model.state + ':' + String(model.active) + ':' +
+            String(model.downloaded || 0) + ':' + String(this.canManageSettings(entry)) + ':' +
+            this.busyModelId + ':' + this.downloadingModelId)
+        }
+      }
+    }
+  }
+
+  @Builder
+  CloudProviderListView() {
+    if (this.cloudError.length > 0) {
+      Text(this.cloudError)
+        .fontSize(FontSize.caption)
+        .lineHeight(LineHeight.caption)
+        .fontColor($r('app.color.danger'))
+        .padding({ left: Space.xxs, right: Space.xxs, top: Space.xs })
+        .width('100%')
+    }
+    if (this.cloudTargetEntry() === undefined) {
+      GroupCard() {
+        Text('目标环境不可用，请返回重新选择。')
+          .fontSize(FontSize.body)
+          .fontColor($r('app.color.muted'))
+          .padding({ left: 14, right: 14, top: Space.md, bottom: Space.md })
+          .width('100%')
+      }
+    } else if (this.cloudKeysLoading) {
+      GroupCard() {
+        Row({ space: Space.xs }) {
+          LoadingProgress().width(16).height(16).color($r('app.color.muted'))
+          Text('正在检查宿主机 API Key 状态…')
+            .fontSize(FontSize.body)
+            .fontColor($r('app.color.muted'))
+        }
+        .width('100%')
+        .padding({ left: 14, right: 14, top: Space.md, bottom: Space.md })
+      }
+    } else if (this.cloudKeys === null) {
+      GroupCard() {
+        FormRow({
+          kind: 'value',
+          label: '无法读取 API Key 状态',
+          value: '重试',
+          chevron: false,
+          isFirst: true,
+          onTap: () => {
+            const target = this.cloudTargetEntry();
+            if (target) this.loadCloudKeys(target);
+          }
+        })
+      }
+    } else {
+      GroupCard({
+        title: '选择云端提供方',
+        footnote: '音频通过「' + this.cloudTargetEntry()!.label + '」转发至所选云端服务，使用该环境保存的 API Key。'
+      }) {
+        ForEach(CLOUD_SPEECH_PROVIDERS, (provider: CloudSpeechProvider, index: number) => {
+          FormRow({
+            kind: 'value',
+            label: cloudSpeechLabel(provider),
+            subtitle: this.cloudProviderRowSubtitle(provider, this.cloudTargetEntry()!),
+            value: this.isCloudProviderActive(this.cloudTargetEntry()!, provider) ? '使用中' : '',
+            valueMuted: true,
+            isFirst: index === 0,
+            disabled: this.cloudKeyPresent(provider) === undefined ||
+              (this.cloudKeyPresent(provider) === false && !this.canManageSettings(this.cloudTargetEntry())),
+            onTap: () => this.openCloudProviderDetail(provider)
+          })
+        }, (provider: CloudSpeechProvider) => provider + ':' + String(this.cloudKeyPresent(provider)) + ':' +
+          String(this.canManageSettings(this.cloudTargetEntry())) + ':' +
+          String(this.cloudTargetEntry() !== undefined && this.isCloudProviderActive(this.cloudTargetEntry()!, provider)))
+      }
+    }
+  }
+
+  private cloudProviderRowSubtitle(provider: CloudSpeechProvider, entry: EnvironmentEntry): string {
+    const keyState = this.cloudKeyPresent(provider);
+    if (keyState === undefined) return '请更新宿主机服务端以支持此提供方';
+    if (keyState) {
+      if (provider === 'openrouter') return 'API Key 已保存 · 点击选择模型或更新 Key';
+      return this.canManageSettings(entry) ? 'API Key 已保存 · 点击启用或管理 Key' : 'API Key 已保存 · 点击启用';
+    }
+    return this.canManageSettings(entry) ? '未配置 API Key · 点击添加' : '缺少 settings:write 权限，请联系管理员添加 Key';
+  }
+
+  @Builder
+  CloudProviderDetailView() {
+    if (this.cloudTargetEntry() !== undefined) {
+      GroupCard({ title: '隐私与数据流向披露' }) {
+        Text(cloudSpeechDisclosureText(this.editingProvider, this.cloudTargetEntry()!.label))
+          .fontSize(FontSize.callout)
+          .lineHeight(LineHeight.callout)
+          .fontColor($r('app.color.muted'))
+          .padding({ left: 14, right: 14, top: Space.sm, bottom: Space.sm })
+          .width('100%')
+      }
+
+      if (this.cloudError.length > 0) {
+        Text(this.cloudError)
+          .fontSize(FontSize.caption)
+          .lineHeight(LineHeight.caption)
+          .fontColor($r('app.color.danger'))
+          .padding({ left: Space.xxs, right: Space.xxs, top: Space.xs })
+          .width('100%')
+      }
+
+      if (this.editingProvider === 'openrouter') {
+        this.OpenRouterModelPicker(this.cloudTargetEntry()!)
+      }
+
+      if (this.canManageSettings(this.cloudTargetEntry())) {
+        GroupCard({
+          title: 'API Key',
+          footnote: this.apiKeyDraft.trim().length > 0 && !isValidCloudSpeechApiKey(this.apiKeyDraft.trim())
+            ? 'API Key 格式无效（仅允许可见 ASCII 字符，不可填 URL）。'
+            : 'API Key 仅保存在宿主机「' + this.cloudTargetEntry()!.label + '」，客户端不落盘明文密钥。'
+        }) {
+          Column({ space: Space.xs }) {
+            TextInput({
+              placeholder: this.cloudKeyPresent(this.editingProvider) === true
+                ? '已保存 Key · 输入新 Key 替换（留空沿用）'
+                : '输入 ' + cloudSpeechProviderName(this.editingProvider) + ' API Key',
+              text: this.apiKeyDraft
+            })
+              .type(InputType.Password)
+              .fontSize(FontSize.body)
+              .fontColor($r('app.color.ink'))
+              .placeholderColor($r('app.color.placeholder'))
+              .backgroundColor($r('app.color.group'))
+              .borderRadius(Radius.button)
+              .padding({ left: Space.sm, right: Space.sm })
+              .height(42)
+              .maxLength(4096)
+              .enabled(!this.cloudSaving)
+              .onChange((val: string) => { this.apiKeyDraft = val; })
+          }
+          .width('100%')
+          .padding({ left: 14, right: 14, top: Space.sm, bottom: Space.sm })
+        }
+      } else {
+        GroupCard() {
+          Text('当前连接缺少 settings:write 权限，无法新增或移除 API Key；如宿主机已保存 Key，仍可选择启用。')
+            .fontSize(FontSize.caption)
+            .lineHeight(LineHeight.caption)
+            .fontColor($r('app.color.muted'))
+            .padding({ left: 14, right: 14, top: Space.sm, bottom: Space.sm })
+            .width('100%')
+        }
+      }
+
+      Column({ space: Space.xs }) {
+        AppButton({
+          label: this.isCloudProviderActive(this.cloudTargetEntry()!, this.editingProvider) ? '保存配置' : '保存并启用',
+          kind: 'primary',
+          fill: true,
+          loading: this.cloudSaving,
+          disabled: !this.canSubmitCloudConfig(this.cloudTargetEntry()!),
+          onTap: () => this.confirmAndSaveCloudConfig(this.cloudTargetEntry()!)
+        })
+        if (this.cloudKeyPresent(this.editingProvider) === true && this.canManageSettings(this.cloudTargetEntry())) {
+          AppButton({
+            label: '移除此环境的 API Key',
+            kind: 'danger',
+            fill: true,
+            disabled: this.cloudSaving,
+            onTap: () => this.confirmRemoveCloudKey(this.cloudTargetEntry()!)
+          })
+        }
+      }
+      .width('100%')
+      .padding({ top: Space.md })
+    }
+  }
+
+  @Builder
+  OpenRouterModelPicker(entry: EnvironmentEntry) {
+    GroupCard({ title: 'OpenRouter 转写模型' }) {
+      if (this.openRouterModelsLoading) {
+        Row({ space: Space.xs }) {
+          LoadingProgress().width(16).height(16).color($r('app.color.muted'))
+          Text('正在加载模型目录…')
+            .fontSize(FontSize.body)
+            .fontColor($r('app.color.muted'))
+        }
+        .width('100%')
+        .padding({ left: 14, right: 14, top: Space.sm, bottom: Space.sm })
+      } else if (this.openRouterModels.length === 0) {
+        FormRow({
+          kind: 'value',
+          label: '未能加载 OpenRouter 模型',
+          value: '重试',
+          chevron: false,
+          isFirst: true,
+          onTap: () => this.loadOpenRouterModels(entry)
+        })
+      } else {
+        Column({ space: 0 }) {
+          Row() {
+            TextInput({ placeholder: '搜索 OpenRouter 转写模型', text: this.openRouterQuery })
+              .layoutWeight(1)
+              .height(38)
+              .fontSize(FontSize.body)
+              .fontColor($r('app.color.ink'))
+              .placeholderColor($r('app.color.placeholder'))
+              .backgroundColor($r('app.color.group'))
+              .borderRadius(Radius.button)
+              .padding({ left: Space.sm, right: Space.sm })
+              .enabled(!this.cloudSaving)
+              .onChange((val: string) => { this.openRouterQuery = val; })
+          }
+          .width('100%')
+          .padding({ left: 14, right: 14, top: Space.sm, bottom: Space.xs })
+
+          ForEach(
+            this.openRouterShowAll
+              ? this.filteredOpenRouterModels()
+              : this.filteredOpenRouterModels().slice(0, OPENROUTER_MODEL_PREVIEW_COUNT),
+            (model: CloudSpeechModel) => {
+              FormRow({
+                kind: 'choice',
+                label: model.name,
+                subtitle: model.id,
+                checked: this.openRouterSelectedModel === model.id,
+                disabled: this.cloudSaving,
+                onTap: () => { this.openRouterSelectedModel = model.id; }
+              })
+            },
+            (model: CloudSpeechModel) => model.id + ':' + String(this.openRouterSelectedModel === model.id)
+          )
+
+          if (!this.openRouterShowAll && this.filteredOpenRouterModels().length > OPENROUTER_MODEL_PREVIEW_COUNT) {
+            FormRow({
+              kind: 'value',
+              label: '显示全部 ' + String(this.filteredOpenRouterModels().length) + ' 个模型',
+              chevron: false,
+              onTap: () => { this.openRouterShowAll = true; }
+            })
+          }
+        }
+        .width('100%')
+      }
+    }
+  }
+}

@@ -20,7 +20,10 @@ import { FollowUpSettingsPanel } from './FollowUpSettingsPanel';
 import { SideThreadOpenSettingsPanel } from './SideThreadOpenSettingsPanel';
 import { KeyboardHelpPanel } from './KeyboardHelpPanel';
 import { NotificationSettingsPanel } from './NotificationSettingsPanel';
+import { VoiceSettingsPanel } from './VoiceSettingsPanel';
 import { T3Client } from '../services/T3Client';
+import { cloudSpeechLabel } from '../protocol/VoiceProtocol';
+import { voicePrefsStore } from '../storage/VoicePrefsStore';
 import { WorktreeSettingsPanel } from './WorktreeSettingsPanel';
 import { ProjectWorktreeSettingsPanel } from './ProjectWorktreeSettingsPanel';
 import { ScopedProject } from '../protocol/Projects';
@@ -39,6 +42,7 @@ const WORKTREE_SEARCH = '工作树 worktree 远程起点 远程分支 子模块 
 const WORKTREE_STORAGE_SEARCH = '工作树存储 目录位置 自动清理规则 本地文件保护 worktree storage';
 const SOURCE_CONTROL_SEARCH = '源码管理 Git 克隆目录 布局 ghq 默认添加项目目录 自动拉取 Agent 署名 合并';
 const ISSUE_TRACKERS_SEARCH = '议题追踪器 议题 Issue Tracker Linear Jira API Token 凭证 项目绑定';
+const VOICE_SEARCH = '语音 听写 转写 麦克风 模型 云端 OpenAI xAI OpenRouter 润色 voice speech';
 
 @Component
 export struct SettingsPanel {
@@ -49,6 +53,7 @@ export struct SettingsPanel {
   @Prop connectionReady: boolean = false;
   @Prop scheduledConnectionKey: string = '';
   @Prop settingsWriteAllowed: boolean | undefined = undefined;
+  @Prop voiceEnvSignature: string = '';
   connectionFor: (localId: string) => T3Client | undefined = () => undefined;
   @State query: string = '';
   @Link section: string;
@@ -65,6 +70,8 @@ export struct SettingsPanel {
   @State savingWorkingShelf: boolean = false;
   @State useLastProject: boolean = workspacePrefs.useLastProjectForNewThreads;
   @State savingLastProject: boolean = false;
+  @State private voicePrefsTick: number = 0;
+  private unsubscribeVoicePrefs: (() => void) | undefined = undefined;
   @Prop workingShelfEnabled: boolean = true;
   @Prop embedded: boolean = false;
   @Prop bottomInset: number = 0;
@@ -73,6 +80,32 @@ export struct SettingsPanel {
   aboutToAppear(): void {
     try { this.version = bundleManager.getBundleInfoForSelfSync(0).versionName; }
     catch (_) { this.notice = '无法读取客户端版本'; }
+    if (voicePrefsStore) {
+      this.unsubscribeVoicePrefs = voicePrefsStore.subscribe(() => {
+        this.voicePrefsTick += 1;
+      });
+    }
+  }
+
+  aboutToDisappear(): void {
+    if (this.unsubscribeVoicePrefs) {
+      this.unsubscribeVoicePrefs();
+      this.unsubscribeVoicePrefs = undefined;
+    }
+  }
+
+  private voiceDestinationSummary(): string {
+    const _tick = this.voicePrefsTick;
+    if (_tick < 0) return '本机离线';
+    const grant = voicePrefsStore ? voicePrefsStore.getAudioGrant() : null;
+    if (!grant) return '本机离线';
+    if (grant.destination.kind === 'cloud') return cloudSpeechLabel(grant.destination.provider);
+    const entry = this.environments.find(
+      (item: EnvironmentEntry) => item.localId === grant.destination.localId &&
+        item.environmentId === grant.destination.environmentId &&
+        !item.deleting
+    );
+    return entry ? entry.label : '宿主机';
   }
 
   private async changeAppearance(mode: string): Promise<void> {
@@ -212,7 +245,8 @@ export struct SettingsPanel {
       WORKTREE_SEARCH,
       'Provider 模型 账号 登录',
       '会话 后续消息 排队 引导',
-      '键盘 快捷键'
+      '键盘 快捷键',
+      VOICE_SEARCH
     ];
   }
 
@@ -322,6 +356,14 @@ export struct SettingsPanel {
       SideThreadOpenSettingsPanel({ onBack: () => this.section = '' })
     } else if (this.section === 'keyboard') {
       KeyboardHelpPanel({ onBack: () => this.section = '' })
+    } else if (this.section === 'voice') {
+      VoiceSettingsPanel({
+        environments: this.environments,
+        activeLocalId: this.activeLocalId,
+        envStateKey: this.voiceEnvSignature,
+        connectionFor: this.connectionFor,
+        onBack: () => this.section = ''
+      })
     } else if (this.section === 'notifications') {
       NotificationSettingsPanel({ onBack: () => this.section = '' })
     } else if (this.section === 'worktree-project') {
@@ -617,6 +659,10 @@ export struct SettingsPanel {
                 if (settingsMatch(this.query, '键盘 快捷键')) {
                   this.row('键盘快捷键', '查看可用的键盘操作', '', this.isFirstVisible(this.envSectionKeywords(), 3), () => this.section = 'keyboard')
                 }
+                if (settingsMatch(this.query, VOICE_SEARCH)) {
+                  this.row('语音输入', '端侧离线、宿主机模型、云端转写与文本润色', this.voiceDestinationSummary(),
+                    this.isFirstVisible(this.envSectionKeywords(), 4), () => this.section = 'voice')
+                }
               }.width('100%').backgroundColor($r('app.color.card')).borderRadius(Radius.card).clip(true)
             }
 
@@ -711,7 +757,7 @@ export struct SettingsPanel {
               !settingsMatch(this.query, ISSUE_TRACKERS_SEARCH) &&
               !settingsMatch(this.query, WORKTREE_SEARCH) && !settingsMatch(this.query, '通知 提醒 完成 任务 在线') &&
               !settingsMatch(this.query, 'Provider 模型 账号 登录') && !settingsMatch(this.query, '会话 后续消息 排队 引导') &&
-              !settingsMatch(this.query, '键盘 快捷键') && !settingsMatch(this.query, '用量 限额 费用 usage') &&
+              !settingsMatch(this.query, '键盘 快捷键') && !settingsMatch(this.query, VOICE_SEARCH) && !settingsMatch(this.query, '用量 限额 费用 usage') &&
               !settingsMatch(this.query, '定时任务 计划 scheduled') && !settingsMatch(this.query, '存储 缓存 清理 临时 文件')) {
               GroupCard() {
                 Text('没有匹配的设置')

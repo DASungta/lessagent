@@ -483,6 +483,7 @@ export interface CompactEditorGeometryInput {
   measuredSlotLeftVp: number;
   measuredSlotWidthVp: number;
   hasSendModeBadge: boolean;
+  hasExtraRightAction?: boolean;
 }
 
 export interface CompactEditorGeometry {
@@ -501,6 +502,7 @@ export interface ExpandedModelLayout {
 
 const COMPACT_LEFT_DEFAULT_VP = 48;
 const COMPACT_RIGHT_RESERVED_VP = 94;
+const COMPACT_EXTRA_RIGHT_RESERVED_VP = 40;
 const COMPACT_BADGE_RESERVED_VP = 54;
 const COMPACT_FALLBACK_WIDTH_VP = 140;
 const COMPACT_TEXT_INSET_VP = 16;
@@ -543,8 +545,9 @@ export function resolveCompactEditorGeometry(input: CompactEditorGeometryInput):
   }
   const rowW = Number.isFinite(input.rowWidthVp) ? input.rowWidthVp : 0;
   const leftVp = COMPACT_LEFT_DEFAULT_VP + (input.hasSendModeBadge ? COMPACT_BADGE_RESERVED_VP : 0);
+  const rightVp = COMPACT_RIGHT_RESERVED_VP + (input.hasExtraRightAction === true ? COMPACT_EXTRA_RIGHT_RESERVED_VP : 0);
   const widthVp = rowW > 0
-    ? Math.max(60, rowW - leftVp - COMPACT_RIGHT_RESERVED_VP)
+    ? Math.max(60, rowW - leftVp - rightVp)
     : COMPACT_FALLBACK_WIDTH_VP;
   return {
     leftVp,

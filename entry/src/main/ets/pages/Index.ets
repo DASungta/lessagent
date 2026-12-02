@@ -7,7 +7,22 @@ import { followUpDelivery } from '../protocol/Settings';
 import { DevicePickerPanel } from '../components/DevicePickerPanel';
 import { DevicePreviewPanel } from '../components/DevicePreviewPanel';
 import { DevicePreviewChoice, DeviceStreamAccess, safeDeviceHubBase } from '../protocol/DevicePreview';
-import { VoiceInputPanel } from '../components/VoiceInputPanel';
+import { ComposerVoiceBanner, ComposerVoiceBar } from '../components/ComposerVoiceBar';
+import { FloatingVoicePill } from '../components/FloatingVoicePill';
+import {
+  ComposerVoiceSlotLayout,
+  createInitialVoiceSessionSnapshot,
+  isVoiceSessionActive,
+  parseVoiceOwnerKey,
+  resolveComposerVoiceSlotLayout,
+  shouldShowFloatingVoicePill,
+  VoiceDraftCommitStatus,
+  VoiceDraftSnapshot,
+  VoiceSessionSnapshot,
+  VoiceTextSelection
+} from '../protocol/Voice';
+import { VoiceSendEntrySnapshot } from '../protocol/VoiceProtocol';
+import { voiceSession, VoicePermissionResult } from '../services/VoiceSession';
 import { NotificationTarget, NotificationRun } from '../protocol/LocalNotifications';
 import { configureNotificationTargets, localNotificationsEnabled, setVisibleNotificationThread, observeThreadNotifications,
   peekNotificationTarget, clearNotificationTarget } from '../services/LocalNotifications';
@@ -132,7 +147,7 @@ import { Attachment, Choice, ModelChoice, ActionCard, cards, LinkRequestView, li
 import { MessageSource } from '../components/MessageSource';
 import { RequestCard } from '../components/RequestCard';
 import { pasteboard } from '@kit.BasicServicesKit';
-import { common } from '@kit.AbilityKit';
+import { abilityAccessCtrl, common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
 import { cloud, CloudEnvironmentView, CloudManager, prepareCloud } from '../services/CloudManager';
 import { startNetworkMonitor } from '../services/NetworkMonitor';
@@ -290,6 +305,7 @@ struct Index {
   @State composerFocused: boolean = false;
   @State composerExpanded: boolean = false;
   @State composerRowWidth: number = 0;
+  @State composerAreaHeight: number = 0;
   @State compactSlotLeft: number = 0;
   @State compactSlotWidth: number = 0;
   @State expandedModelSlotWidth: number = 0;
@@ -305,7 +321,12 @@ struct Index {
   private shortcutDraftsLoaded: boolean = false;
   @StorageLink('t3NotificationTargetRevision') @Watch('openNotificationTarget') notificationRevision: number = 0;
   private openingNotification: boolean = false;
-  private voiceTarget: string = '';
+  @State voiceSnapshot: VoiceSessionSnapshot = createInitialVoiceSessionSnapshot();
+  private unsubscribeVoiceSession: (() => void) | undefined = undefined;
+  private lastVoiceComposerKey: string = '';
+  private voiceCursorResetPending: boolean = false;
+  private pendingVoiceCaretPos: number = -1;
+  private pendingVoiceCaretSeq: number = 0;
   @StorageLink('t3IncomingShareRevision') @Watch('shareChanged') shareRevision: number = 0;
   @State shareId: number = 0;
   @State shareParts: SharePart[] = [];
@@ -331,7 +352,7 @@ struct Index {
   private linkedGeneration: number = 0;
   @StorageLink('t3PairingRevision') @Watch('incomingPairing') pairingRevision: number = 0;
   private alive: boolean = false;
-  @State selectedLocalId: string = '';
+  @State @Watch('syncVoiceFocus') selectedLocalId: string = '';
   @State environmentFilter: string = '';
   @State threadSortOrder: string = 'updated_at';
   @State scopedThreads: ScopedThread[] = [];
@@ -493,7 +514,7 @@ struct Index {
   private lastAutoWatchKey: string = '';
   @State cachedChatTitle: string = '';
   @State cachedChatProject: string = '';
-  @State panelOpen: boolean = false;
+  @State @Watch('syncVoiceFocus') panelOpen: boolean = false;
   @State panel: string = 'server';
   @State address: string = '';
   @State credential: string = '';
@@ -504,14 +525,14 @@ struct Index {
   @State pairingError: boolean = false;
   @State projectId: string = '';
   @State modelIndex: number = 0;
-  @State draftMode: boolean = false;
+  @State @Watch('syncVoiceFocus') draftMode: boolean = false;
   @State taskSettings: TaskSettings = { modelSelection: { instanceId: '', model: '' }, runtimeMode: 'approval-required', interactionMode: 'default' };
   @State activeModelInstanceId: string = '';
   @State activeModelDriver: string = '';
   @State activeModelSlug: string = '';
   @State activeModelLabel: string = '';
   @State activeModelSummary: string = '';
-  @State activeDraftId: string = '';
+  @State @Watch('syncVoiceFocus') activeDraftId: string = '';
   private draftModelCustomized: boolean = false;
   @State draftRecords: ComposerDraft[] = [];
   @State draftWorkspace: DraftWorkspace = emptyWorkspace();
@@ -621,7 +642,7 @@ struct Index {
   private draftSaveTimer: number = 0;
   @State @Watch('onComposerChromeChanged') sendMode: string = 'auto';
   @State queued: QueuedRun[] = [];
-  @State threadId: string = '';
+  @State @Watch('syncVoiceFocus') threadId: string = '';
   @State @Watch('onPromptStateChanged') prompt: string = '';
   @State status: string = '未连接';
   @State server: string = '';
@@ -634,6 +655,7 @@ struct Index {
   @State clientOffline: boolean = false;
   @State settingsWriteAllowed: boolean | undefined = undefined;
   @State scheduledConnectionKey: string = '';
+  @State voiceEnvSignature: string = '';
   @State busy: boolean = false;
   @State messages: ChatMessage[] = [];
   @State projects: ProjectView[] = [];
@@ -718,6 +740,42 @@ struct Index {
     });
     else this.shortcutDraftsLoaded = false;
     this.workspaceActions = new WorkspaceActions(this.registry());
+    voiceSession.setDraftHost({
+      prepareStart: (ownerKey: string): Promise<void> => this.prepareVoiceStart(ownerKey),
+      readDraft: (ownerKey: string): VoiceDraftSnapshot | null => this.readVoiceDraft(ownerKey),
+      commitDraft: (ownerKey: string, value: string, selection: VoiceTextSelection): VoiceDraftCommitStatus =>
+        this.commitVoiceDraft(ownerKey, value, selection),
+      draftExists: (ownerKey: string): boolean => this.readVoiceDraft(ownerKey) !== null
+    });
+    voiceSession.setPermissionRequester({
+      requestMicrophone: (): Promise<VoicePermissionResult> => this.requestMicrophonePermission(),
+      openMicrophoneSettings: (): Promise<boolean> => this.openMicrophonePermissionSettings()
+    });
+    voiceSession.setEnvironmentLookup({
+      getEntry: (localId: string): VoiceSendEntrySnapshot | undefined => {
+        const found = this.registry().directory.entries.find((e: EnvironmentEntry) => e.localId === localId);
+        if (!found) return undefined;
+        return {
+          localId: found.localId,
+          environmentId: found.environmentId,
+          enabled: found.enabled,
+          deleting: found.deleting,
+          pendingBase: found.pendingBase
+        };
+      },
+      getClient: (localId: string) => this.registry().clients.get(localId)
+    });
+    this.voiceSnapshot = voiceSession.getSnapshot();
+    this.unsubscribeVoiceSession = voiceSession.subscribe((next: VoiceSessionSnapshot): void => {
+      if (!this.alive) return;
+      const prevActive = isVoiceSessionActive(this.voiceSnapshot.state.phase);
+      const nextActive = isVoiceSessionActive(next.state.phase);
+      this.voiceSnapshot = next;
+      if (prevActive !== nextActive) {
+        this.syncComposerExpanded();
+      }
+    });
+    this.syncVoiceFocus();
     this.syncWorkspacePrefsFromStore(false);
     if (this.unsubscribeWorkspacePrefs) this.unsubscribeWorkspacePrefs();
     this.unsubscribeWorkspacePrefs = subscribeWorkspacePrefs(() => {
@@ -745,6 +803,7 @@ struct Index {
     const update = (): void => {
       if (!this.alive) return;
       this.bindEnvironment();
+      voiceSession.onEnvironmentsChanged();
       this.status = client.status;
       this.server = client.server;
       this.ready = client.ready;
@@ -921,7 +980,6 @@ struct Index {
       this.updateTaskNotifications();
       void this.openNotificationTarget();
       void this.openShortcut();
-      if (this.page === 'voice' && this.voiceTarget !== this.draftKey()) this.page = 'chat';
     };
     this.registry().onUpdate = update;
     update();
@@ -1350,6 +1408,7 @@ struct Index {
     }
     this.ensureBrowserPreviewWatch();
     this.syncWorkflowsLifecycle();
+    this.syncVoiceFocus();
   }
 
   private stopBrowserPreviewWatch(clearState: boolean = true): void {
@@ -1456,6 +1515,31 @@ struct Index {
     this.environmentStatuses = statuses;
     this.environmentReady = readyMap;
     this.environmentApprovalCodes = approvalCodes;
+    const voiceSigParts: string[] = [];
+    for (let i = 0; i < this.environmentEntries.length; i++) {
+      const entry = this.environmentEntries[i];
+      const conn = registry.clients.get(entry.localId);
+      if (!conn) {
+        voiceSigParts.push(entry.localId + ':' + entry.environmentId + ':' + (entry.enabled ? '1' : '0') + ':none');
+      } else {
+        const activeEnvId = typeof conn.activeEnvironmentId === 'function' ? conn.activeEnvironmentId() : '';
+        const canWrite = typeof conn.canScope === 'function' ? String(conn.canScope('settings:write')) : '';
+        const canOperate = typeof conn.canScope === 'function' ? String(conn.canScope('orchestration:operate')) : '';
+        const hasLocal = typeof conn.supports === 'function' && conn.supports('voiceTranscription') ? '1' : '0';
+        const hasCloud = typeof conn.supports === 'function' && conn.supports('cloudVoiceTranscription') ? '1' : '0';
+        const hasTextGen = typeof conn.hasConfiguredTextGenerationModel === 'function' &&
+          conn.hasConfiguredTextGenerationModel() ? '1' : '0';
+        voiceSigParts.push(
+          entry.localId + ':' + entry.environmentId + ':' + (entry.enabled ? '1' : '0') + ':' +
+          (conn.ready ? '1' : '0') + ':' + activeEnvId + ':' + canWrite + ':' + canOperate + ':' +
+          hasLocal + ':' + hasCloud + ':' + hasTextGen
+        );
+      }
+    }
+    const nextVoiceSig = voiceSigParts.join('|');
+    if (nextVoiceSig !== this.voiceEnvSignature) {
+      this.voiceEnvSignature = nextVoiceSig;
+    }
     const threads: ScopedThread[] = [];
     const projects: ScopedProject[] = [];
     const capabilities: Record<string, ThreadCapabilities> = {};
@@ -1700,11 +1784,204 @@ struct Index {
     } catch (_) { this.status = '无法打开通知会话，请重试'; }
     finally { this.openingNotification = false; }
   }
-  private insertVoice(value: string): void {
-    if (this.voiceTarget !== this.draftKey() || this.busy || this.unknown) { this.status = '语音目标已变化，请重新打开'; return; }
-    const next = this.prompt + (this.prompt && value ? '\n' : '') + value;
-    if (next.length > MAX_SHARED_TEXT_CHARS) { this.status = '文字超过输入上限，请缩短后再加入'; return; }
-    this.prompt = next; this.scheduleDraftSave(); this.page = 'chat';
+  private currentVoiceOwnerKey(): string | null {
+    if (this.page !== 'chat' || this.panelOpen) return null;
+    const key = this.draftKey();
+    return parseVoiceOwnerKey(key) ? key : null;
+  }
+
+  private syncVoiceFocus(): void {
+    const draft = this.draftKey();
+    const validDraftKey = parseVoiceOwnerKey(draft) ? draft : '';
+    if (validDraftKey && validDraftKey !== this.lastVoiceComposerKey) {
+      this.lastVoiceComposerKey = validDraftKey;
+      this.voiceCursorResetPending = true;
+      this.pendingVoiceCaretPos = -1;
+      this.pendingVoiceCaretSeq = (this.pendingVoiceCaretSeq || 0) + 1;
+      this.composerCursor = this.prompt.length;
+      this.composerSelectionEnd = this.prompt.length;
+    }
+    voiceSession.setFocusedOwner(this.currentVoiceOwnerKey());
+    this.syncComposerExpanded();
+  }
+
+  private currentVoiceDraftLabel(): string {
+    if (this.draftMode) {
+      return this.projects.find((p: ProjectView) => p.id === this.projectId)?.label || '新任务';
+    }
+    return this.threads.find((t: ThreadView) => t.id === this.threadId)?.label || this.cachedChatTitle || '当前会话';
+  }
+
+  private async requestMicrophonePermission(): Promise<VoicePermissionResult> {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const manager = abilityAccessCtrl.createAtManager();
+    const result = await manager.requestPermissionsFromUser(context, ['ohos.permission.MICROPHONE']);
+    const granted = result.authResults[0] === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED;
+    // HarmonyOS does not re-show the system dialog after denial; offer requestPermissionOnSetting directly.
+    return { granted, canAskAgain: false };
+  }
+
+  private async openMicrophonePermissionSettings(): Promise<boolean> {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const manager = abilityAccessCtrl.createAtManager();
+    const grants = await manager.requestPermissionOnSetting(context, ['ohos.permission.MICROPHONE']);
+    return grants[0] === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED;
+  }
+
+  private async prepareVoiceStart(ownerKey: string): Promise<void> {
+    if (ownerKey === this.draftKey() && this.composingText) {
+      this.blurChatFocus();
+      await new Promise<void>((resolve) => {
+        setTimeout(() => resolve(), 40);
+      });
+      this.composingText = false;
+      this.composerPreviewText = '';
+    }
+  }
+
+  private readVoiceDraft(ownerKey: string): VoiceDraftSnapshot | null {
+    const parsed = parseVoiceOwnerKey(ownerKey);
+    if (!parsed) return null;
+    if (ownerKey === this.draftKey()) {
+      const len = this.prompt.length;
+      const rawStart = Math.max(0, Math.min(len, this.composerCursor));
+      const rawEnd = Math.max(0, Math.min(len, this.composerSelectionEnd));
+      return {
+        ownerKey,
+        text: this.prompt,
+        selection: {
+          start: Math.min(rawStart, rawEnd),
+          end: Math.max(rawStart, rawEnd)
+        }
+      };
+    }
+    if (parsed.kind === 'thread') {
+      const env = this.environmentEntries.find((entry: EnvironmentEntry) =>
+        entry.localId === parsed.localId && !entry.deleting);
+      if (!env) return null;
+      const hasThread = this.scopedThreads.some((item: ScopedThread) =>
+        item.localId === parsed.localId && item.id === parsed.id);
+      if (!hasThread) return null;
+      const existing = this.textDrafts.get(ownerKey) || '';
+      return {
+        ownerKey,
+        text: existing,
+        selection: { start: existing.length, end: existing.length }
+      };
+    }
+    const record = this.draftRecords.find((item: ComposerDraft) =>
+      item.draftId === parsed.id && item.localId === parsed.localId);
+    if (!record) return null;
+    return {
+      ownerKey,
+      text: record.text,
+      selection: { start: record.text.length, end: record.text.length }
+    };
+  }
+
+  private commitVoiceDraft(
+    ownerKey: string,
+    value: string,
+    selection: VoiceTextSelection
+  ): VoiceDraftCommitStatus {
+    if (value.length > MAX_SHARED_TEXT_CHARS) return 'over-limit';
+    const parsed = parseVoiceOwnerKey(ownerKey);
+    if (!parsed) return 'draft-unavailable';
+    if (ownerKey === this.draftKey()) {
+      if (this.busy || this.unknown) return 'busy';
+      this.prompt = value;
+      const safeEnd = Math.max(0, Math.min(value.length, selection.end));
+      this.composerCursor = safeEnd;
+      this.composerSelectionEnd = safeEnd;
+      this.pendingVoiceCaretPos = safeEnd;
+      const seq = (this.pendingVoiceCaretSeq || 0) + 1;
+      this.pendingVoiceCaretSeq = seq;
+      try { this.composerController.caretPosition(safeEnd); } catch (_) {}
+      if (this.alive) {
+        setTimeout(() => {
+          if (!this.alive || seq !== this.pendingVoiceCaretSeq || this.draftKey() !== ownerKey) return;
+          this.pendingVoiceCaretPos = -1;
+          try { this.composerController.caretPosition(safeEnd); } catch (_) {}
+        }, 16);
+      }
+      this.scheduleDraftSave();
+      return 'committed';
+    }
+    if (parsed.kind === 'thread') {
+      const env = this.environmentEntries.find((entry: EnvironmentEntry) =>
+        entry.localId === parsed.localId && !entry.deleting);
+      if (!env) return 'draft-unavailable';
+      const hasThread = this.scopedThreads.some((item: ScopedThread) =>
+        item.localId === parsed.localId && item.id === parsed.id);
+      if (!hasThread) return 'draft-unavailable';
+      // Background thread drafts live strictly in textDrafts without touching contextDrafts or DraftStore.
+      this.textDrafts.set(ownerKey, value);
+      return 'committed';
+    }
+    const index = this.draftRecords.findIndex((item: ComposerDraft) =>
+      item.draftId === parsed.id && item.localId === parsed.localId);
+    if (index < 0) return 'draft-unavailable';
+    const current = this.draftRecords[index];
+    const updated: ComposerDraft = {
+      version: 1,
+      draftId: current.draftId,
+      localId: current.localId,
+      environmentId: current.environmentId,
+      projectId: current.projectId,
+      text: value,
+      modelSelection: current.modelSelection,
+      runtimeMode: current.runtimeMode,
+      interactionMode: current.interactionMode,
+      workspace: current.workspace,
+      attachments: current.attachments.slice(),
+      context: current.context.slice(),
+      updatedAt: Date.now()
+    };
+    if (current.modelCustomized) updated.modelCustomized = true;
+    if (current.worktreeRecoveryThreadId) updated.worktreeRecoveryThreadId = current.worktreeRecoveryThreadId;
+    const next = this.draftRecords.slice();
+    next[index] = updated;
+    this.draftRecords = next;
+    if (draftStore) {
+      void draftStore.save(next).catch((error: Error) => { this.status = '草稿未保存：' + error.message; });
+    }
+    return 'committed';
+  }
+
+  private async startInlineVoiceInput(): Promise<void> {
+    const ownerKey = this.currentVoiceOwnerKey();
+    if (!ownerKey || this.busy || this.unknown) return;
+    if (voiceSession.isActive()) {
+      if (!voiceSession.isActiveForOwner(ownerKey)) {
+        this.status = '已有其他会话正在语音输入，请先完成或取消';
+      }
+      return;
+    }
+    if (voiceSession.hasPreservedTranscript()) {
+      this.status = '请先复制或关闭上一条待保留的语音文本';
+      return;
+    }
+    if (voiceSession.hasRetainedRetryBuffer()) {
+      this.status = '已有暂存录音，请先点击「重试转写」或关闭错误提示后再重新录音';
+      return;
+    }
+    await voiceSession.start(ownerKey, this.currentVoiceDraftLabel());
+  }
+
+  private openVoiceSettings(): void {
+    this.page = 'settings';
+    this.settingsSection = 'voice';
+    this.syncVoiceFocus();
+  }
+
+  private async copyVoiceTranscript(value: string): Promise<void> {
+    const clean = value.trim();
+    if (!clean) return;
+    const ok = await this.copy(clean);
+    if (ok) {
+      this.status = '已复制语音文本';
+      voiceSession.dismissError();
+    }
   }
   private async previewShareAttachment(shareId: number, attachmentId: string, stillSelected: () => boolean): Promise<image.PixelMap> {
     const current = (): boolean => stillSelected() && this.alive && this.appForeground && !this.savingShare &&
@@ -1830,8 +2107,13 @@ struct Index {
         runtimeMode: defaults.runtimeMode, interactionMode: 'default', workspace: defaults.workspace,
         attachments, context: [], updatedAt: Date.now() };
       const next = [draft].concat(this.draftRecords.filter((item: ComposerDraft) => item.draftId !== draft.draftId));
-      await draftStore.save(next);
       this.draftRecords = next;
+      try {
+        await draftStore.save(next);
+      } catch (error) {
+        this.draftRecords = this.draftRecords.filter((item: ComposerDraft) => item.draftId !== draft.draftId);
+        throw error as Error;
+      }
       removeIncomingShare(id);
       await this.beginDraft(project.id, draft.draftId);
       this.status = '分享已保存为新草稿，尚未发送';
@@ -2300,6 +2582,14 @@ struct Index {
       this.unsubscribeWorkspacePrefs();
       this.unsubscribeWorkspacePrefs = undefined;
     }
+    if (this.unsubscribeVoiceSession) {
+      this.unsubscribeVoiceSession();
+      this.unsubscribeVoiceSession = undefined;
+    }
+    voiceSession.setDraftHost(undefined);
+    voiceSession.setPermissionRequester(undefined);
+    voiceSession.setEnvironmentLookup(undefined);
+    voiceSession.setFocusedOwner(null);
     this.registry().onUpdate = () => {};
   }
 
@@ -2420,8 +2710,8 @@ struct Index {
     if (!value || !draftStore) return;
     const others = this.draftRecords.filter((item: ComposerDraft) => item.draftId !== value.draftId);
     const next = [value].concat(others);
-    await draftStore.save(next);
     this.draftRecords = next;
+    await draftStore.save(next);
   }
 
   private async deleteDraft(id: string): Promise<void> {
@@ -4037,6 +4327,7 @@ struct Index {
   }
 
   private async send(): Promise<void> {
+    if (voiceSession.blocksSubmission(this.draftKey())) return;
     if (this.busy) return;
     this.busy = true;
     this.inlineMentionTrigger = undefined;
@@ -4373,7 +4664,7 @@ struct Index {
     items.push({ value: '文件与提及 @', action: () => { this.openComposerCommand('mention'); } });
     items.push({ value: '命令 /', action: () => { this.openComposerCommand('commands'); } });
     items.push({ value: '技能', action: () => { this.openComposerCommand('skill'); } });
-    items.push({ value: '语音输入', action: () => { this.voiceTarget = this.draftKey(); this.page = 'voice'; } });
+    items.push({ value: '语音输入', action: () => { void this.startInlineVoiceInput(); } });
     items.push({ value: '粘贴结构化上下文', action: () => { this.openPanel('paste-context'); } });
     if (!draftMode) {
       items.push({ value: queuedCount > 0 ? '队列 (' + queuedCount + ')' : '队列', action: () => { this.openPanel('queue'); } });
@@ -5718,7 +6009,6 @@ struct Index {
     if (this.savingShare) return true;
     if (this.choosingShare) { this.choosingShare = false; this.page = 'share'; return true; }
     if (this.page === 'share') { this.page = 'sessions'; return true; }
-    if (this.page === 'voice') { this.page = 'chat'; return true; }
     if (this.page === 'settings' && this.settingsSection) {
       this.settingsSection = this.settingsSection === 'worktree-project' ? 'worktrees' : '';
       return true;
@@ -6036,6 +6326,7 @@ struct Index {
     this.ensureBrowserPreviewWatch();
     this.workflowFailedSubKeys.clear();
     this.syncWorkflowsLifecycle();
+    if (this.page === 'settings') void this.refreshSessions();
   }
   private refreshLinkedWhenChanged(): void {
     if (!this.appForeground || !this.panelOpen || this.panel !== 'server') return;
@@ -9765,6 +10056,22 @@ struct Index {
       }.width('100%').padding({ left: Space.sm, right: Space.sm, top: Space.xxs, bottom: Space.xxs })
     }
     Column({ space: 0 }) {
+      if (this.isVoiceBannerVisibleForCurrentDraft()) {
+        ComposerVoiceBanner({
+          phase: this.voiceSnapshot.state.phase,
+          errorText: this.voiceSnapshot.state.error || '',
+          errorAction: this.voiceSnapshot.state.errorAction,
+          preservedTranscript: this.voiceSnapshot.state.preservedTranscript || '',
+          noticeText: this.voiceSnapshot.notice || '',
+          hasRetryBuffer: this.voiceSnapshot.hasRetryBuffer,
+          onDismissError: () => voiceSession.dismissError(),
+          onDismissNotice: () => voiceSession.dismissNotice(),
+          onRetry: () => { void voiceSession.retry(); },
+          onOpenSettings: () => { void voiceSession.openPermissionSettingsAndRetry(); },
+          onOpenVoiceSettings: () => this.openVoiceSettings(),
+          onCopyPreserved: (value: string) => { void this.copyVoiceTranscript(value); }
+        })
+      }
       if (this.draftContext.length || this.attachments.length || this.uploadingAttachment) {
         ComposerAttachmentStrip({
           attachments: this.attachments,
@@ -9788,164 +10095,199 @@ struct Index {
         })
       }
       Stack({ alignContent: Alignment.BottomStart }) {
-        Row({ space: 4 }) {
-          Button({ type: ButtonType.Circle, stateEffect: true }) {
-            Image($r('app.media.ui_plus'))
-              .width(20).height(20)
-              .opacity(this.busy || this.unknown ? Opacity.disabled : 0.9)
-              .accessibilityLevel('no')
-          }.width(38).height(38).flexShrink(0)
-            .backgroundColor(Color.Transparent)
-            .accessibilityText('添加附件与工具')
-            .bindMenu(this.composerAttachmentMenu(
-              this.uploadingAttachment,
-              this.canRetryAttachment,
-              this.attachments.length > 0,
-              this.draftMode,
-              this.sendMode,
-              this.queued.length,
-              this.threadRunning
-            ))
-          if (!this.draftMode && this.sendMode !== 'auto') {
-            Button({ type: ButtonType.Capsule, stateEffect: true }) {
-              Text(this.sendMode === 'queue' ? '排队' : '引导')
-                .fontSize(FontSize.caption).lineHeight(LineHeight.caption)
-                .fontWeight(Weight.medium)
-                .fontColor($r('app.color.primary_text'))
-            }.height(28).padding({ left: 10, right: 10 }).flexShrink(0)
-              .backgroundColor($r('app.color.info_bg'))
-              .accessibilityText('消息发送方式，' + (this.sendMode === 'queue' ? '排队' : '引导'))
-              .bindMenu(this.composerSendModeMenu())
-          }
-          if (!this.composerExpanded) {
-            Row()
-              .layoutWeight(1)
-              .height(38)
-              .constraintSize({ minWidth: 60 })
-              .hitTestBehavior(HitTestMode.None)
-              .onAreaChange((_, area: Area) => {
-                const x = Number(area.position.x);
-                const w = Number(area.width);
-                if (Number.isFinite(x) && Number.isFinite(w) && w > 0) {
-                  if (Math.abs(x - this.compactSlotLeft) > 0.5 || Math.abs(w - this.compactSlotWidth) > 0.5) {
-                    this.compactSlotLeft = x;
-                    this.compactSlotWidth = w;
-                    this.syncComposerExpanded();
-                  }
-                }
-              })
-            Button({ type: ButtonType.Normal, stateEffect: true }) {
-              Row({ space: 3 }) {
-                if (this.hasCurrentModelLogo()) {
-                  Row() {
-                    ProviderLogo({ driver: this.currentModelDriver(), model: this.currentModelSlug(), logoSize: 18 })
-                  }.width(18).height(18).justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center).flexShrink(0)
-                } else {
-                  Image($r('app.media.ui_settings')).width(17).height(17).opacity(0.75).flexShrink(0).accessibilityLevel('no')
-                }
-                Image($r('app.media.ui_chevron_down')).width(11).height(11).opacity(0.65).flexShrink(0).accessibilityLevel('no')
-              }.alignItems(VerticalAlign.Center)
-            }.height(36).padding({ left: 8, right: 6 }).flexShrink(0)
+        if (this.isVoiceActiveForCurrentDraft()) {
+          ComposerVoiceBar({
+            phase: this.voiceSnapshot.state.phase,
+            compact: !this.composerExpanded,
+            showStopButton: !this.draftMode && this.threadRunning && !this.busy && !this.unknown,
+            stopEnabled: this.ready,
+            onCancel: () => { void voiceSession.cancel(); },
+            onConfirm: () => { void voiceSession.confirm(); },
+            onSkipPostProcessing: () => voiceSession.skipPostProcessing(),
+            onStop: () => this.stop()
+          })
+        } else {
+          Row({ space: 4 }) {
+            Button({ type: ButtonType.Circle, stateEffect: true }) {
+              Image($r('app.media.ui_plus'))
+                .width(20).height(20)
+                .opacity(this.busy || this.unknown ? Opacity.disabled : 0.9)
+                .accessibilityLevel('no')
+            }.width(38).height(38).flexShrink(0)
               .backgroundColor(Color.Transparent)
-              .borderRadius(Radius.button)
-              .enabled(!this.busy && !this.unknown)
-              .opacity(!this.busy && !this.unknown ? 1 : Opacity.disabled)
-              .accessibilityText('模型与选项，' + (this.currentModelDisplayLabel() || '模型') +
-                (this.currentModelSummary() ? ' ' + this.currentModelSummary() : ''))
-              .onClick(() => this.openTaskSettings())
-          } else {
-            Row() {
-              Button({ type: ButtonType.Normal, stateEffect: true }) {
-                Row({ space: this.expandedModelIconOnly() ? 3 : 5 }) {
-                  if (this.hasCurrentModelLogo()) {
-                    Row() {
-                      ProviderLogo({ driver: this.currentModelDriver(), model: this.currentModelSlug(), logoSize: 17 })
-                    }.width(17).height(17).justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center).flexShrink(0)
-                  } else {
-                    Image($r('app.media.ui_settings')).width(16).height(16).opacity(0.75).flexShrink(0).accessibilityLevel('no')
-                  }
-                  if (!this.expandedModelIconOnly()) {
-                    Text(this.currentModelDisplayLabel() || '模型')
-                      .fontSize(FontSize.callout).lineHeight(LineHeight.callout)
-                      .fontWeight(Weight.medium)
-                      .fontColor($r('app.color.ink'))
-                      .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                      .wordBreak(WordBreak.BREAK_ALL)
-                      .constraintSize({ minWidth: 0, maxWidth: this.expandedModelMaxLabelWidth() })
-                      .flexShrink(1)
-                    if (this.expandedModelShowSummary()) {
-                      Text(this.currentModelSummary())
-                        .fontSize(FontSize.caption).lineHeight(LineHeight.caption)
-                        .fontColor($r('app.color.muted'))
-                        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                        .wordBreak(WordBreak.BREAK_ALL)
-                        .constraintSize({ minWidth: 0, maxWidth: this.expandedModelMaxSummaryWidth() })
-                        .flexShrink(1)
+              .accessibilityText('添加附件与工具')
+              .bindMenu(this.composerAttachmentMenu(
+                this.uploadingAttachment,
+                this.canRetryAttachment,
+                this.attachments.length > 0,
+                this.draftMode,
+                this.sendMode,
+                this.queued.length,
+                this.threadRunning
+              ))
+            if (!this.draftMode && this.sendMode !== 'auto') {
+              Button({ type: ButtonType.Capsule, stateEffect: true }) {
+                Text(this.sendMode === 'queue' ? '排队' : '引导')
+                  .fontSize(FontSize.caption).lineHeight(LineHeight.caption)
+                  .fontWeight(Weight.medium)
+                  .fontColor($r('app.color.primary_text'))
+              }.height(28).padding({ left: 10, right: 10 }).flexShrink(0)
+                .backgroundColor($r('app.color.info_bg'))
+                .accessibilityText('消息发送方式，' + (this.sendMode === 'queue' ? '排队' : '引导'))
+                .bindMenu(this.composerSendModeMenu())
+            }
+            if (!this.composerExpanded) {
+              Row()
+                .layoutWeight(1)
+                .height(38)
+                .constraintSize({ minWidth: 60 })
+                .hitTestBehavior(HitTestMode.None)
+                .onAreaChange((_, area: Area) => {
+                  const x = Number(area.position.x);
+                  const w = Number(area.width);
+                  if (Number.isFinite(x) && Number.isFinite(w) && w > 0) {
+                    if (Math.abs(x - this.compactSlotLeft) > 0.5 || Math.abs(w - this.compactSlotWidth) > 0.5) {
+                      this.compactSlotLeft = x;
+                      this.compactSlotWidth = w;
+                      this.syncComposerExpanded();
                     }
                   }
-                  Image($r('app.media.ui_chevron_down')).width(12).height(12).opacity(0.7).flexShrink(0).accessibilityLevel('no')
-                }
-                .alignItems(VerticalAlign.Center)
-                .constraintSize({ minWidth: 0, maxWidth: this.expandedModelMaxButtonWidth() })
-                .clip(true)
-              }.height(36).padding({ left: 8, right: 6 })
+                })
+              Button({ type: ButtonType.Normal, stateEffect: true }) {
+                Row({ space: 3 }) {
+                  if (this.hasCurrentModelLogo()) {
+                    Row() {
+                      ProviderLogo({ driver: this.currentModelDriver(), model: this.currentModelSlug(), logoSize: 18 })
+                    }.width(18).height(18).justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center).flexShrink(0)
+                  } else {
+                    Image($r('app.media.ui_settings')).width(17).height(17).opacity(0.75).flexShrink(0).accessibilityLevel('no')
+                  }
+                  Image($r('app.media.ui_chevron_down')).width(11).height(11).opacity(0.65).flexShrink(0).accessibilityLevel('no')
+                }.alignItems(VerticalAlign.Center)
+              }.height(36).padding({ left: 8, right: 6 }).flexShrink(0)
                 .backgroundColor(Color.Transparent)
                 .borderRadius(Radius.button)
-                .constraintSize({ minWidth: 0, maxWidth: this.expandedModelMaxButtonWidth() })
-                .clip(true)
                 .enabled(!this.busy && !this.unknown)
                 .opacity(!this.busy && !this.unknown ? 1 : Opacity.disabled)
                 .accessibilityText('模型与选项，' + (this.currentModelDisplayLabel() || '模型') +
                   (this.currentModelSummary() ? ' ' + this.currentModelSummary() : ''))
                 .onClick(() => this.openTaskSettings())
-            }.layoutWeight(1).constraintSize({ minWidth: 0 }).justifyContent(FlexAlign.End).alignItems(VerticalAlign.Center).clip(true)
-              .onAreaChange((_, area: Area) => {
-                const w = Number(area.width);
-                if (Number.isFinite(w) && w > 0 && Math.abs(w - this.expandedModelSlotWidth) > 0.5) {
-                  this.expandedModelSlotWidth = w;
+            } else {
+              Row() {
+                Button({ type: ButtonType.Normal, stateEffect: true }) {
+                  Row({ space: this.expandedModelIconOnly() ? 3 : 5 }) {
+                    if (this.hasCurrentModelLogo()) {
+                      Row() {
+                        ProviderLogo({ driver: this.currentModelDriver(), model: this.currentModelSlug(), logoSize: 17 })
+                      }.width(17).height(17).justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center).flexShrink(0)
+                    } else {
+                      Image($r('app.media.ui_settings')).width(16).height(16).opacity(0.75).flexShrink(0).accessibilityLevel('no')
+                    }
+                    if (!this.expandedModelIconOnly()) {
+                      Text(this.currentModelDisplayLabel() || '模型')
+                        .fontSize(FontSize.callout).lineHeight(LineHeight.callout)
+                        .fontWeight(Weight.medium)
+                        .fontColor($r('app.color.ink'))
+                        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .wordBreak(WordBreak.BREAK_ALL)
+                        .constraintSize({ minWidth: 0, maxWidth: this.expandedModelMaxLabelWidth() })
+                        .flexShrink(1)
+                      if (this.expandedModelShowSummary()) {
+                        Text(this.currentModelSummary())
+                          .fontSize(FontSize.caption).lineHeight(LineHeight.caption)
+                          .fontColor($r('app.color.muted'))
+                          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .wordBreak(WordBreak.BREAK_ALL)
+                          .constraintSize({ minWidth: 0, maxWidth: this.expandedModelMaxSummaryWidth() })
+                          .flexShrink(1)
+                      }
+                    }
+                    Image($r('app.media.ui_chevron_down')).width(12).height(12).opacity(0.7).flexShrink(0).accessibilityLevel('no')
+                  }
+                  .alignItems(VerticalAlign.Center)
+                  .constraintSize({ minWidth: 0, maxWidth: this.expandedModelMaxButtonWidth() })
+                  .clip(true)
+                }.height(36).padding({ left: 8, right: 6 })
+                  .backgroundColor(Color.Transparent)
+                  .borderRadius(Radius.button)
+                  .constraintSize({ minWidth: 0, maxWidth: this.expandedModelMaxButtonWidth() })
+                  .clip(true)
+                  .enabled(!this.busy && !this.unknown)
+                  .opacity(!this.busy && !this.unknown ? 1 : Opacity.disabled)
+                  .accessibilityText('模型与选项，' + (this.currentModelDisplayLabel() || '模型') +
+                    (this.currentModelSummary() ? ' ' + this.currentModelSummary() : ''))
+                  .onClick(() => this.openTaskSettings())
+              }.layoutWeight(1).constraintSize({ minWidth: 0 }).justifyContent(FlexAlign.End).alignItems(VerticalAlign.Center).clip(true)
+                .onAreaChange((_, area: Area) => {
+                  const w = Number(area.width);
+                  if (Number.isFinite(w) && w > 0 && Math.abs(w - this.expandedModelSlotWidth) > 0.5) {
+                    this.expandedModelSlotWidth = w;
+                  }
+                })
+            }
+            if (this.composerVoiceSlotLayout().showMicButton && !this.composerVoiceSlotLayout().micReplacesSend) {
+              Button({ type: ButtonType.Circle, stateEffect: true }) {
+                Image($r('app.media.ui_mic'))
+                  .width(19).height(19)
+                  .opacity(this.busy || this.unknown || isVoiceSessionActive(this.voiceSnapshot.state.phase) ? Opacity.disabled : 0.9)
+                  .accessibilityLevel('no')
+              }.width(36).height(36).flexShrink(0)
+                .backgroundColor(Color.Transparent)
+                .enabled(!this.busy && !this.unknown && !isVoiceSessionActive(this.voiceSnapshot.state.phase))
+                .accessibilityText('语音输入')
+                .onClick(() => { void this.startInlineVoiceInput(); })
+            }
+            if (this.composerVoiceSlotLayout().showStopButton) {
+              Button({ type: ButtonType.Circle, stateEffect: true }) {
+                Rect().width(11).height(11).radius(2.5).fill($r('app.color.danger'))
+              }.width(36).height(36).flexShrink(0)
+                .backgroundColor($r('app.color.danger_bg'))
+                .border({ width: 1, color: $r('app.color.danger_border') })
+                .enabled(this.ready)
+                .opacity(this.ready ? 1 : Opacity.disabled)
+                .accessibilityText('停止任务')
+                .onClick(() => this.stop())
+            } else if (this.composerVoiceSlotLayout().micReplacesSend) {
+              Button({ type: ButtonType.Circle, stateEffect: true }) {
+                Image($r('app.media.ui_mic'))
+                  .width(19).height(19)
+                  .opacity(this.busy || this.unknown || isVoiceSessionActive(this.voiceSnapshot.state.phase) ? Opacity.disabled : 0.9)
+                  .accessibilityLevel('no')
+              }.width(36).height(36).flexShrink(0)
+                .backgroundColor($r('app.color.tab_bar_active'))
+                .enabled(!this.busy && !this.unknown && !isVoiceSessionActive(this.voiceSnapshot.state.phase))
+                .accessibilityText('语音输入')
+                .onClick(() => { void this.startInlineVoiceInput(); })
+            } else if (this.draftMode) {
+              Button({ type: ButtonType.Circle, stateEffect: true }) {
+                if (this.busy) {
+                  LoadingProgress().width(16).height(16).color($r('app.color.on_prominent')).accessibilityLevel('no')
+                } else {
+                  Image($r('app.media.ui_send')).width(17).height(17).accessibilityLevel('no')
                 }
-              })
-          }
-          if (!this.draftMode && this.threadRunning && !this.busy && !this.unknown &&
-            this.prompt.trim().length === 0 && this.attachments.length === 0 && this.draftContext.length === 0) {
-            Button({ type: ButtonType.Circle, stateEffect: true }) {
-              Rect().width(11).height(11).radius(2.5).fill($r('app.color.danger'))
-            }.width(36).height(36).flexShrink(0)
-              .backgroundColor($r('app.color.danger_bg'))
-              .border({ width: 1, color: $r('app.color.danger_border') })
-              .enabled(this.ready)
-              .opacity(this.ready ? 1 : Opacity.disabled)
-              .accessibilityText('停止任务')
-              .onClick(() => this.stop())
-          } else if (this.draftMode) {
-            Button({ type: ButtonType.Circle, stateEffect: true }) {
-              if (this.busy) {
-                LoadingProgress().width(16).height(16).color($r('app.color.on_prominent')).accessibilityLevel('no')
-              } else {
-                Image($r('app.media.ui_send')).width(17).height(17).accessibilityLevel('no')
-              }
-            }.width(36).height(36).flexShrink(0).backgroundColor($r('app.color.prominent'))
-              .opacity(this.busy || (this.ready && !this.unknown && (this.prompt.trim().length > 0 || this.attachments.length > 0 || this.draftContext.length > 0)) ? 1 : 0.28)
-              .accessibilityText(this.busy ? '正在提交' : '发送消息')
-              .enabled(this.ready && !this.busy && !this.unknown && (this.prompt.trim().length > 0 || this.attachments.length > 0 || this.draftContext.length > 0))
-              .onClick(() => this.send())
-          } else {
-            Button({ type: ButtonType.Circle, stateEffect: true }) {
-              if (this.busy) {
-                LoadingProgress().width(16).height(16).color($r('app.color.on_prominent')).accessibilityLevel('no')
-              } else {
-                Image($r('app.media.ui_send')).width(17).height(17).accessibilityLevel('no')
-              }
-            }.width(36).height(36).flexShrink(0).backgroundColor($r('app.color.prominent'))
-              .opacity(this.busy || (this.ready && !this.unknown && (this.prompt.trim().length > 0 || this.attachments.length > 0 || this.draftContext.length > 0)) ? 1 : 0.28)
-              .accessibilityText(this.busy ? '正在提交' : '发送消息')
-              .enabled(this.ready && !this.busy && !this.unknown && (this.prompt.trim().length > 0 || this.attachments.length > 0 || this.draftContext.length > 0))
-              .bindContextMenu(this.sendModeContextMenu(), ResponseType.LongPress)
-              .onClick(() => this.send())
-          }
-        }.width('100%').height(this.composerExpanded ? 46 : 48)
-          .padding({ left: 6, right: 8, top: 0, bottom: this.composerExpanded ? 2 : 0 })
-          .alignItems(VerticalAlign.Center)
+              }.width(36).height(36).flexShrink(0).backgroundColor($r('app.color.prominent'))
+                .opacity(this.busy || (this.ready && !this.unknown && (this.prompt.trim().length > 0 || this.attachments.length > 0 || this.draftContext.length > 0)) ? 1 : 0.28)
+                .accessibilityText(this.busy ? '正在提交' : '发送消息')
+                .enabled(this.ready && !this.busy && !this.unknown && (this.prompt.trim().length > 0 || this.attachments.length > 0 || this.draftContext.length > 0))
+                .onClick(() => this.send())
+            } else {
+              Button({ type: ButtonType.Circle, stateEffect: true }) {
+                if (this.busy) {
+                  LoadingProgress().width(16).height(16).color($r('app.color.on_prominent')).accessibilityLevel('no')
+                } else {
+                  Image($r('app.media.ui_send')).width(17).height(17).accessibilityLevel('no')
+                }
+              }.width(36).height(36).flexShrink(0).backgroundColor($r('app.color.prominent'))
+                .opacity(this.busy || (this.ready && !this.unknown && (this.prompt.trim().length > 0 || this.attachments.length > 0 || this.draftContext.length > 0)) ? 1 : 0.28)
+                .accessibilityText(this.busy ? '正在提交' : '发送消息')
+                .enabled(this.ready && !this.busy && !this.unknown && (this.prompt.trim().length > 0 || this.attachments.length > 0 || this.draftContext.length > 0))
+                .bindContextMenu(this.sendModeContextMenu(), ResponseType.LongPress)
+                .onClick(() => this.send())
+            }
+          }.width('100%').height(this.composerExpanded ? 46 : 48)
+            .padding({ left: 6, right: 8, top: 0, bottom: this.composerExpanded ? 2 : 0 })
+            .alignItems(VerticalAlign.Center)
+        }
         TextArea({
           placeholder: this.draftMode ? '描述要完成的任务…' : '继续追问…',
           text: this.prompt,
@@ -9953,6 +10295,8 @@ struct Index {
         })
           .id('composer-input')
           .width(this.composerExpanded ? '100%' : this.compactEditorGeometry().widthVp)
+          .visibility(!this.composerExpanded && this.isVoiceActiveForCurrentDraft() ? Visibility.Hidden : Visibility.Visible)
+          .hitTestBehavior(!this.composerExpanded && this.isVoiceActiveForCurrentDraft() ? HitTestMode.None : HitTestMode.Default)
           .fontSize(FontSize.body).lineHeight(LineHeight.body)
           .fontColor($r('app.color.ink')).placeholderColor($r('app.color.placeholder'))
           .onChange((value: string, preview: PreviewText) => {
@@ -9961,6 +10305,10 @@ struct Index {
             this.composingText = !!previewValue;
             const prevPrompt = this.prompt;
             const unchanged = prevPrompt === value;
+            if (!unchanged) {
+              this.pendingVoiceCaretPos = -1;
+              this.pendingVoiceCaretSeq = (this.pendingVoiceCaretSeq || 0) + 1;
+            }
             this.prompt = value;
             if (unchanged) this.syncComposerExpanded(value, previewValue);
             this.scheduleDraftSave();
@@ -9977,6 +10325,13 @@ struct Index {
             }
           })
           .onTextSelectionChange((selectionStart: number, selectionEnd: number) => {
+            if (this.pendingVoiceCaretPos >= 0) {
+              if (selectionStart !== this.pendingVoiceCaretPos || selectionEnd !== this.pendingVoiceCaretPos) {
+                return;
+              }
+              this.pendingVoiceCaretPos = -1;
+            }
+            this.voiceCursorResetPending = false;
             this.composerCursor = selectionStart;
             this.composerSelectionEnd = selectionEnd;
             if (!this.composingText) {
@@ -10021,6 +10376,12 @@ struct Index {
       .backgroundColor($r('app.color.group')).borderRadius(Radius.composer)
       .border({ width: 1, color: $r('app.color.border') })
       .clip(true)
+      .onAreaChange((_, area: Area) => {
+        const h = Number(area.height);
+        if (Number.isFinite(h) && h > 0 && Math.abs(h - this.composerAreaHeight) > 1) {
+          this.composerAreaHeight = h;
+        }
+      })
   }
 
   private measureTextVp(value: string, fontSize: number, fontWeight: number = Weight.regular): number {
@@ -10044,17 +10405,65 @@ struct Index {
     }
   }
 
+  private isVoiceActiveForCurrentDraft(): boolean {
+    const key = this.draftKey();
+    return !!key && this.voiceSnapshot.ownerKey === key && isVoiceSessionActive(this.voiceSnapshot.state.phase);
+  }
+
+  private isVoiceBannerVisibleForCurrentDraft(): boolean {
+    const key = this.draftKey();
+    if (!key || this.voiceSnapshot.ownerKey !== key) return false;
+    const phase = this.voiceSnapshot.state.phase;
+    if (phase === 'recording' || phase === 'transcribing') {
+      return true;
+    }
+    if (phase === 'error' && this.voiceSnapshot.state.error !== null && this.voiceSnapshot.state.error.length > 0) {
+      return true;
+    }
+    return this.voiceSnapshot.notice !== null && this.voiceSnapshot.notice.length > 0;
+  }
+
+  private floatingVoiceBottomOffset(): number {
+    const undoExtra = this.undoNotice ? 56 : 0;
+    if (this.showHomeBottomBar()) return 82 + undoExtra;
+    if (this.page === 'chat') return Math.max(76, Math.ceil(this.composerAreaHeight) + 20) + undoExtra;
+    if (this.page === 'terminal' || this.page === 'files' || this.page === 'git' || this.page === 'preview' ||
+      this.page === 'review' || this.page === 'share') {
+      return 72 + undoExtra;
+    }
+    return Space.md + undoExtra;
+  }
+
+  private composerVoiceSlotLayout(): ComposerVoiceSlotLayout {
+    return resolveComposerVoiceSlotLayout({
+      prompt: this.prompt,
+      attachmentCount: this.attachments.length,
+      contextCount: this.draftContext.length,
+      draftMode: this.draftMode,
+      threadRunning: this.threadRunning,
+      composerExpanded: this.composerExpanded,
+      busy: this.busy,
+      unknown: this.unknown,
+      voiceActiveOnCurrentDraft: this.isVoiceActiveForCurrentDraft()
+    });
+  }
+
   private compactEditorGeometry(): CompactEditorGeometry {
     return resolveCompactEditorGeometry({
       rowWidthVp: this.composerRowWidth,
       measuredSlotLeftVp: this.compactSlotLeft,
       measuredSlotWidthVp: this.compactSlotWidth,
-      hasSendModeBadge: !this.draftMode && this.sendMode !== 'auto'
+      hasSendModeBadge: !this.draftMode && this.sendMode !== 'auto',
+      hasExtraRightAction: this.composerVoiceSlotLayout().hasExtraRightAction
     });
   }
 
   private syncComposerExpanded(text: string = this.prompt, previewText: string = this.composerPreviewText): void {
     const effective = (text || '') + (previewText || '');
+    if (this.isVoiceActiveForCurrentDraft() && effective.length > 0) {
+      if (!this.composerExpanded) this.composerExpanded = true;
+      return;
+    }
     const geom = this.compactEditorGeometry();
     const needsWidthMeasure = effective.length > 0 && !effective.includes('\n') && !effective.includes('\r');
     const singleLineTextWidthVp = needsWidthMeasure ? this.measureTextVp(effective, FontSize.body, Weight.regular) : 0;
@@ -10072,6 +10481,11 @@ struct Index {
   }
 
   private onPromptStateChanged(): void {
+    if (this.voiceCursorResetPending) {
+      this.voiceCursorResetPending = false;
+      this.composerCursor = this.prompt.length;
+      this.composerSelectionEnd = this.prompt.length;
+    }
     if (!this.prompt) this.composerPreviewText = '';
     this.syncComposerExpanded(this.prompt, this.composerPreviewText);
   }
@@ -10087,7 +10501,7 @@ struct Index {
   private expandedModelSlotWidthVp(): number {
     if (this.expandedModelSlotWidth > 0) return this.expandedModelSlotWidth;
     if (this.composerRowWidth > 0) {
-      const reserved = (!this.draftMode && this.sendMode !== 'auto') ? 154 : 100;
+      const reserved = (!this.draftMode && this.sendMode !== 'auto') ? 194 : 140;
       return Math.max(0, this.composerRowWidth - reserved);
     }
     return 0;
@@ -10244,7 +10658,7 @@ struct Index {
   private isChatSubpage(): boolean {
     if (this.page === 'files' || this.page === 'review' || this.page === 'git' ||
       this.page === 'pull-requests' || this.page === 'issues' || this.page === 'terminal' ||
-      this.page === 'preview' || this.page === 'device-picker' || this.page === 'voice') {
+      this.page === 'preview' || this.page === 'device-picker') {
       return true;
     }
     if (this.page === 'workflow-run' &&
@@ -10653,6 +11067,7 @@ struct Index {
                   activeLocalId: this.selectedLocalId,
                   scheduledConnectionKey: this.scheduledConnectionKey,
                   settingsWriteAllowed: this.settingsWriteAllowed,
+                  voiceEnvSignature: this.voiceEnvSignature,
                   embedded: true, bottomInset: 88,
                   connectionFor: (localId: string): T3Client | undefined => this.registry().clients.get(localId), section: $settingsSection, groupingMode: workspacePrefs.projectGroupingMode, projectCount: this.projectGroups.length,
                   archivedCount: this.archivedThreadCount(), environmentCount: this.environmentEntries.filter((entry: EnvironmentEntry) => !entry.deleting).length,
@@ -10946,9 +11361,7 @@ struct Index {
 
           if (this.page !== 'chat' && this.page !== 'pull-requests' && this.page !== 'issues') {
             Column() {
-              if (this.page === 'voice') {
-                VoiceInputPanel({ onBack: () => this.page = 'chat', onInsert: (value: string) => this.insertVoice(value) })
-              } else if (this.page === 'device-picker') {
+              if (this.page === 'device-picker') {
                 DevicePickerPanel({ connection: this.previewConnection, threadId: this.previewThreadId,
                   onOpen: (device: DevicePreviewChoice, hubPath: string, kind: string): Promise<void> => this.openDevice(device, hubPath, kind),
                   onBack: () => this.page = 'chat' })
@@ -11284,6 +11697,24 @@ struct Index {
               onNewTask: () => { void this.startNewTask(); } })
           }
         }.width('100%').hitTestBehavior(HitTestMode.Transparent)
+      }
+      if (shouldShowFloatingVoicePill(this.voiceSnapshot)) {
+        FloatingVoicePill({
+          phase: this.voiceSnapshot.state.phase,
+          errorText: this.voiceSnapshot.state.error || '',
+          errorAction: this.voiceSnapshot.state.errorAction,
+          preservedTranscript: this.voiceSnapshot.state.preservedTranscript || '',
+          hasRetryBuffer: this.voiceSnapshot.hasRetryBuffer,
+          bottomOffset: this.floatingVoiceBottomOffset(),
+          onCancel: () => { void voiceSession.cancel(); },
+          onConfirm: () => { void voiceSession.confirm(); },
+          onSkipPostProcessing: () => voiceSession.skipPostProcessing(),
+          onRetry: () => { void voiceSession.retry(); },
+          onDismissError: () => voiceSession.dismissError(),
+          onOpenSettings: () => { void voiceSession.openPermissionSettingsAndRetry(); },
+          onOpenVoiceSettings: () => this.openVoiceSettings(),
+          onCopyPreserved: (value: string) => { void this.copyVoiceTranscript(value); }
+        })
       }
       if (!this.privacyAccepted) {
         Column() {

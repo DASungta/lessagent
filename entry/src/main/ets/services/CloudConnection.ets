@@ -5,11 +5,17 @@ import {
   CloudEnvironmentToken, cloudEnvironmentToken, ConnectApprovalPendingError,
   parseEnvironmentTokenError, RelayConnect, RelayEndpoint
 } from '../protocol/Cloud';
-import { CloudHttpFailure, CloudHttpResult, cloudHttp } from './CloudHttp';
+import { CloudHttpFailure, CloudHttpResult, cloudHttp, cloudHttpRaw } from './CloudHttp';
 import { CloudRelay } from './CloudRelay';
 import { CloudEnvironmentTokenStore } from '../storage/CloudStores';
 import { DpopSigner } from './Dpop';
 import { shouldRenewCachedToken } from '../protocol/PowerPolicy';
+import {
+  parseEnvironmentHttpError,
+  VOICE_CONTROL_TIMEOUT_MS,
+  VoiceAbortSignal,
+  VoiceCancelledError
+} from '../protocol/VoiceProtocol';
 
 function refreshSkew(): number { return 5000; }
 
@@ -133,7 +139,8 @@ export class CloudEnvironmentTransport {
   }
 
   async requestJson(path: string, method: http.RequestMethod, body: string = '',
-    json: boolean = false, extraHeaders?: Record<string, string>, retry: boolean = true): Promise<Object> {
+    json: boolean = false, extraHeaders?: Record<string, string>, retry: boolean = true,
+    readTimeoutMs: number = 15000): Promise<Object> {
     this.assertActive();
     const bootstrap = await this.ensureBootstrap();
     let token = await this.accessToken();
@@ -151,20 +158,93 @@ export class CloudEnvironmentTransport {
     }
     try {
       const result = await cloudHttp(target, method, headers, body,
-        body ? (json ? 'application/json' : 'application/x-www-form-urlencoded') : '');
+        body ? (json ? 'application/json' : 'application/x-www-form-urlencoded') : '', readTimeoutMs);
       this.assertActive();
       return result.value;
     } catch (error) {
       if (error instanceof CloudHttpFailure) {
         if (retry && error.status === 401) {
           await this.accessToken(true);
-          return this.requestJson(path, method, body, json, extraHeaders, false);
+          return this.requestJson(path, method, body, json, extraHeaders, false, readTimeoutMs);
         }
         throw new Error(error.status === 403 ? 'T3 Connect 环境不允许此操作' :
           error.status === 404 ? 'T3 Connect 环境不支持此接口' : 'T3 Connect 环境请求失败');
       }
       throw error as Error;
     }
+  }
+
+  private async requestVoiceRaw(
+    path: string,
+    method: http.RequestMethod,
+    body: string | ArrayBuffer | undefined,
+    contentType: string,
+    timeoutMs: number,
+    signal?: VoiceAbortSignal,
+    retry: boolean = true
+  ): Promise<Object> {
+    this.assertActive();
+    if (signal && signal.aborted) throw new VoiceCancelledError();
+    const bootstrap = await this.ensureBootstrap();
+    let token = await this.accessToken();
+    if (token.endpoint.httpBaseUrl !== bootstrap.endpoint.httpBaseUrl ||
+      token.endpoint.wsBaseUrl !== bootstrap.endpoint.wsBaseUrl) {
+      token = await this.accessToken(true);
+    }
+    if (signal && signal.aborted) throw new VoiceCancelledError();
+    const target = bootstrap.endpoint.httpBaseUrl + path;
+    const proof = await this.signer.prove(method as string, target, token.accessToken);
+    this.assertActive();
+    if (signal && signal.aborted) throw new VoiceCancelledError();
+    const headers: Record<string, string> = {
+      'Authorization': 'DPoP ' + token.accessToken,
+      'dpop': proof
+    };
+    try {
+      const result = await cloudHttpRaw(target, method, headers, body, contentType, timeoutMs, signal);
+      this.assertActive();
+      return result.value;
+    } catch (error) {
+      if (error instanceof VoiceCancelledError) throw error as VoiceCancelledError;
+      if (error instanceof CloudHttpFailure) {
+        if (retry && error.status === 401) {
+          await this.accessToken(true);
+          return this.requestVoiceRaw(path, method, body, contentType, timeoutMs, signal, false);
+        }
+        const raw = error.rawBody || JSON.stringify(error.value);
+        throw parseEnvironmentHttpError(error.status, raw);
+      }
+      throw error as Error;
+    }
+  }
+
+  async requestVoiceJson(
+    path: string,
+    method: http.RequestMethod,
+    body: string = '',
+    timeoutMs: number = VOICE_CONTROL_TIMEOUT_MS,
+    signal?: VoiceAbortSignal
+  ): Promise<Object> {
+    return this.requestVoiceRaw(
+      path,
+      method,
+      body.length > 0 ? body : undefined,
+      body.length > 0 ? 'application/json' : '',
+      timeoutMs,
+      signal,
+      true
+    );
+  }
+
+  async requestBinary(
+    path: string,
+    method: http.RequestMethod,
+    body: ArrayBuffer,
+    contentType: string = 'application/octet-stream',
+    timeoutMs: number = VOICE_CONTROL_TIMEOUT_MS,
+    signal?: VoiceAbortSignal
+  ): Promise<Object> {
+    return this.requestVoiceRaw(path, method, body, contentType, timeoutMs, signal, true);
   }
 
   private async ticket(usePath: string, barePath: string, token: CloudEnvironmentToken,

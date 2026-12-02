@@ -1,5 +1,5 @@
 // Execute the actual NetworkKit adapter with a small fake kit; HAP build checks the SDK types.
-import { coreUrl, projectsUrl, composerUrl, r4Url, mentionsUrl, filesUrl, r5Url, floatingStatusUrl, markdownUrl, htmlRenderUrl, threadRepositoriesUrl, linkedThreadUrl, linkBatchUrl, serverClockUrl, agentFeedbackUrl, filePreviewUrl, mcpAppUrl, powerPolicyUrl, issuesUrl } from './load-core.mjs';
+import { coreUrl, projectsUrl, composerUrl, r4Url, mentionsUrl, filesUrl, r5Url, floatingStatusUrl, markdownUrl, htmlRenderUrl, threadRepositoriesUrl, linkedThreadUrl, linkBatchUrl, serverClockUrl, agentFeedbackUrl, filePreviewUrl, mcpAppUrl, powerPolicyUrl, issuesUrl, voiceProtocolUrl } from './load-core.mjs';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -87,6 +87,9 @@ async function setup(options = {}) {
           if (url.includes('/api/assets/')) {
             if (options.onAssetRequest) return await options.onAssetRequest(url, args);
             return { responseCode: 200, result: new Uint8Array([1, 2, 3]).buffer };
+          }
+          if (url.includes('/api/voice/') && options.onVoiceRequest) {
+            return await options.onVoiceRequest(url, args);
           }
           let value;
           let status = 200;
@@ -275,7 +278,8 @@ async function setup(options = {}) {
   const sourceWithR4 = source
     .replace("'../protocol/R4'", JSON.stringify(r4Url))
     .replace("'../protocol/Mentions'", JSON.stringify(mentionsUrl))
-    .replace("'../protocol/Issues'", JSON.stringify(issuesUrl));
+    .replace("'../protocol/Issues'", JSON.stringify(issuesUrl))
+    .replace("'../protocol/VoiceProtocol'", JSON.stringify(voiceProtocolUrl));
   const compiled = ts.transpileModule(sourceWithR4, { compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 } }).outputText;
   const { T3Client } = await import('data:text/javascript;base64,' + Buffer.from(compiled + '\n// instance ' + ++moduleId).toString('base64'));
   const client = new T3Client();
@@ -4468,4 +4472,93 @@ test('6B Round 3 #11: >64 same-timestamp devices never re-alert on refresh and >
   assert.equal(wm600.boundaryOverflowed, true);
   assert.equal(wm600.boundaryThumbprints.length, 0);
   assert.equal(cloudMod.unseenConnectDevices(devices600, wm600.seenThrough, wm600.boundaryThumbprints).unseen.length, 0);
+});
+
+test('Voice HTTP transport: httpBinary, voiceHttpJson structured errors, 204 empty body, per-endpoint readTimeout, Promise.race abort, and voiceStreamUrl', async () => {
+  const VP = await import(voiceProtocolUrl);
+  let hangVoice = false;
+  const s = await setup({
+    onVoiceRequest: async (url, args) => {
+      if (hangVoice) {
+        return new Promise(() => {}); // Never settles (simulates HarmonyOS HttpRequest.destroy() not settling promise)
+      }
+      if (url.endsWith('/api/voice/transcribe')) {
+        assert.ok(args.extraData instanceof ArrayBuffer);
+        return { responseCode: 200, result: JSON.stringify({ text: '直连批量成功' }) };
+      }
+      if (url.endsWith('/api/voice/cloud/openai/key')) {
+        return { responseCode: 204, result: '' };
+      }
+      if (url.endsWith('/api/voice/post-process')) {
+        return {
+          responseCode: 500,
+          result: JSON.stringify({
+            _tag: 'EnvironmentInternalError',
+            code: 'internal_error',
+            reason: 'internal_error',
+            detail: 'Model quota exceeded',
+            traceId: 'tr-1'
+          })
+        };
+      }
+      if (url.endsWith('/api/voice/models/select')) {
+        return {
+          responseCode: 403,
+          result: JSON.stringify({
+            _tag: 'EnvironmentScopeRequiredError',
+            code: 'insufficient_scope',
+            requiredScope: 'settings:write',
+            traceId: 'tr-2'
+          })
+        };
+      }
+      return { responseCode: 200, result: JSON.stringify({ ok: true }) };
+    }
+  });
+  try {
+    await s.client.connect('http://127.0.0.1:3773', 'pair-code');
+    assert.equal(s.client.activeEnvironmentId(), 'env');
+
+    // Binary upload with 30-min readTimeout
+    const res = await s.client.httpBinary(
+      '/api/voice/transcribe',
+      new Uint8Array([1, 2, 3, 4]).buffer,
+      'application/octet-stream',
+      VP.VOICE_ENV_INFERENCE_TIMEOUT_MS
+    );
+    assert.deepEqual(res, { text: '直连批量成功' });
+    const transReq = s.requests.find((r) => r.url.endsWith('/api/voice/transcribe'));
+    assert.equal(transReq.args.readTimeout, 1800000);
+    assert.equal(transReq.args.header['Content-Type'], 'application/octet-stream');
+
+    // 204 No Content succeeds without JSON parse error
+    const keyRes = await s.client.voiceHttpJson('/api/voice/cloud/openai/key', 'POST', JSON.stringify({ key: 'sk-test' }), VP.VOICE_CONTROL_TIMEOUT_MS);
+    assert.deepEqual(keyRes, {});
+
+    // 500 structured detail & 403 requiredScope
+    await assert.rejects(
+      s.client.voiceHttpJson('/api/voice/post-process', 'POST', '{}', VP.VOICE_ENV_INFERENCE_TIMEOUT_MS),
+      (err) => err instanceof VP.EnvironmentHttpError && err.status === 500 && err.detail === 'Model quota exceeded'
+    );
+    await assert.rejects(
+      s.client.voiceHttpJson('/api/voice/models/select', 'POST', '{"modelId":"m"}', VP.VOICE_CONTROL_TIMEOUT_MS),
+      (err) => err instanceof VP.EnvironmentHttpError && err.status === 403 && err.requiredScope === 'settings:write'
+    );
+
+    // Promise.race abort rejects immediately even when native HttpRequest never settles
+    hangVoice = true;
+    const abort = new VP.VoiceAbortController();
+    const hanging = s.client.voiceHttpJson('/api/voice/status', 'GET', '', VP.VOICE_CONTROL_TIMEOUT_MS, abort.signal);
+    const destroyedBefore = s.destroyed();
+    abort.abort();
+    await assert.rejects(hanging, (err) => err instanceof VP.VoiceCancelledError);
+    assert.ok(s.destroyed() > destroyedBefore, 'abort destroys underlying HttpRequest handle');
+    hangVoice = false;
+
+    // voiceStreamUrl uses /api/auth/websocket-ticket/media and converts direct http -> ws
+    const streamUrl = await s.client.voiceStreamUrl();
+    assert.equal(streamUrl, 'ws://127.0.0.1:3773/ws/voice?wsTicket=SYNTHETIC_TICKET');
+  } finally {
+    s.client.disconnect();
+  }
 });
