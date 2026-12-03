@@ -8,6 +8,7 @@ import { ShellCacheStore, ShellCacheStorage } from '../storage/ShellCacheStore';
 import { EnvironmentDirectory, EnvironmentEntry, EnvironmentAssets, RecoveryReference, DirectRoute, canRemoveRoute, environmentRoutes, environmentDirectory, migrateLegacy, savedSession, pullRequestRoutingAllowed } from '../protocol/Environment';
 import { CachedShellEntry, RecoveryState, RecoveryStorage, SessionStorage, recoveryState, SavedSession } from '../protocol/Core';
 import { pairingTarget } from '../protocol/Pairing';
+import { NotificationEnvironmentCandidate, NotificationTarget, NOTIFICATION_TARGET_TTL_MS, resolveNotificationEnvironment } from '../protocol/LocalNotifications';
 import { classifyForegroundWakeup, foregroundSettleDelayMs, MAX_CONCURRENT_WAKEUPS, planEnvironmentWakeups, runBoundedWakeups, WakeCandidate } from '../protocol/PowerPolicy';
 
 const ROUTE_PROBE_TIMEOUT_MS = 2500;
@@ -91,6 +92,8 @@ export class EnvironmentRegistry {
   private wakeGeneration: number = 0;
   private settlePending: boolean = false;
   private wakeInFlight: Map<string, WakeInFlightEntry> = new Map();
+  private priorityTarget: NotificationTarget | undefined = undefined;
+  private priorityTargetAt: number = 0;
   private filesDir: string;
   private writes: Promise<void> = Promise.resolve();
   constructor(filesDir: string, assets: EnvironmentAssets = new ProtectedEnvironmentAssets(),
@@ -676,6 +679,35 @@ export class EnvironmentRegistry {
       try { this.clients.get(entry.localId)?.handleNetworkStatus(offline); } catch (_) {}
     }
   }
+  prioritizeNotificationTarget(target: NotificationTarget | undefined): void {
+    this.priorityTarget = target;
+    this.priorityTargetAt = target ? Date.now() : 0;
+  }
+  resolvePriorityWakeLocalId(nowMs: number = Date.now()): string {
+    if (!this.priorityTarget) return '';
+    const elapsed = nowMs - this.priorityTargetAt;
+    if (elapsed < 0 || elapsed >= NOTIFICATION_TARGET_TTL_MS) {
+      this.priorityTarget = undefined;
+      this.priorityTargetAt = 0;
+      return '';
+    }
+    const candidates: NotificationEnvironmentCandidate[] = this.directory.entries.map((entry: EnvironmentEntry): NotificationEnvironmentCandidate => {
+      const owner = this.clients.get(entry.localId);
+      return {
+        localId: entry.localId,
+        environmentId: entry.environmentId,
+        kind: entry.kind,
+        enabled: entry.enabled,
+        deleting: entry.deleting === true,
+        visible: this.entryVisible(entry),
+        selected: entry.localId === this.directory.selectedLocalId,
+        ready: owner?.ready === true,
+        liveSynced: owner?.shell.liveSynced === true
+      };
+    });
+    const resolution = resolveNotificationEnvironment(this.priorityTarget, candidates);
+    return resolution.status === 'resolved' ? resolution.localId : '';
+  }
   private wakeIds(): string[] {
     const candidates: WakeCandidate[] = this.directory.entries.map((entry: EnvironmentEntry): WakeCandidate => ({
       localId: entry.localId,
@@ -683,7 +715,15 @@ export class EnvironmentRegistry {
       deleting: entry.deleting,
       visible: this.entryVisible(entry)
     }));
-    return planEnvironmentWakeups(candidates, this.directory.selectedLocalId);
+    const priorityId = this.resolvePriorityWakeLocalId();
+    const planned = planEnvironmentWakeups(candidates, this.directory.selectedLocalId);
+    if (!priorityId || planned.length <= 1 || planned[0] === priorityId) return planned;
+    const index = planned.indexOf(priorityId);
+    if (index < 0) return planned;
+    const reordered = planned.slice();
+    reordered.splice(index, 1);
+    reordered.unshift(priorityId);
+    return reordered;
   }
   private canWake(wakeGen: number): boolean {
     return this.backgroundedAt <= 0 && wakeGen === this.wakeGeneration;

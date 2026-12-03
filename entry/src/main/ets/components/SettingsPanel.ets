@@ -670,7 +670,7 @@ export struct SettingsPanel {
               this.sectionLabel('通知与记录')
               Column() {
                 if (settingsMatch(this.query, '通知 提醒 完成 任务 在线')) {
-                  this.row('任务通知', '在线任务完成提醒与会话定位', '', this.isFirstVisible(this.notifyToolsKeywords(), 0), () => this.section = 'notifications')
+                  this.row('任务通知', '在线提醒、Push Kit 令牌与会话定位', '', this.isFirstVisible(this.notifyToolsKeywords(), 0), () => this.section = 'notifications')
                 }
                 if (settingsMatch(this.query, '用量 限额 费用 usage')) {
                   this.row('用量与限额', '当前环境的历史用量与账号限额', '', this.isFirstVisible(this.notifyToolsKeywords(), 1), () => this.section = 'usage')

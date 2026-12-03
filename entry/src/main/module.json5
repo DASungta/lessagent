@@ -9,6 +9,12 @@
     "deliveryWithInstall": true,
     "installationFree": false,
     "pages": "$profile:main_pages",
+    "metadata": [
+      {
+        "name": "client_id",
+        "value": "6917622648104050750"
+      }
+    ],
     "requestPermissions": [
       {
         "name": "ohos.permission.INTERNET"
@@ -129,6 +135,34 @@
                 "scheme": "t3code",
                 "host": "auth",
                 "path": "callback"
+              }
+            ]
+          },
+          {
+            "actions": [
+              "action.ohos.push.listener"
+            ]
+          },
+          {
+            "actions": [
+              "com.dasungta.lessagent.OPEN_THREAD_NOTIFICATION"
+            ]
+          },
+          {
+            "entities": [
+              "entity.system.browsable"
+            ],
+            "actions": [
+              "ohos.want.action.viewData"
+            ],
+            "uris": [
+              {
+                "scheme": "lessagent",
+                "host": "thread"
+              },
+              {
+                "scheme": "t3code",
+                "host": "thread"
               }
             ]
           },

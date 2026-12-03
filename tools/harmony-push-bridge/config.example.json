@@ -1,0 +1,39 @@
+{
+  "serviceAccountPath": "~/.ohos/release/com.dasungta.lessagent/push-service-account.json",
+  "projectId": "101653523865844375",
+  "statePath": "./state.json",
+  "lockPath": "./bridge.lock",
+  "tokens": [
+    "<PASTE_HARMONY_PUSH_TOKEN_FROM_LESSAGENT_SETTINGS>"
+  ],
+  "push": {
+    "actionType": 1,
+    "action": "com.dasungta.lessagent.OPEN_THREAD_NOTIFICATION",
+    "category": "WORK",
+    "contentMode": "structured",
+    "badgeAddNum": 0,
+    "testMessage": false,
+    "ttlSeconds": {
+      "approval": 600,
+      "input": 600,
+      "completed": 3600,
+      "failed": 3600
+    }
+  },
+  "events": {
+    "approval": true,
+    "input": true,
+    "completed": true,
+    "failed": true
+  },
+  "environments": [
+    {
+      "label": "Mac Studio",
+      "environmentId": "<ENVIRONMENT_ID_1>",
+      "baseUrl": "http://192.168.1.10:3773",
+      "token": "<RUN_PAIR_SUBCOMMAND_TO_FILL>",
+      "expiresAt": "2027-01-02T00:00:00.000Z",
+      "enabled": true
+    }
+  ]
+}

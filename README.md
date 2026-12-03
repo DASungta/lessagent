@@ -15,7 +15,7 @@
   <img src="https://img.shields.io/badge/HarmonyOS_API-20%2B-0C4146?style=flat-square" alt="HarmonyOS API 20+" />
   <img src="https://img.shields.io/badge/ArkTS_%2B_ArkUI-Native-166B64?style=flat-square" alt="ArkTS + ArkUI Native" />
   <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.14-preview"><img src="https://img.shields.io/badge/Preview-v0.1.14--preview-22C9A8?style=flat-square" alt="Preview v0.1.14-preview" /></a>
-  <img src="https://img.shields.io/badge/Tests-1174_passing-16A34A?style=flat-square" alt="1174 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-1201_passing-16A34A?style=flat-square" alt="1201 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -75,6 +75,7 @@
 - **设计系统与原生系统集成**
   - 内置 112 组深浅色对称语义颜色令牌（`base/element/color.json` 与 `dark/element/color.json`），WCAG AA（≥ 4.5:1）对比度由自动化测试守门。
   - 支持中英文多语言应用名（简体中文「简码」/ 英文 `LessAgent`）、系统分享面板直接导入图片与文本为任务草稿，并提供 `2×2` 桌面快捷卡片与图标长按快捷入口。
+  - **鸿蒙原生 Push Kit 推送与多环境桥接器**：内置隐私同意门控、独立系统通知授权、设备 Push Token 一键复制、前台去重降级与杀进程冷启动跨环境点击直达目标会话；仓库附带零依赖 Node 22+ 桥接工具 [`tools/harmony-push-bridge`](tools/harmony-push-bridge/README.md)（只读 `orchestration:read`、支持 `structured` 多行卡片 / `rich` 脱敏摘要 / `minimal` 三档模式），可同时监听多个原版 T3 Code 环境并向多台鸿蒙真机下发待审批、待回复、任务完成与失败提醒。
 
 ## 日常使用
 
@@ -88,6 +89,7 @@
 | **从系统分享导入附件** | 在相册或文件管理中选择文件 → 分享 →「简码」（英文环境为 **LessAgent**），核对预览并选择目标项目后存为草稿。 |
 | **原地语音口述草稿** | 在会话输入框右侧直接点击麦克风图标即可原地录音（不遮挡对话，切页自动收起为悬浮胶囊）；可在「设置 → 语音输入」按需切换宿主机模型、云端转写与文本润色，结果仅写入可编辑草稿。 |
 | **工作流与议题协作** | 切换到底部「工作流」标签页查看实时进度与回复待确认提问；在项目概览、PR / 工作流关联卡片或设置页「议题追踪器」中管理与跟进议题（Issues）。 |
+| **任务通知与后台推送** | 切换到「设置 → 任务通知」同意推送隐私声明、开启系统通知权限并一键复制设备 Push Token；搭配宿主机运行 [`tools/harmony-push-bridge`](tools/harmony-push-bridge/README.md) 即可在锁屏/后台接收多环境任务审批、提问、完成与失败提醒，点击直达目标会话。 |
 | **代码阅读、项目、工作树与定时任务** | 切换到底部「设置」标签页，按分组配置代码字号（8–18）/ 自动换行、语音输入、实验功能（Labs）、议题追踪器、添加项目、源码管理、工作树项目级覆盖、定时任务与深浅色主题。 |
 
 ## 本地开发与构建
@@ -116,7 +118,7 @@
 git clone https://github.com/DASungta/lessagent.git
 cd lessagent
 
-# 运行全部宿主单元测试与主题对比度校验（1174/1174）
+# 运行全部宿主单元测试与主题对比度校验（1201/1201）
 node --experimental-strip-types --test tests/*.test.mjs
 
 # 构建 Debug HAP（可通过 DEVECO_HOME 指定 DevEco Studio 安装路径）
@@ -150,6 +152,7 @@ lessagent/
 │       ├── {base,zh_CN,en_US}/       # 中英文权限说明与快捷入口文案
 │       └── rawfile/                  # 内置参考开源许可证与中继兼容预设
 ├── scripts/                          # 构建脚本、发布脚本与联调工具
+├── tools/harmony-push-bridge/        # 零依赖多环境华为 Push Kit v3 推送桥接器（CLI / 守护进程）
 ├── tests/                            # 宿主单元测试与深浅色对比度校验
 └── docs/                             # Brand Logo (assets/)、设计规范、迁移计划与验证证据
 ```
@@ -159,7 +162,7 @@ lessagent/
 - **设计与视觉**：[设计规范与令牌文档](docs/design/README.md) · [可视化风格指南](docs/design/style-guide.html) · [视觉重构真机证据（Step 2–6b）](docs/evidence/visual-refresh)
 - **项目进度与计划**：[整体开发状态与真机记录](docs/development-status.md) · [完整移动端迁移计划（R0–R8）](docs/full-mobile-migration-plan.md)
 - **对照台账与验收**：[移动端能力矩阵](docs/r0-mobile-capability-matrix.md) · [路由台账](docs/r0-route-ledger.md) · [R6–R8 验收记录](docs/r6-r8-acceptance.md)
-- **调试与交接**：[真机调试常亮指南](docs/device-keep-awake.md) · [开发交接说明](docs/开发交接.md)
+- **调试与交接**：[鸿蒙多环境推送桥接器指南](tools/harmony-push-bridge/README.md) · [真机调试常亮指南](docs/device-keep-awake.md) · [开发交接说明](docs/开发交接.md)
 
 ## 当前边界
 

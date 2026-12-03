@@ -125,6 +125,8 @@ function cachedThreadView(value: Object): ThreadView {
     latestRunRequestedAt: cachedString(row.latestRunRequestedAt, 64),
     latestRunStartedAt: cachedString(row.latestRunStartedAt, 64),
     latestRunCompletedAt: cachedString(row.latestRunCompletedAt, 64),
+    latestRunStopRequested: row.latestRunStopRequested === true,
+    latestRunBackgroundWake: row.latestRunBackgroundWake === true,
     lastError: cachedString(row.lastError, 1024),
     lastErrorClass: cachedString(row.lastErrorClass, 128),
     createdAt: cachedString(row.createdAt, 64),
@@ -142,6 +144,7 @@ function cachedThreadView(value: Object): ThreadView {
     latestUserMessageAt: cachedString(row.latestUserMessageAt, 64),
     latestUserAuthoredMessageAt: cachedString(row.latestUserAuthoredMessageAt, 64),
     lastVisitedAt: cachedString(row.lastVisitedAt, 64),
+    pendingRequestId: cachedString(row.pendingRequestId, 256),
     pendingKind: cachedString(row.pendingKind, 64),
     pendingAt: cachedString(row.pendingAt, 64),
     pendingUserOnly: row.pendingUserOnly === true,
@@ -195,6 +198,11 @@ export function cachedShellEntry(value: Object): CachedShellEntry {
   };
 }
 
+export interface ShellThreadChange {
+  seq: number;
+  threadId: string;
+}
+
 export class ShellState {
   projects: ProjectView[] = [];
   threads: ThreadView[] = [];
@@ -203,6 +211,32 @@ export class ShellState {
   resumeCursor: number = -1;
   hasSnapshot: boolean = false;
   liveSynced: boolean = false;
+  liveSyncEpoch: number = 0;
+  changeSeq: number = 0;
+  private changeLog: ShellThreadChange[] = [];
+  private recordThreadChange(threadId: string): void {
+    this.changeSeq += 1;
+    this.changeLog.push({ seq: this.changeSeq, threadId });
+    if (this.changeLog.length > 256) {
+      this.changeLog.splice(0, this.changeLog.length - 256);
+    }
+  }
+  changedThreadIdsSince(sinceSeq: number): string[] | null {
+    if (sinceSeq >= this.changeSeq) return [];
+    if (this.changeLog.length === 0 || this.changeLog[0].seq > sinceSeq + 1) return null;
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    for (let i = this.changeLog.length - 1; i >= 0; i -= 1) {
+      const entry = this.changeLog[i];
+      if (entry.seq <= sinceSeq) break;
+      if (!seen.has(entry.threadId)) {
+        seen.add(entry.threadId);
+        ids.push(entry.threadId);
+      }
+    }
+    ids.reverse();
+    return ids;
+  }
   hydrateCache(projects: ProjectView[], threads: ThreadView[]): void {
     if (this.liveSynced) return;
     this.projects = projects.slice();
@@ -226,12 +260,20 @@ export class ShellState {
     this.resumeCursor = -1;
     this.hasSnapshot = false;
     this.liveSynced = false;
+    this.liveSyncEpoch += 1;
+    this.changeSeq += 1;
+    this.changeLog = [];
   }
   apply(value: Object): void {
     const item = record(value);
     if (item.kind === 'synchronized') {
       if (this.cursor < 0 && this.resumeCursor >= 0) this.cursor = this.resumeCursor;
-      if (this.hasSnapshot) this.liveSynced = true;
+      if (this.hasSnapshot && !this.liveSynced) {
+        this.liveSynced = true;
+        this.liveSyncEpoch += 1;
+        this.changeSeq += 1;
+        this.changeLog = [];
+      }
       return;
     }
     if (item.kind === 'snapshot') {
@@ -255,6 +297,9 @@ export class ShellState {
       this.resumeCursor = cursor;
       this.hasSnapshot = true;
       this.liveSynced = true;
+      this.liveSyncEpoch += 1;
+      this.changeSeq += 1;
+      this.changeLog = [];
       return;
     }
     if (item.kind !== 'project.updated' && item.kind !== 'project.removed' &&
@@ -275,10 +320,13 @@ export class ShellState {
       this.threads = this.threads.filter((t: ThreadView) => t.id !== next.id);
       this.archived = this.archived.filter((t: ThreadView) => t.id !== next.id);
       if (item.location === 'active') this.threads.push(next); else this.archived.push(next);
+      this.recordThreadChange(next.id);
     } else if (item.kind === 'thread.removed') {
+      const removedId = text(item.threadId);
       // The shell names the list the removal came from; keep the other list intact.
-      if (item.location === 'active') this.threads = this.threads.filter((t: ThreadView) => t.id !== text(item.threadId));
-      else this.archived = this.archived.filter((t: ThreadView) => t.id !== text(item.threadId));
+      if (item.location === 'active') this.threads = this.threads.filter((t: ThreadView) => t.id !== removedId);
+      else this.archived = this.archived.filter((t: ThreadView) => t.id !== removedId);
+      this.recordThreadChange(removedId);
     }
     this.cursor = cursor;
     this.resumeCursor = cursor;

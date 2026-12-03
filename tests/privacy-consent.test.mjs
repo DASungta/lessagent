@@ -81,19 +81,38 @@ test('privacy consent defaults to false, persists atomically on accept, and reje
     assert.equal(saved.acceptedVersion, Privacy.PRIVACY_CONSENT_VERSION);
     assert.ok(typeof saved.acceptedAt === 'string' && saved.acceptedAt.length > 0);
 
-    // Reloading in a fresh session preserves acceptance
+    // Reloading in a fresh session preserves acceptance (including Push Kit disclosure)
     assert.equal(Privacy.preparePrivacyConsent(dir), true);
     assert.equal(Privacy.isPrivacyConsentAccepted(), true);
+    assert.equal(Privacy.isPushConsentAccepted(), true);
+
+    // P0 #4: Pre-Push-Kit v2 record on disk (missing pushKitDisclosed) keeps general app consent accepted
+    // while keeping Push Kit gated until explicit Push Kit confirmation.
+    fs.writeFileSync(savedPath, JSON.stringify({ schemaVersion: 1, acceptedVersion: 2, acceptedAt: '2026-01-01T00:00:00Z' }));
+    assert.equal(Privacy.preparePrivacyConsent(dir), true);
+    assert.equal(Privacy.isPrivacyConsentAccepted(), true);
+    assert.equal(Privacy.isPushConsentAccepted(), false);
+
+    Privacy.acceptPushKitConsent();
+    assert.equal(Privacy.isPushConsentAccepted(), true);
+    const upgraded = JSON.parse(fs.readFileSync(savedPath, 'utf8'));
+    assert.equal(upgraded.acceptedVersion, 2);
+    assert.equal(upgraded.acceptedAt, '2026-01-01T00:00:00Z');
+    assert.equal(upgraded.pushKitDisclosed, true);
+    assert.equal(Privacy.preparePrivacyConsent(dir), true);
+    assert.equal(Privacy.isPushConsentAccepted(), true);
 
     // Older version (including v1 from Phase 1) forces re-consent
     fs.writeFileSync(savedPath, JSON.stringify({ schemaVersion: 1, acceptedVersion: 1, acceptedAt: '2025-01-01T00:00:00Z' }));
     assert.equal(Privacy.preparePrivacyConsent(dir), false);
     assert.equal(Privacy.isPrivacyConsentAccepted(), false);
+    assert.equal(Privacy.isPushConsentAccepted(), false);
 
     // Corrupt JSON fails closed
     fs.writeFileSync(savedPath, '{not-json');
     assert.equal(Privacy.preparePrivacyConsent(dir), false);
     assert.equal(Privacy.isPrivacyConsentAccepted(), false);
+    assert.equal(Privacy.isPushConsentAccepted(), false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

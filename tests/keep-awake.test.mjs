@@ -19,6 +19,10 @@ const main = {
 };
 const pairingUris = [];
 const cloudUris = [];
+const prioritizedTargets = [];
+let pendingNotifTarget = undefined;
+let pushPrepared = 0;
+let pushDisposed = 0;
 const lifecycleOrder = [];
 let keepAwakeHandlers = null;
 
@@ -35,8 +39,17 @@ globalThis.__abilityKit = {
     return false;
   },
   acceptIncomingShare: async () => {},
-  acceptNotificationWant() {},
+  acceptNotificationWant(want) {
+    if (want && (want.parameters?.t3v === '1' || /^(?:lessagent|t3code):\/\/thread/i.test(want.uri || ''))) {
+      pendingNotifTarget = { environmentId: 'env-1', threadId: 'thread-1' };
+      return true;
+    }
+    return false;
+  },
+  peekNotificationTarget() { return pendingNotifTarget; },
   prepareLocalNotifications: async () => {},
+  preparePushRegistration: async () => { pushPrepared += 1; },
+  disposePushRegistration() { pushDisposed += 1; },
   client: { disconnect() {}, onUpdate() {} },
   prepareEnvironments() {},
   startNetworkMonitor() {},
@@ -63,14 +76,15 @@ globalThis.__abilityKit = {
     suspend() { lifecycleOrder.push('environments.suspend'); },
     shutdown() { lifecycleOrder.push('environments.shutdown'); },
     handleNetworkStatus() {},
-    handleNetworkPathChange() {}
+    handleNetworkPathChange() {},
+    prioritizeNotificationTarget(target) { if (target) prioritizedTargets.push(target); }
   },
   KeyboardAvoidMode: { RESIZE: 1 }
 };
 
 const source = original.replace(/^import .*;\n/gm, '');
 const compiled = ts.transpileModule(
-  'const {UIAbility,hilog,acceptShortcutWant,acceptPairingLink,acceptCloudCallback,acceptIncomingShare,acceptNotificationWant,prepareLocalNotifications,client,prepareEnvironments,startNetworkMonitor,stopNetworkMonitor,preparePrivacyConsent,isPrivacyConsentAccepted,prepareDrafts,prepareVoicePrefs,prepareCloud,prepareAppearance,prepareWorkspacePreferences,sweepPdfPreviewCache,voiceSession,cloud,environments,KeyboardAvoidMode}=globalThis.__abilityKit;\n' + source,
+  'const {UIAbility,hilog,acceptShortcutWant,acceptPairingLink,acceptCloudCallback,acceptIncomingShare,acceptNotificationWant,peekNotificationTarget,prepareLocalNotifications,preparePushRegistration,disposePushRegistration,client,prepareEnvironments,startNetworkMonitor,stopNetworkMonitor,preparePrivacyConsent,isPrivacyConsentAccepted,prepareDrafts,prepareVoicePrefs,prepareCloud,prepareAppearance,prepareWorkspacePreferences,sweepPdfPreviewCache,voiceSession,cloud,environments,KeyboardAvoidMode}=globalThis.__abilityKit;\n' + source,
   { compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 } }
 ).outputText;
 const {
@@ -166,4 +180,27 @@ test('EntryAbility routes lessagent://app and t3code://app callbacks only to clo
   ability.onNewWant({ uri: 'lessagent://pair?pairingUrl=https%3A%2F%2Fexample.test%2F%23code2' });
   assert.deepEqual(cloudUris, ['t3code://app/?rotating_token_nonce=abc', 'lessagent://app/?rotating_token_nonce=def']);
   assert.deepEqual(pairingUris, ['t3code://pair?pairingUrl=https%3A%2F%2Fexample.test%2F%23code', 'lessagent://pair?pairingUrl=https%3A%2F%2Fexample.test%2F%23code2']);
+});
+
+test('EntryAbility handles notification wants & thread deep links without polluting pairing inbox and manages push lifecycle', async () => {
+  pairingUris.length = 0;
+  cloudUris.length = 0;
+  prioritizedTargets.length = 0;
+  pendingNotifTarget = undefined;
+  const beforePrepared = pushPrepared;
+  const beforeDisposed = pushDisposed;
+  const ability = new Ability();
+  ability.onCreate({ uri: 'lessagent://thread?environmentId=env-1&threadId=thread-1' });
+  ability.onWindowStageCreate({ async loadContent() {}, getMainWindowSync() { return main; } });
+  await settle();
+  assert.equal(pairingUris.length, 0);
+  assert.equal(cloudUris.length, 0);
+  assert.equal(pushPrepared, beforePrepared + 1);
+  assert.equal(prioritizedTargets.length, 1);
+
+  ability.onNewWant({ parameters: { t3v: '1', environmentId: 'env-1', threadId: 'thread-1' } });
+  assert.equal(prioritizedTargets.length, 2);
+
+  ability.onDestroy();
+  assert.equal(pushDisposed, beforeDisposed + 1);
 });

@@ -68,6 +68,8 @@ export interface ThreadView {
   latestRunRequestedAt: string;
   latestRunStartedAt: string;
   latestRunCompletedAt: string;
+  latestRunStopRequested: boolean;
+  latestRunBackgroundWake: boolean;
   lastError: string;
   lastErrorClass: string;
   createdAt: string;
@@ -85,6 +87,7 @@ export interface ThreadView {
   latestUserMessageAt: string;
   latestUserAuthoredMessageAt: string;
   lastVisitedAt: string;
+  pendingRequestId: string;
   pendingKind: string;
   pendingAt: string;
   pendingUserOnly: boolean;
@@ -436,6 +439,8 @@ export function threadView(value: Object): ThreadView {
     latestRunRequestedAt: optionalIso(row.latestRunRequestedAt, '运行请求时间'),
     latestRunStartedAt: optionalIso(row.latestRunStartedAt, '运行开始时间'),
     latestRunCompletedAt: optionalIso(row.latestRunCompletedAt, '运行完成时间'),
+    latestRunStopRequested: optionalBoolean(row.latestRunStopRequested),
+    latestRunBackgroundWake: optionalBoolean(row.latestRunBackgroundWake),
     lastError: typeof row.lastError === 'string' ? row.lastError : '',
     lastErrorClass: typeof row.lastErrorClass === 'string' ? row.lastErrorClass : '',
     createdAt: optionalIso(row.createdAt, '会话创建时间'),
@@ -453,6 +458,7 @@ export function threadView(value: Object): ThreadView {
     latestUserMessageAt: optionalIso(row.latestUserMessageAt, '最近用户消息时间'),
     latestUserAuthoredMessageAt: optionalIso(row.latestUserAuthoredMessageAt, '最近用户编写消息时间'),
     lastVisitedAt: optionalIso(row.lastVisitedAt, '最近访问时间'),
+    pendingRequestId: pending === undefined ? '' : optionalText(pending.id, '请求标识'),
     pendingKind: pending !== undefined && typeof pending.kind === 'string' ? pending.kind : '',
     pendingAt: pending === undefined ? '' : optionalIso(pending.createdAt, '请求时间'),
     pendingUserOnly: pending !== undefined && optionalBoolean(pending.userOnly),
@@ -1106,7 +1112,10 @@ export function scopedThreadView(thread: ThreadView, localId: string, environmen
     activityRunStartedAt: thread.activityRunStartedAt, blockedOnThreadWait: thread.blockedOnThreadWait,
     activeRunId: thread.activeRunId, latestRunId: thread.latestRunId,
     latestRunRequestedAt: thread.latestRunRequestedAt, latestRunStartedAt: thread.latestRunStartedAt,
-    latestRunCompletedAt: thread.latestRunCompletedAt, lastError: thread.lastError,
+    latestRunCompletedAt: thread.latestRunCompletedAt,
+    latestRunStopRequested: thread.latestRunStopRequested,
+    latestRunBackgroundWake: thread.latestRunBackgroundWake,
+    lastError: thread.lastError,
     lastErrorClass: thread.lastErrorClass, createdAt: thread.createdAt, updatedAt: thread.updatedAt,
     archivedAt: thread.archivedAt, settledOverride: thread.settledOverride,
     settledAt: thread.settledAt, unsettledAt: thread.unsettledAt,
@@ -1115,7 +1124,8 @@ export function scopedThreadView(thread: ThreadView, localId: string, environmen
     activeOrderKey: thread.activeOrderKey, autoSettleDisabledAt: thread.autoSettleDisabledAt,
     latestUserMessageAt: thread.latestUserMessageAt,
     latestUserAuthoredMessageAt: thread.latestUserAuthoredMessageAt,
-    lastVisitedAt: thread.lastVisitedAt, pendingKind: thread.pendingKind,
+    lastVisitedAt: thread.lastVisitedAt, pendingRequestId: thread.pendingRequestId,
+    pendingKind: thread.pendingKind,
     pendingAt: thread.pendingAt, pendingUserOnly: thread.pendingUserOnly,
     pendingGuestMessageCount: thread.pendingGuestMessageCount,
     hasActionableProposedPlan: thread.hasActionableProposedPlan,

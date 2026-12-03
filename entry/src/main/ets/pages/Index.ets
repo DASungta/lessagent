@@ -23,9 +23,23 @@ import {
 } from '../protocol/Voice';
 import { VoiceSendEntrySnapshot } from '../protocol/VoiceProtocol';
 import { voiceSession, VoicePermissionResult } from '../services/VoiceSession';
-import { NotificationTarget, NotificationRun } from '../protocol/LocalNotifications';
-import { configureNotificationTargets, localNotificationsEnabled, setVisibleNotificationThread, observeThreadNotifications,
-  peekNotificationTarget, clearNotificationTarget } from '../services/LocalNotifications';
+import {
+  NotificationEnvironmentCandidate,
+  NotificationTarget,
+  notificationTargetKey,
+  resolveNotificationEnvironment
+} from '../protocol/LocalNotifications';
+import {
+  configureNotificationTargets,
+  lastObservedNotificationChangeSeq,
+  observeShellNotifications,
+  pauseObservedNotificationEnvironment,
+  peekNotificationEntry,
+  peekNotificationTarget,
+  clearNotificationTarget,
+  setVisibleNotificationThread
+} from '../services/LocalNotifications';
+import { onPrivacyConsentAcceptedForPush } from '../services/PushRegistration';
 import { PreviewPanel } from '../components/PreviewPanel';
 import { image } from '@kit.ImageKit';
 import { PreviewTab, previewTabs, PreviewResizeViewport, PreviewViewport, PreviewZoomResult,
@@ -159,9 +173,9 @@ import { advanceConnectDeviceWatermark, ClerkSsoProvider, CloudDevice, CloudPair
   PendingNewDeviceAlert, takePendingNewDeviceAlert, unseenConnectDevices } from '../protocol/Cloud';
 import { ConnectDevicesSeenStore } from '../storage/CloudPrefsStore';
 import {
-  ArchiveEnvironmentEntry, ArchiveProjectGroup, ProjectGroup, ProjectView, ScopedProject, ScopedThread, ThreadCapabilities,
+  ArchiveEnvironmentEntry, ArchiveProjectGroup, ProjectGroup, ProjectIconView, ProjectView, ScopedProject, ScopedThread, ThreadCapabilities,
   ThreadProjectRef, ThreadShelfState, ThreadView, attachPendingSubagentRequests, buildArchiveGroups, buildProjectGroups, buildThreadShelves,
-  isListedThread, newTaskDestination, pickableProjectGroups, projectGroupRefs, samePath, scopedProjectView, scopedThreadView,
+  isListedThread, newTaskDestination, pickableProjectGroups, projectGroupRefs, projectView, samePath, scopedProjectView, scopedThreadView,
   sortProjectGroups, threadView, topOfPinnedRun
 } from '../protocol/Projects';
 import {
@@ -263,6 +277,17 @@ interface ShareUploadPlan {
   shareId: number; draftId: string; localId: string; environmentId: string; projectId: string;
   uploaded: Map<string, DraftAttachment>;
 }
+interface NotificationOpenTargetState {
+  status: 'ready' | 'wait' | 'fatal';
+  message: string;
+  entry?: EnvironmentEntry;
+  owner?: T3Client;
+  ownerGen: number;
+}
+interface NotificationResolvedThread {
+  thread: ScopedThread | undefined;
+  isArchived: boolean;
+}
 
 interface MediaCacheEntry {
   full: string;
@@ -321,6 +346,7 @@ struct Index {
   private shortcutDraftsLoaded: boolean = false;
   @StorageLink('t3NotificationTargetRevision') @Watch('openNotificationTarget') notificationRevision: number = 0;
   private openingNotification: boolean = false;
+  private notificationReconnectTriggeredRevision: number = 0;
   @State voiceSnapshot: VoiceSessionSnapshot = createInitialVoiceSessionSnapshot();
   private unsubscribeVoiceSession: (() => void) | undefined = undefined;
   private lastVoiceComposerKey: string = '';
@@ -773,6 +799,7 @@ struct Index {
       this.voiceSnapshot = next;
       if (prevActive !== nextActive) {
         this.syncComposerExpanded();
+        if (!nextActive) void this.openNotificationTarget();
       }
     });
     this.syncVoiceFocus();
@@ -1716,26 +1743,64 @@ struct Index {
     }
     return true;
   }
+  private notificationCandidates(): NotificationEnvironmentCandidate[] {
+    const registry = this.registry();
+    return registry.directory.entries.map((entry: EnvironmentEntry): NotificationEnvironmentCandidate => {
+      const owner = registry.clients.get(entry.localId);
+      return {
+        localId: entry.localId,
+        environmentId: entry.environmentId,
+        kind: entry.kind,
+        enabled: entry.enabled !== false,
+        deleting: entry.deleting === true,
+        visible: registry.entryVisible(entry),
+        selected: entry.localId === registry.directory.selectedLocalId,
+        ready: owner?.ready === true,
+        liveSynced: owner?.shell?.liveSynced === true
+      };
+    });
+  }
   private notificationValid(target: NotificationTarget): boolean {
     const registry = this.registry();
-    const entry = registry.directory.entries.find((item: EnvironmentEntry) => item.localId === target.localId);
-    return !!entry && !entry.deleting && entry.enabled && entry.environmentId === target.environmentId &&
-      registry.entryVisible(entry) && !!registry.clients.get(target.localId)?.shell.threads.some((thread) => thread.id === target.threadId);
+    const resolution = resolveNotificationEnvironment(target, this.notificationCandidates());
+    if (resolution.status !== 'resolved') return false;
+    const owner = registry.clients.get(resolution.localId);
+    if (!owner) return false;
+    return owner.shell.threads.some((thread) => thread.id === target.threadId) ||
+      owner.shell.archived.some((thread) => thread.id === target.threadId);
   }
   private updateTaskNotifications(): void {
     const visible: NotificationTarget | undefined = this.page === 'chat' && !this.draftMode && this.threadId ?
       { localId: this.selectedLocalId, environmentId: this.draftEnvironment(), threadId: this.threadId } : undefined;
     setVisibleNotificationThread(visible);
-    if (!localNotificationsEnabled()) return;
-    for (const entry of this.registry().directory.entries) {
-      const owner = this.registry().clients.get(entry.localId);
-      const thread = owner?.thread;
-      if (!owner || !owner.ready || !thread || thread.cursor < 0 || !this.registry().entryVisible(entry)) continue;
-      const target: NotificationTarget = { localId: entry.localId, environmentId: entry.environmentId, threadId: thread.threadId };
-      const runs: NotificationRun[] = thread.runs.filter((run: Record<string, Object>) =>
-        typeof run.id === 'string' && typeof run.status === 'string').map((run: Record<string, Object>): NotificationRun =>
-        ({ id: run.id as string, status: run.status as string }));
-      void observeThreadNotifications(target, owner.generationValue(), thread, runs).catch(() => {});
+    const registry = this.registry();
+    for (const entry of registry.directory.entries) {
+      if (entry.deleting || !entry.enabled || !registry.entryVisible(entry)) {
+        pauseObservedNotificationEnvironment(entry.localId);
+        continue;
+      }
+      const owner = registry.clients.get(entry.localId);
+      if (!owner || !owner.ready || !owner.shell.liveSynced) {
+        pauseObservedNotificationEnvironment(entry.localId);
+        continue;
+      }
+      const gen = owner.generationValue();
+      const epoch = owner.shell.liveSyncEpoch;
+      const lastSeq = lastObservedNotificationChangeSeq(entry.localId, entry.environmentId, gen, epoch);
+      if (lastSeq >= 0 && lastSeq === owner.shell.changeSeq) continue;
+      const changedThreadIds = lastSeq < 0 ? null : owner.shell.changedThreadIdsSince(lastSeq);
+      void observeShellNotifications({
+        localId: entry.localId,
+        environmentId: entry.environmentId,
+        environmentLabel: entry.label || '',
+        generation: gen,
+        liveSynced: owner.shell.liveSynced,
+        liveSyncEpoch: epoch,
+        changeSeq: owner.shell.changeSeq,
+        changedThreadIds,
+        projects: owner.shell.projects,
+        threads: owner.shell.threads
+      }).catch(() => {});
     }
   }
   private async openShortcut(): Promise<void> {
@@ -1763,26 +1828,225 @@ struct Index {
   }
 
   private async openNotificationTarget(): Promise<void> {
-    const target = peekNotificationTarget();
-    if (!target || !this.alive || !this.loaded || this.openingNotification || this.busy || this.unknown || this.savingShare) return;
-    const entry = this.registry().directory.entries.find((item: EnvironmentEntry) => item.localId === target.localId);
-    if (!entry || entry.environmentId !== target.environmentId || entry.deleting || !this.registry().entryVisible(entry)) {
-      clearNotificationTarget(); this.status = '通知所属环境已移除或账号已变化'; return;
+    const entry0 = peekNotificationEntry();
+    if (!entry0 || !this.alive || !this.loaded || this.openingNotification) return;
+    const target = entry0.target;
+    const targetRevision = entry0.revision;
+    if (!this.appForeground) return;
+    const recordingActive = this.voiceSnapshot !== undefined && isVoiceSessionActive(this.voiceSnapshot.state.phase);
+    if (recordingActive) {
+      this.status = '正在录音，结束后将自动打开通知会话';
+      return;
     }
-    if (!this.registry().clients.get(target.localId)?.ready) return;
-    const thread = this.scopedThreads.find((item: ScopedThread) => item.localId === target.localId && item.id === target.threadId);
-    if (!thread) { clearNotificationTarget(); this.status = '通知会话不可用，请在项目中查找'; return; }
+    if (this.unknown) {
+      this.status = '存在未知提交，核对后再打开通知会话';
+      return;
+    }
+    if (this.panelOpen) {
+      this.status = '关闭当前弹窗后将打开通知会话';
+      return;
+    }
+    if (this.busy || this.savingShare || this.shareId) return;
+
+    const resolveTargetNow = (): NotificationOpenTargetState => {
+      const registry = this.registry();
+      const candidates: NotificationEnvironmentCandidate[] = registry.directory.entries.map((item: EnvironmentEntry): NotificationEnvironmentCandidate => {
+        const clientOwner = registry.clients.get(item.localId);
+        return {
+          localId: item.localId,
+          environmentId: item.environmentId,
+          kind: item.kind || 'bearer',
+          enabled: item.enabled !== false,
+          deleting: item.deleting === true,
+          visible: registry.entryVisible(item),
+          selected: item.localId === registry.directory.selectedLocalId,
+          ready: clientOwner?.ready === true,
+          liveSynced: clientOwner?.shell?.liveSynced === true
+        };
+      });
+      const resolution = resolveNotificationEnvironment(target, candidates);
+      if (resolution.status === 'mismatch' || resolution.status === 'missing') {
+        return { status: 'fatal', message: '通知所属环境已移除或账号已变化', ownerGen: -1 };
+      }
+      if (resolution.status === 'disabled') {
+        return { status: 'fatal', message: '通知所属环境已停用，请先在连接管理中启用', ownerGen: -1 };
+      }
+      const envEntry = registry.directory.entries.find((item: EnvironmentEntry) => item.localId === resolution.localId);
+      const clientOwner = envEntry ? registry.clients.get(envEntry.localId) : undefined;
+      if (!envEntry || !clientOwner) {
+        return { status: 'fatal', message: '通知所属环境尚未初始化', ownerGen: -1 };
+      }
+      if (!clientOwner.ready || clientOwner.shell?.liveSynced !== true) {
+        return { status: 'wait', message: '', entry: envEntry, owner: clientOwner, ownerGen: -1 };
+      }
+      const gen = typeof clientOwner.generationValue === 'function' ? clientOwner.generationValue() : 0;
+      return { status: 'ready', message: '', entry: envEntry, owner: clientOwner, ownerGen: gen };
+    };
+
+    const initial = resolveTargetNow();
+    if (initial.status === 'fatal') {
+      clearNotificationTarget(targetRevision); this.status = initial.message; return;
+    }
+    if (initial.status === 'wait') {
+      const registry = this.registry();
+      if (typeof registry.prioritizeNotificationTarget === 'function') {
+        registry.prioritizeNotificationTarget(target);
+      }
+      if (initial.entry && initial.owner && !initial.owner.ready && !initial.owner.connectionPending &&
+        !initial.owner.reconnectPending && this.notificationReconnectTriggeredRevision !== targetRevision &&
+        typeof registry.reconnect === 'function') {
+        this.notificationReconnectTriggeredRevision = targetRevision;
+        void registry.reconnect(initial.entry.localId).catch(() => {});
+      }
+      return;
+    }
+
+    const findThreadInShell = (envEntry: EnvironmentEntry, clientOwner: T3Client): NotificationResolvedThread => {
+      const activeScoped = this.scopedThreads.find((item: ScopedThread) =>
+        item.localId === envEntry.localId && item.id === target.threadId);
+      if (activeScoped) return { thread: activeScoped, isArchived: false };
+      if (clientOwner.shell?.threads) {
+        const rawActive = clientOwner.shell.threads.find((item: ThreadView) => item.id === target.threadId);
+        if (rawActive) {
+          const project = clientOwner.shell.projects?.find((p: ProjectView) => p.id === rawActive.projectId);
+          return {
+            thread: scopedThreadView(rawActive, envEntry.localId, envEntry.environmentId, envEntry.label || '',
+              project?.label || '项目', project?.projectIcon),
+            isArchived: false
+          };
+        }
+      }
+      if (clientOwner.shell?.archived) {
+        const rawArchived = clientOwner.shell.archived.find((item: ThreadView) => item.id === target.threadId);
+        if (rawArchived) {
+          const project = clientOwner.shell.projects?.find((p: ProjectView) => p.id === rawArchived.projectId);
+          return {
+            thread: scopedThreadView(rawArchived, envEntry.localId, envEntry.environmentId, envEntry.label || '',
+              project?.label || '项目', project?.projectIcon),
+            isArchived: true
+          };
+        }
+      }
+      return { thread: undefined, isArchived: false };
+    };
+
+    const beforePage = this.page;
+    const beforeLocalId = this.selectedLocalId;
+    const expectedKey = notificationTargetKey(target);
     this.openingNotification = true;
     try {
+      let envEntry = initial.entry as EnvironmentEntry;
+      let owner = initial.owner as T3Client;
+      let ownerGen = initial.ownerGen;
+      let found = findThreadInShell(envEntry, owner);
+
+      // P1 #11: Live shell snapshot returns archivedThreads: [], so query confirmed target env archive RPC on miss.
+      if (!found.thread && typeof owner.archivedShellSnapshot === 'function') {
+        try {
+          const rawSnap = await owner.archivedShellSnapshot();
+          const recheck = resolveTargetNow();
+          const currentEntry = peekNotificationEntry();
+          if (!this.alive || !this.appForeground || !currentEntry || currentEntry.revision !== targetRevision ||
+            recheck.status !== 'ready' || !recheck.entry || !recheck.owner ||
+            recheck.entry.localId !== envEntry.localId || recheck.ownerGen !== ownerGen) {
+            return;
+          }
+          const snapObj = rawSnap !== null && rawSnap !== undefined && typeof rawSnap === 'object'
+            ? rawSnap as Record<string, Object> : undefined;
+          const snapThreads = snapObj && Array.isArray(snapObj['threads']) ? snapObj['threads'] as Object[] : [];
+          const snapProjects = snapObj && Array.isArray(snapObj['projects']) ? snapObj['projects'] as Object[] : [];
+          for (let i = 0; i < snapThreads.length; i += 1) {
+            try {
+              const parsed = threadView(snapThreads[i]);
+              if (parsed.id !== target.threadId) continue;
+              let projLabel = '项目';
+              let projIcon: ProjectIconView | undefined = undefined;
+              for (let j = 0; j < snapProjects.length; j += 1) {
+                try {
+                  const p = projectView(snapProjects[j]);
+                  if (p.id === parsed.projectId) { projLabel = p.label; projIcon = p.projectIcon; break; }
+                } catch (_) {}
+              }
+              found = {
+                thread: scopedThreadView(parsed, envEntry.localId, envEntry.environmentId, envEntry.label || '', projLabel, projIcon),
+                isArchived: true
+              };
+              break;
+            } catch (_) {}
+          }
+        } catch (_) {}
+      }
+
+      if (!found.thread) {
+        clearNotificationTarget(targetRevision);
+        this.status = '通知会话不可用，请在项目中查找';
+        return;
+      }
+
       if (this.draftMode) await this.persistDraft();
-      clearNotificationTarget(); this.panelOpen = false;
+
+      // P1 #12: Re-validate revision, UI state, target environment identity, generation, liveSynced, and thread location.
+      const stillPending = peekNotificationEntry();
+      const stillRecording = this.voiceSnapshot !== undefined && isVoiceSessionActive(this.voiceSnapshot.state.phase);
+      if (!this.alive || !this.appForeground || this.page !== beforePage ||
+        this.selectedLocalId !== beforeLocalId || this.busy || this.unknown || this.savingShare ||
+        this.shareId || this.panelOpen || stillRecording ||
+        !stillPending || stillPending.revision !== targetRevision ||
+        notificationTargetKey(stillPending.target) !== expectedKey) {
+        return;
+      }
+      const verified = resolveTargetNow();
+      if (verified.status === 'fatal') {
+        clearNotificationTarget(targetRevision);
+        this.status = verified.message;
+        return;
+      }
+      if (verified.status !== 'ready' || !verified.entry || !verified.owner ||
+        verified.entry.localId !== envEntry.localId || verified.ownerGen !== ownerGen) {
+        return;
+      }
+      envEntry = verified.entry;
+      owner = verified.owner;
+      ownerGen = verified.ownerGen;
+      if (!found.isArchived) {
+        const refreshed = findThreadInShell(envEntry, owner);
+        if (!refreshed.thread) {
+          clearNotificationTarget(targetRevision);
+          this.status = '通知会话不可用，请在项目中查找';
+          return;
+        }
+        found = refreshed;
+      }
+      const navTarget = found.thread;
+      if (!navTarget) {
+        clearNotificationTarget(targetRevision);
+        this.status = '通知会话不可用，请在项目中查找';
+        return;
+      }
+      const navIsArchived = found.isArchived;
+      const isNavStillValid = (): boolean => {
+        const latest = peekNotificationEntry();
+        if (latest && latest.revision !== targetRevision) return false;
+        const live = resolveTargetNow();
+        return this.alive && this.appForeground && live.status === 'ready' &&
+          live.entry?.localId === envEntry.localId && live.owner === owner && live.ownerGen === ownerGen;
+      };
+      clearNotificationTarget(targetRevision);
       this.workflowThreadReturnTarget = undefined;
       this.issueThreadReturnTarget = undefined;
       this.issueNavEpoch = (this.issueNavEpoch || 0) + 1;
       this.workflowReturnPage = 'workflows';
-      await this.openScopedThread(thread);
+      if (navIsArchived) await this.openArchivedThread(navTarget, isNavStillValid);
+      else await this.openScopedThread(navTarget, isNavStillValid);
     } catch (_) { this.status = '无法打开通知会话，请重试'; }
-    finally { this.openingNotification = false; }
+    finally {
+      this.openingNotification = false;
+      // P1 #12: If a newer tap arrived while we were saving draft / querying archive, immediately process it!
+      const newer = peekNotificationEntry();
+      if (newer && newer.revision !== targetRevision && this.alive) {
+        void this.openNotificationTarget();
+      }
+    }
   }
   private currentVoiceOwnerKey(): string | null {
     if (this.page !== 'chat' || this.panelOpen) return null;
@@ -1803,6 +2067,7 @@ struct Index {
     }
     voiceSession.setFocusedOwner(this.currentVoiceOwnerKey());
     this.syncComposerExpanded();
+    if (!this.panelOpen) void this.openNotificationTarget();
   }
 
   private currentVoiceDraftLabel(): string {
@@ -2348,16 +2613,19 @@ struct Index {
       }
     }));
   }
-  private async openArchivedThread(thread: ScopedThread): Promise<void> {
+  private async openArchivedThread(thread: ScopedThread, isStillValid?: () => boolean): Promise<void> {
     try {
+      if (isStillValid && !isStillValid()) return;
       this.workflowThreadReturnTarget = undefined;
       this.issueThreadReturnTarget = undefined;
       this.issueNavEpoch = (this.issueNavEpoch || 0) + 1;
       this.workflowReturnPage = 'workflows';
       await this.registry().select(thread.localId);
+      if (isStillValid && !isStillValid()) return;
       this.projectId = thread.projectId;
       await this.workspace().visit(thread, true, '');
-      await this.watch(thread.id);
+      if (isStillValid && !isStillValid()) return;
+      await this.watch(thread.id, false, isStillValid);
     } catch (error) { this.status = (error as Error).message; }
   }
   private showUndo(undo: WorkspaceUndo): void {
@@ -2528,6 +2796,7 @@ struct Index {
   private acceptPrivacy(): void {
     acceptPrivacyConsent();
     this.privacyAccepted = true;
+    onPrivacyConsentAcceptedForPush();
     startNetworkMonitor({
       onOffline: () => { environments?.handleNetworkStatus(true); },
       onOnline: () => { environments?.handleNetworkStatus(false); },
@@ -2555,7 +2824,16 @@ struct Index {
       if (!registry.initialized) await registry.initialize();
       if (!this.alive) return;
       this.loaded = true; registry.onUpdate();
-      await Promise.all(registry.directory.entries.filter((e: EnvironmentEntry) => e.enabled && !e.deleting && registry.entryVisible(e))
+      const priorityId = registry.resolvePriorityWakeLocalId();
+      const enabledEntries = registry.directory.entries
+        .filter((e: EnvironmentEntry) => e.enabled && !e.deleting && registry.entryVisible(e))
+        .slice()
+        .sort((a: EnvironmentEntry, b: EnvironmentEntry) => {
+          if (priorityId && a.localId === priorityId) return -1;
+          if (priorityId && b.localId === priorityId) return 1;
+          return 0;
+        });
+      await Promise.all(enabledEntries
         .map(async (e: EnvironmentEntry) => {
           try { await registry.reconnect(e.localId); }
           catch (_) {}
@@ -6318,6 +6596,7 @@ struct Index {
     this.rebuildWorkspace();
     this.refreshFloatingCapsule();
     if (this.alive && !this.loaded) void this.restoreAddress();
+    void this.openNotificationTarget();
     void this.openShortcut();
     this.linkedSignature = ''; this.linkedGeneration++;
     this.refreshLinkedWhenChanged();

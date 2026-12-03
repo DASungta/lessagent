@@ -110,3 +110,14 @@ export const issuesUrl = data(compile(issuesSource));
 const voiceProtocolSource = (await readFile(new URL('../entry/src/main/ets/protocol/VoiceProtocol.ts', import.meta.url), 'utf8'))
   .replace("'./Wire'", JSON.stringify(wireUrl));
 export const voiceProtocolUrl = data(compile(voiceProtocolSource));
+
+const awarenessSource = (await readFile(new URL('../entry/src/main/ets/protocol/Awareness.ts', import.meta.url), 'utf8'));
+export const awarenessUrl = data(compile(awarenessSource));
+
+const localNotificationsSource = (await readFile(new URL('../entry/src/main/ets/protocol/LocalNotifications.ts', import.meta.url), 'utf8'))
+  .replace("'./Awareness'", JSON.stringify(awarenessUrl));
+export const localNotificationsUrl = data(compile(localNotificationsSource));
+
+const pushKitSource = (await readFile(new URL('../entry/src/main/ets/protocol/PushKit.ts', import.meta.url), 'utf8'))
+  .replace("'./LocalNotifications'", JSON.stringify(localNotificationsUrl));
+export const pushKitUrl = data(compile(pushKitSource));

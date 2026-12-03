@@ -15,7 +15,7 @@
   <img src="https://img.shields.io/badge/HarmonyOS_API-20%2B-0C4146?style=flat-square" alt="HarmonyOS API 20+" />
   <img src="https://img.shields.io/badge/ArkTS_%2B_ArkUI-Native-166B64?style=flat-square" alt="ArkTS + ArkUI Native" />
   <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.14-preview"><img src="https://img.shields.io/badge/Preview-v0.1.14--preview-22C9A8?style=flat-square" alt="Preview v0.1.14-preview" /></a>
-  <img src="https://img.shields.io/badge/Tests-1174_passing-16A34A?style=flat-square" alt="1174 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-1201_passing-16A34A?style=flat-square" alt="1201 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -75,6 +75,7 @@
 - **Design System & Native System Integration**
   - 112 symmetric Light/Dark semantic color tokens (`base/element/color.json` & `dark/element/color.json`) guarded by automated WCAG AA (`>= 4.5:1`) contrast tests.
   - Localized app identity (`简码` in Simplified Chinese, `LessAgent` in English), system share sheet integration to import images and files into task drafts, plus a `2×2` home-screen shortcut widget and launcher quick actions.
+  - **Native HarmonyOS Push Kit & Multi-Environment Push Bridge**: Privacy-gated Push Token registration with one-tap copy, standalone system notification permission toggle, foreground deduplication/fallback, and killed-process cold-start deep navigation across environments. Includes the zero-dependency Node 22+ bridge [`tools/harmony-push-bridge`](tools/harmony-push-bridge/README.md) (`orchestration:read` read-only scope, `structured` multi-line inbox cards / `rich` redacted snippets / `minimal` modes) to watch multiple T3 Code servers and deliver approval, input, completion, and failure notifications to your HarmonyOS devices.
 
 ## Quick Guide
 
@@ -88,6 +89,7 @@
 | **Import via system share sheet** | Pick an image or file in Gallery / Files → Share → **LessAgent** (`简码` in Chinese), verify the preview and target project, and save it as a draft. |
 | **Inline voice dictation** | Tap the mic button directly in the chat composer to dictate without leaving context (auto-collapses into a floating pill when switching pages); configure host models, cloud providers, and text cleanup in **Settings → Voice Input** — results always stay editable drafts and never auto-send. |
 | **Workflows & Issues** | Switch to the **Workflows** tab to track live runs and answer prompts; browse and manage **Issues** from project overview, PR/workflow links, or **Settings → Issue Trackers**. |
+| **Task notifications & background push** | Open **Settings → Task Notifications** to accept the push privacy notice, enable system notifications, and copy your device Push Token; pair your servers with [`tools/harmony-push-bridge`](tools/harmony-push-bridge/README.md) to receive lock-screen/background approval, input, completion, and failure alerts that open the target thread directly. |
 | **Code typography, projects, worktrees & schedules** | Switch to the **Settings** tab at the bottom to configure code font size (`8–18`) / word wrap, Voice Input, Labs flags, Issue Trackers, add projects, manage source control, override per-project worktree settings, create scheduled tasks, and switch themes. |
 
 ## Development & Build
@@ -116,7 +118,7 @@ This project is currently in **Preview**. You can download the prebuilt **unsign
 git clone https://github.com/DASungta/lessagent.git
 cd lessagent
 
-# Run all host unit tests and theme contrast checks (1174/1174)
+# Run all host unit tests and theme contrast checks (1201/1201)
 node --experimental-strip-types --test tests/*.test.mjs
 
 # Build the Debug HAP (override DevEco Studio path via DEVECO_HOME if needed)
@@ -150,6 +152,7 @@ lessagent/
 │       ├── {base,zh_CN,en_US}/       # Localized permission reasons & shortcut labels
 │       └── rawfile/                  # Bundled attribution license & relay compatibility defaults
 ├── scripts/                          # Build/release scripts, replay helpers & device keep-awake tool
+├── tools/harmony-push-bridge/        # Zero-dependency multi-environment Huawei Push Kit v3 bridge CLI/daemon
 ├── tests/                            # Host unit tests & Light/Dark WCAG AA contrast checks
 └── docs/                             # Brand logo (assets/), design system, plans, shots & evidence
 ```
@@ -159,7 +162,7 @@ lessagent/
 - **Design & Visual System**: [Design System & Tokens](docs/design/README.md) · [Interactive Style Guide](docs/design/style-guide.html) · [Visual Refresh Device Evidence (Steps 2–6b)](docs/evidence/visual-refresh)
 - **Progress & Roadmap**: [Development Status](docs/development-status.md) · [Full Mobile Migration Plan (R0–R8)](docs/full-mobile-migration-plan.md)
 - **Reference Ledgers**: [Mobile Capability Matrix](docs/r0-mobile-capability-matrix.md) · [Route Ledger](docs/r0-route-ledger.md) · [R6–R8 Acceptance](docs/r6-r8-acceptance.md)
-- **Device Tooling & Handoff**: [Device Keep-Awake Guide](docs/device-keep-awake.md) · [Developer Handoff Notes (ZH)](docs/开发交接.md)
+- **Device Tooling & Handoff**: [HarmonyOS Multi-Environment Push Bridge Guide (ZH)](tools/harmony-push-bridge/README.md) · [Device Keep-Awake Guide](docs/device-keep-awake.md) · [Developer Handoff Notes (ZH)](docs/开发交接.md)
 
 ## Scope & Status
 

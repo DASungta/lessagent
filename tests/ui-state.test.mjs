@@ -317,9 +317,9 @@ test('locked startup retries on foreground without concurrent reconnect or lost 
  const foreground=source.slice(source.indexOf('  private refreshLinkedOnForeground()'),source.indexOf('  private refreshLinkedWhenChanged()'));
  const compiled=ts.transpileModule('return class { '+restore+foreground+' }',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
  const Page=new Function(compiled)();const page=new Page();let attempts=0,reconnects=0,release;
- const registry={initialized:false,directory:{entries:[{localId:'saved',enabled:true}]},entryVisible:()=>true,onUpdate(){},
+ const registry={initialized:false,directory:{entries:[{localId:'saved',enabled:true}]},entryVisible:()=>true,resolvePriorityWakeLocalId:()=>'',onUpdate(){},
   async initialize(){if(++attempts===1)throw Error('locked');await new Promise(r=>release=r);this.initialized=true},async reconnect(){reconnects++}};
- Object.assign(page,{alive:true,loaded:false,restoringEnvironments:false,appForeground:true,registry:()=>registry,openShortcut:async()=>{},startClockTimer(){},stopClockTimer(){},rebuildWorkspace(){},refreshFloatingCapsule(){},ensureDeviceWatch(){},drainNewConnectDeviceAlerts(){},refreshLinkedWhenChanged(){},ensureBrowserPreviewWatch(){},workflowFailedSubKeys:new Map(),stopAllWorkflowSubscriptions(){},syncWorkflowsLifecycle(){}});
+ Object.assign(page,{alive:true,loaded:false,restoringEnvironments:false,appForeground:true,registry:()=>registry,openNotificationTarget:async()=>{},openShortcut:async()=>{},startClockTimer(){},stopClockTimer(){},rebuildWorkspace(){},refreshFloatingCapsule(){},ensureDeviceWatch(){},drainNewConnectDeviceAlerts(){},refreshLinkedWhenChanged(){},ensureBrowserPreviewWatch(){},workflowFailedSubKeys:new Map(),stopAllWorkflowSubscriptions(){},syncWorkflowsLifecycle(){}});
  await page.restoreAddress();assert.equal(page.loaded,false);assert.equal(page.status,'locked');assert.equal(reconnects,0);
  page.refreshLinkedOnForeground();page.refreshLinkedOnForeground();assert.equal(attempts,2);release();await new Promise(setImmediate);
  assert.equal(page.loaded,true);assert.equal(reconnects,1);assert.equal(registry.directory.entries[0].localId,'saved');
@@ -458,16 +458,112 @@ test('voice draft host routes active prompt, background thread textDrafts withou
  assert.equal(page.commitVoiceDraft('e\nT:deleted','lost',{start:4,end:4}),'draft-unavailable');
  assert.equal(page.commitVoiceDraft('e\nD:deleted','lost',{start:4,end:4}),'draft-unavailable');
 });
-test('notification click waits for initialization and rejects an old environment identity',async()=>{
+test('notification click waits for initialization, liveSynced, resolves optional localId, queries archive RPC on miss, and handles concurrent taps safely',async()=>{
+ const notifApi=await import((await import('./load-core.mjs')).localNotificationsUrl);
+ const projApi=await import((await import('./load-core.mjs')).projectsUrl);
  const method=source.slice(source.indexOf('  private async openNotificationTarget('),source.indexOf('  private currentVoiceOwnerKey('));
  const compiled=ts.transpileModule('return class { '+method+' }',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
- const target={localId:'e',environmentId:'env',threadId:'t'};let clears=0,opened=0;
- const Page=new Function('peekNotificationTarget','clearNotificationTarget',compiled)(()=>target,()=>clears++);
- const page=new Page();const entry={localId:'e',environmentId:'env'};const thread={localId:'e',id:'t'};
- Object.assign(page,{alive:true,loaded:false,scopedThreads:[thread],registry:()=>({directory:{entries:[entry]},entryVisible:()=>true,clients:new Map([['e',{ready:true}]])}),openScopedThread:async value=>{assert.equal(value,thread);opened++}});
+ let pendingEntry={target:{localId:'e',environmentId:'env',threadId:'t'},revision:1};
+ let clears=0,opened=[],openedArchived=[],archiveCalls=0;
+ const Page=new Function(
+  'peekNotificationEntry','clearNotificationTarget','resolveNotificationEnvironment','notificationTargetKey','isVoiceSessionActive','scopedThreadView','threadView','projectView',
+  compiled
+ )(
+  ()=>pendingEntry,
+  (expectedRev)=>{
+   if(expectedRev!==undefined&&pendingEntry&&pendingEntry.revision!==expectedRev)return;
+   clears++;pendingEntry=undefined;
+  },
+  notifApi.resolveNotificationEnvironment,
+  notifApi.notificationTargetKey,
+  phase=>phase==='recording'||phase==='transcribing',
+  projApi.scopedThreadView,
+  projApi.threadView,
+  projApi.projectView
+ );
+ const page=new Page();
+ const entry={localId:'e',environmentId:'env',kind:'bearer',enabled:true,deleting:false,label:'Host'};
+ let ownerGen=1;
+ const clientOwner={
+  ready:true,
+  generationValue:()=>ownerGen,
+  archivedShellSnapshot:async()=>{
+   archiveCalls++;
+   return {
+    projects:[{id:'p-arch',title:'ArchRepo',workspaceRoot:'/arch'}],
+    threads:[{id:'t-arch-rpc',title:'Remote Archived',projectId:'p-arch',archivedAt:'2026-12-03T00:00:00.000Z'}]
+   };
+  },
+  shell:{liveSynced:false,threads:[],archived:[],projects:[{id:'p1',label:'Proj'}]}
+ };
+ const thread={localId:'e',id:'t'};
+ const threadB={localId:'e',id:'t-b'};
+ Object.assign(page,{
+  alive:true,loaded:false,appForeground:true,page:'sessions',selectedLocalId:'e',scopedThreads:[thread,threadB],
+  registry:()=>({directory:{selectedLocalId:'e',entries:[entry]},entryVisible:()=>true,clients:new Map([['e',clientOwner]])}),
+  openScopedThread:async(value,isValid)=>{assert.equal(isValid(),true);opened.push(value.id);return true},
+  openArchivedThread:async(value,isValid)=>{assert.equal(isValid(),true);openedArchived.push(value.id)}
+ });
+ // Waits while not loaded
  await page.openNotificationTarget();assert.equal(clears,0);
- page.loaded=true;entry.environmentId='changed';await page.openNotificationTarget();assert.equal(clears,1);assert.equal(opened,0);
- entry.environmentId='env';await page.openNotificationTarget();assert.equal(clears,2);assert.equal(opened,1);
+ // Rejects old/mismatched environment identity
+ page.loaded=true;entry.environmentId='changed';await page.openNotificationTarget();assert.equal(clears,1);assert.equal(opened.length,0);
+ // Waits for shell.liveSynced even when client.ready is true (P0-5)
+ pendingEntry={target:{localId:'e',environmentId:'env',threadId:'t'},revision:2};
+ entry.environmentId='env';await page.openNotificationTarget();assert.equal(clears,1);assert.equal(opened.length,0);
+ // Opens once liveSynced is true
+ clientOwner.shell.liveSynced=true;await page.openNotificationTarget();assert.equal(clears,2);assert.deepEqual(opened,['t']);
+ // Defers while recording or modal open without clearing target
+ pendingEntry={target:{localId:'e',environmentId:'env',threadId:'t'},revision:3};
+ page.voiceSnapshot={state:{phase:'recording'}};await page.openNotificationTarget();assert.equal(clears,2);assert.match(page.status,/录音/);
+ page.voiceSnapshot={state:{phase:'idle'}};page.panelOpen=true;await page.openNotificationTarget();assert.equal(clears,2);assert.match(page.status,/弹窗/);
+ page.panelOpen=false;
+ // P1 #11: Remote push without localId and empty owner.shell.archived queries owner.archivedShellSnapshot()!
+ pendingEntry={target:{environmentId:'env',threadId:'t-arch-rpc',kind:'completed'},revision:4};
+ await page.openNotificationTarget();
+ assert.equal(archiveCalls,1);
+ assert.equal(clears,3);
+ assert.deepEqual(openedArchived,['t-arch-rpc']);
+ // P1 #12: Newer tap arriving during await persistDraft() aborts tap A without losing tap B, and immediately processes tap B in finally!
+ pendingEntry={target:{localId:'e',environmentId:'env',threadId:'t'},revision:5};
+ page.draftMode=true;
+ let releaseSave;
+ page.persistDraft=()=>new Promise((resolve)=>{releaseSave=resolve;});
+ const navA=page.openNotificationTarget();
+ assert.equal(page.openingNotification,true);
+ // Tap B arrives while tap A is awaiting persistDraft
+ pendingEntry={target:{localId:'e',environmentId:'env',threadId:'t-b'},revision:6};
+ page.draftMode=false;
+ releaseSave();
+ await navA;
+ await new Promise((r)=>setTimeout(r,10));
+ assert.deepEqual(opened,['t','t-b']);
+ assert.equal(pendingEntry,undefined);
+ // P1 #12: Environment reconnect (ownerGen change) during await persistDraft() aborts stale navigation!
+ pendingEntry={target:{localId:'e',environmentId:'env',threadId:'t'},revision:7};
+ page.draftMode=true;
+ page.persistDraft=async()=>{ownerGen=2;};
+ await page.openNotificationTarget();
+ assert.deepEqual(opened,['t','t-b']);
+ // Target was NOT cleared on transient reconnect abort so it can retry cleanly once ready again
+ assert.equal(pendingEntry?.revision,7);
+ // Real-device regression: waiting on an unready owner triggers registry.reconnect AT MOST ONCE per tap revision (prevents cold-start reconnect storm!)
+ let reconnectCalls=0;
+ clientOwner.ready=false;clientOwner.connectionPending=false;clientOwner.reconnectPending=false;clientOwner.shell.liveSynced=false;
+ const regWithReconnect={
+  directory:{selectedLocalId:'e',entries:[entry]},entryVisible:()=>true,clients:new Map([['e',clientOwner]]),
+  prioritizeNotificationTarget(){},
+  async reconnect(){reconnectCalls+=1;await page.openNotificationTarget();}
+ };
+ page.registry=()=>regWithReconnect;
+ pendingEntry={target:{localId:'e',environmentId:'env',threadId:'t'},revision:8};
+ await page.openNotificationTarget();
+ await page.openNotificationTarget();
+ assert.equal(reconnectCalls,1);
+ // A newer tap revision (9) may kick reconnect once more if still disconnected
+ pendingEntry={target:{localId:'e',environmentId:'env',threadId:'t'},revision:9};
+ await page.openNotificationTarget();
+ assert.equal(reconnectCalls,2);
 });
 
 test('device open uses the returned booted identity and rejects another host',async()=>{

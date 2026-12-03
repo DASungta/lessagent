@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
-import {coreUrl} from './load-core.mjs';
+import {coreUrl, localNotificationsUrl} from './load-core.mjs';
 const ts=createRequire(import.meta.url)((process.env.DEVECO_HOME || '/Applications/DevEco-Studio.app/Contents')+'/sdk/default/openharmony/ets/build-tools/ets-loader/node_modules/typescript');
 const compile=s=>ts.transpileModule(s,{compilerOptions:{module:ts.ModuleKind.ES2022,target:ts.ScriptTarget.ES2022}}).outputText;
 const data=s=>'data:text/javascript;base64,'+Buffer.from(s).toString('base64');
@@ -43,7 +43,7 @@ async function setup(){
  }
  const prunedViewCalls=[];let failPruneViews=false;
  globalThis.__registryKit={T3Client:Client,SessionStore:Store,EnvironmentStore:Directory,ShellCacheStore:ShellCache,ProtectedEnvironmentAssets:Assets,url:{URL},util:{generateRandomUUID:()=>String(++serial)},pairingTarget:(base,code)=>({base,code}),pruneIssueSavedViewsForRemovedEnvironment:async(id,remaining)=>{prunedViewCalls.push({id,remaining:Array.isArray(remaining)?remaining.slice():undefined});if(failPruneViews){failPruneViews=false;throw new Error('prefs-disk');}return [];}};
- const source=original.replace(/^import .*? from .*?;\n/gm,line=>line.includes("'../protocol/Environment'")?line.replace("'../protocol/Environment'",JSON.stringify(environment)):line.includes("'../protocol/Core'")?line.replace("'../protocol/Core'",JSON.stringify(coreUrl)):line.includes("'../protocol/Hosts'")?line.replace("'../protocol/Hosts'",JSON.stringify(hosts)):line.includes("'../protocol/PowerPolicy'")?line.replace("'../protocol/PowerPolicy'",JSON.stringify(powerPolicy)):'')
+ const source=original.replace(/^import .*? from .*?;\n/gm,line=>line.includes("'../protocol/Environment'")?line.replace("'../protocol/Environment'",JSON.stringify(environment)):line.includes("'../protocol/Core'")?line.replace("'../protocol/Core'",JSON.stringify(coreUrl)):line.includes("'../protocol/Hosts'")?line.replace("'../protocol/Hosts'",JSON.stringify(hosts)):line.includes("'../protocol/PowerPolicy'")?line.replace("'../protocol/PowerPolicy'",JSON.stringify(powerPolicy)):line.includes("'../protocol/LocalNotifications'")?line.replace("'../protocol/LocalNotifications'",JSON.stringify(localNotificationsUrl)):'')
  .replace('class ScopedRecovery','const {T3Client,SessionStore,EnvironmentStore,ShellCacheStore,ProtectedEnvironmentAssets,util,url,pairingTarget,pruneIssueSavedViewsForRemovedEnvironment}=globalThis.__registryKit;\nclass ScopedRecovery');
  const {EnvironmentRegistry}=await import(data(compile(source)+'\n//'+Math.random()));
  const registry=new EnvironmentRegistry('/synthetic');await registry.initialize();

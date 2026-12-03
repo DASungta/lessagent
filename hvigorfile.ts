@@ -50,7 +50,31 @@ function releaseSigningPlugin(): HvigorPlugin {
   };
 }
 
+function debugProfileOverridePlugin(): HvigorPlugin {
+  return {
+    pluginId: 't3DebugProfileOverridePlugin',
+    apply(node: HvigorNode): void {
+      const profile = readEnv('T3_DEBUG_PROFILE_PATH');
+      if (!profile) {
+        return;
+      }
+      hvigor.nodesEvaluated(() => {
+        const appContext = node.getContext(OhosPluginId.OHOS_APP_PLUGIN) as OhosAppContext | undefined;
+        if (!appContext) return;
+        const opt = appContext.getBuildProfileOpt();
+        const signingConfigs = opt.app.signingConfigs || [];
+        for (const cfg of signingConfigs) {
+          if (cfg.name === 'default' && cfg.material) {
+            cfg.material.profile = profile;
+          }
+        }
+        appContext.setBuildProfileOpt(opt);
+      });
+    }
+  };
+}
+
 export default {
   system: appTasks,
-  plugins: [releaseSigningPlugin()]
+  plugins: [releaseSigningPlugin(), debugProfileOverridePlugin()]
 };

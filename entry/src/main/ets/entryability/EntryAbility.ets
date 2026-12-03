@@ -1,4 +1,5 @@
-import { prepareLocalNotifications, acceptNotificationWant } from '../services/LocalNotifications';
+import { prepareLocalNotifications, acceptNotificationWant, peekNotificationTarget } from '../services/LocalNotifications';
+import { preparePushRegistration, disposePushRegistration } from '../services/PushRegistration';
 import { acceptIncomingShare } from '../services/ShareInbox';
 import { acceptShortcutWant } from '../services/ShortcutInbox';
 import { prepareAppearance } from '../services/Appearance';
@@ -36,6 +37,52 @@ export function releaseKeepAwake(tag: string): void {
   }
 }
 
+function summarizeNotificationWant(want: Want): string {
+  const action = want.action || '';
+  const hasUri = Boolean(want.uri && want.uri.trim());
+  const params = want.parameters;
+  if (!params || typeof params !== 'object') {
+    return 'action=' + action + ' hasUri=' + String(hasUri) + ' paramKeys=[]';
+  }
+  const keys = Object.keys(params);
+  const safeFields: string[] = [];
+  const safeKeys: string[] = ['t3v', 'environmentId', 'threadId', 'kind', 'eventId', 'localId'];
+  for (let i = 0; i < safeKeys.length; i += 1) {
+    const k = safeKeys[i];
+    const v = params[k];
+    if (v !== undefined && v !== null) {
+      safeFields.push(k + '=' + String(v));
+    }
+  }
+  const nestedSummary: string[] = [];
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    if (safeKeys.includes(k)) continue;
+    const v = params[k];
+    if (k === 'data' || k === 'params' || k.toLowerCase().includes('push') || k.toLowerCase().includes('notif')) {
+      if (typeof v === 'string') {
+        try {
+          const parsed = JSON.parse(v) as Object;
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            nestedSummary.push(k + ':json{' + Object.keys(parsed as Record<string, Object>).join(',') + '}');
+          } else {
+            nestedSummary.push(k + ':str(' + String(v.length) + ')');
+          }
+        } catch (_) {
+          nestedSummary.push(k + ':str(' + String(v.length) + ')');
+        }
+      } else if (v && typeof v === 'object' && !Array.isArray(v)) {
+        nestedSummary.push(k + ':obj{' + Object.keys(v as Record<string, Object>).join(',') + '}');
+      } else {
+        nestedSummary.push(k + ':' + typeof v);
+      }
+    }
+  }
+  return 'action=' + action + ' hasUri=' + String(hasUri) + ' paramKeys=[' + keys.join(',') + ']' +
+    (safeFields.length > 0 ? ' fields={' + safeFields.join(',') + '}' : '') +
+    (nestedSummary.length > 0 ? ' nested=[' + nestedSummary.join(';') + ']' : '');
+}
+
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | undefined = undefined;
   private keepAwake: boolean = false;
@@ -44,19 +91,24 @@ export default class EntryAbility extends UIAbility {
     activeEntryAbility = this;
     voiceSession.setKeepAwakeHandlers(acquireKeepAwake, releaseKeepAwake);
     this.keepAwake = want.parameters?.['r1KeepAwake'] === true;
-    acceptNotificationWant(want);
+    const handledNotification = acceptNotificationWant(want);
+    hilog.info(0x0000, 'PushWant', 'onCreate handled=%{public}s %{public}s', String(handledNotification), summarizeNotificationWant(want));
     void acceptIncomingShare(want);
     const incomingUri = want.uri || '';
-    if (!acceptCloudCallback(incomingUri)) acceptPairingLink(incomingUri);
+    if (!handledNotification && !acceptCloudCallback(incomingUri)) acceptPairingLink(incomingUri);
   }
   onNewWant(want: Want): void {
     if (acceptShortcutWant(want)) return;
     if (want.parameters?.['r1KeepAwake'] !== undefined) this.keepAwake = want.parameters['r1KeepAwake'] === true;
-    acceptNotificationWant(want);
+    const handledNotification = acceptNotificationWant(want);
+    hilog.info(0x0000, 'PushWant', 'onNewWant handled=%{public}s %{public}s', String(handledNotification), summarizeNotificationWant(want));
+    if (handledNotification) {
+      environments?.prioritizeNotificationTarget(peekNotificationTarget());
+    }
     void acceptIncomingShare(want);
     this.applyKeepAwake();
     const incomingUri = want.uri || '';
-    if (!acceptCloudCallback(incomingUri)) acceptPairingLink(incomingUri);
+    if (!handledNotification && !acceptCloudCallback(incomingUri)) acceptPairingLink(incomingUri);
   }
   onWindowStageCreate(stage: window.WindowStage): void {
     activeEntryAbility = this;
@@ -66,6 +118,10 @@ export default class EntryAbility extends UIAbility {
     const privacyAccepted = isPrivacyConsentAccepted();
     AppStorage.setOrCreate('t3PrivacyAccepted', privacyAccepted);
     prepareEnvironments(this.context.filesDir);
+    const pendingNotification = peekNotificationTarget();
+    if (pendingNotification) {
+      environments?.prioritizeNotificationTarget(pendingNotification);
+    }
     const prefsReady = prepareWorkspacePreferences(this.context.filesDir).catch(() => {});
     if (privacyAccepted) {
       startNetworkMonitor({
@@ -77,6 +133,7 @@ export default class EntryAbility extends UIAbility {
     void prepareLocalNotifications(this.context).catch(() => {
       AppStorage.setOrCreate('t3LocalNotificationError', '通知设置读取失败');
     });
+    void preparePushRegistration(this).catch(() => {});
     void prepareDrafts(this.context.filesDir);
     try {
       const store = prepareVoicePrefs(this.context.filesDir);
@@ -130,6 +187,7 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate('t3SystemColorMode', newConfig.colorMode ?? -1);
   }
   onDestroy(): void {
+    disposePushRegistration();
     voiceSession.dispose();
     if (activeEntryAbility === this) activeEntryAbility = undefined;
     keepAwakeTags.clear();

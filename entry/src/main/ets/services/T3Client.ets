@@ -2483,15 +2483,16 @@ export class T3Client implements VoiceHttpClient {
     if ((this.mutating || this.launching) && (!this.awaitingResend || !!credential.trim())) {
       throw new Error('请求正在提交，请稍候再重连');
     }
-    this.disconnect('正在鉴权', false, false, true);
-    this.resumeWanted = true;
-    const generation = this.generation;
     const base = serverBase(address);
-    this.server = '';
-    this.status = '正在鉴权';
-    this.onUpdate();
+    let generation = this.generation;
     this.connectionsPending++;
     try {
+      this.disconnect('正在鉴权', false, false, true);
+      this.resumeWanted = true;
+      generation = this.generation;
+      this.server = '';
+      this.status = '正在鉴权';
+      this.onUpdate();
       const canReusePrechecked = !credential.trim() && prechecked !== undefined && prechecked.ok &&
         prechecked.base === base && prechecked.descriptor !== undefined &&
         (Date.now() - prechecked.checkedAt) <= PRECHECKED_DESCRIPTOR_TTL_MS &&
@@ -2587,14 +2588,15 @@ export class T3Client implements VoiceHttpClient {
     const transport = this.cloud;
     if (!transport) throw new Error('T3 Connect 传输未就绪');
     if ((this.mutating || this.launching) && !this.awaitingResend) throw new Error('请求正在提交，请稍候再重连');
-    this.disconnect('正在通过 T3 Connect 授权', false, false, true);
-    this.resumeWanted = true;
-    const generation = this.generation;
-    this.server = '';
-    this.status = '正在通过 T3 Connect 授权';
-    this.onUpdate();
+    let generation = this.generation;
     this.connectionsPending++;
     try {
+      this.disconnect('正在通过 T3 Connect 授权', false, false, true);
+      this.resumeWanted = true;
+      generation = this.generation;
+      this.server = '';
+      this.status = '正在通过 T3 Connect 授权';
+      this.onUpdate();
       let base = '';
       let wsBase = '';
       let descriptor: Record<string, Object> | undefined = undefined;

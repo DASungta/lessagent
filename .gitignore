@@ -16,3 +16,15 @@ node_modules/
 docs/baselines/*.tar.gz
 # 交接压缩包为派生产物
 docs/*.zip
+
+# harmony-push-bridge 本地密钥、运行配置、状态与锁文件（严禁提交）
+tools/harmony-push-bridge/*.json
+tools/harmony-push-bridge/config.json*
+tools/harmony-push-bridge/config.*.json*
+tools/harmony-push-bridge/state.json*
+tools/harmony-push-bridge/state.*.json*
+tools/harmony-push-bridge/*.lock
+tools/harmony-push-bridge/*.key
+tools/harmony-push-bridge/*.pem
+tools/harmony-push-bridge/*.p8
+!tools/harmony-push-bridge/config.example.json
