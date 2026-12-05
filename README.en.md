@@ -14,8 +14,7 @@
 <p>
   <img src="https://img.shields.io/badge/HarmonyOS_API-20%2B-0C4146?style=flat-square" alt="HarmonyOS API 20+" />
   <img src="https://img.shields.io/badge/ArkTS_%2B_ArkUI-Native-166B64?style=flat-square" alt="ArkTS + ArkUI Native" />
-  <a href="#release-notes"><img src="https://img.shields.io/badge/Latest-v0.1.17-0EA5E9?style=flat-square" alt="Latest v0.1.17" /></a>
-  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.14-preview"><img src="https://img.shields.io/badge/Preview-v0.1.14--preview-22C9A8?style=flat-square" alt="Preview v0.1.14-preview" /></a>
+  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.17"><img src="https://img.shields.io/badge/Release-v0.1.17-22C9A8?style=flat-square" alt="Release v0.1.17" /></a>
   <img src="https://img.shields.io/badge/Tests-1205_passing-16A34A?style=flat-square" alt="1205 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
 </p>
@@ -96,7 +95,7 @@
 
 ## Release Notes
 
-### `v0.1.17` (`versionCode: 18` · 2026-12-05 · AGC Invite Testing) — Live Browser Preview Fix
+### `v0.1.17` (`versionCode: 18` · 2026-12-05 · GitHub Release / AGC Invite Testing) — Live Browser Preview Fix
 - **Zero-Byte Binary Latency Probe Support**: Added compatibility for 0-byte binary latency probes sent ahead of idle-link frames by newer T3 Code servers (upstream `#47794`), immediately replying with `ack` instead of routing them into JPEG frame validation—fixing false `"Invalid JPEG frame or exceeds 2 MiB"` / stream-stopped failures in Browser Preview.
 - **HarmonyOS NetworkKit NAPI Handling**: Handled the `@kit.NetworkKit` WebSocket behavior where 0-byte binary messages deliver `undefined` to JS message listeners so valid latency probes are never misclassified as corrupt frames.
 - **Verification & Release**: Added protocol and panel regression tests (`1205/1205` host unit tests passing), verified live rendering and interaction directly against a newer T3 Code server on a physical Huawei Mate 60 Pro, and submitted the signed `API 20+` release package to Huawei AppGallery Connect (AGC) Invite Testing.
@@ -117,11 +116,10 @@
 
 ## Development & Build
 
-### Download Preview Sideload Package
+### Download Sideload Package
 
-This project is currently in **Preview / AGC Invite Testing**:
-- **Latest Invite Testing build**: `v0.1.17` (`versionCode: 18`, compatible with `HarmonyOS API 20+`), distributed via Huawei AppGallery Connect (AGC) Invite Testing.
-- **GitHub Sideload Debug HAP**: You can download the prebuilt **unsigned debug-mode HAP** (`lessagent-v0.1.14-preview-unsigned.hap`, with its `.sha256` checksum, bundle `com.dasungta.lessagent`, compatible with `HarmonyOS API 20+`) from [GitHub Releases (`v0.1.14-preview`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.14-preview), or build `v0.1.17` directly from the latest `main` branch.
+- **GitHub Release Sideload HAP (recommended for self-signed install)**: Download the prebuilt **unsigned debug-mode HAP** (`lessagent-v0.1.17-unsigned.hap`, with `.sha256` checksum, bundle `com.dasungta.lessagent`, compatible with `HarmonyOS API 20+`) from [GitHub Releases (`v0.1.17`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.17).
+- **Huawei AGC Invite Testing**: The corresponding signed `API 20+` release `.app` for `v0.1.17` (`versionCode: 18`) is also built and distributed via Huawei AppGallery Connect Invite Testing.
 
 > **Sideloading Note**: Devices reject unsigned HAPs as well as debug packages signed for another device's UDID. Sign unsigned packages with your own developer certificate/profile, or clone the repo and build with automatic signing for `com.dasungta.lessagent` in DevEco Studio.
 

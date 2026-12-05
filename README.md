@@ -14,8 +14,7 @@
 <p>
   <img src="https://img.shields.io/badge/HarmonyOS_API-20%2B-0C4146?style=flat-square" alt="HarmonyOS API 20+" />
   <img src="https://img.shields.io/badge/ArkTS_%2B_ArkUI-Native-166B64?style=flat-square" alt="ArkTS + ArkUI Native" />
-  <a href="#版本更新说明"><img src="https://img.shields.io/badge/Latest-v0.1.17-0EA5E9?style=flat-square" alt="Latest v0.1.17" /></a>
-  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.14-preview"><img src="https://img.shields.io/badge/Preview-v0.1.14--preview-22C9A8?style=flat-square" alt="Preview v0.1.14-preview" /></a>
+  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.17"><img src="https://img.shields.io/badge/Release-v0.1.17-22C9A8?style=flat-square" alt="Release v0.1.17" /></a>
   <img src="https://img.shields.io/badge/Tests-1205_passing-16A34A?style=flat-square" alt="1205 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
 </p>
@@ -96,7 +95,7 @@
 
 ## 版本更新说明
 
-### `v0.1.17`（`versionCode: 18` · 2026-12-05 · AGC 邀请测试）— 浏览器实时预览兼容性修复
+### `v0.1.17`（`versionCode: 18` · 2026-12-05 · GitHub Release / AGC 邀请测试）— 浏览器实时预览兼容性修复
 - **兼容服务端 0 字节二进制延迟探针**：适配新版 T3 Code 服务端（上游 `#47794`）在空闲链路帧前发送的 0 字节二进制 Latency Probe，客户端收到后立即回复 `ack` 而不再误送入 JPEG 解码校验，彻底修复打开浏览器预览时误报「预览 JPEG 帧无效或超过 2 MiB」并提示「画面已停止」的问题。
 - **适配鸿蒙 NetworkKit 原生回调特性**：兼容 HarmonyOS `@kit.NetworkKit` WebSocket 在接收 0 字节二进制消息时向 JS 回调 `undefined` 的底层行为，避免合法探针被误判为损坏帧。
 - **验证与打包**：新增协议层与预览面板回归测试（`1205/1205` 宿主单测通过），在华为 Mate 60 Pro 真机直连新版 T3 Code 服务端完成端到端画面渲染与交互验证，并构建 `API 20+` 正式签名包提交 AGC 邀请测试审核。
@@ -117,11 +116,10 @@
 
 ## 本地开发与构建
 
-### 下载预览侧载包
+### 下载侧载安装包
 
-当前项目处于 **Preview / AGC 邀请测试** 阶段：
-- **最新邀请测试版本**：`v0.1.17`（`versionCode: 18`，兼容 `HarmonyOS API 20+`），已通过华为 AppGallery Connect (AGC) 邀请测试渠道发布。
-- **GitHub 侧载调试包**：可前往 [GitHub Releases (`v0.1.14-preview`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.14-preview) 下载预编译的 **未签名调试模式 HAP**（`lessagent-v0.1.14-preview-unsigned.hap`，附 `.sha256` 校验文件，包名 `com.dasungta.lessagent`，兼容 `HarmonyOS API 20+`），或拉取 `main` 分支最新源码自行编译安装 `v0.1.17`。
+- **GitHub 正式版侧载包（推荐自签名安装）**：前往 [GitHub Releases (`v0.1.17`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.17) 下载预编译的 **未签名调试模式 HAP**（`lessagent-v0.1.17-unsigned.hap`，附 `.sha256` 校验文件，包名 `com.dasungta.lessagent`，兼容 `HarmonyOS API 20+`）。
+- **华为 AGC 邀请测试版本**：同步已构建 `v0.1.17`（`versionCode: 18`）`API 20+` 正式签名 `.app` 并提交至华为 AppGallery Connect 邀请测试渠道。
 
 > **侧载说明**：出于系统安全机制，真机拒绝直接安装未签名包，而调试签名强绑定单台设备 UDID 与个人证书。下载未签名包后，请使用您自己的开发者账号注入调试签名后安装，或直接克隆源码在 DevEco Studio 中为 `com.dasungta.lessagent` 开启自动签名编译安装。
 
