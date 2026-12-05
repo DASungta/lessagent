@@ -260,9 +260,12 @@ export function offeredProvidersFrom(value: Object | undefined): Record<string, 
   return result;
 }
 
+// Orchestration v2 composite IDs (e.g. doubly-encoded provider runtime requests or turn items) routinely exceed 256 chars.
+export const MAX_ENTITY_ID_LENGTH = 2048;
+
 function cleanId(value: Object, label: string): string {
   const result = text(value);
-  if (!result || result.length > 256 || /[\u0000-\u001f\u007f]/.test(result)) throw new Error(label + '无效');
+  if (!result || result.length > MAX_ENTITY_ID_LENGTH || /[\u0000-\u001f\u007f]/.test(result)) throw new Error(label + '无效');
   return result;
 }
 

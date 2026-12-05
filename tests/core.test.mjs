@@ -338,3 +338,83 @@ test('recoveryState validates mcp_message pendingKind alongside standard kinds',
     'env-1'
   ), /恢复记录无效/);
 });
+
+test('composite orchestration v2 IDs longer than 256 chars survive ShellState, cache, recovery and link requests', async () => {
+  const { ShellState, cachedShellEntry, recoveryState, linkRequests, linkAnswerPayload } = await import(coreUrl);
+  const longRequestId =
+    'runtime-request:provider:antigravity:provider-turn:provider-turn%3Aprovider%3Aantigravity%3Anative-turn%3A' +
+    'provider-instance%253Aantigravity%253A8de80fc4-3c0c-409d-b16d-28ab7acd255e%253Aturn%253A7:' +
+    'native-request:8de80fc4-3c0c-409d-b16d-28ab7acd255e%3Aturn%3A7%3Aelicitation%3A0:00a60cef-6534-45fd-9665-c23517fcc09b';
+  const longThreadId = 'thread:delegated-task:command%3Amcp%3A' + 'a'.repeat(280);
+  const longTurnItemId = 'turn-item:message:async-answer%3A' + 'b'.repeat(340);
+  assert.ok(longRequestId.length > 256);
+  assert.ok(longThreadId.length > 256);
+  assert.ok(longTurnItemId.length > 256);
+
+  const s = new ShellState();
+  s.apply({
+    kind: 'snapshot',
+    snapshot: {
+      snapshotSequence: 20,
+      projects: [{ id: 'p1', title: 'Creation' }],
+      threads: [{
+        id: 't-antigravity',
+        title: 'Long pending request thread',
+        projectId: 'p1',
+        activeRunId: 'run:' + 'r'.repeat(280),
+        latestRunId: 'run:' + 'r'.repeat(280),
+        pendingRuntimeRequest: { id: longRequestId, kind: 'user_input', createdAt: '2026-12-04T11:33:26.038Z' }
+      }]
+    }
+  });
+  assert.equal(s.threads.length, 1);
+  assert.equal(s.threads[0].pendingRequestId, longRequestId);
+
+  s.apply({
+    kind: 'thread.updated',
+    sequence: 21,
+    location: 'active',
+    thread: {
+      id: longThreadId,
+      title: 'Long delegated thread',
+      projectId: 'p1',
+      pendingRuntimeRequest: { id: longRequestId, kind: 'approval', createdAt: '2026-12-04T11:34:00.000Z' }
+    }
+  });
+  assert.equal(s.threads.length, 2);
+  const restored = cachedShellEntry({
+    environmentId: 'env-1',
+    savedAt: Date.now(),
+    scratchWorkspaceRoot: '',
+    capabilities: {},
+    projects: s.projects,
+    threads: s.threads
+  });
+  assert.equal(restored.threads.find(t => t.id === 't-antigravity')?.pendingRequestId, longRequestId);
+  assert.equal(restored.threads.find(t => t.id === longThreadId)?.id, longThreadId);
+
+  const rec = recoveryState(
+    { base: 'https://test', environmentId: 'env-1', threadId: longThreadId, pendingId: longTurnItemId, pendingKind: 'message' },
+    'https://test',
+    'env-1'
+  );
+  assert.equal(rec.threadId, longThreadId);
+  assert.equal(rec.pendingId, longTurnItemId);
+
+  const links = linkRequests([{
+    id: longTurnItemId,
+    threadId: longThreadId,
+    type: 'link_request',
+    linkStatus: 'pending',
+    reason: 'Link remote host'
+  }], longThreadId);
+  assert.equal(links[0].id, longTurnItemId);
+  assert.equal(linkAnswerPayload(longThreadId, longTurnItemId, { type: 'decline' }).turnItemId, longTurnItemId);
+
+  // Defensive ceiling still rejects oversized (>2048) or control-char IDs
+  assert.throws(() => recoveryState(
+    { base: 'https://test', environmentId: 'env-1', threadId: 't'.repeat(2049), pendingId: '', pendingKind: '' },
+    'https://test',
+    'env-1'
+  ), /恢复记录无效/);
+});

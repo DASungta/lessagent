@@ -1,5 +1,5 @@
 import { compactArray, compactObjects, parseModelSelection, record, RpcFailure, text, objects, sequence, serverBase } from './Wire';
-import { ProjectView, ThreadView, RepositoryIdentityView, projectView, threadView, parseProjectIcon, parseProjectTrackedFolders, samePath, sessionAllows } from './Projects';
+import { MAX_ENTITY_ID_LENGTH, ProjectView, ThreadView, RepositoryIdentityView, projectView, threadView, parseProjectIcon, parseProjectTrackedFolders, samePath, sessionAllows } from './Projects';
 
 export interface Choice { id: string; label: string; projectId: string; }
 export interface ModelChoice {
@@ -62,7 +62,7 @@ function cachedProjectView(value: Object): ProjectView {
   const row = record(value);
   const id = text(row.id);
   const label = text(row.label);
-  if (!id || id.length > 256 || !label || label.length > 1024) throw new Error('缓存项目条目无效');
+  if (!id || id.length > MAX_ENTITY_ID_LENGTH || !label || label.length > 1024) throw new Error('缓存项目条目无效');
   const rawMode = row.defaultThreadEnvMode;
   const defaultThreadEnvMode: string | null | undefined =
     rawMode === 'local' ? 'local' : (rawMode === 'worktree' ? 'worktree' : (rawMode === null ? null : undefined));
@@ -92,7 +92,7 @@ function cachedThreadView(value: Object): ThreadView {
   const id = text(row.id);
   const label = text(row.label);
   const projectId = text(row.projectId);
-  if (!id || id.length > 256 || !label || label.length > 1024 || !projectId || projectId.length > 256) {
+  if (!id || id.length > MAX_ENTITY_ID_LENGTH || !label || label.length > 1024 || !projectId || projectId.length > MAX_ENTITY_ID_LENGTH) {
     throw new Error('缓存会话条目无效');
   }
   const tasks: Record<string, Object>[] = [];
@@ -120,8 +120,8 @@ function cachedThreadView(value: Object): ThreadView {
     activityRunStatus: cachedString(row.activityRunStatus, 64),
     activityRunStartedAt: cachedString(row.activityRunStartedAt, 64),
     blockedOnThreadWait: row.blockedOnThreadWait === true,
-    activeRunId: cachedString(row.activeRunId, 256),
-    latestRunId: cachedString(row.latestRunId, 256),
+    activeRunId: cachedString(row.activeRunId, MAX_ENTITY_ID_LENGTH),
+    latestRunId: cachedString(row.latestRunId, MAX_ENTITY_ID_LENGTH),
     latestRunRequestedAt: cachedString(row.latestRunRequestedAt, 64),
     latestRunStartedAt: cachedString(row.latestRunStartedAt, 64),
     latestRunCompletedAt: cachedString(row.latestRunCompletedAt, 64),
@@ -144,21 +144,21 @@ function cachedThreadView(value: Object): ThreadView {
     latestUserMessageAt: cachedString(row.latestUserMessageAt, 64),
     latestUserAuthoredMessageAt: cachedString(row.latestUserAuthoredMessageAt, 64),
     lastVisitedAt: cachedString(row.lastVisitedAt, 64),
-    pendingRequestId: cachedString(row.pendingRequestId, 256),
+    pendingRequestId: cachedString(row.pendingRequestId, MAX_ENTITY_ID_LENGTH),
     pendingKind: cachedString(row.pendingKind, 64),
     pendingAt: cachedString(row.pendingAt, 64),
     pendingUserOnly: row.pendingUserOnly === true,
     pendingGuestMessageCount: typeof row.pendingGuestMessageCount === 'number' && Number.isFinite(row.pendingGuestMessageCount)
       ? row.pendingGuestMessageCount as number : 0,
     hasActionableProposedPlan: row.hasActionableProposedPlan === true,
-    titleRegenerationRequestId: cachedString(row.titleRegenerationRequestId, 256),
+    titleRegenerationRequestId: cachedString(row.titleRegenerationRequestId, MAX_ENTITY_ID_LENGTH),
     titleRegenerationStartedAt: cachedString(row.titleRegenerationStartedAt, 64),
     lineageRelationship: cachedString(row.lineageRelationship, 64),
-    lineageParentThreadId: cachedString(row.lineageParentThreadId, 256),
+    lineageParentThreadId: cachedString(row.lineageParentThreadId, MAX_ENTITY_ID_LENGTH),
     lineageSideChat: row.lineageSideChat === true,
     lineageWorkflowStep: row.lineageWorkflowStep === true,
-    delegatedFromEnvironmentId: cachedString(row.delegatedFromEnvironmentId, 256),
-    delegatedFromThreadId: cachedString(row.delegatedFromThreadId, 256),
+    delegatedFromEnvironmentId: cachedString(row.delegatedFromEnvironmentId, MAX_ENTITY_ID_LENGTH),
+    delegatedFromThreadId: cachedString(row.delegatedFromThreadId, MAX_ENTITY_ID_LENGTH),
     lastSnoozeWakeAt: cachedString(row.lastSnoozeWakeAt, 64),
     pendingBackgroundTasks: tasks,
     goal,
@@ -949,7 +949,7 @@ export function recoveryState(value: Object, base: string, environmentId: string
   const state = { base, environmentId, threadId: text(row.threadId),
     pendingId: typeof row.pendingId === 'string' ? row.pendingId : '',
     pendingKind: typeof row.pendingKind === 'string' ? row.pendingKind : '' };
-  if (state.threadId.length > 128 || state.pendingId.length > 512 ||
+  if (state.threadId.length > MAX_ENTITY_ID_LENGTH || state.pendingId.length > MAX_ENTITY_ID_LENGTH ||
     !['', 'message', 'mcp_message', 'create', 'stop', 'response', 'secret'].includes(state.pendingKind) ||
     (!!state.pendingId !== !!state.pendingKind)) throw new Error('恢复记录无效');
   return state;
@@ -1013,7 +1013,7 @@ export const linkAccessChoices: LinkAccessChoice[] = [
 export function linkRequests(items: Record<string, Object>[], threadId: string): LinkRequestView[] {
   return items.filter((item: Record<string, Object>) => item.type === 'link_request').map((item: Record<string, Object>): LinkRequestView => {
     const id = text(item.id); const ownThreadId = text(item.threadId); const status = text(item.linkStatus);
-    if (!id || id.length > 128 || !ownThreadId || !['pending', 'linked', 'declined', 'cancelled', 'failed'].includes(status)) throw new Error('环境链接请求无效');
+    if (!id || id.length > MAX_ENTITY_ID_LENGTH || !ownThreadId || !['pending', 'linked', 'declined', 'cancelled', 'failed'].includes(status)) throw new Error('环境链接请求无效');
     const optional = (key: string): string => item[key] === undefined ? '' : text(item[key]);
     const access = optional('requestedAccess') || 'approval-required';
     if (!linkAccessChoices.some((choice: LinkAccessChoice) => choice.value === access)) throw new Error('未知的链接权限');
@@ -1025,7 +1025,7 @@ export function linkRequests(items: Record<string, Object>[], threadId: string):
 }
 export interface LinkAnswer { type: string; environmentId?: string; label?: string; urls?: string[]; access?: string; pairingCode?: string; }
 export function linkAnswerPayload(threadId: string, turnItemId: string, answer: LinkAnswer): Object {
-  if (!threadId || !turnItemId || threadId.length > 128 || turnItemId.length > 128) throw new Error('环境链接请求身份无效');
+  if (!threadId || !turnItemId || threadId.length > MAX_ENTITY_ID_LENGTH || turnItemId.length > MAX_ENTITY_ID_LENGTH) throw new Error('环境链接请求身份无效');
   let value: Object;
   if (answer.type === 'decline') value = { type: 'decline' } as LinkAnswer;
   else if (answer.type === 'use-existing' && answer.environmentId?.trim()) value = { type: 'use-existing', environmentId: answer.environmentId } as LinkAnswer;

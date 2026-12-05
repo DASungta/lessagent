@@ -2887,6 +2887,12 @@ test('L3: T3Client.subscribeSideThread, sideThreadItem, and sendToSideThread ope
 
     const item = await s.client.sideThreadItem('child-side', 'it-1');
     assert.equal(item.output, 'side detail');
+    const longItemId = 'turn-item:message:async-answer%3A' + 'x'.repeat(340);
+    assert.ok(longItemId.length > 256);
+    const longSideItem = await s.client.sideThreadItem('child-side', longItemId);
+    assert.equal(longSideItem.output, 'side detail');
+    const longTurnItem = await s.client.turnItem(longItemId);
+    assert.equal(longTurnItem.output, 'side detail');
 
     await s.client.sendToSideThread('child-side', 'follow up in side panel');
     assert.equal(dispatched.length, 1);

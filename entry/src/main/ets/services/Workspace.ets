@@ -378,10 +378,12 @@ export class WorkspaceActions {
         }
         if (Array.isArray(value.threads)) {
           for (const thread of value.threads as Object[]) {
-            const row = threadView(thread);
-            const existing = client.shell.threads.findIndex((item: ThreadView) => item.id === row.id);
-            if (existing < 0) client.shell.threads.push(row); else client.shell.threads[existing] = row;
-            result[entry.localId + ':' + row.id] = result[entry.localId + ':' + row.id] || '';
+            try {
+              const row = threadView(thread);
+              const existing = client.shell.threads.findIndex((item: ThreadView) => item.id === row.id);
+              if (existing < 0) client.shell.threads.push(row); else client.shell.threads[existing] = row;
+              result[entry.localId + ':' + row.id] = result[entry.localId + ':' + row.id] || '';
+            } catch (_) { /* Skip an unparseable thread without discarding remaining search matches. */ }
           }
         }
       } catch (_) { /* Search is an enhancement; the local title/project filter remains. */ }

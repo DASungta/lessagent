@@ -33,8 +33,8 @@ export const LOCAL_COMPLETION_CONFIRM_DELAY_MS = 5000;
 
 const LOCAL_ID_PATTERN = /^[a-zA-Z0-9._:-]{1,256}$/;
 const ENV_ID_PATTERN = /^[a-zA-Z0-9._:-]{1,256}$/;
-const THREAD_ID_PATTERN = /^[a-zA-Z0-9._:%-]{1,256}$/;
-const EVENT_ID_PATTERN = /^[a-zA-Z0-9._:%|-]{1,256}$/;
+const THREAD_ID_PATTERN = /^[a-zA-Z0-9._:%-]{1,2048}$/;
+const EVENT_ID_PATTERN = /^[a-zA-Z0-9._:%|-]{1,2048}$/;
 const VALID_ALERT_KINDS: string[] = ['approval', 'input', 'completed', 'failed'];
 
 function validId(value: Object | undefined, pattern: RegExp): string {
@@ -653,7 +653,7 @@ export class RunNotificationTracker {
   }
   update(target: NotificationTarget, run: NotificationRun): boolean {
     notificationTarget(target);
-    if (!run.id || run.id.length > 256) return false;
+    if (!run.id || run.id.length > 2048) return false;
     const key = this.key(target, run.id);
     const before = this.statuses.get(key);
     this.remember(key, run.status);

@@ -174,7 +174,7 @@ export function environmentDirectory(value: Object): EnvironmentDirectory {
       keys(r, ['threadId', 'alias']);
       const threadId = text(r.threadId);
       const alias = text(r.alias);
-      if (!threadId || threadId.length > 128 || !alias.startsWith('t3-v2-' + localId + '-recovery-') ||
+      if (!threadId || threadId.length > 2048 || !alias.startsWith('t3-v2-' + localId + '-recovery-') ||
         !/^[a-zA-Z0-9-]{1,200}$/.test(alias) || aliases.includes(alias) ||
         recovery.some((prior: RecoveryReference) => prior.threadId === threadId)) throw new Error('恢复引用无效');
       aliases.push(alias); recovery.push({ threadId, alias });

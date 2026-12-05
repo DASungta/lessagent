@@ -174,7 +174,7 @@ export function terminalContext(terminalId: string, terminalLabel: string, lineS
 export function threadContext(environmentId: string, threadId: string, title: string,
   contextId: string): ComposerContextRecord {
   safeToken(environmentId, '环境标识', 128);
-  safeToken(threadId, '会话标识', 128);
+  safeToken(threadId, '会话标识', 2048);
   return { version: 1, kind: 'thread', contextId, label: title.slice(0, 200),
     payload: { environmentId, threadId, title: title.slice(0, 200) } };
 }
@@ -231,7 +231,7 @@ export function composerDraft(value: Object): ComposerDraft {
     if (repositories.length > 128) throw new Error('工作区仓库数量超限');
   }
   const worktreeRecoveryThreadId = typeof row.worktreeRecoveryThreadId === 'string' && row.worktreeRecoveryThreadId.trim()
-    ? safeToken(text(row.worktreeRecoveryThreadId), '恢复会话标识', 128) : undefined;
+    ? safeToken(text(row.worktreeRecoveryThreadId), '恢复会话标识', 2048) : undefined;
   return {
     version: 1, draftId, localId: safeToken(text(row.localId), '本地环境标识', 128),
     environmentId: safeToken(text(row.environmentId), '环境标识', 128),
@@ -529,7 +529,7 @@ export function switchBranchInput(cwd: string, branch: string): Object {
 
 export function forkThreadCommand(commandId: string, sourceThreadId: string, targetThreadId: string,
   runId: string, title: string, sideChat: boolean): Object {
-  safeToken(sourceThreadId, '源会话', 128); safeToken(targetThreadId, '目标会话', 128);
+  safeToken(sourceThreadId, '源会话', 2048); safeToken(targetThreadId, '目标会话', 2048);
   const source = runId ? { type: 'run', runId } : { type: 'latest_stable' };
   const trimmedTitle = title.trim();
   return { type: 'thread.fork', commandId, createdBy: 'user', creationSource: 'mobile',

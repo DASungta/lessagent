@@ -19,10 +19,15 @@ const target = { localId: 'local-a', environmentId: 'env-a', threadId: 'thread-a
 
 test('notification target validates strict IDs, allows optional localId & encoded delegated IDs, and rejects traversal/URLs', () => {
   assert.deepEqual(api.notificationTarget(target), target);
-  assert.deepEqual(api.notificationTarget({ environmentId: 'env-a', threadId: 'thread:delegated-task:command%3Amcp%3A123', kind: 'approval' }), {
+  const longEventId =
+    'runtime-request:provider:antigravity:provider-turn:provider-turn%3Aprovider%3Aantigravity%3Anative-turn%3A' +
+    'provider-instance%253Aantigravity%253A8de80fc4-3c0c-409d-b16d-28ab7acd255e%253Aturn%253A7:' +
+    'native-request:8de80fc4-3c0c-409d-b16d-28ab7acd255e%3Aturn%3A7%3Aelicitation%3A0:00a60cef-6534-45fd-9665-c23517fcc09b';
+  assert.deepEqual(api.notificationTarget({ environmentId: 'env-a', threadId: 'thread:delegated-task:command%3Amcp%3A123', kind: 'approval', eventId: longEventId }), {
     environmentId: 'env-a',
     threadId: 'thread:delegated-task:command%3Amcp%3A123',
-    kind: 'approval'
+    kind: 'approval',
+    eventId: longEventId
   });
   for (const value of [
     {},
@@ -31,7 +36,8 @@ test('notification target validates strict IDs, allows optional localId & encode
     { ...target, threadId: 'file:///secret' },
     { ...target, localId: '' },
     { ...target, environmentId: 123 },
-    { ...target, threadId: 'x'.repeat(257) },
+    { ...target, threadId: 'x'.repeat(2049) },
+    { ...target, eventId: 'e'.repeat(2049) },
     { ...target, kind: 'unknown-kind' }
   ]) {
     assert.throws(() => api.notificationTarget(value));

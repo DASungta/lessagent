@@ -135,3 +135,31 @@ test('auto-settle updates the visible thread immediately after the server accept
   assert.equal(current.autoSettleDisabledAt, '');
   assert.equal(shellRow.autoSettleDisabledAt, '');
 });
+
+test('search preserves threads with >256-char composite pendingRequestId and skips malformed rows without aborting', async () => {
+  const { actions, client } = setup();
+  const longRequestId =
+    'runtime-request:provider:antigravity:provider-turn:provider-turn%3Aprovider%3Aantigravity%3Anative-turn%3A' +
+    'provider-instance%253Aantigravity%253A8de80fc4-3c0c-409d-b16d-28ab7acd255e%253Aturn%253A7:' +
+    'native-request:8de80fc4-3c0c-409d-b16d-28ab7acd255e%3Aturn%3A7%3Aelicitation%3A0:00a60cef-6534-45fd-9665-c23517fcc09b';
+  client.searchThreads = async () => ({
+    matches: [
+      { threadId: 'bad-row', snippet: 'bad' },
+      { threadId: 't-long', snippet: '排查选题雷达信源接入情况' }
+    ],
+    threads: [
+      { id: 'bad\u0000id', projectId: 'p', title: 'Corrupt' },
+      {
+        id: 't-long',
+        projectId: 'p',
+        title: '排查选题雷达信源接入情况',
+        pendingRuntimeRequest: { id: longRequestId, kind: 'user_input', createdAt: '2026-12-04T11:33:26.038Z' }
+      }
+    ]
+  });
+  const hits = await actions.search([{ localId: 'a', environmentId: 'env-a', label: 'A', deleting: false, pendingBase: '' }], '排查选题', []);
+  assert.equal(hits['a:t-long'], '排查选题雷达信源接入情况');
+  assert.equal(client.shell.threads.length, 1);
+  assert.equal(client.shell.threads[0].id, 't-long');
+  assert.equal(client.shell.threads[0].pendingRequestId, longRequestId);
+});

@@ -97,7 +97,7 @@ import { actionInput, applyVcsStatus, commentInput, emptyVcs, firstPullRequestCu
   reviewPreview, reviewPreviewInput, ReviewPreview, reviewSubmitInput, setPullRequestFilesViewedInput, switchRefInput, VcsView,
   vcsWatchInput } from '../protocol/R5';
 import { applyAuthAccessEvent, AuthAccess, CloudSessionExpiredError, ConnectApprovalPendingError } from '../protocol/Cloud';
-import { capability, objectBool, objectText, offeredProvidersFrom, ProjectView, sessionAllows,
+import { capability, MAX_ENTITY_ID_LENGTH, objectBool, objectText, offeredProvidersFrom, ProjectView, sessionAllows,
   snoozeSettingsFrom, SnoozePresetSetting } from '../protocol/Projects';
 import {
   parseTaskFolder,
@@ -660,7 +660,7 @@ export class T3Client implements VoiceHttpClient {
   }
   async previewStreamUrl(threadId: string, tabId: string): Promise<string> {
     this.requireRpc();
-    if (!threadId.trim() || !tabId.trim() || threadId.length > 256 || tabId.length > 256) throw new Error('预览标识无效');
+    if (!threadId.trim() || !tabId.trim() || threadId.length > MAX_ENTITY_ID_LENGTH || tabId.length > 256) throw new Error('预览标识无效');
     const generation = this.generation;
     const base = this.activeBase();
     const result = record(await this.httpJson(base, '/api/auth/websocket-ticket/media',
@@ -2306,7 +2306,7 @@ export class T3Client implements VoiceHttpClient {
     const envId = environmentId.trim();
     const tid = threadId.trim();
     const id = itemId.trim();
-    if (!envId || !tid || !id || id.length > 256) throw new Error('会话条目标识无效');
+    if (!envId || !tid || !id || id.length > MAX_ENTITY_ID_LENGTH) throw new Error('会话条目标识无效');
     const payload: PeerLinkThreadItemRpcPayload = { environmentId: envId, threadId: tid, itemId: id };
     const value = record(await rpc.request('peerLinks.threadItem', payload, undefined, 15000, false));
     if (rpc !== this.rpc) throw new Error('连接已变更');
@@ -2376,7 +2376,7 @@ export class T3Client implements VoiceHttpClient {
   async sideThreadItem(threadId: string, itemId: string): Promise<Record<string, Object> | undefined> {
     const tid = threadId.trim();
     const id = itemId.trim();
-    if (!tid || !id || id.length > 256) throw new Error('会话条目标识无效');
+    if (!tid || !id || id.length > MAX_ENTITY_ID_LENGTH) throw new Error('会话条目标识无效');
     const payload: TurnItemPayload = { threadId: tid, itemId: id };
     const value = record(await this.rpcRequest('orchestration.getTurnItem', payload, 15000, false));
     return value.item === undefined || value.item === null ? undefined : record(value.item);
@@ -4943,7 +4943,7 @@ export class T3Client implements VoiceHttpClient {
   }
   async turnItem(itemId: string): Promise<Record<string, Object> | undefined> {
     if (!this.thread) throw new Error('请先选择会话');
-    if (!itemId || itemId.length > 256) throw new Error('会话条目标识无效');
+    if (!itemId || itemId.length > MAX_ENTITY_ID_LENGTH) throw new Error('会话条目标识无效');
     const payload: TurnItemPayload = { threadId: this.thread.threadId, itemId };
     const value = record(await this.rpcRequest('orchestration.getTurnItem', payload, 15000, false));
     return value.item === undefined || value.item === null ? undefined : record(value.item);
