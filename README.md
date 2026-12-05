@@ -14,8 +14,9 @@
 <p>
   <img src="https://img.shields.io/badge/HarmonyOS_API-20%2B-0C4146?style=flat-square" alt="HarmonyOS API 20+" />
   <img src="https://img.shields.io/badge/ArkTS_%2B_ArkUI-Native-166B64?style=flat-square" alt="ArkTS + ArkUI Native" />
+  <a href="#版本更新说明"><img src="https://img.shields.io/badge/Latest-v0.1.17-0EA5E9?style=flat-square" alt="Latest v0.1.17" /></a>
   <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.14-preview"><img src="https://img.shields.io/badge/Preview-v0.1.14--preview-22C9A8?style=flat-square" alt="Preview v0.1.14-preview" /></a>
-  <img src="https://img.shields.io/badge/Tests-1201_passing-16A34A?style=flat-square" alt="1201 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-1205_passing-16A34A?style=flat-square" alt="1205 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -28,6 +29,7 @@
   <a href="#界面预览">界面预览</a> ·
   <a href="#核心特性">核心特性</a> ·
   <a href="#日常使用">日常使用</a> ·
+  <a href="#版本更新说明">版本说明</a> ·
   <a href="#本地开发与构建">本地开发与构建</a> ·
   <a href="#项目结构">项目结构</a> ·
   <a href="#工程文档">工程文档</a>
@@ -92,17 +94,34 @@
 | **任务通知与后台推送** | 切换到「设置 → 任务通知」同意推送隐私声明、开启系统通知权限并一键复制设备 Push Token；搭配宿主机运行 [`tools/harmony-push-bridge`](tools/harmony-push-bridge/README.md) 即可在锁屏/后台接收多环境任务审批、提问、完成与失败提醒，点击直达目标会话。 |
 | **代码阅读、项目、工作树与定时任务** | 切换到底部「设置」标签页，按分组配置代码字号（8–18）/ 自动换行、语音输入、实验功能（Labs）、议题追踪器、添加项目、源码管理、工作树项目级覆盖、定时任务与深浅色主题。 |
 
+## 版本更新说明
+
+### `v0.1.17`（`versionCode: 18` · 2026-12-05 · AGC 邀请测试）— 浏览器实时预览兼容性修复
+- **兼容服务端 0 字节二进制延迟探针**：适配新版 T3 Code 服务端（上游 `#47794`）在空闲链路帧前发送的 0 字节二进制 Latency Probe，客户端收到后立即回复 `ack` 而不再误送入 JPEG 解码校验，彻底修复打开浏览器预览时误报「预览 JPEG 帧无效或超过 2 MiB」并提示「画面已停止」的问题。
+- **适配鸿蒙 NetworkKit 原生回调特性**：兼容 HarmonyOS `@kit.NetworkKit` WebSocket 在接收 0 字节二进制消息时向 JS 回调 `undefined` 的底层行为，避免合法探针被误判为损坏帧。
+- **验证与打包**：新增协议层与预览面板回归测试（`1205/1205` 宿主单测通过），在华为 Mate 60 Pro 真机直连新版 T3 Code 服务端完成端到端画面渲染与交互验证，并构建 `API 20+` 正式签名包提交 AGC 邀请测试审核。
+
+### `v0.1.16`（`versionCode: 17` · 2026-12-05 · AGC 邀请测试）— 会话列表与搜索完整性修复
+- **放宽超长复合标识长度校验**：将协议与本地缓存、条目详情拉取、环境链接卡片、恢复记录、草稿引用及通知跳转目标中的实体 ID 校验上限由 256 字符放宽至 2048 字符，修复包含超长复合标识（如待回答提问、审批请求、委派子任务）的会话在手机端列表不可见且搜索不到的问题。
+- **搜索结果解析容错加固**：为服务端搜索结果逐条解析增加独立异常隔离，单条异常记录不再中断同批其余搜索结果的展示。
+
+### `v0.1.15`（`versionCode: 16` · 2026-12-03 · AGC 邀请测试）— 鸿蒙原生 Push Kit 与多环境推送桥接器
+- **客户端原生后台推送闭环**：接入华为 Push Kit（隐私同意二次门控、独立系统通知授权、一键复制 Push Token、前台去重降级与杀进程冷启动跨环境点击直达目标会话），并修复冷启动通知跳转期重连竞争风暴。
+- **多环境推送桥接器**：新增零依赖 Node 22+ 桥接工具 [`tools/harmony-push-bridge`](tools/harmony-push-bridge/README.md)（只读 `orchestration:read`、支持 `structured` / `rich` / `minimal` 三档模式），可同时监听多个原版 T3 Code 环境并向多台鸿蒙真机下发待审批、待回复、任务完成与失败提醒。
+
+### `v0.1.14-preview`（`versionCode: 15` · 2026-12-02 · GitHub Release 预览版）— 语音输入全链路改造
+- **原地内联录音与跨页悬浮胶囊**：下线旧版全屏语音页，直接在会话输入区一键启动内联录音条（独立订阅波形、计时与实时字幕，不遮挡上下文、不锁输入框、精准落位光标），切页自动切换为底部悬浮胶囊，全入口拦截录音期间误发，并自动管理录音与长转写期屏幕常亮。
+- **宿主机批量与 `/ws/voice` 实时流式转写**：完整接入上游 T3 Code 宿主机本地语音模型协议（单次分配 `DataView` 二进制帧、分端点超时、可中止取消、5 条件多环境授权隔离与离线不静默降级）；支持 `/ws/voice` 2-in-flight 实时流式字幕，录中或收尾断连自动以 S16 影子缓冲回退批量上传，切后台或失败保留 10 分钟 TTL 内存缓冲支持免重录重试。
+- **云端转写、文本润色与语音设置中心**：在「设置 → 语音输入」新增本机/宿主机/云端（OpenAI、xAI、OpenRouter）切换、宿主机模型下载与切换（`settings:write` 门控）、逐服务商隐私披露与 API Key/模型配置，以及仅发往草稿所属环境的定向文本润色（支持随时跳过或失败自动回退原文）。
+- **隐私合规升级（v2）与真机闭环验证**：隐私声明升级至 v2 并同步中英文麦克风用途说明，完成两轮跨模型代码严审、宿主单测以及华为 Mate 60 Pro 全链路真机实测。
+
 ## 本地开发与构建
 
 ### 下载预览侧载包
 
-当前项目处于 **Preview** 阶段，可直接前往 [GitHub Releases (`v0.1.14-preview`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.14-preview) 下载预编译的 **未签名调试模式 HAP**（`lessagent-v0.1.14-preview-unsigned.hap`，附 `.sha256` 校验文件，包名 `com.dasungta.lessagent`，兼容 `HarmonyOS API 20+`）；同步完成 `0.1.14 (15)` API 20+ 正式签名包构建与验证。
-
-**`v0.1.14-preview` 近期更新要点（语音输入全链路改造）：**
-- **原地内联录音与跨页悬浮胶囊**：下线旧版全屏语音页，直接在会话输入区一键启动内联录音条（独立订阅波形、计时与实时字幕，不遮挡上下文、不锁输入框、精准落位光标），切页自动切换为底部悬浮胶囊，全入口拦截录音期间误发，并自动管理录音与长转写期屏幕常亮。
-- **宿主机批量与 `/ws/voice` 实时流式转写**：完整接入上游 T3 Code 宿主机本地语音模型协议（单次分配 `DataView` 二进制帧、分端点超时、可中止取消、5 条件多环境授权隔离与离线不静默降级）；支持 `/ws/voice` 2-in-flight 实时流式字幕，录中或收尾断连自动以 S16 影子缓冲回退批量上传，切后台或失败保留 10 分钟 TTL 内存缓冲支持免重录重试。
-- **云端转写、文本润色与语音设置中心**：在「设置 → 语音输入」新增本机/宿主机/云端（OpenAI、xAI、OpenRouter）切换、宿主机模型下载与切换（`settings:write` 门控）、逐服务商隐私披露与 API Key/模型配置，以及仅发往草稿所属环境的定向文本润色（支持随时跳过或失败自动回退原文）。
-- **隐私合规升级（v2）与真机闭环验证**：隐私声明升级至 v2 并同步中英文麦克风用途说明，完成两轮跨模型代码严审、1174/1174 宿主单测以及华为 Mate 60 Pro 全链路真机实测。
+当前项目处于 **Preview / AGC 邀请测试** 阶段：
+- **最新邀请测试版本**：`v0.1.17`（`versionCode: 18`，兼容 `HarmonyOS API 20+`），已通过华为 AppGallery Connect (AGC) 邀请测试渠道发布。
+- **GitHub 侧载调试包**：可前往 [GitHub Releases (`v0.1.14-preview`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.14-preview) 下载预编译的 **未签名调试模式 HAP**（`lessagent-v0.1.14-preview-unsigned.hap`，附 `.sha256` 校验文件，包名 `com.dasungta.lessagent`，兼容 `HarmonyOS API 20+`），或拉取 `main` 分支最新源码自行编译安装 `v0.1.17`。
 
 > **侧载说明**：出于系统安全机制，真机拒绝直接安装未签名包，而调试签名强绑定单台设备 UDID 与个人证书。下载未签名包后，请使用您自己的开发者账号注入调试签名后安装，或直接克隆源码在 DevEco Studio 中为 `com.dasungta.lessagent` 开启自动签名编译安装。
 
@@ -118,7 +137,7 @@
 git clone https://github.com/DASungta/lessagent.git
 cd lessagent
 
-# 运行全部宿主单元测试与主题对比度校验（1201/1201）
+# 运行全部宿主单元测试与主题对比度校验（1205/1205）
 node --experimental-strip-types --test tests/*.test.mjs
 
 # 构建 Debug HAP（可通过 DEVECO_HOME 指定 DevEco Studio 安装路径）

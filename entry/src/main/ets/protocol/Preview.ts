@@ -436,7 +436,12 @@ export function previewSelectMenuResponse(menu: PreviewSelectMenu, index: number
 export function previewCanSend(control: PreviewControl | undefined, type: string): boolean {
   return !!control && control.canOperate && (control.controller === 'you' || (type === 'takeControl' && control.controller !== 'another-viewer'));
 }
+export function isPreviewLatencyProbe(data: ArrayBuffer | undefined | null): boolean {
+  // Upstream #47794 sends 0-byte binary latency probes; HarmonyOS NetworkKit NAPI may deliver them as undefined.
+  return data === undefined || data === null || (data instanceof ArrayBuffer && data.byteLength === 0);
+}
 export function previewJpeg(data: ArrayBuffer): void {
+  if (!(data instanceof ArrayBuffer)) throw new Error('预览 JPEG 帧无效或超过 2 MiB');
   const bytes = new Uint8Array(data);
   if (bytes.length < 4 || bytes.length > PREVIEW_MAX_FRAME_BYTES || bytes[0] !== 255 || bytes[1] !== 216 ||
     bytes[bytes.length - 2] !== 255 || bytes[bytes.length - 1] !== 217) throw new Error('预览 JPEG 帧无效或超过 2 MiB');

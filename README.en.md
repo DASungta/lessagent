@@ -14,8 +14,9 @@
 <p>
   <img src="https://img.shields.io/badge/HarmonyOS_API-20%2B-0C4146?style=flat-square" alt="HarmonyOS API 20+" />
   <img src="https://img.shields.io/badge/ArkTS_%2B_ArkUI-Native-166B64?style=flat-square" alt="ArkTS + ArkUI Native" />
+  <a href="#release-notes"><img src="https://img.shields.io/badge/Latest-v0.1.17-0EA5E9?style=flat-square" alt="Latest v0.1.17" /></a>
   <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.14-preview"><img src="https://img.shields.io/badge/Preview-v0.1.14--preview-22C9A8?style=flat-square" alt="Preview v0.1.14-preview" /></a>
-  <img src="https://img.shields.io/badge/Tests-1201_passing-16A34A?style=flat-square" alt="1201 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-1205_passing-16A34A?style=flat-square" alt="1205 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -28,6 +29,7 @@
   <a href="#screenshots">Screenshots</a> ·
   <a href="#features">Features</a> ·
   <a href="#quick-guide">Quick Guide</a> ·
+  <a href="#release-notes">Release Notes</a> ·
   <a href="#development--build">Development &amp; Build</a> ·
   <a href="#project-structure">Project Structure</a> ·
   <a href="#documentation">Documentation</a>
@@ -92,17 +94,34 @@
 | **Task notifications & background push** | Open **Settings → Task Notifications** to accept the push privacy notice, enable system notifications, and copy your device Push Token; pair your servers with [`tools/harmony-push-bridge`](tools/harmony-push-bridge/README.md) to receive lock-screen/background approval, input, completion, and failure alerts that open the target thread directly. |
 | **Code typography, projects, worktrees & schedules** | Switch to the **Settings** tab at the bottom to configure code font size (`8–18`) / word wrap, Voice Input, Labs flags, Issue Trackers, add projects, manage source control, override per-project worktree settings, create scheduled tasks, and switch themes. |
 
+## Release Notes
+
+### `v0.1.17` (`versionCode: 18` · 2026-12-05 · AGC Invite Testing) — Live Browser Preview Fix
+- **Zero-Byte Binary Latency Probe Support**: Added compatibility for 0-byte binary latency probes sent ahead of idle-link frames by newer T3 Code servers (upstream `#47794`), immediately replying with `ack` instead of routing them into JPEG frame validation—fixing false `"Invalid JPEG frame or exceeds 2 MiB"` / stream-stopped failures in Browser Preview.
+- **HarmonyOS NetworkKit NAPI Handling**: Handled the `@kit.NetworkKit` WebSocket behavior where 0-byte binary messages deliver `undefined` to JS message listeners so valid latency probes are never misclassified as corrupt frames.
+- **Verification & Release**: Added protocol and panel regression tests (`1205/1205` host unit tests passing), verified live rendering and interaction directly against a newer T3 Code server on a physical Huawei Mate 60 Pro, and submitted the signed `API 20+` release package to Huawei AppGallery Connect (AGC) Invite Testing.
+
+### `v0.1.16` (`versionCode: 17` · 2026-12-05 · AGC Invite Testing) — Thread List & Search Completeness Fixes
+- **Lifted Composite ID Length Limits**: Raised entity ID validation limits from 256 to 2048 characters across protocol parsing, local shell caches, turn-item detail fetches, peer-link cards, recovery records, draft references, and notification targets—fixing threads with long composite orchestration v2 identifiers (such as pending questions, approvals, or delegated subagents) being silently omitted from lists and search.
+- **Hardened Search Batch Parsing**: Isolated per-thread parsing failures in server search responses so one malformed entry no longer aborts remaining search results in the batch.
+
+### `v0.1.15` (`versionCode: 16` · 2026-12-03 · AGC Invite Testing) — Native Push Kit & Multi-Environment Push Bridge
+- **Native Background Push Closed Loop**: Integrated Huawei Push Kit (privacy-gated token registration, standalone system notification toggle, one-tap Push Token copy, foreground deduplication/fallback, and killed-process cold-start deep navigation across environments), and eliminated the cold-start reconnect storm during notification launches.
+- **Multi-Environment Push Bridge**: Added the zero-dependency Node 22+ bridge [`tools/harmony-push-bridge`](tools/harmony-push-bridge/README.md) (`orchestration:read` read-only scope, `structured` / `rich` / `minimal` notification modes) to watch multiple T3 Code servers and push approval, prompt, completion, and failure notifications to HarmonyOS devices.
+
+### `v0.1.14-preview` (`versionCode: 15` · 2026-12-02 · GitHub Release Preview) — End-to-End Voice Input Redesign
+- **Inline Recording Bar & Cross-Page Floating Pill**: Retires the fullscreen voice modal in favor of one-tap inline composer dictation with isolated waveform/timer/live-caption subscriptions, smart cursor/selection insertion, submission blocking across touch and hardware keyboards, a cross-page floating control pill, and token-based keep-awake across recording, remote transcription, and post-processing.
+- **Host Batch & `/ws/voice` Live Streaming Transcription**: Full T3 Code server speech protocol integration (single-allocation `DataView` binary PCM framing, per-endpoint timeouts, race-safe cancellation, 5-point multi-environment grant verification, no silent fallback to on-device when offline); supports 2-in-flight `/ws/voice` streaming captions with automatic S16 shadow-buffer fallback to batch upload on drop and 10-minute TTL no-re-record retry.
+- **Cloud Transcription, Text Cleanup & Voice Settings**: New **Settings → Voice Input** panel covering on-device / host / cloud (OpenAI, xAI, OpenRouter) selection, host model download & switching (`settings:write` fail-closed gated), per-provider privacy disclosures & API key/model setup, and draft-environment-scoped optional text cleanup (skip anytime or auto-fallback to raw transcript on error).
+- **Privacy Consent v2 & Real-Device Verification**: Upgraded privacy disclosure to v2 with updated 3-locale `microphone_reason` copy, verified through two rounds of cross-model review, host unit tests, and full end-to-end Huawei Mate 60 Pro testing.
+
 ## Development & Build
 
 ### Download Preview Sideload Package
 
-This project is currently in **Preview**. You can download the prebuilt **unsigned debug-mode HAP** (`lessagent-v0.1.14-preview-unsigned.hap`, with its `.sha256` checksum, bundle `com.dasungta.lessagent`, compatible with `HarmonyOS API 20+`) from [GitHub Releases (`v0.1.14-preview`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.14-preview). The corresponding `0.1.14 (15)` API 20+ signed release package is also built and verified locally.
-
-**Highlights in `v0.1.14-preview` (End-to-End Voice Input Redesign):**
-- **Inline Recording Bar & Cross-Page Floating Pill**: Retires the fullscreen voice modal in favor of one-tap inline composer dictation with isolated waveform/timer/live-caption subscriptions, smart cursor/selection insertion, submission blocking across touch and hardware keyboards, a cross-page floating control pill, and token-based keep-awake across recording, remote transcription, and post-processing.
-- **Host Batch & `/ws/voice` Live Streaming Transcription**: Full T3 Code server speech protocol integration (single-allocation `DataView` binary PCM framing, per-endpoint timeouts, race-safe cancellation, 5-point multi-environment grant verification, no silent fallback to on-device when offline); supports 2-in-flight `/ws/voice` streaming captions with automatic S16 shadow-buffer fallback to batch upload on drop and 10-minute TTL no-re-record retry.
-- **Cloud Transcription, Text Cleanup & Voice Settings**: New **Settings → Voice Input** panel covering on-device / host / cloud (OpenAI, xAI, OpenRouter) selection, host model download & switching (`settings:write` fail-closed gated), per-provider privacy disclosures & API key/model setup, and draft-environment-scoped optional text cleanup (skip anytime or auto-fallback to raw transcript on error).
-- **Privacy Consent v2 & Real-Device Verification**: Upgraded privacy disclosure to v2 with updated 3-locale `microphone_reason` copy, verified through two rounds of Claude Opus 5.5 review, 1174/1174 host unit tests, and full end-to-end Huawei Mate 60 Pro testing.
+This project is currently in **Preview / AGC Invite Testing**:
+- **Latest Invite Testing build**: `v0.1.17` (`versionCode: 18`, compatible with `HarmonyOS API 20+`), distributed via Huawei AppGallery Connect (AGC) Invite Testing.
+- **GitHub Sideload Debug HAP**: You can download the prebuilt **unsigned debug-mode HAP** (`lessagent-v0.1.14-preview-unsigned.hap`, with its `.sha256` checksum, bundle `com.dasungta.lessagent`, compatible with `HarmonyOS API 20+`) from [GitHub Releases (`v0.1.14-preview`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.14-preview), or build `v0.1.17` directly from the latest `main` branch.
 
 > **Sideloading Note**: Devices reject unsigned HAPs as well as debug packages signed for another device's UDID. Sign unsigned packages with your own developer certificate/profile, or clone the repo and build with automatic signing for `com.dasungta.lessagent` in DevEco Studio.
 
@@ -118,7 +137,7 @@ This project is currently in **Preview**. You can download the prebuilt **unsign
 git clone https://github.com/DASungta/lessagent.git
 cd lessagent
 
-# Run all host unit tests and theme contrast checks (1201/1201)
+# Run all host unit tests and theme contrast checks (1205/1205)
 node --experimental-strip-types --test tests/*.test.mjs
 
 # Build the Debug HAP (override DevEco Studio path via DEVECO_HOME if needed)

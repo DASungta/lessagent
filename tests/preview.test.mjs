@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { compile, data } from './load-core.mjs';
-import { previewViewport, previewPoint, previewControl, previewCanSend, previewJpeg,
+import { previewViewport, previewPoint, previewControl, previewCanSend, isPreviewLatencyProbe, previewJpeg,
   previewKey, previewMouse, previewNavigation, previewTabs, previewHistory, PREVIEW_MAX_FRAME_BYTES,
   PREVIEW_MAX_MESSAGE_CHARS, PREVIEW_MAX_SELECT_MESSAGE_CHARS, PREVIEW_MAX_SELECT_OPTIONS,
   PREVIEW_MAX_SELECT_LABEL_CHARS, PREVIEW_MAX_DIALOG_TEXT_CHARS, PREVIEW_SELECT_MENU_OVERSIZED_NOTICE,
@@ -1725,5 +1725,149 @@ test('Finding #9 Round 2: >9 MiB valid selectMenu never closes observer or contr
   } finally {
     for (const frame of frames) await frame.release();
     stream.stop();
+  }
+});
+
+test('upstream #47794 empty binary latency probes are acked immediately without decoding or failing the stream', async () => {
+  assert.equal(isPreviewLatencyProbe(new ArrayBuffer(0)), true);
+  assert.equal(isPreviewLatencyProbe(undefined), true);
+  assert.equal(isPreviewLatencyProbe(null), true);
+  assert.equal(isPreviewLatencyProbe(Uint8Array.from([255, 216, 255, 217]).buffer), false);
+  assert.equal(isPreviewLatencyProbe(Uint8Array.from([0]).buffer), false);
+  assert.throws(() => previewJpeg(new ArrayBuffer(0)), /帧无效或超过/);
+  assert.throws(() => previewJpeg(undefined), /帧无效或超过/);
+
+  const stream = new PreviewStream(() => true);
+  const frames = [];
+  const failures = [];
+  stream.onFrame = (frame, size) => frames.push({ frame, size });
+  stream.onFailure = reason => failures.push(reason);
+  const originalSize = state.imageSize;
+  try {
+    await stream.start('wss://example.invalid/api/preview-stream/ws?wsTicket=probe');
+    const socket = state.sockets.at(-1);
+    const decodesBefore = state.decodeOptions.length;
+
+    // 1) Server sends 0-byte latency probe ahead of first JPEG frame on an idle link (both ArrayBuffer(0) and HarmonyOS NAPI undefined).
+    socket.emit('message', new ArrayBuffer(0));
+    assert.deepEqual(socket.sent, ['{"type":"ack"}']);
+    assert.equal(frames.length, 0);
+    assert.equal(failures.length, 0);
+    assert.equal(state.decodeOptions.length, decodesBefore);
+
+    socket.emit('message', jpeg());
+    await tick();
+    assert.equal(frames.length, 1);
+    assert.deepEqual(socket.sent, ['{"type":"ack"}', '{"type":"ack"}']);
+    assert.equal(failures.length, 0);
+
+    // 2) HarmonyOS @kit.NetworkKit NAPI delivers 0-byte binary frames as undefined when error is absent/0.
+    socket.emit('message', undefined);
+    socket.emit('message', jpeg());
+    await tick();
+    assert.equal(frames.length, 2);
+    assert.equal(socket.sent.filter(s => s === '{"type":"ack"}').length, 4);
+    assert.equal(failures.length, 0);
+
+    // 2b) WebSocket error callback with undefined data still fails instead of being treated as a probe.
+    await stream.start('wss://example.invalid/err-probe');
+    const errSocket = state.sockets.at(-1);
+    errSocket.handlers['message']?.({ code: 2300007 }, undefined);
+    assert.equal(errSocket.sent.length, 0);
+    assert.equal(errSocket.closed, true);
+    assert.equal(failures.length, 1);
+    assert.match(failures[0], /预览消息接收失败/);
+
+    await stream.start('wss://example.invalid/api/preview-stream/ws?wsTicket=probe2');
+    const socketLive = state.sockets.at(-1);
+
+    // 3) Latency probe arriving while a frame is decoding and another is pending acks immediately without clobbering pending.
+    let releaseDecode;
+    state.decodeGate = new Promise(resolve => { releaseDecode = resolve; });
+    const ackCountBefore = socketLive.sent.length;
+    socketLive.emit('message', jpeg());
+    await tick();
+    socketLive.emit('message', jpeg());
+    socketLive.emit('message', undefined);
+    assert.equal(socketLive.sent.length, ackCountBefore + 1);
+    releaseDecode();
+    state.decodeGate = null;
+    await tick();
+    await tick();
+    assert.equal(frames.length, 4);
+    assert.equal(socketLive.sent.length, ackCountBefore + 3);
+    assert.equal(failures.length, 1);
+
+    // 4) Probes interleaved with oversized frames do not reset consecutiveOversized.
+    state.imageSize = { width: 3120, height: 5920 };
+    for (let index = 0; index < 3; index++) {
+      socketLive.emit('message', undefined);
+      socketLive.emit('message', jpeg());
+      await tick();
+    }
+    assert.equal(socketLive.closed, true);
+    assert.equal(failures.length, 2);
+    assert.match(failures[1], /连续超限/);
+
+    // 5) Non-empty invalid short binary frames still fail immediately.
+    state.imageSize = originalSize;
+    await stream.start('wss://example.invalid/ws');
+    const socket2 = state.sockets.at(-1);
+    socket2.emit('message', Uint8Array.from([255, 216]).buffer);
+    await tick();
+    assert.equal(socket2.closed, true);
+    assert.equal(failures.length, 3);
+    assert.match(failures[2], /帧无效或超过/);
+
+    // 6) Probe from a superseded socket generation is ignored without sending ack on new socket.
+    await stream.start('wss://example.invalid/old-probe');
+    const oldSocket = state.sockets.at(-1);
+    await stream.start('wss://example.invalid/new-probe');
+    const newSocket = state.sockets.at(-1);
+    oldSocket.emit('message', new ArrayBuffer(0));
+    oldSocket.emit('message', undefined);
+    assert.deepEqual(oldSocket.sent, []);
+    assert.deepEqual(newSocket.sent, []);
+    assert.equal(failures.length, 3);
+  } finally {
+    state.decodeGate = null;
+    state.imageSize = originalSize;
+    for (const { frame } of frames) await frame.release();
+    stream.stop();
+  }
+});
+
+test('PreviewPanel waits through initial empty latency probe and displays the following first JPEG frame', async () => {
+  const panel = new PreviewPanel();
+  panel.tabId = 'tab-huawei';
+  panel.isCurrent = () => true;
+  panel.streamUrl = async () => 'wss://example.invalid/api/preview-stream/ws?wsTicket=probe';
+  panel.listTabs = async () => [{ tabId: 'tab-huawei', title: '华为账号-登录', url: 'https://id1.cloud.huawei.com/' }];
+  const originalSize = state.imageSize;
+  try {
+    await panel.connect();
+    const socket = state.sockets.at(-1);
+    socket.emit('message', JSON.stringify({ type: 'viewport', width: 720, height: 1280 }));
+    controller(socket, 'you');
+    socket.emit('message', new ArrayBuffer(0));
+    await tick();
+    assert.equal(panel.error, '');
+    assert.equal(panel.waitingForFrame, true);
+    assert.equal(panel.frameCount, 0);
+    assert.equal(socket.closed, false);
+    assert.deepEqual(socket.sent, ['{"type":"ack"}']);
+
+    state.imageSize = { width: 720, height: 1280 };
+    socket.emit('message', jpeg());
+    await tick();
+    assert.equal(panel.error, '');
+    assert.equal(panel.waitingForFrame, false);
+    assert.equal(panel.frameCount, 1);
+    assert.equal(panel.status, '实时画面');
+    assert.equal(panel.viewportLabel, '720 × 1280');
+    assert.deepEqual(socket.sent, ['{"type":"ack"}', '{"type":"ack"}']);
+  } finally {
+    panel.disconnect();
+    state.imageSize = originalSize;
   }
 });

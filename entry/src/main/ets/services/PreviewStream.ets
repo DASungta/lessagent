@@ -3,7 +3,7 @@ import { image } from '@kit.ImageKit';
 import { record, text } from '../protocol/Wire';
 import { shouldBypassSystemProxy } from '../protocol/Hosts';
 import { PreviewViewport, PreviewControl, PreviewSelectMenu, previewStreamViewport, previewControl, previewCanSend,
-  previewJpeg, previewSourceOversized, previewDecodeSize, previewOutputSize,
+  isPreviewLatencyProbe, previewJpeg, previewSourceOversized, previewDecodeSize, previewOutputSize,
   parsePreviewSelectMenuSafe, previewJsonMessageType, previewSelectMenuClosedId,
   PREVIEW_MAX_MESSAGE_CHARS, PREVIEW_MAX_SELECT_MESSAGE_CHARS,
   PREVIEW_MAX_CONSECUTIVE_OVERSIZE_FRAMES, PREVIEW_SELECT_MENU_OVERSIZED_NOTICE } from '../protocol/Preview';
@@ -41,7 +41,10 @@ export class PreviewStream {
       if (error && error.code !== 0) { this.fail('预览消息接收失败'); return; }
       try {
         if (typeof data === 'string') this.message(data);
-        else {
+        else if (isPreviewLatencyProbe(data)) {
+          // Upstream ServerBrowserStream (#47794) sends an empty binary probe ahead of idle-link frames to time RTT.
+          void this.ack(generation);
+        } else {
           previewJpeg(data);
           const packet: PreviewFramePacket = { bytes: data, viewportRevision: this.viewportRevision };
           if (this.decoding) {
