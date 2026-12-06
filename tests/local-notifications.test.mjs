@@ -511,7 +511,7 @@ test('LocalNotifications service uses computeNotifyId, eventId dedupe, selective
     type: 'ALERT',
     data: JSON.stringify({
       notification: {
-        title: '简码 · 等待审批',
+        title: '码度 · 等待审批',
         body: '[Dev] 离线兜底',
         clickAction: { actionType: 1, data: { t3v: '1', environmentId: 'env-a', threadId: 'thread-a', kind: 'approval', eventId: 'req-off-1' } }
       }
@@ -547,7 +547,7 @@ test('LocalNotifications service uses computeNotifyId, eventId dedupe, selective
     type: 'ALERT',
     data: JSON.stringify({
       notification: {
-        title: '简码 · 等待审批',
+        title: '码度 · 等待审批',
         body: '重复事件',
         clickAction: { actionType: 1, data: { t3v: '1', environmentId: 'env-a', threadId: 'thread-a', kind: 'approval', eventId: 'req-1' } }
       }
@@ -557,7 +557,7 @@ test('LocalNotifications service uses computeNotifyId, eventId dedupe, selective
     type: 'ALERT',
     data: JSON.stringify({
       notification: {
-        title: '简码 · 等待审批',
+        title: '码度 · 等待审批',
         body: '第二次独立审批',
         clickAction: { actionType: 1, data: { t3v: '1', environmentId: 'env-a', threadId: 'thread-a', kind: 'approval', eventId: 'req-2' } }
       }

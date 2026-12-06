@@ -1,10 +1,10 @@
 <div align="center">
 
 <p>
-  <img src="docs/assets/logo.png" width="112" alt="LessAgent (简码) Logo" />
+  <img src="docs/assets/logo.png" width="112" alt="LessAgent (码度) Logo" />
 </p>
 
-<h1>LessAgent (简码)</h1>
+<h1>LessAgent (码度)</h1>
 
 <p>
   An independent, unofficial third-party native HarmonyOS client for <strong>T3 Code</strong> built with <strong>ArkTS + ArkUI</strong> —<br />
@@ -39,11 +39,11 @@
 ---
 
 > ### Independent & Unofficial Notice
-> **LessAgent (简码)** is an **independent, unofficial third-party open-source client** (`com.dasungta.lessagent`). It is **not affiliated with, endorsed by, or sponsored by T3 Tools Inc. (Ping Labs) or Huawei Technologies Co., Ltd.**
+> **LessAgent (码度)** is an **independent, unofficial third-party open-source client** (`com.dasungta.lessagent`). It is **not affiliated with, endorsed by, or sponsored by T3 Tools Inc. (Ping Labs) or Huawei Technologies Co., Ltd.**
 > - LessAgent implements compatibility with the [T3 Code](https://github.com/pingdotgg/t3code) server protocol (`orchestrationProtocol=2`). The bundled [MIT license copy](entry/src/main/resources/rawfile/t3code-license.txt) is included for upstream protocol/code attribution.
 > - Optional compatibility with the upstream hosted **T3 Connect** relay is supported on a best-effort basis with **no upstream long-term stability guarantees**. You can switch to a **self-hosted relay** or use **direct LAN / Tailnet / HTTPS pairing** at any time.
 
-**LessAgent (简码)** is an independent, unofficial third-party native HarmonyOS client for [T3 Code](https://github.com/pingdotgg/t3code) designed for controlling remote development workspaces and coding agents. Running as a thin client, all coding agent execution and repository operations stay on your desktop or remote server while the phone delivers a responsive native ArkUI experience—covering chat timelines, Markdown, syntax highlighting, Mermaid diagrams, HTML / rich file previews, and Diff review—verified on real hardware.
+**LessAgent (码度)** is an independent, unofficial third-party native HarmonyOS client for [T3 Code](https://github.com/pingdotgg/t3code) designed for controlling remote development workspaces and coding agents. Running as a thin client, all coding agent execution and repository operations stay on your desktop or remote server while the phone delivers a responsive native ArkUI experience—covering chat timelines, Markdown, syntax highlighting, Mermaid diagrams, HTML / rich file previews, and Diff review—verified on real hardware.
 
 ## Screenshots
 
@@ -55,7 +55,7 @@
 | :---: | :---: | :---: | :---: |
 | <img src="docs/screenshots/promo-v0.1.10/05-settings-light.jpeg" width="200" alt="Grouped Settings (Light)" /> | <img src="docs/screenshots/promo-v0.1.10/06-about-version-light.jpeg" width="200" alt="About and Independent Notice" /> | <img src="docs/screenshots/promo-v0.1.10/07-home-dark.jpeg" width="200" alt="Home Workbench (Dark)" /> | <img src="docs/screenshots/promo-v0.1.10/08-chat-dark.jpeg" width="200" alt="Chat Detail (Dark)" /> |
 
-> Real-device screenshots captured from **LessAgent (简码) `v0.1.10`** against an isolated test server and demo repository fixture across Light and Dark themes.
+> Real-device screenshots captured from **LessAgent (码度) `v0.1.10`** against an isolated test server and demo repository fixture across Light and Dark themes.
 
 ## Features
 
@@ -75,7 +75,7 @@
   - GitHub Pull Requests reader / review / guide tour (`Viewed` tracking, Saved Views, `headSha`-pinned guards, auto-merge & stack auto-merge, linked workflow runs & PR Agent actions), one-tap remote ANSI terminal in the chat top bar (with scrollback & copy), MCP OAuth sign-in, remote browser preview (with HTTP Auth & native `<select>` picker), and iOS Simulator / Android Emulator device preview.
 - **Design System & Native System Integration**
   - 112 symmetric Light/Dark semantic color tokens (`base/element/color.json` & `dark/element/color.json`) guarded by automated WCAG AA (`>= 4.5:1`) contrast tests.
-  - Localized app identity (`简码` in Simplified Chinese, `LessAgent` in English), system share sheet integration to import images and files into task drafts, plus a `2×2` home-screen shortcut widget and launcher quick actions.
+  - Localized app identity (`码度` in Simplified Chinese, `LessAgent` in English), system share sheet integration to import images and files into task drafts, plus a `2×2` home-screen shortcut widget and launcher quick actions.
   - **Native HarmonyOS Push Kit & Multi-Environment Push Bridge**: Privacy-gated Push Token registration with one-tap copy, standalone system notification permission toggle, foreground deduplication/fallback, and killed-process cold-start deep navigation across environments. Includes the zero-dependency Node 22+ bridge [`tools/harmony-push-bridge`](tools/harmony-push-bridge/README.md) (`orchestration:read` read-only scope, `structured` multi-line inbox cards / `rich` redacted snippets / `minimal` modes) to watch multiple T3 Code servers and deliver approval, input, completion, and failure notifications to your HarmonyOS devices.
 
 ## Quick Guide
@@ -87,7 +87,7 @@
 | **Manage connected environments** | Tap the `LessAgent` wordmark in the top-left of the home screen to pair manually, scan a QR code, import a deep link, or manage multiple routes and peer-linked environments. |
 | **Search & filter threads** | Use the search or filter icon in the home top-right bar to search across threads or scope by environment and project. |
 | **Files, Diff, Git, PRs, Terminal & Preview** | Inside a chat, tap the terminal icon in the top bar for direct shell access, or open **More** (`···`) for Files (Markdown / HTML / PDF / ZIP / CSV / media), Diff, Git, Pull Requests, Browser Preview, and Device Preview. When an agent is driving a web page, tap the bottom **floating status capsule** to jump straight to the preview controller. |
-| **Import via system share sheet** | Pick an image or file in Gallery / Files → Share → **LessAgent** (`简码` in Chinese), verify the preview and target project, and save it as a draft. |
+| **Import via system share sheet** | Pick an image or file in Gallery / Files → Share → **LessAgent** (`码度` in Chinese), verify the preview and target project, and save it as a draft. |
 | **Inline voice dictation** | Tap the mic button directly in the chat composer to dictate without leaving context (auto-collapses into a floating pill when switching pages); configure host models, cloud providers, and text cleanup in **Settings → Voice Input** — results always stay editable drafts and never auto-send. |
 | **Workflows & Issues** | Switch to the **Workflows** tab to track live runs and answer prompts; browse and manage **Issues** from project overview, PR/workflow links, or **Settings → Issue Trackers**. |
 | **Task notifications & background push** | Open **Settings → Task Notifications** to accept the push privacy notice, enable system notifications, and copy your device Push Token; pair your servers with [`tools/harmony-push-bridge`](tools/harmony-push-bridge/README.md) to receive lock-screen/background approval, input, completion, and failure alerts that open the target thread directly. |
@@ -152,7 +152,7 @@ node --experimental-strip-types --test tests/*.test.mjs
 ```text
 lessagent/
 ├── AppScope/                         # App metadata (com.dasungta.lessagent), layered icon & localized names
-│   └── resources/{base,zh_CN,en_US}/ # Localized app_name ("简码" / "LessAgent")
+│   └── resources/{base,zh_CN,en_US}/ # Localized app_name ("码度" / "LessAgent")
 ├── entry/src/main/
 │   ├── ets/
 │   │   ├── common/                   # Theme.ets (typography, spacing, radius & size tokens)

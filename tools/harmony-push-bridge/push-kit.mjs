@@ -86,7 +86,7 @@ export function buildPushKitPayload(input) {
       };
 
   const notification = {
-    title: String(input.title || '简码'),
+    title: String(input.title || '码度'),
     body: String(input.body || '有一个任务状态更新，点击查看会话。'),
     clickAction,
     notifyId,

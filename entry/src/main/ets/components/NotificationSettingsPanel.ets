@@ -66,7 +66,7 @@ export struct NotificationSettingsPanel {
     try {
       const granted = await requestSystemNotificationPermission();
       this.permission = granted ? '允许' : '未允许';
-      this.pushFeedback = granted ? '系统通知权限已开启' : '系统尚未允许通知，请在系统设置中为简码开启通知';
+      this.pushFeedback = granted ? '系统通知权限已开启' : '系统尚未允许通知，请在系统设置中为码度开启通知';
     } catch (_) {
       this.pushFeedback = '请求系统通知权限失败，请在系统设置中手动开启';
       void this.refreshPermission();

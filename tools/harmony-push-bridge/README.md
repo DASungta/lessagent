@@ -1,6 +1,6 @@
 # harmony-push-bridge
 
-面向 **简码（LessAgent）** 的单点零依赖多环境鸿蒙推送桥接器：
+面向 **码度（LessAgent）** 的单点零依赖多环境鸿蒙推送桥接器：
 
 - 运行环境：**Node.js 22.18.0+**（无额外参数直接导入 `.ts`；若使用 Node 22.6–22.17 请附加 `--experimental-strip-types`），零第三方 npm 依赖，直接复用 `entry/src/main/ets/protocol/Awareness.ts` 共享感知逻辑
 - 拓扑：监控多个原版 T3 Code 环境（支持局域网 `http://` 与公网 `https://*.dasungta.cn`），通过华为 Push Kit REST API v3 向鸿蒙真机下发后台系统通知
@@ -18,7 +18,7 @@
    cp tools/harmony-push-bridge/config.example.json tools/harmony-push-bridge/config.json
    chmod 600 tools/harmony-push-bridge/config.json
    ```
-3. 在手机端打开简码 **设置 → 任务通知**，同意隐私声明后点击 **一键复制令牌**，将其填入 `config.json` 的 `tokens` 数组。
+3. 在手机端打开码度 **设置 → 任务通知**，同意隐私声明后点击 **一键复制令牌**，将其填入 `config.json` 的 `tokens` 数组。
 
 ---
 

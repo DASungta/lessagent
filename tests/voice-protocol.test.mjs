@@ -497,7 +497,7 @@ test('VoiceProtocol avoids TextEncoder, enums, namespaces, and Unicode property 
 });
 
 test('encodeUtf8 matches Buffer UTF-8 bytes across ASCII, CJK, emoji surrogate pairs, and unpaired surrogates', () => {
-  for (const sample of ['', 'hello-world', '简码语音转写', '🧪代码🚀Test', 'Äöüß€日本語한국어']) {
+  for (const sample of ['', 'hello-world', '码度语音转写', '🧪代码🚀Test', 'Äöüß€日本語한국어']) {
     assert.deepEqual([...VP.encodeUtf8(sample)], [...Buffer.from(sample, 'utf8')], sample);
   }
   // Unpaired high & low surrogates encode cleanly to U+FFFD (EF BF BD)

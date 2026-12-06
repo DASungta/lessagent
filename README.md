@@ -1,10 +1,10 @@
 <div align="center">
 
 <p>
-  <img src="docs/assets/logo.png" width="112" alt="简码 · LessAgent Logo" />
+  <img src="docs/assets/logo.png" width="112" alt="码度 · LessAgent Logo" />
 </p>
 
-<h1>简码 · LessAgent</h1>
+<h1>码度 · LessAgent</h1>
 
 <p>
   基于 <strong>ArkTS + ArkUI</strong> 打造的独立第三方 <strong>T3 Code</strong> 鸿蒙原生客户端 ——<br />
@@ -39,11 +39,11 @@
 ---
 
 > ### 独立与非官方声明
-> **简码（LessAgent）** 是由独立开发者维护的**非官方第三方开源客户端**（包名 `com.dasungta.lessagent`），与 **T3 Tools Inc.（Ping Labs）** 及 **华为技术有限公司** 无任何隶属、授权、合作或背书关系。
+> **码度（LessAgent）** 是由独立开发者维护的**非官方第三方开源客户端**（包名 `com.dasungta.lessagent`），与 **T3 Tools Inc.（Ping Labs）** 及 **华为技术有限公司** 无任何隶属、授权、合作或背书关系。
 > - 本客户端兼容 [T3 Code](https://github.com/pingdotgg/t3code) 服务端协议（`orchestrationProtocol=2`），内置的 [MIT 许可证副本](entry/src/main/resources/rawfile/t3code-license.txt) 仅用于说明协议与代码参考来源。
 > - 应用支持兼容接入上游托管中继服务 **T3 Connect**，但上游不承诺第三方客户端的长期接口稳定性；您可随时切换**自建中继**或使用**局域网 / Tailnet / 公网直连**模式。
 
-**简码（LessAgent）** 是一款独立维护的非官方第三方 [T3 Code](https://github.com/pingdotgg/t3code) 鸿蒙原生客户端，用于远程操控研发工作区与 Coding Agent。架构上作为瘦客户端运行，所有 Coding Agent 执行与仓库操作均在您的电脑或远端服务端完成；全套页面、会话流、Markdown、代码高亮、Mermaid 图表、HTML / 富文件预览与 Diff 审阅均以原生 ArkUI 实现，并在真机上完成端到端联调与视觉打磨。
+**码度（LessAgent）** 是一款独立维护的非官方第三方 [T3 Code](https://github.com/pingdotgg/t3code) 鸿蒙原生客户端，用于远程操控研发工作区与 Coding Agent。架构上作为瘦客户端运行，所有 Coding Agent 执行与仓库操作均在您的电脑或远端服务端完成；全套页面、会话流、Markdown、代码高亮、Mermaid 图表、HTML / 富文件预览与 Diff 审阅均以原生 ArkUI 实现，并在真机上完成端到端联调与视觉打磨。
 
 ## 界面预览
 
@@ -55,7 +55,7 @@
 | :---: | :---: | :---: | :---: |
 | <img src="docs/screenshots/promo-v0.1.10/05-settings-light.jpeg" width="200" alt="分组设置中心（浅色）" /> | <img src="docs/screenshots/promo-v0.1.10/06-about-version-light.jpeg" width="200" alt="关于与独立声明" /> | <img src="docs/screenshots/promo-v0.1.10/07-home-dark.jpeg" width="200" alt="深色首页工作台" /> | <img src="docs/screenshots/promo-v0.1.10/08-chat-dark.jpeg" width="200" alt="深色会话详情" /> |
 
-> 以上真机预览截图采集自 **简码 · LessAgent `v0.1.10`**（连接隔离测试环境与演示仓库数据，涵盖浅色与深色模式）。
+> 以上真机预览截图采集自 **码度 · LessAgent `v0.1.10`**（连接隔离测试环境与演示仓库数据，涵盖浅色与深色模式）。
 
 ## 核心特性
 
@@ -75,7 +75,7 @@
   - 支持 GitHub Pull Requests 阅读 / 评审 / Guide 导览（`Viewed` 已阅标记、Saved Views、`headSha` 钉扎防漂移、自动合并与 Stack 整栈自动合并、PR 关联工作流与 Agent 快捷任务）、会话顶栏直达的远端 ANSI 终端（含回滚与复制）、MCP OAuth 登录、远端浏览器预览（支持 HTTP 认证与原生下拉选择）与 iOS Simulator / Android Emulator 设备预览。
 - **设计系统与原生系统集成**
   - 内置 112 组深浅色对称语义颜色令牌（`base/element/color.json` 与 `dark/element/color.json`），WCAG AA（≥ 4.5:1）对比度由自动化测试守门。
-  - 支持中英文多语言应用名（简体中文「简码」/ 英文 `LessAgent`）、系统分享面板直接导入图片与文本为任务草稿，并提供 `2×2` 桌面快捷卡片与图标长按快捷入口。
+  - 支持中英文多语言应用名（简体中文「码度」/ 英文 `LessAgent`）、系统分享面板直接导入图片与文本为任务草稿，并提供 `2×2` 桌面快捷卡片与图标长按快捷入口。
   - **鸿蒙原生 Push Kit 推送与多环境桥接器**：内置隐私同意门控、独立系统通知授权、设备 Push Token 一键复制、前台去重降级与杀进程冷启动跨环境点击直达目标会话；仓库附带零依赖 Node 22+ 桥接工具 [`tools/harmony-push-bridge`](tools/harmony-push-bridge/README.md)（只读 `orchestration:read`、支持 `structured` 多行卡片 / `rich` 脱敏摘要 / `minimal` 三档模式），可同时监听多个原版 T3 Code 环境并向多台鸿蒙真机下发待审批、待回复、任务完成与失败提醒。
 
 ## 日常使用
@@ -87,7 +87,7 @@
 | **管理连接环境** | 点击首页左上角 `LessAgent` 字标，支持手动配对、扫码、深链导入、多连接路径与跨环境互链管理。 |
 | **搜索与筛选会话** | 点击首页右上角搜索图标检索会话，或点击筛选图标按环境与项目过滤。 |
 | **文件、Diff、Git、PR、终端与预览** | 进入会话后，顶栏可直接打开「终端」，右上角「更多」可进入文件（含 HTML / PDF / ZIP / CSV / 音视频预览）、Diff、Git、拉取请求、浏览器预览与设备预览；Agent 操控网页时，点击底部**悬浮状态胶囊**即可一键跳转控制页。 |
-| **从系统分享导入附件** | 在相册或文件管理中选择文件 → 分享 →「简码」（英文环境为 **LessAgent**），核对预览并选择目标项目后存为草稿。 |
+| **从系统分享导入附件** | 在相册或文件管理中选择文件 → 分享 →「码度」（英文环境为 **LessAgent**），核对预览并选择目标项目后存为草稿。 |
 | **原地语音口述草稿** | 在会话输入框右侧直接点击麦克风图标即可原地录音（不遮挡对话，切页自动收起为悬浮胶囊）；可在「设置 → 语音输入」按需切换宿主机模型、云端转写与文本润色，结果仅写入可编辑草稿。 |
 | **工作流与议题协作** | 切换到底部「工作流」标签页查看实时进度与回复待确认提问；在项目概览、PR / 工作流关联卡片或设置页「议题追踪器」中管理与跟进议题（Issues）。 |
 | **任务通知与后台推送** | 切换到「设置 → 任务通知」同意推送隐私声明、开启系统通知权限并一键复制设备 Push Token；搭配宿主机运行 [`tools/harmony-push-bridge`](tools/harmony-push-bridge/README.md) 即可在锁屏/后台接收多环境任务审批、提问、完成与失败提醒，点击直达目标会话。 |
@@ -152,7 +152,7 @@ node --experimental-strip-types --test tests/*.test.mjs
 ```text
 lessagent/
 ├── AppScope/                         # 应用元信息 (com.dasungta.lessagent)、分层图标与中英文名称
-│   └── resources/{base,zh_CN,en_US}/ # 简体中文「简码」与英文「LessAgent」多语言资源
+│   └── resources/{base,zh_CN,en_US}/ # 简体中文「码度」与英文「LessAgent」多语言资源
 ├── entry/src/main/
 │   ├── ets/
 │   │   ├── common/                   # Theme.ets（字号、行高、间距、圆角与尺寸令牌）

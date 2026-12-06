@@ -252,7 +252,7 @@ export struct CloudAccountPanel {
       Scroll() {
         Column({ space: 0 }) {
           GroupCard({ title: '兼容接入说明' }) {
-            Text('T3 Connect 为上游托管中继服务，简码（LessAgent）仅做兼容接入，上游不承诺长期接口稳定性，亦支持切换自建中继或使用直连。')
+            Text('T3 Connect 为上游托管中继服务，码度（LessAgent）仅做兼容接入，上游不承诺长期接口稳定性，亦支持切换自建中继或使用直连。')
               .fontSize(FontSize.caption)
               .lineHeight(LineHeight.caption)
               .fontColor($r('app.color.muted'))

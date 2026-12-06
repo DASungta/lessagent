@@ -541,24 +541,24 @@ export function alertCopyForKind(
   const prefix = env ? '[' + env + '] ' : '';
   if (kind === 'approval') {
     return {
-      title: '简码 · 等待审批',
+      title: '码度 · 等待审批',
       body: prefix + '有一个任务等待你审批，点击查看会话。'
     };
   }
   if (kind === 'input') {
     return {
-      title: '简码 · 等待输入',
+      title: '码度 · 等待输入',
       body: prefix + '有一个任务等待你回复，点击查看会话。'
     };
   }
   if (kind === 'completed') {
     return {
-      title: '简码 · 任务已完成',
+      title: '码度 · 任务已完成',
       body: prefix + '一个任务已完成，点击查看会话。'
     };
   }
   return {
-    title: '简码 · 任务失败',
+    title: '码度 · 任务失败',
     body: prefix + '一个任务执行失败，请打开会话查看状态。'
   };
 }

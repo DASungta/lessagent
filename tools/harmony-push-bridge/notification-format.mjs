@@ -164,7 +164,7 @@ export function formatNotificationPayload(input) {
     return { title: basic.title, body: basic.body };
   }
 
-  const project = truncateText(input?.projectTitle || '', 24) || '简码';
+  const project = truncateText(input?.projectTitle || '', 24) || '码度';
   const thread = truncateText(input?.threadTitle || '', 44) || '未命名会话';
   const branch = truncateText(input?.branch || '', 24);
   const model = truncateText(input?.modelTitle || '', 28);

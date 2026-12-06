@@ -118,9 +118,9 @@ test('privacy consent defaults to false, persists atomically on accept, and reje
   }
 });
 
-test('privacy consent text uses independent LessAgent / 简码 branding, upgrades to v2, and discloses host/cloud/cleanup voice flows', async () => {
-  assert.match(Privacy.PRIVACY_POLICY_SUMMARY, /简码（LessAgent）/);
-  assert.match(Privacy.PRIVACY_POLICY_DETAIL, /简码（LessAgent）/);
+test('privacy consent text uses independent LessAgent / 码度 branding, upgrades to v2, and discloses host/cloud/cleanup voice flows', async () => {
+  assert.match(Privacy.PRIVACY_POLICY_SUMMARY, /码度（LessAgent）/);
+  assert.match(Privacy.PRIVACY_POLICY_DETAIL, /码度（LessAgent）/);
   assert.match(Privacy.PRIVACY_POLICY_DETAIL, /T3 Tools Inc\./);
   assert.match(Privacy.PRIVACY_POLICY_DETAIL, /华为技术有限公司/);
   assert.match(Privacy.PRIVACY_POLICY_DETAIL, /非官方第三方/);

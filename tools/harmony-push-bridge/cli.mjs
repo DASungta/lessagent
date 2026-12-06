@@ -53,7 +53,7 @@ export function parseCliArgs(argv) {
 }
 
 function printUsage() {
-  console.log(`harmony-push-bridge — 简码（LessAgent）零依赖多环境华为 Push Kit v3 桥接器
+  console.log(`harmony-push-bridge — 码度（LessAgent）零依赖多环境华为 Push Kit v3 桥接器
 
 要求: Node.js 22.18.0+（或 Node 22.6+ 传入 --experimental-strip-types）
 
@@ -229,7 +229,7 @@ export async function runDoctorCommand(flags, fetchImpl = globalThis.fetch, now 
 
   const stateStore = new BridgeStateStore(config.statePath);
   if (config.tokens.length === 0) {
-    addWarn('tokens', '尚未配置任何鸿蒙设备 Push Token（请从简码「设置 → 任务通知」复制）');
+    addWarn('tokens', '尚未配置任何鸿蒙设备 Push Token（请从码度「设置 → 任务通知」复制）');
   }
   const suspectList = stateStore.getSuspectTokens();
   for (const item of suspectList) {

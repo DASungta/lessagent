@@ -1180,7 +1180,7 @@ test('notification-format supports minimal, structured (style 3 inbox), and rich
     projectTitle: 't3code-harmony',
     threadTitle: '实现鸿蒙原生推送'
   });
-  assert.equal(minimal.title, '简码 · 等待审批');
+  assert.equal(minimal.title, '码度 · 等待审批');
   assert.equal(minimal.style, undefined);
   assert.equal(minimal.inboxContent, undefined);
 

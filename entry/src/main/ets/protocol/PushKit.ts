@@ -99,7 +99,7 @@ export function parseForegroundPushPayload(
     } catch (_) {}
   }
   if (!target) return null;
-  const title = cleanText(notification ? notification.title : undefined, 128) || '简码';
+  const title = cleanText(notification ? notification.title : undefined, 128) || '码度';
   const body = cleanText(notification ? notification.body : undefined, 256) || '有一个任务状态更新，点击查看会话。';
   const rawNotifyId = notification ? notification.notifyId : undefined;
   const notifyId = typeof rawNotifyId === 'number' && Number.isSafeInteger(rawNotifyId) && rawNotifyId > 0
