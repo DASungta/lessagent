@@ -55,13 +55,32 @@
 | :---: | :---: | :---: | :---: |
 | <img src="docs/screenshots/promo-v0.1.10/05-settings-light.jpeg" width="200" alt="Grouped Settings (Light)" /> | <img src="docs/screenshots/promo-v0.1.10/06-about-version-light.jpeg" width="200" alt="About and Independent Notice" /> | <img src="docs/screenshots/promo-v0.1.10/07-home-dark.jpeg" width="200" alt="Home Workbench (Dark)" /> | <img src="docs/screenshots/promo-v0.1.10/08-chat-dark.jpeg" width="200" alt="Chat Detail (Dark)" /> |
 
-> Real-device screenshots captured from **LessAgent (码度) `v0.1.10`** against an isolated test server and demo repository fixture across Light and Dark themes.
+> Portrait real-device screenshots above were captured from **LessAgent (码度) `v0.1.10`** against an isolated test server and demo repository fixture across Light and Dark themes.
+
+### Landscape Dual-Pane & Hardware Keyboard Preview
+
+| Landscape Dual-Pane Workbench (Light · Focus Ring) | Landscape Dual-Pane Workbench (Dark) |
+| :---: | :---: |
+| <img src="docs/screenshots/promo-v0.1.19/01-landscape-chat-light.jpeg" width="420" alt="Landscape Dual-Pane Workbench (Light)" /> | <img src="docs/screenshots/promo-v0.1.19/02-landscape-chat-dark.jpeg" width="420" alt="Landscape Dual-Pane Workbench (Dark)" /> |
+
+| Collapsed Sidebar & In-Chat Search (`Cmd/Ctrl + F`) | Bluetooth / USB Keyboard Shortcuts Guide |
+| :---: | :---: |
+| <img src="docs/screenshots/promo-v0.1.19/03-landscape-chat-search-light.jpeg" width="420" alt="Collapsed Sidebar and In-Chat Search" /> | <img src="docs/screenshots/promo-v0.1.19/04-landscape-keyboard-help-dark.jpeg" width="420" alt="Bluetooth and USB Keyboard Shortcuts Guide" /> |
+
+> Landscape and external-keyboard screenshots above were captured on a physical Huawei Mate 60 Pro running **LessAgent (码度)** against an isolated demo environment, showcasing Light/Dark split-pane views, collapsible sidebar, context-aware in-chat search, and the built-in shortcut guide.
 
 ## Features
 
 - **Multi-Environment Workbench & Thread Management**
   - Direct pairing over LAN, SSH, Tailnet, or loopback (manual entry, QR code scan, `lessagent://` and compatible `t3code://` deep links), peer-linked multi-environment management, plus optional T3 Connect (email / OTP / 2FA / SSO login, `OAuth + PKCE + DPoP`) or custom self-hosted Cloud Relay compatibility.
   - Floating 5-tab bottom bar (`Chats / Pull Requests / Workflows / Usage / Settings`) with deduplicated needs-you workflow badge and quick **New Task** action; repository/path/flat thread grouping, search, environment & project filters, pin, snooze, settle, archive, multi-draft restoration, and model search / favorites / provider & legacy filters.
+- **Adaptive Landscape Dual-Pane View & Orientation Control**
+  - Native landscape phone and tablet (`phone / tablet`) split-pane workbench: compact left navigation rail (`WorkspaceNavRail`), collapsible thread sidebar, and wide main chat/tool canvas with automatic display-cutout safe-area avoidance.
+  - Supports **Follow System**, **Lock Landscape**, and **Lock Portrait** modes with quick rotate and sidebar-collapse controls in the top bar and rail; Files, Diff, Git, PRs, Workflows, Terminal, Preview, and Settings are all adapted for wide landscape layouts.
+- **Bluetooth / USB Hardware Keyboard Shortcuts & Focus Navigation**
+  - Context-aware **`Cmd/Ctrl + F`**: searches threads when focused in the thread list, and opens the in-chat message search bar (with live match counts, amber match highlighting, scroll-to-match, `Cmd/Ctrl + G` / `Shift+G`, and `↑/↓` / `Enter` cycling) when inside a conversation.
+  - **`Cmd/Ctrl + 1~9`** jumps directly to the first 9 visible threads and focuses the composer; **`Cmd/Ctrl + K`** opens global thread search; **`Cmd/Ctrl + B`** toggles the landscape sidebar; **`Cmd/Ctrl + N`** starts a new task; **`Cmd/Ctrl + Enter`** sends a message.
+  - Layered **`Esc`** return (plus **`Cmd/Ctrl + [`** and **`Cmd/Ctrl + 0`** aliases for Bluetooth keyboards that map physical `Esc` to system Home) dismisses search bars/mentions/sheets first and then exits an active blinking composer back to the thread list—auto-expanding a collapsed landscape sidebar and highlighting the active thread with a crisp primary focus ring for `↑/↓` selection and `Enter` open—complete with `KeySource.Unknown` and Chinese Pinyin Pre-IME protection.
 - **Durable Workflows & Issue Tracking**
   - Native **Workflows** tab with live multi-environment subscriptions (`workflows.subscribe`), `Needs You / Running / All` views, question-kind filtering, full step timeline (`quick` collapsible steps, `agent` summaries & fact pills, parallel groups, queue steps, nested child runs, draft-preserving interactive prompts, pause recovery, and cancellation), plus bidirectional Pull Request links.
   - Native **Issues** workspace with cross-environment/project filtering (state, labels, assignees, search, and persisted Saved Views), issue creation/editing/comment threads, agent task launching, linked thread/PR/workflow navigation, and **Issue Trackers** account/binding settings.
@@ -86,6 +105,8 @@
 | **`@` context mentions & attachments** | Type `@` or open the mention picker to reference threads, workspace files, environments, or models; attached images and files appear as tappable thumbnails/cards above the composer. |
 | **Manage connected environments** | Tap the `LessAgent` wordmark in the top-left of the home screen to pair manually, scan a QR code, import a deep link, or manage multiple routes and peer-linked environments. |
 | **Search & filter threads** | Use the search or filter icon in the home top-right bar to search across threads or scope by environment and project. |
+| **Landscape dual-pane & rotation** | Rotate your phone or tap the rotate button in the top bar / left nav rail to enter split-pane mode; collapse or expand the thread sidebar anytime via the top-left button or `Cmd/Ctrl + B`, or lock orientation in **Settings → Screen Orientation & Landscape View**. |
+| **Bluetooth / USB keyboard navigation** | With an external keyboard attached, press `Cmd/Ctrl + F` for context-aware search (threads in list, messages in chat), `Cmd/Ctrl + 1~9` to jump to the first 9 threads, and `Esc` (or `Cmd/Ctrl + [` / `Cmd/Ctrl + 0`) to return to the list and move with `↑/↓` and `Enter`; open **Settings → Keyboard Shortcuts** anytime for the full reference. |
 | **Files, Diff, Git, PRs, Terminal & Preview** | Inside a chat, tap the terminal icon in the top bar for direct shell access, or open **More** (`···`) for Files (Markdown / HTML / PDF / ZIP / CSV / media), Diff, Git, Pull Requests, Browser Preview, and Device Preview. When an agent is driving a web page, tap the bottom **floating status capsule** to jump straight to the preview controller. |
 | **Import via system share sheet** | Pick an image or file in Gallery / Files → Share → **LessAgent** (`码度` in Chinese), verify the preview and target project, and save it as a draft. |
 | **Inline voice dictation** | Tap the mic button directly in the chat composer to dictate without leaving context (auto-collapses into a floating pill when switching pages); configure host models, cloud providers, and text cleanup in **Settings → Voice Input** — results always stay editable drafts and never auto-send. |
@@ -190,7 +211,7 @@ lessagent/
 
 ## Scope & Status
 
-Core end-to-end mobile workflows and the visual refresh have been verified on real hardware. External-dependency edge cases (such as an external iOS Simulator host, full physical Bluetooth keyboard coverage, self-hosted production cloud-relay deployment, and tablet/foldable multi-form-factor matrices) remain tracked in the documentation; host unit tests do not replace real-device verification.
+Core end-to-end mobile workflows, the visual refresh, adaptive landscape dual-pane layouts, and Bluetooth/USB hardware keyboard navigation have been verified on real hardware. External-dependency edge cases (such as an external iOS Simulator host, self-hosted production cloud-relay deployment, and specialized foldable posture matrices) remain tracked in the documentation; host unit tests do not replace real-device verification.
 
 ## Protocol Compatibility & License
 
