@@ -37,7 +37,7 @@ const runtime={TerminalGrid,terminalSnapshot,terminalSessions,newTerminalId,reco
 globalThis.__terminalSessions=runtime;
 const panelSource=(await readFile(new URL('../entry/src/main/ets/components/TerminalPanel.ets',import.meta.url),'utf8')).split('  build() {')[0]+'}';
 const js=panelSource.replace(/^import[\s\S]*?;\n/gm,'').replace(/@(?:Prop|State)\s+/g,'')
- .replace(/@(?:StorageLink|Watch)\([^)]*\)\s*/g,'').replace('@Component\nexport struct TerminalPanel','export class TerminalPanel');
+ .replace(/@(?:StorageLink|StorageProp|Watch)\([^)]*\)\s*/g,'').replace('@Component\nexport struct TerminalPanel','export class TerminalPanel');
 const {TerminalPanel}=await import(data(compile('const {TerminalGrid,terminalSnapshot,terminalSessions,newTerminalId,record,text,util,CanvasRenderingContext2D,RenderingContextSettings,AlertDialog,terminalCanvasSize,terminalFitSize,DEFAULT_TERMINAL_FONT_SIZE,MIN_TERMINAL_FONT_SIZE,MAX_TERMINAL_FONT_SIZE,workspacePrefs}=globalThis.__terminalSessions;\nconst setTerminalFontSize=(size)=>globalThis.__terminalSessions.setTerminalFontSize(size);\n'+js)));
 const panel=()=>{const p=new TerminalPanel();p.threadId='thread-a';p.canOperate=()=>true;p.draw=()=>{};
  p.alive=true;p.canvasWidth=640;p.canvasHeight=384;return p;};

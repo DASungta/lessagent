@@ -12,7 +12,9 @@ import { client } from '../services/T3Client';
 import { environments, prepareEnvironments } from '../services/EnvironmentRegistry';
 import { startNetworkMonitor, stopNetworkMonitor } from '../services/NetworkMonitor';
 import { preparePrivacyConsent, isPrivacyConsentAccepted } from '../services/PrivacyConsent';
-import { prepareWorkspacePreferences } from '../services/WorkspacePrefs';
+import { prepareWorkspacePreferences, workspacePrefs } from '../services/WorkspacePrefs';
+import { attachMainWindow, detachMainWindow, initializeWindowLayoutStorage, syncWindowLayoutMetrics } from '../services/WindowLayout';
+import { parseDisplayOrientation } from '../protocol/Layout';
 import { prepareDrafts } from '../storage/DraftStore';
 import { prepareVoicePrefs } from '../storage/VoicePrefsStore';
 import { sweepPdfPreviewCache } from '../services/PdfPreviewCache';
@@ -148,10 +150,13 @@ export default class EntryAbility extends UIAbility {
     void prepareAppearance(this.context).catch(() => {
       hilog.warn(0x0000, 'Appearance', 'Unable to restore appearance');
     }).then(() => prefsReady).then(() => {
+      const savedOrientation = parseDisplayOrientation(workspacePrefs.displayOrientation);
+      initializeWindowLayoutStorage(savedOrientation);
       AppStorage.setOrCreate('t3SystemColorMode', this.context.config?.colorMode ?? -1);
       stage.loadContent('pages/Index').then(() => {
         this.mainWindow = stage.getMainWindowSync(); this.applyKeepAwake();
         this.mainWindow.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);
+        attachMainWindow(this.mainWindow, savedOrientation);
       }).catch(() => {
         client.disconnect('页面加载失败');
       });
@@ -185,8 +190,13 @@ export default class EntryAbility extends UIAbility {
   }
   onConfigurationUpdate(newConfig: Configuration): void {
     AppStorage.setOrCreate('t3SystemColorMode', newConfig.colorMode ?? -1);
+    syncWindowLayoutMetrics();
+  }
+  onWindowStageDestroy(): void {
+    detachMainWindow();
   }
   onDestroy(): void {
+    detachMainWindow();
     disposePushRegistration();
     voiceSession.dispose();
     if (activeEntryAbility === this) activeEntryAbility = undefined;

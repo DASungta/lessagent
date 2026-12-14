@@ -896,6 +896,7 @@ export struct FilesPanel {
       subtitle: this.selectedPath ? (this.selectedPath.includes('/') ? this.selectedPath.slice(0, this.selectedPath.lastIndexOf('/')) : this.cwd) : (this.currentDir ? '/' + this.currentDir : this.cwd),
       showBack: true,
       closeStyle: (!this.selectedPath && !this.currentDir) || (this.directFileOnly && !!this.selectedPath),
+      showOrientationToggle: true,
       backLabel: (this.directFileOnly && !!this.selectedPath) ? '返回会话' : (this.selectedPath || this.currentDir ? '返回' : '关闭文件'),
       onBack: () => {
         if (this.selectedPath) {

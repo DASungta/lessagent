@@ -636,6 +636,7 @@ export struct PreviewPanel {
         TopBar({
           title: '浏览器预览',
           showBack: true,
+          showOrientationToggle: true,
           onBack: () => { this.cancelFirstFrameRetry(); this.onBack(); }
         }) {
           AppButton({

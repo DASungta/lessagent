@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import { EnvironmentEntry } from '../protocol/Environment';
 import {
   ScopedThread, ThreadCapabilities, ThreadShelfState, snoozeWakeLabel,
@@ -37,6 +38,14 @@ export struct ThreadList {
   @Prop searchOpen: boolean = false;
   /** 列表底部留给悬浮底栏的空间。 */
   @Prop bottomInset: number = 0;
+  /** 是否处于横屏/宽屏分栏侧边栏模式。 */
+  @Prop splitMode: boolean = false;
+  /** 外接键盘当前高亮的会话 key（localId:threadId）。 */
+  @Prop keyboardFocusedKey: string = '';
+  /** 是否显示外接键盘列表焦点高亮。 */
+  @Prop keyboardListActive: boolean = false;
+  listScroller: Scroller = new Scroller();
+  searchController: TextInputController = new TextInputController();
   onSelect: (thread: ScopedThread) => void = () => {};
   onAction: (thread: ScopedThread, action: string) => void = () => {};
   onSnooze: (thread: ScopedThread) => void = () => {};
@@ -46,6 +55,9 @@ export struct ThreadList {
   onFilterProject: () => void = () => {};
   onSearchFocus: (focused: boolean) => void = () => {};
   onSearch: (value: string) => void = () => {};
+  onSearchComposingChange: (composing: boolean) => void = () => {};
+  onSearchKeyPreIme: (event: KeyEvent) => boolean = () => false;
+  onListKeyEvent: (event: KeyEvent) => boolean = () => false;
   onNewTask: () => void = () => {};
   onSettings: () => void = () => {};
   onAddProject: () => void = () => {};
@@ -57,6 +69,9 @@ export struct ThreadList {
 
   private isSelected(thread: ScopedThread): boolean {
     return this.selectedKey === thread.localId + ':' + thread.id;
+  }
+  private isKeyboardFocused(thread: ScopedThread): boolean {
+    return this.keyboardListActive && this.keyboardFocusedKey === thread.localId + ':' + thread.id;
   }
   private caps(thread: ScopedThread): ThreadCapabilities {
     return this.capabilities[thread.localId] || {
@@ -99,6 +114,7 @@ export struct ThreadList {
       thread.localId, thread.id,
       this.isSlimRow(thread) ? 'slim' : 'card',
       this.isSelected(thread) ? '1' : '0',
+      this.isKeyboardFocused(thread) ? 'kf' : '',
       this.query.trim() ? 'q' : '',
       threadStatus(thread, this.nowMs),
       thread.settledOverride,
@@ -155,11 +171,16 @@ export struct ThreadList {
       if (this.searchOpen || this.query) {
         Row() {
           Image($r('app.media.ui_search')).width(18).height(18).margin({ left: Space.sm }).accessibilityLevel('no')
-          TextInput({ placeholder: '搜索会话、项目或消息', text: this.query })
+          TextInput({ placeholder: '搜索会话、项目或消息', text: this.query, controller: this.searchController })
             .constraintSize({ minHeight: 40 }).layoutWeight(1).fontSize(FontSize.body).backgroundColor(Color.Transparent)
             .fontColor($r('app.color.ink')).placeholderColor($r('app.color.placeholder')).padding({ left: 6, right: Space.xs })
-            .onChange((value: string) => this.onSearch(value)).accessibilityText('搜索会话').id('thread-search')
-            .onFocus(() => this.onSearchFocus(true)).onBlur(() => this.onSearchFocus(false))
+            .onChange((value: string, preview?: PreviewText) => {
+              this.onSearchComposingChange(!!(preview?.value));
+              this.onSearch(value);
+            }).accessibilityText('搜索会话').id('thread-search')
+            .onFocus(() => this.onSearchFocus(true))
+            .onBlur(() => { this.onSearchComposingChange(false); this.onSearchFocus(false); })
+            .onKeyPreIme((event: KeyEvent): boolean => this.onSearchKeyPreIme(event))
           Button({ type: ButtonType.Normal }) {
             Text(this.query ? '清除' : '取消').fontSize(FontSize.callout).fontWeight(Weight.medium).fontColor($r('app.color.ink'))
           }.constraintSize({ minHeight: 40 }).padding({ left: Space.sm, right: Space.sm }).backgroundColor(Color.Transparent)
@@ -238,7 +259,11 @@ export struct ThreadList {
             .padding({ left: Sizes.monogram + Space.xs })
         }
       }.width('100%').constraintSize({ minHeight: 44 }).padding({ left: Space.sm, right: Space.sm, top: 8, bottom: 8 }).borderRadius(16)
-        .backgroundColor(this.isSelected(thread) ? $r('app.color.card') : Color.Transparent)
+        .backgroundColor(this.isSelected(thread)
+          ? (this.splitMode ? $r('app.color.tab_bar_active') : $r('app.color.card'))
+          : (this.isKeyboardFocused(thread) ? $r('app.color.info_bg') : Color.Transparent))
+        .border(this.isKeyboardFocused(thread) ? { width: 2, color: $r('app.color.primary') } : { width: 0 })
+        .focusable(false)
         .accessibilityGroup(true).accessibilityText(this.rowA11y(thread))
         .onClick(() => this.onSelect(thread))
         .bindContextMenu(this.rowMenu(thread), ResponseType.LongPress)
@@ -282,8 +307,12 @@ export struct ThreadList {
             .padding({ left: Sizes.monogram + Space.xs })
         }
       }.width('100%').padding({ left: Space.sm, right: Space.sm, top: 10, bottom: 10 }).borderRadius(20)
-        .backgroundColor(this.isSelected(thread) ? $r('app.color.card') : Color.Transparent)
-        .opacity(this.cardOpacity(thread))
+        .backgroundColor(this.isSelected(thread)
+          ? (this.splitMode ? $r('app.color.tab_bar_active') : $r('app.color.card'))
+          : (this.isKeyboardFocused(thread) ? $r('app.color.info_bg') : Color.Transparent))
+        .border(this.isKeyboardFocused(thread) ? { width: 2, color: $r('app.color.primary') } : { width: 0 })
+        .opacity(this.isKeyboardFocused(thread) ? 1 : this.cardOpacity(thread))
+        .focusable(false)
         .accessibilityGroup(true).accessibilityText(this.rowA11y(thread))
         .onClick(() => this.onSelect(thread))
         .bindContextMenu(this.rowMenu(thread), ResponseType.LongPress)
@@ -369,11 +398,11 @@ export struct ThreadList {
   rowItem(thread: ScopedThread) {
     ListItem() {
       this.threadRow(thread)
-    }.padding({ left: Space.xs, right: Space.xs }).swipeAction({ end: this.swipeEnd(thread), edgeEffect: SwipeEdgeEffect.Spring })
+    }.focusable(false).padding({ left: Space.xs, right: Space.xs }).swipeAction({ end: this.swipeEnd(thread), edgeEffect: SwipeEdgeEffect.Spring })
   }
 
   build() {
-    List({ space: 0 }) {
+    List({ space: 0, scroller: this.listScroller }) {
       if (this.searchOpen || this.query || this.environmentFilter || this.projectFiltered) {
         ListItem() { this.header() }
       }
@@ -405,7 +434,7 @@ export struct ThreadList {
               AppButton({ label: '清除筛选', kind: 'secondary', onTap: () => this.onClearFilters() })
             } else {
               Text('还没有会话').fontSize(FontSize.headline).fontWeight(Weight.semibold)
-              Text('点右下角按钮，开始第一个任务。').fontSize(FontSize.callout).fontColor($r('app.color.muted'))
+              Text(this.splitMode ? '点左下角按钮，开始第一个任务。' : '点右下角按钮，开始第一个任务。').fontSize(FontSize.callout).fontColor($r('app.color.muted'))
             }
           }.width('100%').padding({ left: Space.lg, right: Space.lg, top: 64, bottom: Space.xl })
         }
@@ -457,6 +486,10 @@ export struct ThreadList {
         }
       }
     }.width('100%').layoutWeight(1).cachedCount(6).foregroundColor($r('app.color.ink'))
+      .id('thread-list-focus')
+      .focusable(true)
+      .focusBox({ strokeWidth: LengthMetrics.vp(0) })
+      .onKeyEvent((event: KeyEvent): boolean => this.onListKeyEvent(event))
       .contentStartOffset(Space.xs).contentEndOffset(this.bottomInset)
       .scrollBar(BarState.Off)
       .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })

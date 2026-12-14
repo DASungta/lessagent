@@ -2,7 +2,26 @@ import { peekShortcut, consumeShortcut } from '../services/ShortcutInbox';
 import { DraftDefaults, readDraftDefaults } from '../protocol/DraftDefaults';
 import { registerSharedFile } from '../services/ShareCache';
 import { AndroidDevicePanel } from '../components/AndroidDevicePanel';
-import { KeyboardCommands, KeyboardInput, KeyboardContext } from '../protocol/Keyboard';
+import { LengthMetrics } from '@kit.ArkUI';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import {
+  ChatSearchMatch,
+  chatMessageListIndex,
+  findChatSearchMatches,
+  isReservedAppShortcutKey,
+  KEY_ESCAPE,
+  KeyboardCommands,
+  KeyboardContext,
+  KeyboardFocusZone,
+  KeyboardInput,
+  parseJumpThreadAction,
+  resolveFocusedThreadEntry,
+  stepChatSearchIndex,
+  stepFocusedThreadEntry,
+  threadFocusKey,
+  VisibleThreadListEntry,
+  visibleThreadListEntries
+} from '../protocol/Keyboard';
 import { followUpDelivery } from '../protocol/Settings';
 import { DevicePickerPanel } from '../components/DevicePickerPanel';
 import { DevicePreviewPanel } from '../components/DevicePreviewPanel';
@@ -230,12 +249,26 @@ import {
   localModelFavorites,
   rememberThreadProject,
   saveWorkspacePreferences,
+  setDisplayOrientation,
   setHomeReviewSubTab,
   setLocalModelFavorite,
+  setSplitSidebarCollapsed,
   setWorkingShelfEnabled,
   subscribeWorkspacePrefs,
   workspacePrefs
 } from '../services/WorkspacePrefs';
+import {
+  applySavedDisplayOrientation,
+  toggleQuickOrientation,
+  updateFallbackRootArea
+} from '../services/WindowLayout';
+import {
+  CHAT_READING_MAX_WIDTH_VP,
+  resolveRailActiveTab,
+  resolveSheetHeight,
+  resolveSheetKind,
+  resolveSplitSidebarMode
+} from '../protocol/Layout';
 import { ThreadList } from '../components/ThreadList';
 import { ProjectPicker } from '../components/ProjectPicker';
 import { AddProjectPanel } from '../components/AddProjectPanel';
@@ -255,6 +288,7 @@ import { AppButton } from '../components/ui/AppButton';
 import { ProjectMonogram } from '../components/ui/ProjectMonogram';
 import { ProviderLogo } from '../components/ui/ProviderLogo';
 import { HomeBottomBar, HomeTab } from '../components/ui/HomeBottomBar';
+import { WorkspaceNavRail } from '../components/ui/WorkspaceNavRail';
 
 interface PreviewViewportPayload { _tag: string; width: number; height: number; }
 interface DeviceActionPayload { hostId: string; deviceId: string; type: string; value: string; }
@@ -326,7 +360,11 @@ interface WorkflowBadgeCandidate {
 @Component
 struct Index {
   private keyboard: KeyboardCommands = new KeyboardCommands();
+  private lastHandledKeyStamp: string = '';
   private composerController: TextAreaController = new TextAreaController();
+  private threadListScroller: Scroller = new Scroller();
+  private threadSearchController: TextInputController = new TextInputController();
+  private chatSearchController: TextInputController = new TextInputController();
   @State composerFocused: boolean = false;
   @State composerExpanded: boolean = false;
   @State composerRowWidth: number = 0;
@@ -335,7 +373,20 @@ struct Index {
   @State compactSlotWidth: number = 0;
   @State expandedModelSlotWidth: number = 0;
   @State searchFocused: boolean = false;
+  @State keyboardFocusZone: KeyboardFocusZone = 'list';
+  @State keyboardNavHighlight: boolean = false;
+  @State listFocusedThreadKey: string = '';
+  @State chatSearchOpen: boolean = false;
+  @State chatSearchFocused: boolean = false;
+  @State chatSearchQuery: string = '';
+  @State chatSearchIndex: number = -1;
+  @State chatSearchMatchCount: number = 0;
+  @State chatSearchActiveMessageId: string = '';
+  @State chatSearchMatchMap: Record<string, boolean> = {};
+  private chatSearchMatches: ChatSearchMatch[] = [];
   private composingText: boolean = false;
+  private searchComposingText: boolean = false;
+  private chatSearchComposingText: boolean = false;
   private composerPreviewText: string = '';
   private lastComposerEditorHeight: number = 0;
 
@@ -474,7 +525,19 @@ struct Index {
   @State anyEnvironmentLiveSynced: boolean = false;
   @State reconnectingCount: number = 0;
   @State offlineCount: number = 0;
-  @State settingsSection: string = '';
+  @State @Watch('onSettingsSectionChanged') settingsSection: string = '';
+  @StorageProp('t3WindowWidthVp') windowWidthVp: number = 0;
+  @StorageProp('t3WindowHeightVp') windowHeightVp: number = 0;
+  @StorageProp('t3SafeLeftVp') safeLeftVp: number = 0;
+  @StorageProp('t3SafeRightVp') safeRightVp: number = 0;
+  @StorageProp('t3IsLandscape') isLandscapeWindow: boolean = false;
+  @StorageProp('t3CompactHeight') compactHeightWindow: boolean = false;
+  @StorageProp('t3UsesSplitView') splitViewWindow: boolean = false;
+  @StorageProp('t3NavRailWidthVp') navRailWidthVp: number = 52;
+  @StorageProp('t3SidebarWidthVp') sidebarWidthVp: number = 260;
+  @StorageProp('t3DisplayOrientation') displayOrientation: string = 'auto';
+  @StorageProp('t3QuickOrientationOverride') quickOrientationOverride: string = '';
+  @StorageProp('t3SplitSidebarCollapsed') splitSidebarCollapsed: boolean = false;
   @State @Watch('onPageChanged') page: string = 'sessions';
   @State searchOpen: boolean = false;
   @State homeTabDetailOpen: boolean = false;
@@ -872,6 +935,10 @@ struct Index {
         this.textDrafts.delete(this.draftKey());
       }
       this.source.update(this.messages);
+      if (this.chatSearchOpen && this.chatSearchQuery && this.chatSearchQuery.trim() &&
+        typeof this.recomputeChatSearchMatches === 'function') {
+        this.recomputeChatSearchMatches(false);
+      }
       this.attachmentName = client.attachment?.name || '';
       this.unknown = !!client.recovery?.pendingId;
       this.canOperateChat = !this.draftMode && client.ready && !this.unknown && client.canScope('orchestration:operate') !== false;
@@ -1706,6 +1773,9 @@ struct Index {
       nowMs: this.nowMs, capabilities: this.threadCapabilities, sortOrder: this.threadSortOrder,
       selectedKey: this.selectedLocalId + ':' + this.threadId, workingShelfEnabled: workspacePrefs.workingShelfEnabled
     });
+    if (typeof this.keepListKeyboardFocusValid === 'function') {
+      this.keepListKeyboardFocusValid();
+    }
     if (this.snoozeTimer) { clearTimeout(this.snoozeTimer); this.snoozeTimer = 0; }
     let next = 0;
     for (const thread of this.scopedThreads) {
@@ -1720,29 +1790,410 @@ struct Index {
       }, Math.max(500, Math.min(next - this.nowMs + 100, 60000))) as number;
     }
   }
+  private readModifierKey(event: KeyEvent, name: string): boolean {
+    if (!event.getModifierKeyState) return false;
+    try {
+      return event.getModifierKeyState([name]);
+    } catch (_) {
+      try {
+        return event.getModifierKeyState([name.toLowerCase()]);
+      } catch (_e) {
+        return false;
+      }
+    }
+  }
+
+  private effectiveKeyboardFocusZone(): KeyboardFocusZone {
+    if (this.page === 'sessions') return 'list';
+    if (this.page === 'chat') {
+      if (this.searchFocused) return 'list';
+      if (this.composerFocused || this.chatSearchFocused) return 'chat';
+      if (this.usesSplitView() && this.keyboardFocusZone === 'list' && this.splitSidebarVisible()) {
+        return 'list';
+      }
+      return 'chat';
+    }
+    return 'list';
+  }
+
+  private visibleThreadEntries(): VisibleThreadListEntry[] {
+    return visibleThreadListEntries(this.shelves, {
+      query: this.threadQuery,
+      searchOpen: this.searchOpen,
+      hasFilters: !!(this.environmentFilter || this.projectFilterKey),
+      loading: this.homeThreadListLoading(),
+      selectedKey: (!this.usesSplitView() || this.page !== 'sessions') ? (this.selectedLocalId + ':' + this.threadId) : '',
+      workingShelfExpanded: this.workingExpanded,
+      snoozedShelfExpanded: this.snoozedExpanded,
+      settledShelfExpanded: this.settledExpanded,
+      settledLimit: this.settledLimit
+    });
+  }
+
+  private keepListKeyboardFocusValid(): void {
+    const entries = this.visibleThreadEntries();
+    if (entries.length === 0) {
+      this.listFocusedThreadKey = '';
+      return;
+    }
+    if (!this.listFocusedThreadKey && !this.keyboardNavHighlight && !this.searchFocused) return;
+    const activeKey = this.selectedLocalId && this.threadId ? threadFocusKey(this.selectedLocalId, this.threadId) : '';
+    const resolved = resolveFocusedThreadEntry(entries, this.listFocusedThreadKey, activeKey);
+    this.listFocusedThreadKey = resolved ? resolved.key : '';
+  }
+
+  private scrollThreadListTo(listIndex: number, delayed: boolean = false): void {
+    const run = (): void => {
+      if (!this.alive) return;
+      try {
+        this.threadListScroller.scrollToIndex(listIndex, true, ScrollAlign.AUTO);
+      } catch (_) {}
+    };
+    if (delayed) {
+      setTimeout(run, 50);
+    } else {
+      run();
+    }
+  }
+
+  private focusComposerSoon(): void {
+    setTimeout(() => {
+      if (!this.alive || this.page !== 'chat' || this.panelOpen || this.chatSearchOpen) return;
+      try {
+        this.getUIContext().getFocusController().requestFocus('composer-input');
+      } catch (_) {}
+    }, 60);
+  }
+
+  private focusThreadListSoon(): void {
+    setTimeout(() => {
+      if (!this.alive || this.panelOpen || this.searchFocused || this.chatSearchFocused || this.composerFocused) return;
+      const listVisible = this.page === 'sessions' || (this.usesSplitView() && this.page === 'chat' && this.splitSidebarVisible());
+      if (!listVisible) return;
+      try {
+        this.getUIContext().getFocusController().requestFocus('thread-list-focus');
+      } catch (_) {
+        try { this.getUIContext().getFocusController().requestFocus('keyboard-root'); } catch (_e) {}
+      }
+    }, 60);
+  }
+
+  private focusListSearchSoon(): void {
+    setTimeout(() => {
+      if (!this.alive || this.panelOpen || !this.searchOpen) return;
+      if (this.page !== 'sessions' && !(this.usesSplitView() && this.splitSidebarVisible())) return;
+      try {
+        this.getUIContext().getFocusController().requestFocus('thread-search');
+      } catch (_) {}
+    }, 60);
+  }
+
+  private focusChatSearchSoon(): void {
+    setTimeout(() => {
+      if (!this.alive || this.panelOpen || this.page !== 'chat' || !this.chatSearchOpen) return;
+      try {
+        this.getUIContext().getFocusController().requestFocus('chat-search-input');
+      } catch (_) {}
+    }, 60);
+  }
+
+  private openListSearchFromKeyboard(): void {
+    this.keyboard.reset();
+    this.closeChatSearch(false);
+    try { this.composerController.stopEditing(); } catch (_) {}
+    this.composerFocused = false;
+    this.composingText = false;
+    this.composerPreviewText = '';
+    if (this.usesSplitView() && this.page === 'chat') {
+      if (this.splitSidebarCollapsed) this.splitSidebarCollapsed = false;
+    } else if (this.page !== 'sessions') {
+      this.page = 'sessions';
+    }
+    this.keyboardFocusZone = 'list';
+    this.keyboardNavHighlight = true;
+    this.searchOpen = true;
+    this.keepListKeyboardFocusValid();
+    this.focusListSearchSoon();
+  }
+
+  private closeListSearchFromKeyboard(): void {
+    this.keyboard.reset();
+    try { this.threadSearchController.stopEditing(); } catch (_) {}
+    try { this.getUIContext().getFocusController().clearFocus(); } catch (_) {}
+    this.searchFocused = false;
+    this.searchComposingText = false;
+    this.searchOpen = false;
+    if (this.threadQuery) this.setThreadQuery('');
+    this.keyboardFocusZone = 'list';
+    this.keyboardNavHighlight = true;
+    const activeKey = this.selectedLocalId && this.threadId ? threadFocusKey(this.selectedLocalId, this.threadId) : '';
+    const resolved = resolveFocusedThreadEntry(this.visibleThreadEntries(), this.listFocusedThreadKey, activeKey);
+    this.listFocusedThreadKey = resolved ? resolved.key : '';
+    if (resolved) this.scrollThreadListTo(resolved.listIndex, true);
+    this.focusThreadListSoon();
+  }
+
+  private isChatSearchMatch(messageId: string): boolean {
+    return this.chatSearchOpen && this.chatSearchMatchMap[messageId] === true;
+  }
+
+  private resetChatSearch(): void {
+    this.chatSearchOpen = false;
+    this.chatSearchFocused = false;
+    this.chatSearchComposingText = false;
+    this.chatSearchQuery = '';
+    this.chatSearchMatches = [];
+    this.chatSearchMatchCount = 0;
+    this.chatSearchIndex = -1;
+    this.chatSearchActiveMessageId = '';
+    this.chatSearchMatchMap = {};
+  }
+
+  private openChatSearchFromKeyboard(): void {
+    if (this.page !== 'chat') return;
+    this.keyboard.reset();
+    this.clearInlineMention();
+    try { this.composerController.stopEditing(); } catch (_) {}
+    this.composerFocused = false;
+    this.composingText = false;
+    this.composerPreviewText = '';
+    this.keyboardFocusZone = 'chat';
+    this.keyboardNavHighlight = false;
+    this.chatSearchOpen = true;
+    if (this.chatSearchQuery.trim()) {
+      this.recomputeChatSearchMatches(true);
+    }
+    this.focusChatSearchSoon();
+  }
+
+  private closeChatSearch(refocusChat: boolean): void {
+    if (!this.chatSearchOpen && !this.chatSearchQuery) return;
+    try { this.chatSearchController.stopEditing(); } catch (_) {}
+    this.resetChatSearch();
+    if (refocusChat && this.page === 'chat') {
+      this.keyboardFocusZone = 'chat';
+      this.focusComposerSoon();
+    }
+  }
+
+  private updateChatSearch(value: string): void {
+    this.chatSearchQuery = value;
+    this.recomputeChatSearchMatches(true);
+  }
+
+  private recomputeChatSearchMatches(scrollToMatch: boolean): void {
+    const previousId = this.chatSearchActiveMessageId;
+    const matches = findChatSearchMatches(this.messages, this.chatSearchQuery);
+    this.chatSearchMatches = matches;
+    this.chatSearchMatchCount = matches.length;
+    const map: Record<string, boolean> = {};
+    for (const match of matches) {
+      map[match.messageId] = true;
+    }
+    this.chatSearchMatchMap = map;
+    if (matches.length === 0) {
+      this.chatSearchIndex = -1;
+      this.chatSearchActiveMessageId = '';
+      return;
+    }
+    const preserved = previousId ? matches.findIndex((item: ChatSearchMatch) => item.messageId === previousId) : -1;
+    const nextIndex = preserved >= 0 ? preserved : 0;
+    this.applyChatSearchMatch(nextIndex, scrollToMatch);
+  }
+
+  private applyChatSearchMatch(index: number, scrollToMatch: boolean): void {
+    if (index < 0 || index >= this.chatSearchMatches.length) {
+      this.chatSearchIndex = -1;
+      this.chatSearchActiveMessageId = '';
+      return;
+    }
+    this.chatSearchIndex = index;
+    const match = this.chatSearchMatches[index];
+    this.chatSearchActiveMessageId = match.messageId;
+    if (scrollToMatch) {
+      const targetIndex = chatMessageListIndex(match.messageIndex, !this.draftMode && this.hasMoreHistory);
+      try {
+        this.scroller.scrollToIndex(targetIndex, true, ScrollAlign.CENTER);
+      } catch (_) {}
+    }
+  }
+
+  private stepChatSearchMatch(delta: -1 | 1): void {
+    if (this.chatSearchMatches.length === 0) return;
+    const next = stepChatSearchIndex(this.chatSearchMatches.length, this.chatSearchIndex, delta);
+    this.applyChatSearchMatch(next, true);
+  }
+
+  private focusThreadListFromChat(): void {
+    this.keyboard.reset();
+    this.clearInlineMention();
+    this.closeChatSearch(false);
+    try { this.composerController.stopEditing(); } catch (_) {}
+    try { this.getUIContext().getFocusController().clearFocus(); } catch (_) {}
+    this.composerFocused = false;
+    this.composingText = false;
+    this.composerPreviewText = '';
+    if (this.sideThreadReturnStack.length > 0 || this.workflowThreadReturnTarget !== undefined ||
+      this.issueThreadReturnTarget !== undefined) {
+      void this.leaveChatOrReturnParent();
+      return;
+    }
+    const activeKey = this.selectedLocalId && this.threadId ? threadFocusKey(this.selectedLocalId, this.threadId) : '';
+    const switchingPage = !this.usesSplitView();
+    if (this.usesSplitView()) {
+      if (this.splitSidebarCollapsed) {
+        this.splitSidebarCollapsed = false;
+      }
+    } else {
+      this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
+      this.issueNavEpoch = (this.issueNavEpoch || 0) + 1;
+      this.workflowReturnPage = 'workflows';
+      this.page = 'sessions';
+    }
+    this.keyboardFocusZone = 'list';
+    this.keyboardNavHighlight = true;
+    const resolved = resolveFocusedThreadEntry(this.visibleThreadEntries(), activeKey || this.listFocusedThreadKey, activeKey);
+    this.listFocusedThreadKey = resolved ? resolved.key : '';
+    if (resolved) this.scrollThreadListTo(resolved.listIndex, switchingPage);
+    this.focusThreadListSoon();
+  }
+
+  private stepThreadListSelection(delta: -1 | 1): void {
+    const entries = this.visibleThreadEntries();
+    if (entries.length === 0) return;
+    const activeKey = this.selectedLocalId && this.threadId ? threadFocusKey(this.selectedLocalId, this.threadId) : '';
+    const next = stepFocusedThreadEntry(entries, this.listFocusedThreadKey, delta, activeKey);
+    if (!next) return;
+    this.keyboardFocusZone = 'list';
+    this.keyboardNavHighlight = true;
+    this.listFocusedThreadKey = next.key;
+    this.scrollThreadListTo(next.listIndex, false);
+  }
+
+  private openThreadFromKeyboard(thread: ScopedThread): void {
+    this.keyboard.reset();
+    try { this.threadSearchController.stopEditing(); } catch (_) {}
+    this.searchFocused = false;
+    this.searchComposingText = false;
+    this.closeChatSearch(false);
+    this.sideThreadReturnStack = [];
+    this.workflowThreadReturnTarget = undefined;
+    this.issueThreadReturnTarget = undefined;
+    this.workflowReturnPage = 'workflows';
+    this.pendingScrollRestore = undefined;
+    this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
+    this.issueNavEpoch = (this.issueNavEpoch || 0) + 1;
+    this.listFocusedThreadKey = threadFocusKey(thread.localId, thread.id);
+    this.keyboardFocusZone = 'chat';
+    this.keyboardNavHighlight = false;
+    if (this.page === 'chat' && !this.draftMode && this.selectedLocalId === thread.localId && this.threadId === thread.id) {
+      this.focusComposerSoon();
+      return;
+    }
+    void this.openScopedThread(thread).then((opened: boolean) => {
+      if (opened && this.alive && this.page === 'chat') {
+        this.focusComposerSoon();
+      }
+    });
+  }
+
+  private openFocusedListThread(): void {
+    const entries = this.visibleThreadEntries();
+    if (entries.length === 0) return;
+    const activeKey = this.selectedLocalId && this.threadId ? threadFocusKey(this.selectedLocalId, this.threadId) : '';
+    const target = resolveFocusedThreadEntry(entries, this.listFocusedThreadKey, activeKey);
+    if (!target) return;
+    this.openThreadFromKeyboard(target.thread);
+  }
+
+  private jumpToVisibleThread(index: number): void {
+    const entries = this.visibleThreadEntries();
+    if (index < 0 || index >= entries.length) return;
+    this.openThreadFromKeyboard(entries[index].thread);
+  }
+
   private keyboardEvent(event: KeyEvent, beforeIme: boolean): boolean {
-    if (!beforeIme && this.composerFocused) return false;
-    if (!event.getModifierKeyState) { this.keyboard.reset(); return false; }
-    const input: KeyboardInput = { keyCode: event.keyCode, down: event.type === KeyType.Down,
-      keyboard: event.keySource === KeySource.Keyboard, deviceId: event.deviceId,
-      ctrl: event.getModifierKeyState(['ctrl']), alt: event.getModifierKeyState(['alt']), shift: event.getModifierKeyState(['shift']) };
-    const context: KeyboardContext = { foreground: this.appForeground, composing: this.composingText,
-      textFocused: this.composerFocused || this.searchFocused, composerFocused: this.composerFocused && this.page === 'chat',
-      blocked: this.panelOpen || !['sessions', 'chat'].includes(this.page) || this.actions.length > 0,
-      busy: this.busy, unknownSubmission: this.unknown,
-      canSend: this.ready && (this.prompt.trim().length > 0 || this.attachments.length > 0),
-      canSearch: this.loaded && (this.ready || this.scopedThreads.length > 0), canNewTask: this.ready, canBack: this.page === 'chat' };
+    const stamp = event.timestamp > 0 ? (event.timestamp + ':' + event.keyCode + ':' + event.type) : '';
+    if (stamp && stamp === this.lastHandledKeyStamp) return false;
+    if (!beforeIme && (this.composerFocused || this.searchFocused || this.chatSearchFocused)) return false;
+    if (stamp) this.lastHandledKeyStamp = stamp;
+    const input: KeyboardInput = {
+      keyCode: event.keyCode,
+      down: event.type === KeyType.Down,
+      keyboard: event.keySource === KeySource.Keyboard || event.keySource === KeySource.Unknown,
+      deviceId: event.deviceId,
+      ctrl: this.readModifierKey(event, 'Ctrl'),
+      alt: this.readModifierKey(event, 'Alt'),
+      shift: this.readModifierKey(event, 'Shift'),
+      meta: event.metaKey === 1
+    };
+    const listVisible = this.page === 'sessions' || (this.usesSplitView() && this.page === 'chat' && this.splitSidebarVisible());
+    const context: KeyboardContext = {
+      foreground: this.appForeground,
+      composing: this.composingText || this.searchComposingText || this.chatSearchComposingText,
+      textFocused: this.composerFocused || this.searchFocused || this.chatSearchFocused,
+      composerFocused: this.composerFocused && this.page === 'chat',
+      searchFocused: this.searchFocused,
+      listSearchOpen: this.searchOpen || this.threadQuery.length > 0,
+      chatSearchOpen: this.chatSearchOpen && this.page === 'chat',
+      chatSearchFocused: this.chatSearchFocused && this.page === 'chat',
+      focusZone: this.effectiveKeyboardFocusZone(),
+      panelOpen: this.panelOpen,
+      mentionOpen: this.inlineMentionTrigger !== undefined && this.composerFocused && this.page === 'chat',
+      blocked: !this.privacyAccepted || !['sessions', 'chat'].includes(this.page),
+      busy: this.busy,
+      unknownSubmission: this.unknown,
+      canSend: this.ready && this.actions.length === 0 &&
+        (this.prompt.trim().length > 0 || this.attachments.length > 0 || this.draftContext.length > 0),
+      canSearch: this.loaded && (this.ready || this.scopedThreads.length > 0),
+      canSearchChat: this.page === 'chat',
+      canListNavigate: listVisible,
+      canJumpThread: this.loaded && (this.ready || this.scopedThreads.length > 0),
+      canNewTask: this.ready,
+      canBack: this.page === 'chat',
+      canToggleSidebar: this.usesSplitView() && this.splitSidebarMode() !== 'none' && !this.isSplitRootWithoutDetail()
+    };
     const action = this.keyboard.handle(input, context);
-    if (!action) return false;
+    if (input.down && (action || input.keyCode === KEY_ESCAPE || input.meta || input.ctrl)) {
+      hilog.info(0x0000, 'T3Keyboard', 'code=%{public}d src=%{public}d meta=%{public}d ctrl=%{public}d preIme=%{public}s zone=%{public}s page=%{public}s action=%{public}s',
+        input.keyCode, Number(event.keySource), input.meta ? 1 : 0, input.ctrl ? 1 : 0,
+        String(beforeIme), String(context.focusZone || ''), this.page, action || 'none');
+    }
+    if (!action) {
+      if (input.keyCode === KEY_ESCAPE && !input.down && !context.composing && ['sessions', 'chat'].includes(this.page)) {
+        event.stopPropagation();
+        return true;
+      }
+      if (beforeIme && input.keyboard && input.down && !context.composing && !context.panelOpen &&
+        this.keyboard.hasPrimaryModifier(input) && isReservedAppShortcutKey(input.keyCode)) {
+        event.stopPropagation();
+        return true;
+      }
+      return false;
+    }
     event.stopPropagation();
+    if (action === 'consume-escape') return true;
+    const jumpIndex = parseJumpThreadAction(action);
+    if (jumpIndex >= 0) {
+      this.jumpToVisibleThread(jumpIndex);
+      return true;
+    }
     if (action === 'send') { void this.send(); }
     else if (action === 'new-task') { void this.startNewTask(); }
-    else if (action === 'back') this.onBackPress();
-    else if (action === 'search') {
-      this.page = 'sessions';
-      this.searchOpen = true;
-      setTimeout(() => { if (this.alive && this.page === 'sessions') this.getUIContext().getFocusController().requestFocus('thread-search'); }, 0);
-    }
+    else if (action === 'dismiss-panel') { this.onBackPress(); }
+    else if (action === 'close-mention') { this.clearInlineMention(); }
+    else if (action === 'close-chat-search') { this.closeChatSearch(true); }
+    else if (action === 'close-list-search') { this.closeListSearchFromKeyboard(); }
+    else if (action === 'focus-list') { this.focusThreadListFromChat(); }
+    else if (action === 'back') { this.onBackPress(); }
+    else if (action === 'search-list') { this.openListSearchFromKeyboard(); }
+    else if (action === 'search-chat') { this.openChatSearchFromKeyboard(); }
+    else if (action === 'chat-search-next') { this.stepChatSearchMatch(1); }
+    else if (action === 'chat-search-prev') { this.stepChatSearchMatch(-1); }
+    else if (action === 'list-down') { this.stepThreadListSelection(1); }
+    else if (action === 'list-up') { this.stepThreadListSelection(-1); }
+    else if (action === 'list-open') { this.openFocusedListThread(); }
+    else if (action === 'toggle-sidebar') { this.toggleSplitSidebar(); }
     return true;
   }
   private notificationCandidates(): NotificationEnvironmentCandidate[] {
@@ -2568,6 +3019,7 @@ struct Index {
     if (!this.projectGroups.some((group: ProjectGroup) => group.key === this.overviewGroupKey)) {
       this.overviewGroupKey = this.projectGroups[0]?.key || '';
     }
+    if (this.usesSplitView()) this.settingsSection = '';
     this.page = 'project-overview';
   }
   private openArchive(): void {
@@ -2575,6 +3027,7 @@ struct Index {
       entry.environmentId === this.archiveEnvironmentId && !entry.deleting)) {
       this.archiveEnvironmentId = '';
     }
+    if (this.usesSplitView()) this.settingsSection = '';
     this.page = 'archive';
     void this.loadArchive();
   }
@@ -3173,6 +3626,9 @@ struct Index {
     client.bindDraftAttachments(client.draftScope);
     this.branches = []; this.branchesLoading = false; this.commandPanel = '';
     this.messages = []; this.source.update([]); this.actions = []; this.feedbackItems = [];
+    if (typeof this.resetChatSearch === 'function') this.resetChatSearch();
+    this.keyboardFocusZone = 'chat';
+    this.keyboardNavHighlight = false;
     this.mcpSignInNotices = []; this.mcpAppEntries = []; this.tools = []; this.linkItems = [];
     if (this.fullscreenMcpApp) {
       this.fullscreenMcpApp = undefined;
@@ -4604,6 +5060,7 @@ struct Index {
     this.canRetryAttachment = this.picker.canRetry();
     const targetKey = this.selectedLocalId + ':' + id;
     if (targetKey !== this.renderedThreadKey) {
+      if (typeof this.resetChatSearch === 'function') this.resetChatSearch();
       this.messages = [];
       this.source.update([]);
       this.actions = [];
@@ -4641,6 +5098,9 @@ struct Index {
     this.prompt = this.textDrafts.get(this.draftKey()) || '';
     this.draftContext = (this.contextDrafts.get(this.draftKey()) || []).slice();
     this.page = 'chat'; this.showTools = false; this.panelOpen = false;
+    this.keyboardFocusZone = 'chat';
+    this.keyboardNavHighlight = false;
+    this.listFocusedThreadKey = targetKey;
     this.ensureBrowserPreviewWatch();
     this.refreshFloatingCapsule();
     this.busy = true;
@@ -6429,6 +6889,18 @@ struct Index {
       void this.leaveLinkedThreadPage();
       return true;
     }
+    if (this.page === 'chat' && this.chatSearchOpen) {
+      this.chatSearchOpen = false;
+      this.chatSearchFocused = false;
+      this.chatSearchComposingText = false;
+      this.chatSearchQuery = '';
+      this.chatSearchMatches = [];
+      this.chatSearchMatchCount = 0;
+      this.chatSearchIndex = -1;
+      this.chatSearchActiveMessageId = '';
+      this.chatSearchMatchMap = {};
+      return true;
+    }
     if (this.page === 'chat') {
       if (this.sideThreadReturnStack && this.sideThreadReturnStack.length > 0) {
         void this.returnToParentThread();
@@ -6459,10 +6931,30 @@ struct Index {
         this.page = target.returnPage;
         return true;
       }
+      if (typeof this.usesSplitView === 'function' && this.usesSplitView() &&
+        typeof this.focusThreadListFromChat === 'function') {
+        if (this.composerFocused || this.keyboardFocusZone !== 'list') {
+          this.focusThreadListFromChat();
+          return true;
+        }
+      }
       this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
       this.issueNavEpoch = (this.issueNavEpoch || 0) + 1;
       this.workflowReturnPage = 'workflows';
       this.page = 'sessions';
+      if (typeof this.focusThreadListFromChat === 'function' && (!this.usesSplitView || !this.usesSplitView())) {
+        try { this.composerController.stopEditing(); } catch (_) {}
+        this.composerFocused = false;
+        this.composingText = false;
+        this.composerPreviewText = '';
+        this.keyboardFocusZone = 'list';
+        this.keyboardNavHighlight = true;
+        const activeKey = this.selectedLocalId && this.threadId ? threadFocusKey(this.selectedLocalId, this.threadId) : '';
+        const resolved = resolveFocusedThreadEntry(this.visibleThreadEntries(), activeKey || this.listFocusedThreadKey, activeKey);
+        this.listFocusedThreadKey = resolved ? resolved.key : '';
+        if (resolved) this.scrollThreadListTo(resolved.listIndex, true);
+        this.focusThreadListSoon();
+      }
       return true;
     }
     if (this.page === 'settings') { this.page = 'sessions'; return true; }
@@ -6648,6 +7140,8 @@ struct Index {
     if (!this.appForeground) {
       this.keyboard.reset();
       this.composingText = false;
+      this.searchComposingText = false;
+      this.chatSearchComposingText = false;
       this.stopClockTimer();
       if (this.snoozeTimer) { clearTimeout(this.snoozeTimer); this.snoozeTimer = 0; }
       this.ensureDeviceWatch();
@@ -9610,19 +10104,24 @@ struct Index {
           }
         }
         Blank()
-      }.layoutWeight(1).width('100%').padding({ bottom: 88 })
+      }.layoutWeight(1).width('100%').padding({ bottom: this.usesSplitView() ? Space.md : 88 })
     } else {
       ThreadList({
         shelves: this.shelves, query: this.threadQuery, searchHits: this.threadSearchHits,
         turnable: this.turnableThreads, capabilities: this.threadCapabilities,
-        selectedKey: this.selectedLocalId + ':' + this.threadId,
+        selectedKey: (!this.usesSplitView() || this.page !== 'sessions') ? (this.selectedLocalId + ':' + this.threadId) : '',
         nowMs: this.nowMs, environmentEntries: this.environmentEntries,
         environmentFilter: this.environmentFilter, projectFiltered: !!this.projectFilterKey, projectFilterLabel: this.projectFilterLabel,
         loading: this.homeThreadListLoading(), workingShelfExpanded: this.workingExpanded,
         snoozedShelfExpanded: this.snoozedExpanded, settledShelfExpanded: this.settledExpanded,
         settledLimit: this.settledLimit,
         searchOpen: this.searchOpen,
-        bottomInset: 88,
+        bottomInset: this.usesSplitView() ? Space.md : 88,
+        splitMode: this.usesSplitView(),
+        keyboardFocusedKey: this.listFocusedThreadKey,
+        keyboardListActive: (this.keyboardNavHighlight || this.searchFocused) && this.effectiveKeyboardFocusZone() === 'list' && !this.panelOpen,
+        listScroller: this.threadListScroller,
+        searchController: this.threadSearchController,
         onSelect: (thread: ScopedThread) => {
           this.sideThreadReturnStack = [];
           this.workflowThreadReturnTarget = undefined;
@@ -9631,6 +10130,9 @@ struct Index {
           this.pendingScrollRestore = undefined;
           this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
           this.issueNavEpoch = (this.issueNavEpoch || 0) + 1;
+          this.listFocusedThreadKey = threadFocusKey(thread.localId, thread.id);
+          this.keyboardFocusZone = 'chat';
+          this.keyboardNavHighlight = false;
           void this.openScopedThread(thread);
         },
         onAction: (thread: ScopedThread, action: string) => { void this.threadAction(thread, action); },
@@ -9646,8 +10148,24 @@ struct Index {
         onFilterProject: () => this.openPanel('filter'),
         onClearFilters: () => { void this.filterEnvironment(0); },
         onSearch: (value: string) => this.setThreadQuery(value),
-        onSearchFocus: (focused: boolean) => { this.searchFocused = focused; this.keyboard.reset(); },
-        onCloseSearch: () => { this.searchOpen = false; this.searchFocused = false; if (this.threadQuery) this.setThreadQuery(''); },
+        onSearchFocus: (focused: boolean) => {
+          this.searchFocused = focused;
+          if (focused) {
+            this.keyboardFocusZone = 'list';
+            this.keepListKeyboardFocusValid();
+          }
+          this.keyboard.reset();
+        },
+        onSearchComposingChange: (composing: boolean) => { this.searchComposingText = composing; },
+        onSearchKeyPreIme: (event: KeyEvent): boolean => this.keyboardEvent(event, true),
+        onListKeyEvent: (event: KeyEvent): boolean => this.keyboardEvent(event, false),
+        onCloseSearch: () => {
+          try { this.threadSearchController.stopEditing(); } catch (_) {}
+          this.searchOpen = false;
+          this.searchFocused = false;
+          this.searchComposingText = false;
+          if (this.threadQuery) this.setThreadQuery('');
+        },
         onNewTask: () => { void this.startNewTask(); },
         onSettings: () => this.openSettings(),
         onAddProject: () => this.openAddProject('choose-project'),
@@ -9918,7 +10436,83 @@ struct Index {
   }
 
   @Builder
+  chatSearchBar() {
+    Column() {
+      Row({ space: Space.xxs }) {
+        Image($r('app.media.ui_search')).width(16).height(16).margin({ left: Space.sm }).opacity(0.75).accessibilityLevel('no')
+        TextInput({ placeholder: '搜索当前会话消息', text: this.chatSearchQuery, controller: this.chatSearchController })
+          .id('chat-search-input')
+          .layoutWeight(1)
+          .constraintSize({ minHeight: 38 })
+          .fontSize(FontSize.callout)
+          .fontColor($r('app.color.ink'))
+          .placeholderColor($r('app.color.placeholder'))
+          .backgroundColor(Color.Transparent)
+          .padding({ left: 4, right: 4 })
+          .accessibilityText('搜索当前会话消息')
+          .onChange((value: string, preview?: PreviewText) => {
+            this.chatSearchComposingText = !!(preview?.value);
+            this.updateChatSearch(value);
+          })
+          .onFocus(() => {
+            this.chatSearchFocused = true;
+            this.keyboardFocusZone = 'chat';
+            this.keyboardNavHighlight = false;
+            this.keyboard.reset();
+          })
+          .onBlur(() => {
+            this.chatSearchFocused = false;
+            this.chatSearchComposingText = false;
+            this.keyboard.reset();
+          })
+          .onKeyPreIme((event: KeyEvent): boolean => this.keyboardEvent(event, true))
+        if (this.chatSearchQuery.trim()) {
+          Text(this.chatSearchMatchCount > 0 ? ((this.chatSearchIndex + 1) + '/' + this.chatSearchMatchCount) : '0/0')
+            .fontSize(FontSize.caption)
+            .fontFamily('monospace')
+            .fontColor(this.chatSearchMatchCount > 0 ? $r('app.color.ink') : $r('app.color.muted'))
+            .padding({ left: 2, right: 2 })
+        }
+        Button({ type: ButtonType.Normal }) {
+          Image($r('app.media.ui_down')).width(16).height(16).rotate({ angle: 180 })
+            .opacity(this.chatSearchMatchCount > 0 ? 0.9 : 0.3).accessibilityLevel('no')
+        }
+          .width(34).height(34).backgroundColor(Color.Transparent).borderRadius(Radius.button)
+          .enabled(this.chatSearchMatchCount > 0)
+          .accessibilityText('上一条匹配')
+          .onClick(() => this.stepChatSearchMatch(-1))
+        Button({ type: ButtonType.Normal }) {
+          Image($r('app.media.ui_down')).width(16).height(16).opacity(this.chatSearchMatchCount > 0 ? 0.9 : 0.3).accessibilityLevel('no')
+        }
+          .width(34).height(34).backgroundColor(Color.Transparent).borderRadius(Radius.button)
+          .enabled(this.chatSearchMatchCount > 0)
+          .accessibilityText('下一条匹配')
+          .onClick(() => this.stepChatSearchMatch(1))
+        Button({ type: ButtonType.Normal }) {
+          Image($r('app.media.ui_close')).width(15).height(15).opacity(0.8).accessibilityLevel('no')
+        }
+          .width(34).height(34).backgroundColor(Color.Transparent).borderRadius(Radius.button)
+          .accessibilityText('关闭会话内搜索')
+          .onClick(() => this.closeChatSearch(true))
+      }
+        .width('100%')
+        .constraintSize({ maxWidth: this.usesSplitView() ? CHAT_READING_MAX_WIDTH_VP : '100%' })
+        .backgroundColor($r('app.color.group'))
+        .borderRadius(Radius.button)
+        .border({ width: Sizes.hairline, color: $r('app.color.border') })
+        .padding({ right: Space.xxs })
+        .alignItems(VerticalAlign.Center)
+    }
+      .width('100%')
+      .padding({ left: Space.md, right: Space.md, top: Space.xs, bottom: Space.xxs })
+      .alignItems(HorizontalAlign.Center)
+  }
+
+  @Builder
   chatPage() {
+    if (this.chatSearchOpen) {
+      this.chatSearchBar()
+    }
     if (this.draftMode) {
       Column({ space: Space.xs }) {
         Row({ space: Space.xs }) {
@@ -9984,7 +10578,7 @@ struct Index {
             .accessibilityDescription('选择新工作树包含的关联仓库')
             .onClick(() => this.openComposerCommand('repositories'))
         }
-      }.width('100%').padding({ left: Space.md, right: Space.md, top: Space.sm, bottom: Space.xs })
+      }.width('100%').padding({ left: Space.md, right: Space.md, top: this.compactHeightWindow ? Space.xs : Space.sm, bottom: this.compactHeightWindow ? 2 : Space.xs })
     }
     Stack({ alignContent: Alignment.Bottom }) {
       List({ space: 14, scroller: this.scroller }) {
@@ -10061,6 +10655,14 @@ struct Index {
                 }
               })
             }.width('100%')
+              .padding(this.isChatSearchMatch(message.id) ? Space.xs : 0)
+              .backgroundColor(this.chatSearchActiveMessageId === message.id
+                ? $r('app.color.warning_bg')
+                : (this.isChatSearchMatch(message.id) ? $r('app.color.info_bg') : Color.Transparent))
+              .borderRadius(this.isChatSearchMatch(message.id) ? Radius.card : 0)
+              .border(this.chatSearchActiveMessageId === message.id
+                ? { width: 1.5, color: $r('app.color.warning') }
+                : (this.isChatSearchMatch(message.id) ? { width: 1, color: $r('app.color.primary') } : { width: 0 }))
               .bindContextMenu(this.messageMenu(message), ResponseType.LongPress)
             if (message.role === 'user' && !this.draftMode) {
               MessageWorkSlot({
@@ -10428,6 +11030,7 @@ struct Index {
         }
       }
       }.width('100%').height('100%').cachedCount(2)
+        .constraintSize({ maxWidth: this.usesSplitView() ? CHAT_READING_MAX_WIDTH_VP : '100%' })
         .padding({ left: Space.md, right: Space.md })
         .contentStartOffset(Space.xs)
         .contentEndOffset(this.floatingCapsule.visible ? 56 : Space.sm)
@@ -10759,7 +11362,12 @@ struct Index {
               this.syncInlineMention(this.prompt, selectionStart, selectionEnd);
             }
           })
-          .onFocus(() => { this.composerFocused = true; this.keyboard.reset(); })
+          .onFocus(() => {
+            this.composerFocused = true;
+            this.keyboardFocusZone = 'chat';
+            this.keyboardNavHighlight = false;
+            this.keyboard.reset();
+          })
           .onBlur(() => { this.composerFocused = false; this.composingText = false; this.composerPreviewText = ''; this.keyboard.reset(); })
           .onKeyPreIme((event: KeyEvent): boolean => this.keyboardEvent(event, true))
           .onAreaChange((_, area: Area) => {
@@ -10793,7 +11401,11 @@ struct Index {
           this.syncComposerExpanded();
         }
       })
-    }.margin({ left: Space.sm, right: Space.sm, top: Space.xxs, bottom: this.composerFocused ? Space.xs : Space.sm })
+    }.margin({ left: Space.sm, right: Space.sm, top: Space.xxs, bottom: this.composerFocused || this.compactHeightWindow ? Space.xs : Space.sm })
+      .constraintSize({
+        maxWidth: this.usesSplitView() ? CHAT_READING_MAX_WIDTH_VP : '100%',
+        maxHeight: this.compactHeightWindow ? 148 : '100%'
+      })
       .backgroundColor($r('app.color.group')).borderRadius(Radius.composer)
       .border({ width: 1, color: $r('app.color.border') })
       .clip(true)
@@ -11093,6 +11705,7 @@ struct Index {
   }
 
   private showHomeBottomBar(): boolean {
+    if (this.splitViewWindow === true) return false;
     return (this.page === 'sessions' && !this.searchFocused) ||
       (this.page === 'home-pulls' && !this.homeTabDetailOpen) ||
       (this.page === 'home-issues' && !this.homeTabDetailOpen) ||
@@ -11210,10 +11823,259 @@ struct Index {
     }
     this.searchOpen = true;
     setTimeout(() => {
-      if (this.alive && this.page === 'sessions' && this.searchOpen) {
+      if (this.alive && (this.page === 'sessions' || this.splitSidebarVisible()) && this.searchOpen) {
         try { this.getUIContext().getFocusController().requestFocus('thread-search'); } catch (_) {}
       }
     }, 50);
+  }
+
+  private usesSplitView(): boolean {
+    return this.splitViewWindow === true;
+  }
+
+  private splitSidebarMode(): 'sessions' | 'workflows' | 'settings' | 'none' {
+    return resolveSplitSidebarMode(this.page, this.workflowReturnPage, this.linkedThreadReturnPage);
+  }
+
+  private isSplitRootWithoutDetail(): boolean {
+    return this.page === 'sessions' ||
+      this.page === 'workflows' ||
+      (this.page === 'settings' && !this.settingsSection);
+  }
+
+  private splitSidebarVisible(): boolean {
+    if (!this.usesSplitView()) return false;
+    if (this.splitSidebarMode() === 'none') return false;
+    if (this.isSplitRootWithoutDetail()) return true;
+    return !this.splitSidebarCollapsed;
+  }
+
+  private onSettingsSectionChanged(): void {
+    if (this.usesSplitView() && this.settingsSection &&
+      (this.page === 'project-overview' || this.page === 'archive' || this.page === 'project-issues')) {
+      this.page = 'settings';
+    }
+  }
+
+  private toggleSplitSidebar(): void {
+    const next = !this.splitSidebarCollapsed;
+    this.splitSidebarCollapsed = next;
+    void setSplitSidebarCollapsed(next).catch(() => {});
+  }
+
+  private toggleOrientationQuick(): void {
+    void toggleQuickOrientation().catch(() => {});
+  }
+
+  private selectOrientationMode(mode: string): void {
+    void setDisplayOrientation(mode).catch(() => {});
+    void applySavedDisplayOrientation(mode).catch(() => {});
+  }
+
+  private sheetPreferType(): SheetType {
+    const kind = resolveSheetKind(this.panel, this.usesSplitView());
+    if (kind === 'side') return SheetType.SIDE;
+    if (kind === 'center') return SheetType.CENTER;
+    return SheetType.BOTTOM;
+  }
+
+  private latestQuickResumeThread(): ScopedThread | undefined {
+    if (this.shelves.pinned.length > 0) return this.shelves.pinned[0];
+    if (this.shelves.active.length > 0) return this.shelves.active[0];
+    if (this.shelves.working.length > 0) return this.shelves.working[0];
+    if (this.shelves.settled.length > 0) return this.shelves.settled[0];
+    return undefined;
+  }
+
+  @Builder
+  orientationQuickMenu() {
+    Menu() {
+      MenuItem({ content: (this.displayOrientation === 'auto' && !this.quickOrientationOverride ? '✓ ' : '') + '跟随系统旋转' })
+        .onClick(() => this.selectOrientationMode('auto'))
+      MenuItem({ content: (this.displayOrientation === 'landscape' ? '✓ ' : '') + '锁定横屏' })
+        .onClick(() => this.selectOrientationMode('landscape'))
+      MenuItem({ content: (this.displayOrientation === 'portrait' ? '✓ ' : '') + '锁定竖屏' })
+        .onClick(() => this.selectOrientationMode('portrait'))
+    }
+  }
+
+  @Builder
+  orientationQuickButton() {
+    Stack({ alignContent: Alignment.TopEnd }) {
+      IconButton({
+        icon: $r('app.media.ui_rotate'),
+        label: this.isLandscapeWindow ? '切换竖屏，长按选择方向模式' : '切换横屏视图，长按选择方向模式',
+        onTap: () => this.toggleOrientationQuick()
+      })
+      if (this.displayOrientation !== 'auto' || this.quickOrientationOverride !== '') {
+        Circle().width(6).height(6).fill($r('app.color.primary')).margin({ top: 7, right: 7 })
+          .hitTestBehavior(HitTestMode.None)
+      }
+    }
+    .bindContextMenu(this.orientationQuickMenu(), ResponseType.LongPress)
+  }
+
+  @Builder
+  sessionsPaneView() {
+    Column() {
+      Row({ space: 2 }) {
+        Button({ type: ButtonType.Normal }) {
+          if (this.homeShowReconnectingHeader()) {
+            Row({ space: 6 }) {
+              LoadingProgress().width(16).height(16).color($r('app.color.muted'))
+              Text(this.homeConnectionLabel())
+                .fontSize(this.usesSplitView() ? FontSize.body : FontSize.headline).fontWeight(Weight.semibold).fontColor($r('app.color.muted'))
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+            }.width('100%').justifyContent(FlexAlign.Start).alignItems(VerticalAlign.Center)
+          } else if (this.homeShowOfflineHeader()) {
+            Row({ space: 6 }) {
+              Circle().width(7).height(7).fill($r('app.color.warning'))
+              Text(this.homeConnectionLabel())
+                .fontSize(this.usesSplitView() ? FontSize.body : FontSize.headline).fontWeight(Weight.semibold).fontColor($r('app.color.muted'))
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+            }.width('100%').justifyContent(FlexAlign.Start).alignItems(VerticalAlign.Center)
+          } else {
+            Row({ space: 0 }) {
+              Text('Less').fontSize(this.usesSplitView() ? FontSize.headline : FontSize.title).fontWeight(Weight.bold).fontColor($r('app.color.ink'))
+              Text('Agent').fontSize(this.usesSplitView() ? FontSize.headline : FontSize.title).fontWeight(Weight.regular).fontColor($r('app.color.muted'))
+            }.width('100%').justifyContent(FlexAlign.Start).alignItems(VerticalAlign.Center)
+          }
+        }.layoutWeight(1).constraintSize({ minHeight: Sizes.iconHit }).padding({ left: Space.xxs, right: Space.xxs })
+          .backgroundColor(Color.Transparent)
+          .accessibilityText((this.homeShowReconnectingHeader() || this.homeShowOfflineHeader())
+            ? (this.homeConnectionLabel() + '，管理环境') : 'LessAgent，管理环境')
+          .onClick(() => this.openPanel('server'))
+        if (!this.usesSplitView()) {
+          this.orientationQuickButton()
+        }
+        IconButton({ icon: $r('app.media.ui_search'), label: '搜索会话', onTap: () => this.toggleHomeSearch() })
+        Stack({ alignContent: Alignment.TopEnd }) {
+          IconButton({ icon: $r('app.media.ui_filter'),
+            label: (this.environmentFilter || this.projectFilterKey) ? '筛选环境与项目，已启用' : '筛选环境与项目',
+            onTap: () => this.openPanel('filter') })
+          if (this.environmentFilter || this.projectFilterKey) {
+            Circle().width(6).height(6).fill($r('app.color.primary')).margin({ top: 7, right: 7 })
+              .hitTestBehavior(HitTestMode.None)
+          }
+        }
+      }.width('100%').constraintSize({ minHeight: this.compactHeightWindow ? 48 : Sizes.topBar })
+        .padding({ left: this.usesSplitView() ? Space.sm : Space.md, right: Space.xs })
+        .alignItems(VerticalAlign.Center)
+      Column() {
+        if (this.showHomeStatusBanner()) {
+          Text(this.status).fontSize(FontSize.caption).lineHeight(LineHeight.caption)
+            .fontColor($r('app.color.muted')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%').padding({ left: Space.md, right: Space.md, top: Space.sm, bottom: Space.xxs })
+            .accessibilityText('状态：' + this.status).onClick(() => this.openPanel('server'))
+        }
+        this.sessionsPage()
+      }.width('100%').layoutWeight(1).backgroundColor($r('app.color.screen'))
+        .borderRadius(this.usesSplitView() ? { topLeft: 18, topRight: 18 } : { topLeft: 26, topRight: 26 }).clip(true)
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor($r('app.color.group'))
+    .onTouch(() => {
+      if (this.usesSplitView()) this.keyboardFocusZone = 'list';
+      this.keyboardNavHighlight = false;
+    })
+  }
+
+  @Builder
+  splitEmptyDetailView() {
+    Column({ space: Space.sm }) {
+      Blank()
+      if (this.page === 'workflows') {
+        Text('工作流')
+          .fontSize(FontSize.title).lineHeight(LineHeight.title)
+          .fontWeight(Weight.bold).fontColor($r('app.color.ink'))
+        Text('从左侧选择一个工作流运行，在这里查看步骤时间线、问题回复与详情。')
+          .fontSize(FontSize.callout).lineHeight(LineHeight.callout)
+          .fontColor($r('app.color.muted')).textAlign(TextAlign.Center)
+          .constraintSize({ maxWidth: 360 })
+        AppButton({
+          label: '刷新工作流',
+          kind: 'secondary',
+          compact: true,
+          onTap: () => { this.refreshWorkflows(); }
+        })
+      } else {
+        Row({ space: 0 }) {
+          Text('Less').fontSize(26).fontWeight(Weight.bold).fontColor($r('app.color.ink'))
+          Text('Agent').fontSize(26).fontWeight(Weight.regular).fontColor($r('app.color.muted'))
+        }.alignItems(VerticalAlign.Center)
+        Text('从左侧会话列表选择任意对话，或直接开始新任务。')
+          .fontSize(FontSize.callout).lineHeight(LineHeight.callout)
+          .fontColor($r('app.color.muted')).textAlign(TextAlign.Center)
+          .constraintSize({ maxWidth: 360 })
+        Row({ space: Space.sm }) {
+          AppButton({
+            label: '＋ 新建任务',
+            kind: 'primary',
+            compact: true,
+            disabled: !this.ready && this.scopedProjects.length === 0,
+            onTap: () => { void this.startNewTask(); }
+          })
+          if (this.latestQuickResumeThread() !== undefined) {
+            AppButton({
+              label: '继续最近会话',
+              kind: 'secondary',
+              compact: true,
+              onTap: () => {
+                const target = this.latestQuickResumeThread();
+                if (target) void this.openScopedThread(target);
+              }
+            })
+          }
+        }.padding({ top: Space.xs })
+      }
+      Blank()
+    }
+    .width('100%')
+    .height('100%')
+    .padding(Space.lg)
+    .justifyContent(FlexAlign.Center)
+    .alignItems(HorizontalAlign.Center)
+    .backgroundColor($r('app.color.screen'))
+  }
+
+  @Builder
+  settingsSidebarView() {
+    SettingsPanel({
+      environments: this.environmentEntries,
+      projects: this.scopedProjects,
+      connection: client,
+      connectionReady: this.ready,
+      activeLocalId: this.selectedLocalId,
+      scheduledConnectionKey: this.scheduledConnectionKey,
+      settingsWriteAllowed: this.settingsWriteAllowed,
+      voiceEnvSignature: this.voiceEnvSignature,
+      embedded: true,
+      splitRole: 'list',
+      bottomInset: Space.md,
+      connectionFor: (localId: string): T3Client | undefined => this.registry().clients.get(localId),
+      section: $settingsSection,
+      groupingMode: workspacePrefs.projectGroupingMode,
+      projectCount: this.projectGroups.length,
+      archivedCount: this.archivedThreadCount(),
+      environmentCount: this.environmentEntries.filter((entry: EnvironmentEntry) => !entry.deleting).length,
+      cloudConfigured: this.cloudConfigured,
+      cloudSignedIn: this.cloudSignedIn,
+      cloudAccountLabel: this.cloudAccountSummary(),
+      cloudCustomConfig: this.cloudCustomConfig,
+      onBack: () => this.page = 'sessions',
+      onEnvironments: () => this.openPanel('server'),
+      onCloudAccount: () => this.openCloudPanel(''),
+      onProjects: () => this.openProjectOverview(),
+      onArchive: () => this.openArchive(),
+      onGrouping: (mode: string) => this.chooseGrouping(mode),
+      onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); },
+      workingShelfEnabled: this.shelves.workingShelfEnabled,
+      onWorkingShelf: async (enabled: boolean): Promise<void> => {
+        await setWorkingShelfEnabled(enabled);
+        this.rebuildWorkspace();
+      }
+    })
   }
 
   @Builder
@@ -11251,6 +12113,54 @@ struct Index {
 
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
+      Row({ space: 0 }) {
+        if (this.usesSplitView()) {
+          WorkspaceNavRail({
+            railWidth: this.navRailWidthVp,
+            compactHeight: this.compactHeightWindow,
+            activeTab: resolveRailActiveTab(this.page, this.workflowReturnPage, this.linkedThreadReturnPage),
+            workflowsBadgeCount: this.workflowsNeedsYouCount(),
+            showSidebarToggle: this.splitSidebarMode() !== 'none' && !this.isSplitRootWithoutDetail(),
+            sidebarOpen: this.splitSidebarVisible(),
+            displayOrientation: this.displayOrientation,
+            quickOrientationOverride: this.quickOrientationOverride,
+            isLandscape: this.isLandscapeWindow,
+            onSelectTab: (tab: HomeTab) => this.selectHomeTab(tab),
+            onToggleSidebar: () => this.toggleSplitSidebar(),
+            onToggleOrientation: () => this.toggleOrientationQuick(),
+            onSelectOrientationMode: (mode: string) => this.selectOrientationMode(mode),
+            onNewTask: () => { void this.startNewTask(); }
+          })
+        }
+
+        if (this.splitSidebarVisible()) {
+          Column() {
+            if (this.splitSidebarMode() === 'workflows') {
+              WorkflowsPanel({
+                entries: this.workflowEntries,
+                refreshTick: this.workflowRevision,
+                bottomInset: Space.md,
+                onRefresh: () => { this.refreshWorkflows(); },
+                onOpenRun: (localId: string, environmentId: string, runId: string) => {
+                  this.openWorkflowRun(localId, environmentId, runId, 'workflows');
+                },
+                onOpenSubject: (localId: string, environmentId: string, subject: WorkflowRunSubject) => {
+                  this.openWorkflowSubject(localId, environmentId, subject);
+                },
+                onOpenLabs: () => { this.openWorkflowLabs(); }
+              })
+            } else if (this.splitSidebarMode() === 'settings') {
+              this.settingsSidebarView()
+            } else {
+              this.sessionsPaneView()
+            }
+          }
+          .width(this.sidebarWidthVp)
+          .height('100%')
+          .backgroundColor($r('app.color.group'))
+          .border({ width: { right: Sizes.hairline }, color: { right: $r('app.color.border_subtle') } })
+        }
+
       Column() {
         if (this.shareId && this.page !== 'share' && !this.choosingShare) {
           Column() {
@@ -11273,7 +12183,7 @@ struct Index {
                 activeLocalId: this.selectedLocalId,
                 connectionFor: (localId: string): T3Client | undefined => this.registry().clients.get(localId),
                 projectId: '', projectLabel: '',
-                embedded: true, bottomInset: 88,
+                embedded: true, bottomInset: this.usesSplitView() ? Space.md : 88,
                 showIssuesSwitch: true,
                 refreshTick: this.workflowRevision,
                 openTarget: this.prOpenTarget,
@@ -11319,7 +12229,7 @@ struct Index {
                 projectId: '',
                 projectLabel: '',
                 embedded: true,
-                bottomInset: 88,
+                bottomInset: this.usesSplitView() ? Space.md : 88,
                 refreshTick: this.workflowRevision + this.issueRevision,
                 openTarget: this.issueOpenTarget,
                 onConsumeOpenTarget: (token: number) => { this.consumeIssueOpenTarget(token); },
@@ -11489,7 +12399,7 @@ struct Index {
                   scheduledConnectionKey: this.scheduledConnectionKey,
                   settingsWriteAllowed: this.settingsWriteAllowed,
                   voiceEnvSignature: this.voiceEnvSignature,
-                  embedded: true, bottomInset: 88,
+                  embedded: true, splitRole: this.usesSplitView() ? 'detail' : 'both', bottomInset: this.usesSplitView() ? Space.md : 88,
                   connectionFor: (localId: string): T3Client | undefined => this.registry().clients.get(localId), section: $settingsSection, groupingMode: workspacePrefs.projectGroupingMode, projectCount: this.projectGroups.length,
                   archivedCount: this.archivedThreadCount(), environmentCount: this.environmentEntries.filter((entry: EnvironmentEntry) => !entry.deleting).length,
                   cloudConfigured: this.cloudConfigured, cloudSignedIn: this.cloudSignedIn,
@@ -11505,24 +12415,29 @@ struct Index {
                     this.rebuildWorkspace();
                   } })
               } else if (this.page === 'workflows') {
-                WorkflowsPanel({
-                  entries: this.workflowEntries,
-                  refreshTick: this.workflowRevision,
-                  onRefresh: () => { this.refreshWorkflows(); },
-                  onOpenRun: (localId: string, environmentId: string, runId: string) => {
-                    this.openWorkflowRun(localId, environmentId, runId, 'workflows');
-                  },
-                  onOpenSubject: (localId: string, environmentId: string, subject: WorkflowRunSubject) => {
-                    this.openWorkflowSubject(localId, environmentId, subject);
-                  },
-                  onOpenLabs: () => { this.openWorkflowLabs(); }
-                })
+                if (this.usesSplitView()) {
+                  this.splitEmptyDetailView()
+                } else {
+                  WorkflowsPanel({
+                    entries: this.workflowEntries,
+                    refreshTick: this.workflowRevision,
+                    bottomInset: 96,
+                    onRefresh: () => { this.refreshWorkflows(); },
+                    onOpenRun: (localId: string, environmentId: string, runId: string) => {
+                      this.openWorkflowRun(localId, environmentId, runId, 'workflows');
+                    },
+                    onOpenSubject: (localId: string, environmentId: string, subject: WorkflowRunSubject) => {
+                      this.openWorkflowSubject(localId, environmentId, subject);
+                    },
+                    onOpenLabs: () => { this.openWorkflowLabs(); }
+                  })
+                }
               } else if (this.page === 'workflow-run' && this.workflowReturnPage !== 'pull-requests' && this.workflowReturnPage !== 'issues') {
                 this.workflowRunView()
               } else if (this.page === 'usage') {
           UsagePanel({ connection: client, environments: this.environmentEntries,
             connectionFor: (localId: string): T3Client | undefined => this.registry().clients.get(localId),
-            embedded: true, bottomInset: 88,
+            embedded: true, bottomInset: this.usesSplitView() ? Space.md : 88,
             onDetailChange: (open: boolean) => { this.homeTabDetailOpen = open; },
             onBack: () => { this.homeTabDetailOpen = false; this.page = 'sessions'; } })
         } else if (this.page === 'choose-project') {
@@ -11603,11 +12518,14 @@ struct Index {
         Stack() {
           Column() {
             Row({ space: Space.xxs }) {
-              IconButton({
-                icon: $r('app.media.ui_back'),
-                label: this.sideThreadReturnStack.length > 0 ? '返回父会话' : (this.workflowThreadReturnTarget ? '返回工作流' : (this.issueThreadReturnTarget ? '返回议题' : '返回会话列表')),
-                onTap: () => { void this.leaveChatOrReturnParent(); }
-              })
+              if (!this.usesSplitView() || this.sideThreadReturnStack.length > 0 ||
+                this.workflowThreadReturnTarget !== undefined || this.issueThreadReturnTarget !== undefined) {
+                IconButton({
+                  icon: $r('app.media.ui_back'),
+                  label: this.sideThreadReturnStack.length > 0 ? '返回父会话' : (this.workflowThreadReturnTarget ? '返回工作流' : (this.issueThreadReturnTarget ? '返回议题' : '返回会话列表')),
+                  onTap: () => { void this.leaveChatOrReturnParent(); }
+                })
+              }
               Column() {
                 Text(this.draftMode ? '新任务' : this.threads.find((t: ThreadView) => t.id === this.threadId)?.label || this.cachedChatTitle || '会话')
                   .fontSize(FontSize.headline).lineHeight(LineHeight.headline).fontWeight(Weight.semibold)
@@ -11623,9 +12541,16 @@ struct Index {
                   }
                 }.alignItems(VerticalAlign.Center)
               }.layoutWeight(1).alignItems(HorizontalAlign.Start).justifyContent(FlexAlign.Center)
-                .padding({ left: Space.xxs }).accessibilityGroup(true)
+                .padding({
+                  left: (!this.usesSplitView() || this.sideThreadReturnStack.length > 0 ||
+                    this.workflowThreadReturnTarget !== undefined || this.issueThreadReturnTarget !== undefined)
+                    ? Space.xxs : Space.sm
+                }).accessibilityGroup(true)
                 .accessibilityDescription(this.draftMode ? '点击切换项目' : '')
                 .onClick(() => { if (this.draftMode) this.openProjectPicker(false, true); })
+              if (!this.usesSplitView()) {
+                this.orientationQuickButton()
+              }
               if (!this.draftMode) {
                 IconButton({
                   icon: $r('app.media.ui_terminal'),
@@ -11641,7 +12566,8 @@ struct Index {
                 })
               }
               IconButton({ icon: $r('app.media.ui_more'), label: '会话操作', onTap: () => this.openPanel('thread') })
-            }.width('100%').constraintSize({ minHeight: Sizes.topBar }).padding({ left: Space.xs, right: Space.xs })
+            }.width('100%').constraintSize({ minHeight: this.compactHeightWindow ? 48 : Sizes.topBar })
+              .padding({ left: Space.xs, right: Space.xs, top: this.compactHeightWindow ? 2 : 0, bottom: this.compactHeightWindow ? 2 : 0 })
               .alignItems(VerticalAlign.Center)
             Column() {
               if (this.showChatStatusBanner()) {
@@ -11652,7 +12578,7 @@ struct Index {
               }
               this.chatPage()
             }.width('100%').layoutWeight(1).backgroundColor($r('app.color.screen'))
-              .borderRadius({ topLeft: 26, topRight: 26 }).clip(true)
+              .borderRadius(this.usesSplitView() ? { topLeft: 18, topRight: 18 } : { topLeft: 26, topRight: 26 }).clip(true)
           }
           .width('100%')
           .height('100%')
@@ -11660,6 +12586,10 @@ struct Index {
           .enabled(this.page === 'chat')
           .hitTestBehavior(this.page === 'chat' ? HitTestMode.Default : HitTestMode.Block)
           .accessibilityLevel(this.page === 'chat' ? 'auto' : 'no-hide-descendants')
+          .onTouch(() => {
+            this.keyboardFocusZone = 'chat';
+            this.keyboardNavHighlight = false;
+          })
 
           if (this.keepChatPullRequestsMounted()) {
             Column() {
@@ -12037,55 +12967,11 @@ struct Index {
         .width('100%')
         .layoutWeight(1)
       } else {
-          Row({ space: 4 }) {
-            Button({ type: ButtonType.Normal }) {
-              if (this.homeShowReconnectingHeader()) {
-                Row({ space: 6 }) {
-                  LoadingProgress().width(16).height(16).color($r('app.color.muted'))
-                  Text(this.homeConnectionLabel())
-                    .fontSize(FontSize.headline).fontWeight(Weight.semibold).fontColor($r('app.color.muted'))
-                    .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                }.alignItems(VerticalAlign.Center)
-              } else if (this.homeShowOfflineHeader()) {
-                Row({ space: 6 }) {
-                  Circle().width(7).height(7).fill($r('app.color.warning'))
-                  Text(this.homeConnectionLabel())
-                    .fontSize(FontSize.headline).fontWeight(Weight.semibold).fontColor($r('app.color.muted'))
-                    .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                }.alignItems(VerticalAlign.Center)
-              } else {
-                Row({ space: 0 }) {
-                  Text('Less').fontSize(FontSize.title).fontWeight(Weight.bold).fontColor($r('app.color.ink'))
-                  Text('Agent').fontSize(FontSize.title).fontWeight(Weight.regular).fontColor($r('app.color.muted'))
-                }.alignItems(VerticalAlign.Center)
-              }
-            }.constraintSize({ minHeight: Sizes.iconHit }).padding({ left: Space.xxs, right: Space.xs })
-              .backgroundColor(Color.Transparent)
-              .accessibilityText((this.homeShowReconnectingHeader() || this.homeShowOfflineHeader())
-                ? (this.homeConnectionLabel() + '，管理环境') : 'LessAgent，管理环境')
-              .onClick(() => this.openPanel('server'))
-            Blank()
-            IconButton({ icon: $r('app.media.ui_search'), label: '搜索会话', onTap: () => this.toggleHomeSearch() })
-            Stack({ alignContent: Alignment.TopEnd }) {
-              IconButton({ icon: $r('app.media.ui_filter'),
-                label: (this.environmentFilter || this.projectFilterKey) ? '筛选环境与项目，已启用' : '筛选环境与项目',
-                onTap: () => this.openPanel('filter') })
-              if (this.environmentFilter || this.projectFilterKey) {
-                Circle().width(6).height(6).fill($r('app.color.primary')).margin({ top: 7, right: 7 })
-                  .hitTestBehavior(HitTestMode.None)
-              }
-            }
-          }.width('100%').constraintSize({ minHeight: Sizes.topBar }).padding({ left: Space.md, right: Space.sm })
-          Column() {
-            if (this.showHomeStatusBanner()) {
-              Text(this.status).fontSize(FontSize.caption).lineHeight(LineHeight.caption)
-                .fontColor($r('app.color.muted')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-                .width('100%').padding({ left: Space.md, right: Space.md, top: Space.sm, bottom: Space.xxs })
-                .accessibilityText('状态：' + this.status).onClick(() => this.openPanel('server'))
-            }
-            this.sessionsPage()
-          }.width('100%').layoutWeight(1).backgroundColor($r('app.color.screen'))
-            .borderRadius({ topLeft: 26, topRight: 26 }).clip(true)
+          if (this.usesSplitView()) {
+            this.splitEmptyDetailView()
+          } else {
+            this.sessionsPaneView()
+          }
         }
             }
             .width('100%')
@@ -12095,7 +12981,11 @@ struct Index {
         }
         .width('100%')
         .layoutWeight(1)
-      }.width('100%').height('100%')
+      }.layoutWeight(1).height('100%')
+      }
+      .width('100%')
+      .height('100%')
+      .padding({ left: this.safeLeftVp, right: this.safeRightVp })
       if (this.undoNotice || this.showHomeBottomBar()) {
         Column({ space: Space.xs }) {
           if (this.undoNotice) {
@@ -12117,7 +13007,7 @@ struct Index {
               onSelectTab: (tab: HomeTab) => this.selectHomeTab(tab),
               onNewTask: () => { void this.startNewTask(); } })
           }
-        }.width('100%').hitTestBehavior(HitTestMode.Transparent)
+        }.width('100%').padding({ left: this.safeLeftVp, right: this.safeRightVp }).hitTestBehavior(HitTestMode.Transparent)
       }
       if (shouldShowFloatingVoicePill(this.voiceSnapshot)) {
         FloatingVoicePill({
@@ -12213,19 +13103,22 @@ struct Index {
         .onClick(() => {})
       }
     }.width('100%').height('100%')
-      .focusable(true).onKeyEvent((event: KeyEvent) => { this.keyboardEvent(event, false); })
+      .onAreaChange((_, area: Area) => {
+        const w = Number(area.width);
+        const h = Number(area.height);
+        if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+          updateFallbackRootArea(w, h);
+        }
+      })
+      .id('keyboard-root')
+      .focusable(true)
+      .focusBox({ strokeWidth: LengthMetrics.vp(0) })
+      .onKeyEvent((event: KeyEvent): boolean => this.keyboardEvent(event, false))
       .backgroundColor($r('app.color.group'))
       .foregroundColor($r('app.color.ink'))
-      .bindSheet($$this.panelOpen, this.panelContent(), { height: this.panel === 'thread' ? '66%' :
-        this.panel === 'attachment' ? '80%' :
-        this.panel === 'extras' || this.panel === 'agents' ? '62%' :
-        this.panel === 'background-work' ? '52%' :
-        this.panel === 'composer-command' ? '78%' :
-        this.panel === 'paste-context' ? '48%' : this.panel === 'markdown-image' ? '92%' :
-        this.panel === 'rename' ? '36%' : this.panel === 'filter' ? '58%' :
-        this.panel === 'linked-thread' || this.panel === 'side-thread' || this.panel === 'link-batch' || this.panel === 'mcp-app' ? '88%' :
-        this.panel === 'mcp-sign-in' ? '72%' :
-        this.panel === 'cloud' || this.panel === 'snooze' ? '85%' : '70%',
+      .bindSheet($$this.panelOpen, this.panelContent(), {
+        preferType: this.sheetPreferType(),
+        height: resolveSheetHeight(this.panel, this.compactHeightWindow),
         showClose: false,
         onWillDismiss: (action: DismissSheetAction) => {
           if (this.panel !== 'peer-link' || !this.busy) {

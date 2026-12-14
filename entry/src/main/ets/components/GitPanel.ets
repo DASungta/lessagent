@@ -548,6 +548,7 @@ export struct GitPanel {
           ? (this.repoSections().length + ' 个关联仓库 · ' + this.cwd)
           : ((this.status.refName || 'Detached HEAD') + ' · ' + this.cwd)),
       showBack: true,
+      showOrientationToggle: true,
       closeStyle: this.view === 'overview' && !this.activeRepo,
       backLabel: this.view !== 'overview' ? '返回仓库概览' : this.activeRepo ? '返回仓库列表' : '关闭 Git',
       onBack: () => {

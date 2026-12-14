@@ -44,6 +44,8 @@ export struct TerminalPanel {
   @State busy: boolean = false;
   @State limited: boolean = false;
   @State appendEnter: boolean = true;
+  @StorageProp('t3CompactHeight') compactHeight: boolean = false;
+  @State compactControlsExpanded: boolean = false;
   @State fontSize: number = DEFAULT_TERMINAL_FONT_SIZE;
   @State fontSaving: boolean = false;
   private grid: TerminalGrid = new TerminalGrid(40, 24);
@@ -425,6 +427,7 @@ export struct TerminalPanel {
         subtitle: this.sessions.loaded ? (this.sessions.terminals.length + ' 个会话 · 字号 ' + this.fontSize) : '未加载',
         showBack: true,
         closeStyle: true,
+        showOrientationToggle: true,
         backLabel: '关闭终端',
         onBack: () => this.onBack()
       }) {
@@ -437,7 +440,58 @@ export struct TerminalPanel {
         })
       }
 
-      Column({ space: Space.xs }) {
+      Column({ space: this.compactHeight ? Space.xxs : Space.xs }) {
+        if (this.compactHeight) {
+          Row({ space: Space.xs }) {
+            Select(this.sessions.terminals.map((item: TerminalSessionSummary): SelectOption => ({ value: this.sessionLabel(item) })))
+              .value(this.selectedLabel()).height(34).layoutWeight(1)
+              .backgroundColor(Color.Transparent).fontColor($r('app.color.ink'))
+              .enabled(this.foreground && this.sessions.loaded && !this.busy && this.sessions.terminals.length > 0)
+              .onSelect((index: number) => { if (this.sessions.terminals[index]) this.selectSession(this.sessions.terminals[index].terminalId); })
+            StatusBadge({
+              text: this.active ? '已连接' : '未连接',
+              tone: this.active ? 'success' : 'neutral'
+            })
+            AppButton({
+              label: '更新', kind: 'secondary', compact: true,
+              disabled: !(this.foreground && !this.busy),
+              onTap: () => this.loadSessions()
+            })
+            AppButton({
+              label: '新建', kind: 'secondary', compact: true,
+              disabled: !(this.foreground && this.sessions.loaded && !this.busy && this.canOperate()),
+              onTap: () => this.createSession()
+            })
+            if (this.restartable() && this.canOperate()) {
+              AppButton({
+                label: '重启', kind: 'text', compact: true,
+                disabled: !(this.sessions.loaded && !this.busy && this.foreground),
+                onTap: () => this.restart()
+              })
+            }
+            Row({ space: 2 }) {
+              Button('A−')
+                .fontSize(FontSize.caption).fontWeight(Weight.medium)
+                .fontColor($r('app.color.ink')).backgroundColor($r('app.color.card'))
+                .borderRadius(6).constraintSize({ minWidth: 32, minHeight: 28 }).padding({ left: 4, right: 4 })
+                .accessibilityText('缩小终端字号')
+                .enabled(this.foreground && !this.busy && !this.fontSaving && this.fontSize > MIN_TERMINAL_FONT_SIZE)
+                .onClick(() => { void this.changeFontSize(-1); })
+              Button('A+')
+                .fontSize(FontSize.caption).fontWeight(Weight.medium)
+                .fontColor($r('app.color.ink')).backgroundColor($r('app.color.card'))
+                .borderRadius(6).constraintSize({ minWidth: 32, minHeight: 28 }).padding({ left: 4, right: 4 })
+                .accessibilityText('放大终端字号')
+                .enabled(this.foreground && !this.busy && !this.fontSaving && this.fontSize < MAX_TERMINAL_FONT_SIZE)
+                .onClick(() => { void this.changeFontSize(1); })
+            }.padding(2).backgroundColor($r('app.color.group')).borderRadius(8)
+          }
+          .width('100%')
+          .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+          .backgroundColor($r('app.color.card'))
+          .borderRadius(Radius.card)
+          .alignItems(VerticalAlign.Center)
+        } else {
         Column({ space: Space.xs }) {
           Row({ space: Space.xs }) {
             Select(this.sessions.terminals.map((item: TerminalSessionSummary): SelectOption => ({ value: this.sessionLabel(item) })))
@@ -494,6 +548,7 @@ export struct TerminalPanel {
         .padding({ left: 12, right: 12, top: Space.xs, bottom: Space.xs })
         .backgroundColor($r('app.color.card'))
         .borderRadius(Radius.card)
+        }
 
         if (this.listError) {
           Text(this.listError).fontSize(FontSize.callout).fontColor($r('app.color.danger')).width('100%')
@@ -526,115 +581,144 @@ export struct TerminalPanel {
           }
         }.width('100%').layoutWeight(1).borderRadius(Radius.card).clip(true)
 
-        Column({ space: Space.xs }) {
-          if (this.selectionText) {
-            Row({ space: Space.xs }) {
-              AppButton({
-                label: '关闭选字', kind: 'secondary', compact: true,
-                onTap: () => this.closeTextSelection()
-              })
-              Blank()
-              AppButton({
-                label: '复制全部', kind: 'primary', compact: true,
-                disabled: this.copying,
-                onTap: () => { void this.copyVisible(true); }
-              })
-            }.width('100%')
-          } else {
+        Column({ space: this.compactHeight ? Space.xxs : Space.xs }) {
+          if (!this.compactHeight || this.compactControlsExpanded) {
+            if (this.selectionText) {
+              Row({ space: Space.xs }) {
+                AppButton({
+                  label: '关闭选字', kind: 'secondary', compact: true,
+                  onTap: () => this.closeTextSelection()
+                })
+                Blank()
+                AppButton({
+                  label: '复制全部', kind: 'primary', compact: true,
+                  disabled: this.copying,
+                  onTap: () => { void this.copyVisible(true); }
+                })
+              }.width('100%')
+            } else {
+              Row({ space: 6 }) {
+                Button('上页', { type: ButtonType.Normal }).height(34).layoutWeight(1).fontSize(FontSize.callout)
+                  .fontWeight(Weight.medium).padding({ left: 4, right: 4 }).borderRadius(Radius.tool)
+                  .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink'))
+                  .enabled(this.foreground && this.readingOffset < this.maxReadingOffset).onClick(() => this.readPage(1))
+                Button('下页', { type: ButtonType.Normal }).height(34).layoutWeight(1).fontSize(FontSize.callout)
+                  .fontWeight(Weight.medium).padding({ left: 4, right: 4 }).borderRadius(Radius.tool)
+                  .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink'))
+                  .enabled(this.foreground && this.readingOffset > 0).onClick(() => this.readPage(-1))
+                Button('回到底部', { type: ButtonType.Normal }).height(34).layoutWeight(1).fontSize(FontSize.callout)
+                  .fontWeight(Weight.medium).padding({ left: 4, right: 4 }).borderRadius(Radius.tool)
+                  .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink'))
+                  .enabled(this.foreground && this.readingOffset > 0).onClick(() => this.readLatest())
+                Button('文字工具', { type: ButtonType.Normal }).height(34).layoutWeight(1).fontSize(FontSize.callout)
+                  .fontWeight(Weight.medium).padding({ left: 4, right: 4 }).borderRadius(Radius.tool)
+                  .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink'))
+                  .enabled(this.foreground && !!this.terminalId && !this.copying && !this.selectionText)
+                  .bindMenu([
+                    { value: '选择文字', action: () => this.selectVisibleText() },
+                    { value: '复制本页', action: () => { void this.copyVisible(); } }
+                  ])
+              }.width('100%')
+            }
+
+            if (!this.compactHeight) {
+              Text(this.readingNotice() + ' · 切换只断开查看，终端任务继续运行')
+                .fontSize(FontSize.badge).lineHeight(LineHeight.badge).fontColor($r('app.color.muted'))
+                .width('100%').maxLines(2)
+            }
+
             Row({ space: 6 }) {
-              Button('上页', { type: ButtonType.Normal }).height(36).layoutWeight(1).fontSize(FontSize.callout)
-                .fontWeight(Weight.medium).padding({ left: 4, right: 4 }).borderRadius(Radius.tool)
-                .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink'))
-                .enabled(this.foreground && this.readingOffset < this.maxReadingOffset).onClick(() => this.readPage(1))
-              Button('下页', { type: ButtonType.Normal }).height(36).layoutWeight(1).fontSize(FontSize.callout)
-                .fontWeight(Weight.medium).padding({ left: 4, right: 4 }).borderRadius(Radius.tool)
-                .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink'))
-                .enabled(this.foreground && this.readingOffset > 0).onClick(() => this.readPage(-1))
-              Button('回到底部', { type: ButtonType.Normal }).height(36).layoutWeight(1).fontSize(FontSize.callout)
-                .fontWeight(Weight.medium).padding({ left: 4, right: 4 }).borderRadius(Radius.tool)
-                .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink'))
-                .enabled(this.foreground && this.readingOffset > 0).onClick(() => this.readLatest())
-              Button('文字工具', { type: ButtonType.Normal }).height(36).layoutWeight(1).fontSize(FontSize.callout)
-                .fontWeight(Weight.medium).padding({ left: 4, right: 4 }).borderRadius(Radius.tool)
-                .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink'))
-                .enabled(this.foreground && !!this.terminalId && !this.copying && !this.selectionText)
-                .bindMenu([
-                  { value: '选择文字', action: () => this.selectVisibleText() },
-                  { value: '复制本页', action: () => { void this.copyVisible(); } }
-                ])
+              Button('Ctrl C', { type: ButtonType.Normal }).height(36).layoutWeight(1)
+                .constraintSize({ minWidth: 44 }).padding({ left: 4, right: 4 }).fontSize(FontSize.callout)
+                .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).borderRadius(Radius.tool)
+                .enabled(this.active && !this.busy && this.foreground && this.canOperate())
+                .opacity(this.active && !this.busy && this.foreground && this.canOperate() ? 1 : Opacity.disabled)
+                .onClick(() => { void this.send('\x03'); })
+              Button('按键', { type: ButtonType.Normal }).height(36).layoutWeight(1)
+                .constraintSize({ minWidth: 44 }).padding({ left: 4, right: 4 }).fontSize(FontSize.callout)
+                .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).borderRadius(Radius.tool)
+                .enabled(this.active && !this.busy && this.foreground && this.canOperate())
+                .opacity(this.active && !this.busy && this.foreground && this.canOperate() ? 1 : Opacity.disabled)
+                .accessibilityText('发送终端按键').bindMenu(this.keyMenu(this.terminalId, this.generation))
+              Button('↑', { type: ButtonType.Normal }).height(36).layoutWeight(1)
+                .constraintSize({ minWidth: 44 }).padding({ left: 4, right: 4 }).fontSize(FontSize.callout)
+                .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).borderRadius(Radius.tool)
+                .enabled(this.active && !this.busy && this.foreground && this.canOperate())
+                .opacity(this.active && !this.busy && this.foreground && this.canOperate() ? 1 : Opacity.disabled)
+                .onClick(() => { void this.send(this.grid.cursorKey('A')); })
+              Button('适配', { type: ButtonType.Normal }).height(36).layoutWeight(1)
+                .constraintSize({ minWidth: 44 }).padding({ left: 4, right: 4 }).fontSize(FontSize.callout)
+                .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).borderRadius(Radius.tool)
+                .enabled(this.active && !this.busy && this.foreground && this.canOperate())
+                .opacity(this.active && !this.busy && this.foreground && this.canOperate() ? 1 : Opacity.disabled)
+                .onClick(() => { void this.fit(); })
+              Button('结束', { type: ButtonType.Normal }).height(36).layoutWeight(1)
+                .constraintSize({ minWidth: 44 }).padding({ left: 4, right: 4 }).fontSize(FontSize.callout)
+                .backgroundColor($r('app.color.danger_bg')).fontColor($r('app.color.danger')).borderRadius(Radius.tool)
+                .enabled(!!this.terminalId && !this.busy && this.foreground && this.canOperate())
+                .opacity(!!this.terminalId && !this.busy && this.foreground && this.canOperate() ? 1 : Opacity.disabled)
+                .onClick(() => this.stop())
+            }.width('100%')
+
+            Row({ space: 6 }) {
+              Button('Esc', { type: ButtonType.Normal }).height(36).layoutWeight(1).fontSize(FontSize.callout)
+                .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).borderRadius(Radius.tool)
+                .enabled(this.active && !this.busy && this.foreground && this.canOperate())
+                .opacity(this.active && !this.busy && this.foreground && this.canOperate() ? 1 : Opacity.disabled)
+                .onClick(() => { void this.send('\x1b'); })
+              Button('↓', { type: ButtonType.Normal }).height(36).layoutWeight(1).fontSize(FontSize.callout)
+                .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).borderRadius(Radius.tool)
+                .enabled(this.active && !this.busy && this.foreground && this.canOperate())
+                .opacity(this.active && !this.busy && this.foreground && this.canOperate() ? 1 : Opacity.disabled)
+                .onClick(() => { void this.send(this.grid.cursorKey('B')); })
+              Button('↵', { type: ButtonType.Normal }).height(36).layoutWeight(1).fontSize(FontSize.callout)
+                .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).borderRadius(Radius.tool)
+                .enabled(this.active && !this.busy && this.foreground && this.canOperate())
+                .opacity(this.active && !this.busy && this.foreground && this.canOperate() ? 1 : Opacity.disabled)
+                .onClick(() => { void this.send('\r'); })
+              Button(this.appendEnter ? '附带回车：开' : '附带回车：关', { type: ButtonType.Normal }).height(36).layoutWeight(2)
+                .fontSize(FontSize.callout).fontWeight(this.appendEnter ? Weight.semibold : Weight.medium)
+                .backgroundColor(this.appendEnter ? $r('app.color.info_bg') : $r('app.color.group'))
+                .fontColor(this.appendEnter ? $r('app.color.primary_text') : $r('app.color.ink'))
+                .border({ width: Sizes.hairline, color: this.appendEnter ? $r('app.color.primary') : Color.Transparent })
+                .borderRadius(Radius.tool)
+                .enabled(this.active && !this.busy && this.foreground && this.canOperate())
+                .opacity(this.active && !this.busy && this.foreground && this.canOperate() ? 1 : Opacity.disabled)
+                .onClick(() => { this.appendEnter = !this.appendEnter; })
             }.width('100%')
           }
 
-          Text(this.readingNotice() + ' · 切换只断开查看，终端任务继续运行')
-            .fontSize(FontSize.badge).lineHeight(LineHeight.badge).fontColor($r('app.color.muted'))
-            .width('100%').maxLines(2)
-
-          Row({ space: 6 }) {
-            Button('Ctrl C', { type: ButtonType.Normal }).height(38).layoutWeight(1)
-              .constraintSize({ minWidth: 44 }).padding({ left: 4, right: 4 }).fontSize(FontSize.callout)
-              .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).borderRadius(Radius.tool)
-              .enabled(this.active && !this.busy && this.foreground && this.canOperate())
-              .opacity(this.active && !this.busy && this.foreground && this.canOperate() ? 1 : Opacity.disabled)
-              .onClick(() => { void this.send('\x03'); })
-            Button('按键', { type: ButtonType.Normal }).height(38).layoutWeight(1)
-              .constraintSize({ minWidth: 44 }).padding({ left: 4, right: 4 }).fontSize(FontSize.callout)
-              .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).borderRadius(Radius.tool)
-              .enabled(this.active && !this.busy && this.foreground && this.canOperate())
-              .opacity(this.active && !this.busy && this.foreground && this.canOperate() ? 1 : Opacity.disabled)
-              .accessibilityText('发送终端按键').bindMenu(this.keyMenu(this.terminalId, this.generation))
-            Button('↑', { type: ButtonType.Normal }).height(38).layoutWeight(1)
-              .constraintSize({ minWidth: 44 }).padding({ left: 4, right: 4 }).fontSize(FontSize.callout)
-              .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).borderRadius(Radius.tool)
-              .enabled(this.active && !this.busy && this.foreground && this.canOperate())
-              .opacity(this.active && !this.busy && this.foreground && this.canOperate() ? 1 : Opacity.disabled)
-              .onClick(() => { void this.send(this.grid.cursorKey('A')); })
-            Button('适配', { type: ButtonType.Normal }).height(38).layoutWeight(1)
-              .constraintSize({ minWidth: 44 }).padding({ left: 4, right: 4 }).fontSize(FontSize.callout)
-              .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).borderRadius(Radius.tool)
-              .enabled(this.active && !this.busy && this.foreground && this.canOperate())
-              .opacity(this.active && !this.busy && this.foreground && this.canOperate() ? 1 : Opacity.disabled)
-              .onClick(() => { void this.fit(); })
-            Button('结束', { type: ButtonType.Normal }).height(38).layoutWeight(1)
-              .constraintSize({ minWidth: 44 }).padding({ left: 4, right: 4 }).fontSize(FontSize.callout)
-              .backgroundColor($r('app.color.danger_bg')).fontColor($r('app.color.danger')).borderRadius(Radius.tool)
-              .enabled(!!this.terminalId && !this.busy && this.foreground && this.canOperate())
-              .opacity(!!this.terminalId && !this.busy && this.foreground && this.canOperate() ? 1 : Opacity.disabled)
-              .onClick(() => this.stop())
-          }.width('100%')
-
-          Row({ space: 6 }) {
-            Button('Esc', { type: ButtonType.Normal }).height(38).layoutWeight(1).fontSize(FontSize.callout)
-              .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).borderRadius(Radius.tool)
-              .enabled(this.active && !this.busy && this.foreground && this.canOperate())
-              .opacity(this.active && !this.busy && this.foreground && this.canOperate() ? 1 : Opacity.disabled)
-              .onClick(() => { void this.send('\x1b'); })
-            Button('↓', { type: ButtonType.Normal }).height(38).layoutWeight(1).fontSize(FontSize.callout)
-              .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).borderRadius(Radius.tool)
-              .enabled(this.active && !this.busy && this.foreground && this.canOperate())
-              .opacity(this.active && !this.busy && this.foreground && this.canOperate() ? 1 : Opacity.disabled)
-              .onClick(() => { void this.send(this.grid.cursorKey('B')); })
-            Button('↵', { type: ButtonType.Normal }).height(38).layoutWeight(1).fontSize(FontSize.callout)
-              .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).borderRadius(Radius.tool)
-              .enabled(this.active && !this.busy && this.foreground && this.canOperate())
-              .opacity(this.active && !this.busy && this.foreground && this.canOperate() ? 1 : Opacity.disabled)
-              .onClick(() => { void this.send('\r'); })
-            Button(this.appendEnter ? '附带回车：开' : '附带回车：关', { type: ButtonType.Normal }).height(38).layoutWeight(2)
-              .fontSize(FontSize.callout).fontWeight(this.appendEnter ? Weight.semibold : Weight.medium)
-              .backgroundColor(this.appendEnter ? $r('app.color.info_bg') : $r('app.color.group'))
-              .fontColor(this.appendEnter ? $r('app.color.primary_text') : $r('app.color.ink'))
-              .border({ width: Sizes.hairline, color: this.appendEnter ? $r('app.color.primary') : Color.Transparent })
-              .borderRadius(Radius.tool)
-              .enabled(this.active && !this.busy && this.foreground && this.canOperate())
-              .opacity(this.active && !this.busy && this.foreground && this.canOperate() ? 1 : Opacity.disabled)
-              .onClick(() => { this.appendEnter = !this.appendEnter; })
-          }.width('100%')
-
           Row({ space: Space.xs }) {
+            if (this.compactHeight && !this.compactControlsExpanded) {
+              Button('Ctrl C', { type: ButtonType.Normal }).height(36).padding({ left: 8, right: 8 }).fontSize(FontSize.caption)
+                .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).borderRadius(Radius.tool)
+                .enabled(this.active && !this.busy && this.foreground && this.canOperate())
+                .opacity(this.active && !this.busy && this.foreground && this.canOperate() ? 1 : Opacity.disabled)
+                .onClick(() => { void this.send('\x03'); })
+              Button('按键', { type: ButtonType.Normal }).height(36).padding({ left: 8, right: 8 }).fontSize(FontSize.caption)
+                .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).borderRadius(Radius.tool)
+                .enabled(this.active && !this.busy && this.foreground && this.canOperate())
+                .opacity(this.active && !this.busy && this.foreground && this.canOperate() ? 1 : Opacity.disabled)
+                .accessibilityText('发送终端按键').bindMenu(this.keyMenu(this.terminalId, this.generation))
+              Button('适配', { type: ButtonType.Normal }).height(36).padding({ left: 8, right: 8 }).fontSize(FontSize.caption)
+                .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).borderRadius(Radius.tool)
+                .enabled(this.active && !this.busy && this.foreground && this.canOperate())
+                .opacity(this.active && !this.busy && this.foreground && this.canOperate() ? 1 : Opacity.disabled)
+                .onClick(() => { void this.fit(); })
+            }
             TextInput({ placeholder: '输入文字，确认后发送', text: this.input })
-              .layoutWeight(1).height(40).fontSize(FontSize.body).fontColor($r('app.color.ink'))
+              .layoutWeight(1).height(this.compactHeight ? 36 : 40).fontSize(FontSize.body).fontColor($r('app.color.ink'))
               .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.group'))
               .borderRadius(Radius.tool).padding({ left: 10, right: 10 })
               .onChange((value: string) => { this.input = value; }).onSubmit(() => { void this.submit(); })
+            if (this.compactHeight) {
+              Button(this.compactControlsExpanded ? '收起' : '键位', { type: ButtonType.Normal })
+                .height(36).padding({ left: 8, right: 8 }).fontSize(FontSize.caption)
+                .backgroundColor(this.compactControlsExpanded ? $r('app.color.info_bg') : $r('app.color.group'))
+                .fontColor(this.compactControlsExpanded ? $r('app.color.primary_text') : $r('app.color.ink'))
+                .borderRadius(Radius.tool)
+                .onClick(() => { this.compactControlsExpanded = !this.compactControlsExpanded; })
+            }
             AppButton({
               label: '发送',
               kind: this.active ? 'primary' : 'secondary',
@@ -645,10 +729,10 @@ export struct TerminalPanel {
           }.width('100%').alignItems(VerticalAlign.Center)
         }
         .width('100%')
-        .padding(Space.xs)
+        .padding(this.compactHeight ? 6 : Space.xs)
         .backgroundColor($r('app.color.card'))
         .borderRadius(Radius.card)
-      }.width('100%').layoutWeight(1).padding({ left: Space.sm, right: Space.sm, top: Space.xxs, bottom: Space.sm })
+      }.width('100%').layoutWeight(1).padding({ left: Space.sm, right: Space.sm, top: Space.xxs, bottom: this.compactHeight ? Space.xs : Space.sm })
     }.width('100%').height('100%').backgroundColor($r('app.color.group')).foregroundColor($r('app.color.ink'))
   }
 }

@@ -41,6 +41,8 @@ export interface WorkspacePreferences {
   pullRequestSavedViews?: PullRequestSavedView[];
   issueSavedViews?: IssueSavedView[];
   homeReviewSubTab?: string;
+  displayOrientation?: string;
+  splitSidebarCollapsed?: boolean;
 }
 
 export function defaultWorkspacePreferences(): WorkspacePreferences {
@@ -48,7 +50,7 @@ export function defaultWorkspacePreferences(): WorkspacePreferences {
     schemaVersion: 1, projectGroupingMode: 'repository', environmentFilter: '', projectFilterKey: '',
     threadSortOrder: 'updated_at', archivedSortOrder: 'newest', workingShelfEnabled: true,
     useLastProjectForNewThreads: true,
-    workingShelfExpanded: false, snoozedShelfExpanded: false, settledShelfExpanded: true, followUpBehavior: 'steer', terminalFontSize: DEFAULT_TERMINAL_FONT_SIZE, codeFontSize: null, codeWordBreak: false, pullRequestHideTestFiles: false, sideThreadOpenTarget: 'panel', modelFavorites: [], pullRequestSavedViews: [], issueSavedViews: [], homeReviewSubTab: 'pulls'
+    workingShelfExpanded: false, snoozedShelfExpanded: false, settledShelfExpanded: true, followUpBehavior: 'steer', terminalFontSize: DEFAULT_TERMINAL_FONT_SIZE, codeFontSize: null, codeWordBreak: false, pullRequestHideTestFiles: false, sideThreadOpenTarget: 'panel', modelFavorites: [], pullRequestSavedViews: [], issueSavedViews: [], homeReviewSubTab: 'pulls', displayOrientation: 'auto', splitSidebarCollapsed: false
   };
 }
 
@@ -101,6 +103,10 @@ export function workspacePreferences(value: Object): WorkspacePreferences {
   const sideTarget = row.sideThreadOpenTarget === undefined ? 'panel' : row.sideThreadOpenTarget;
   if (sideTarget !== 'panel' && sideTarget !== 'main') throw new Error('子会话打开方式无效');
   const reviewSubTab = row.homeReviewSubTab === 'issues' ? 'issues' : 'pulls';
+  const displayOrientation = row.displayOrientation === undefined ? 'auto' : row.displayOrientation;
+  if (displayOrientation !== 'auto' && displayOrientation !== 'landscape' && displayOrientation !== 'portrait') {
+    throw new Error('屏幕方向设置无效');
+  }
   return {
     schemaVersion: 1, projectGroupingMode: mode, environmentFilter: env, projectFilterKey: project,
     projectFilterGroupingMode: project ? filterMode : undefined,
@@ -121,7 +127,9 @@ export function workspacePreferences(value: Object): WorkspacePreferences {
     modelFavorites: parseLocalModelFavorites(row.modelFavorites),
     pullRequestSavedViews: parsePullRequestSavedViews(row.pullRequestSavedViews),
     issueSavedViews: parseIssueSavedViews(row.issueSavedViews),
-    homeReviewSubTab: reviewSubTab
+    homeReviewSubTab: reviewSubTab,
+    displayOrientation: displayOrientation as string,
+    splitSidebarCollapsed: row.splitSidebarCollapsed === true
   };
 }
 
@@ -214,6 +222,8 @@ function publishDisplayPreferences(): void {
   AppStorage.setOrCreate('t3CodeFontSize', effectiveCodeFontSize());
   AppStorage.setOrCreate('t3CodeWordBreak', workspacePrefs.codeWordBreak);
   AppStorage.setOrCreate('t3HideTestFiles', workspacePrefs.pullRequestHideTestFiles);
+  AppStorage.setOrCreate('t3DisplayOrientation', workspacePrefs.displayOrientation || 'auto');
+  AppStorage.setOrCreate('t3SplitSidebarCollapsed', workspacePrefs.splitSidebarCollapsed === true);
 }
 
 async function ensureWorkspacePrefsLoadedForWrite(notifyOnReload: boolean = true): Promise<boolean> {
@@ -711,5 +721,41 @@ export async function setHomeReviewSubTab(tab: 'pulls' | 'issues'): Promise<void
     snapshot.homeReviewSubTab = tab;
     await workspacePrefsStore.save(snapshot);
     workspacePrefs.homeReviewSubTab = tab;
+  });
+}
+
+export async function setDisplayOrientation(mode: string): Promise<void> {
+  if (mode !== 'auto' && mode !== 'landscape' && mode !== 'portrait') {
+    throw new Error('屏幕方向设置无效');
+  }
+  await runSerializedPrefsWrite(async (): Promise<void> => {
+    await ensureWorkspacePrefsLoadedForWrite();
+    if (!workspacePrefsStore) {
+      workspacePrefs.displayOrientation = mode;
+      AppStorage.setOrCreate('t3DisplayOrientation', mode);
+      return;
+    }
+    const snapshot = workspacePreferences(JSON.parse(JSON.stringify(workspacePrefs)) as Object);
+    snapshot.displayOrientation = mode;
+    await workspacePrefsStore.save(snapshot);
+    workspacePrefs.displayOrientation = mode;
+    AppStorage.setOrCreate('t3DisplayOrientation', mode);
+  });
+}
+
+export async function setSplitSidebarCollapsed(collapsed: boolean): Promise<void> {
+  if (typeof collapsed !== 'boolean') throw new Error('侧边栏折叠状态无效');
+  await runSerializedPrefsWrite(async (): Promise<void> => {
+    await ensureWorkspacePrefsLoadedForWrite();
+    if (!workspacePrefsStore) {
+      workspacePrefs.splitSidebarCollapsed = collapsed;
+      AppStorage.setOrCreate('t3SplitSidebarCollapsed', collapsed);
+      return;
+    }
+    const snapshot = workspacePreferences(JSON.parse(JSON.stringify(workspacePrefs)) as Object);
+    snapshot.splitSidebarCollapsed = collapsed;
+    await workspacePrefsStore.save(snapshot);
+    workspacePrefs.splitSidebarCollapsed = collapsed;
+    AppStorage.setOrCreate('t3SplitSidebarCollapsed', collapsed);
   });
 }

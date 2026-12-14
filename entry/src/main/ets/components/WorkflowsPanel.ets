@@ -207,6 +207,7 @@ function emptyWorkflowPanelState(): WorkflowPanelComputed {
 export struct WorkflowsPanel {
   @Prop @Watch('rebuildPanelState') entries: WorkflowEnvironmentSnapshotEntry[] = [];
   @Prop @Watch('onRefreshTickChange') refreshTick: number = 0;
+  @Prop bottomInset: number = 96;
   onRefresh: () => void = () => {};
   onOpenRun: (localId: string, environmentId: string, runId: string) => void = () => {};
   onOpenSubject: (localId: string, environmentId: string, subject: WorkflowRunSubject) => void = () => {};
@@ -895,7 +896,7 @@ export struct WorkflowsPanel {
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
-    .padding({ left: Space.page, right: Space.page, top: Space.xs, bottom: 96 })
+    .padding({ left: Space.page, right: Space.page, top: Space.xs, bottom: this.bottomInset })
   }
 
   build() {

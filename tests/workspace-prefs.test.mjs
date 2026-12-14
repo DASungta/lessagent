@@ -26,7 +26,7 @@ test('R3 preferences validate grouping, sort, filter bounds and default omitted 
     projectFilterGroupingMode: 'repository_path',
     threadSortOrder: 'created_at', archivedSortOrder: 'oldest', workingShelfEnabled: true,
     useLastProjectForNewThreads: true, lastThreadProject: undefined,
-    workingShelfExpanded: false, snoozedShelfExpanded: false, settledShelfExpanded: false, followUpBehavior: 'steer', terminalFontSize: DEFAULT_TERMINAL_FONT_SIZE, codeFontSize: null, codeWordBreak: false, pullRequestHideTestFiles: false, sideThreadOpenTarget: 'panel', modelFavorites: [], pullRequestSavedViews: [], issueSavedViews: [], homeReviewSubTab: 'pulls'
+    workingShelfExpanded: false, snoozedShelfExpanded: false, settledShelfExpanded: false, followUpBehavior: 'steer', terminalFontSize: DEFAULT_TERMINAL_FONT_SIZE, codeFontSize: null, codeWordBreak: false, pullRequestHideTestFiles: false, sideThreadOpenTarget: 'panel', modelFavorites: [], pullRequestSavedViews: [], issueSavedViews: [], homeReviewSubTab: 'pulls', displayOrientation: 'auto', splitSidebarCollapsed: false
   });
   assert.throws(() => P.workspacePreferences({ schemaVersion: 2 }), /版本/);
   assert.throws(() => P.workspacePreferences({ schemaVersion: 1, projectGroupingMode: 'bad',
@@ -256,4 +256,31 @@ test('saveIssueSavedView enforces the 32-view limit, allows updating existing vi
   );
   assert.equal(saveCount, savesBeforeInvalidNew);
   assert.equal(P.localIssueSavedViews().length, 31);
+});
+
+test('displayOrientation and splitSidebarCollapsed default cleanly, migrate legacy prefs, validate and publish', async () => {
+  const base = P.defaultWorkspacePreferences();
+  assert.equal(base.displayOrientation, 'auto');
+  assert.equal(base.splitSidebarCollapsed, false);
+  const legacy = { ...base };
+  delete legacy.displayOrientation;
+  delete legacy.splitSidebarCollapsed;
+  const migrated = P.workspacePreferences(legacy);
+  assert.equal(migrated.displayOrientation, 'auto');
+  assert.equal(migrated.splitSidebarCollapsed, false);
+  assert.equal(P.workspacePreferences({ ...base, displayOrientation: 'landscape', splitSidebarCollapsed: true }).displayOrientation, 'landscape');
+  assert.equal(P.workspacePreferences({ ...base, displayOrientation: 'landscape', splitSidebarCollapsed: true }).splitSidebarCollapsed, true);
+  assert.throws(() => P.workspacePreferences({ ...base, displayOrientation: 'sideways' }), /方向/);
+
+  await P.prepareWorkspacePreferences('/synthetic');
+  const saved = [];
+  P.workspacePrefsStore.save = async value => { saved.push([value.displayOrientation, value.splitSidebarCollapsed]); };
+  await P.setDisplayOrientation('landscape');
+  assert.equal(P.workspacePrefs.displayOrientation, 'landscape');
+  assert.equal(published.get('t3DisplayOrientation'), 'landscape');
+  await P.setSplitSidebarCollapsed(true);
+  assert.equal(P.workspacePrefs.splitSidebarCollapsed, true);
+  assert.equal(published.get('t3SplitSidebarCollapsed'), true);
+  assert.deepEqual(saved, [['landscape', false], ['landscape', true]]);
+  await assert.rejects(P.setDisplayOrientation('bogus'), /方向/);
 });

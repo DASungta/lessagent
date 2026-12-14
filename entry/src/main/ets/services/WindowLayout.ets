@@ -1,0 +1,190 @@
+import { display, window } from '@kit.ArkUI';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import {
+  AdaptiveLayoutMetrics,
+  AvoidRectPx,
+  computeHorizontalCutoutInsetsPx,
+  deriveAdaptiveLayout,
+  DisplayOrientationMode,
+  nextQuickOrientation,
+  parseDisplayOrientation,
+  QuickOrientationOverride,
+  resolveEffectiveWindowOrientation
+} from '../protocol/Layout';
+
+let boundWindow: window.Window | undefined = undefined;
+let sizeChangeHandler: ((size: window.Size) => void) | undefined = undefined;
+let avoidAreaHandler: ((data: window.AvoidAreaOptions) => void) | undefined = undefined;
+let currentSavedOrientation: DisplayOrientationMode = 'auto';
+let currentQuickOverride: QuickOrientationOverride = '';
+let lastMetrics: AdaptiveLayoutMetrics = deriveAdaptiveLayout({ widthVp: 0, heightVp: 0 });
+
+function pxToVp(main: window.Window | undefined, px: number): number {
+  if (!Number.isFinite(px) || px <= 0) return 0;
+  if (main) {
+    try {
+      const converted = main.getUIContext().px2vp(px);
+      if (Number.isFinite(converted) && converted >= 0) return converted;
+    } catch (_) {}
+  }
+  try {
+    const density = display.getDefaultDisplaySync().densityPixels;
+    if (Number.isFinite(density) && density > 0) {
+      return px / density;
+    }
+  } catch (_) {}
+  return px;
+}
+
+function toAvoidRect(rect: window.Rect | undefined): AvoidRectPx | undefined {
+  if (!rect) return undefined;
+  return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+}
+
+function publishMetrics(metrics: AdaptiveLayoutMetrics): void {
+  lastMetrics = metrics;
+  AppStorage.setOrCreate('t3WindowWidthVp', metrics.widthVp);
+  AppStorage.setOrCreate('t3WindowHeightVp', metrics.heightVp);
+  AppStorage.setOrCreate('t3SafeLeftVp', metrics.safeLeftVp);
+  AppStorage.setOrCreate('t3SafeRightVp', metrics.safeRightVp);
+  AppStorage.setOrCreate('t3IsLandscape', metrics.isLandscape);
+  AppStorage.setOrCreate('t3CompactHeight', metrics.isCompactHeight);
+  AppStorage.setOrCreate('t3UsesSplitView', metrics.usesSplitView);
+  AppStorage.setOrCreate('t3NavRailWidthVp', metrics.navRailWidthVp);
+  AppStorage.setOrCreate('t3SidebarWidthVp', metrics.sidebarWidthVp);
+}
+
+function publishOrientationState(): void {
+  AppStorage.setOrCreate('t3DisplayOrientation', currentSavedOrientation);
+  AppStorage.setOrCreate('t3QuickOrientationOverride', currentQuickOverride);
+}
+
+export function initializeWindowLayoutStorage(savedOrientation: DisplayOrientationMode = 'auto'): void {
+  currentSavedOrientation = savedOrientation;
+  currentQuickOverride = '';
+  publishOrientationState();
+  publishMetrics(lastMetrics);
+}
+
+export function syncWindowLayoutMetrics(explicitSizePx?: window.Size): void {
+  const main = boundWindow;
+  if (!main) return;
+  try {
+    const props = main.getWindowProperties();
+    const widthPx = explicitSizePx && explicitSizePx.width > 0 ? explicitSizePx.width : props.windowRect.width;
+    const heightPx = explicitSizePx && explicitSizePx.height > 0 ? explicitSizePx.height : props.windowRect.height;
+    let leftCutoutPx = 0;
+    let rightCutoutPx = 0;
+    try {
+      const cutout = main.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT);
+      const insets = computeHorizontalCutoutInsetsPx(
+        widthPx,
+        toAvoidRect(cutout?.leftRect),
+        toAvoidRect(cutout?.rightRect)
+      );
+      leftCutoutPx = insets.leftPx;
+      rightCutoutPx = insets.rightPx;
+    } catch (_) {}
+
+    const metrics = deriveAdaptiveLayout({
+      widthVp: pxToVp(main, widthPx),
+      heightVp: pxToVp(main, heightPx),
+      safeLeftVp: pxToVp(main, leftCutoutPx),
+      safeRightVp: pxToVp(main, rightCutoutPx)
+    });
+    publishMetrics(metrics);
+    hilog.info(
+      0x0000,
+      'WindowLayout',
+      'size=%{public}dx%{public}dvp safe=%{public}d/%{public}d split=%{public}s compactH=%{public}s',
+      metrics.widthVp,
+      metrics.heightVp,
+      metrics.safeLeftVp,
+      metrics.safeRightVp,
+      String(metrics.usesSplitView),
+      String(metrics.isCompactHeight)
+    );
+  } catch (_) {
+    hilog.warn(0x0000, 'WindowLayout', 'Unable to read window metrics');
+  }
+}
+
+export function updateFallbackRootArea(widthVp: number, heightVp: number): void {
+  if (lastMetrics.widthVp > 0 && lastMetrics.heightVp > 0) return;
+  if (!Number.isFinite(widthVp) || !Number.isFinite(heightVp) || widthVp <= 0 || heightVp <= 0) return;
+  publishMetrics(deriveAdaptiveLayout({ widthVp, heightVp }));
+}
+
+async function applyOrientationEnum(orientation: number): Promise<void> {
+  const main = boundWindow;
+  if (!main) return;
+  try {
+    await main.setPreferredOrientation(orientation as window.Orientation);
+  } catch (_) {
+    hilog.warn(0x0000, 'WindowLayout', 'setPreferredOrientation(%{public}d) was ignored or unsupported', orientation);
+  }
+}
+
+export function attachMainWindow(main: window.Window, savedOrientation: DisplayOrientationMode): void {
+  detachMainWindow();
+  boundWindow = main;
+  currentSavedOrientation = savedOrientation;
+  currentQuickOverride = '';
+  publishOrientationState();
+
+  sizeChangeHandler = (size: window.Size): void => {
+    syncWindowLayoutMetrics(size);
+  };
+  avoidAreaHandler = (data: window.AvoidAreaOptions): void => {
+    if (data.type === window.AvoidAreaType.TYPE_CUTOUT || data.type === window.AvoidAreaType.TYPE_SYSTEM) {
+      syncWindowLayoutMetrics();
+    }
+  };
+  try {
+    main.on('windowSizeChange', sizeChangeHandler);
+  } catch (_) {}
+  try {
+    main.on('avoidAreaChange', avoidAreaHandler);
+  } catch (_) {}
+
+  syncWindowLayoutMetrics();
+  void applyOrientationEnum(resolveEffectiveWindowOrientation(currentSavedOrientation, currentQuickOverride));
+}
+
+export function detachMainWindow(): void {
+  const main = boundWindow;
+  if (main) {
+    if (sizeChangeHandler) {
+      try { main.off('windowSizeChange', sizeChangeHandler); } catch (_) {}
+    }
+    if (avoidAreaHandler) {
+      try { main.off('avoidAreaChange', avoidAreaHandler); } catch (_) {}
+    }
+  }
+  boundWindow = undefined;
+  sizeChangeHandler = undefined;
+  avoidAreaHandler = undefined;
+}
+
+export async function applySavedDisplayOrientation(mode: string): Promise<void> {
+  const parsed = parseDisplayOrientation(mode);
+  currentSavedOrientation = parsed;
+  currentQuickOverride = '';
+  publishOrientationState();
+  await applyOrientationEnum(resolveEffectiveWindowOrientation(currentSavedOrientation, currentQuickOverride));
+}
+
+export async function toggleQuickOrientation(): Promise<void> {
+  const decision = nextQuickOrientation(
+    currentSavedOrientation,
+    currentQuickOverride,
+    lastMetrics.isLandscape
+  );
+  currentQuickOverride = decision.override;
+  publishOrientationState();
+  await applyOrientationEnum(decision.windowOrientation);
+}
+
+export function currentAdaptiveLayout(): AdaptiveLayoutMetrics {
+  return lastMetrics;
+}

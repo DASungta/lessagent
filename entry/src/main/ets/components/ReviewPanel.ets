@@ -478,6 +478,7 @@ export struct ReviewPanel {
       subtitle: this.headerSubtitle(),
       showBack: true,
       closeStyle: !this.selectedPath,
+      showOrientationToggle: true,
       backLabel: this.selectedPath ? '返回文件列表' : '关闭审阅',
       onBack: () => {
         if (this.selectedPath) {

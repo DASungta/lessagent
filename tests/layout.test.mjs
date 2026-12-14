@@ -1,0 +1,170 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { compile, data } from './load-core.mjs';
+
+const layoutSrc = await readFile(new URL('../entry/src/main/ets/protocol/Layout.ts', import.meta.url), 'utf8');
+const layout = await import(data(compile(layoutSrc)));
+
+test('deriveAdaptiveLayout switches cleanly between portrait phone, landscape phone, foldable, and tablet', () => {
+  // Mate 60 Pro portrait (~388 x 837 vp)
+  const portrait = layout.deriveAdaptiveLayout({ widthVp: 388, heightVp: 837 });
+  assert.equal(portrait.usesSplitView, false);
+  assert.equal(portrait.isLandscape, false);
+  assert.equal(portrait.isCompactHeight, false);
+  assert.equal(portrait.navRailWidthVp, 0);
+  assert.equal(portrait.sidebarWidthVp, 0);
+
+  // Mate 60 Pro landscape (~837 x 388 vp with 38 vp left camera cutout)
+  const phoneLandscape = layout.deriveAdaptiveLayout({ widthVp: 837, heightVp: 388, safeLeftVp: 38, safeRightVp: 0 });
+  assert.equal(phoneLandscape.usesSplitView, true);
+  assert.equal(phoneLandscape.isLandscape, true);
+  assert.equal(phoneLandscape.isCompactHeight, true);
+  assert.equal(phoneLandscape.usableWidthVp, 799);
+  assert.equal(phoneLandscape.navRailWidthVp, 52);
+  assert.ok(phoneLandscape.sidebarWidthVp >= 220 && phoneLandscape.sidebarWidthVp <= 340);
+  assert.ok(phoneLandscape.detailWidthVp >= 320);
+  assert.equal(phoneLandscape.navRailWidthVp + phoneLandscape.sidebarWidthVp + phoneLandscape.detailWidthVp, 799);
+
+  // Unfolded foldable (square-ish 715 x 650 vp) -> split view without compact height
+  const foldable = layout.deriveAdaptiveLayout({ widthVp: 715, heightVp: 650 });
+  assert.equal(foldable.usesSplitView, true);
+  assert.equal(foldable.isCompactHeight, false);
+  assert.ok(foldable.sidebarWidthVp >= 220);
+  assert.ok(foldable.detailWidthVp >= 320);
+
+  // Tablet landscape (1120 x 720 vp) -> wide nav rail & capped sidebar
+  const tablet = layout.deriveAdaptiveLayout({ widthVp: 1120, heightVp: 720 });
+  assert.equal(tablet.usesSplitView, true);
+  assert.equal(tablet.isLandscape, true);
+  assert.equal(tablet.isCompactHeight, false);
+  assert.equal(tablet.navRailWidthVp, 60);
+  assert.equal(tablet.sidebarWidthVp, 340);
+  assert.equal(tablet.detailWidthVp, 720);
+
+  // Narrow split-screen window (560 x 720 vp) -> collapses back to single-pane
+  const narrowSplit = layout.deriveAdaptiveLayout({ widthVp: 560, heightVp: 720 });
+  assert.equal(narrowSplit.usesSplitView, false);
+});
+
+test('computeHorizontalCutoutInsetsPx handles left/right camera punch-holes and clamps oversized rects', () => {
+  // Left camera cutout in landscape (2720px wide, cutout 0..124px)
+  assert.deepEqual(
+    layout.computeHorizontalCutoutInsetsPx(2720, { left: 0, top: 480, width: 124, height: 300 }, { left: 0, top: 0, width: 0, height: 0 }),
+    { leftPx: 124, rightPx: 0 }
+  );
+  // Right camera cutout in reverse landscape (2720px wide, cutout at x=2596, width=124)
+  assert.deepEqual(
+    layout.computeHorizontalCutoutInsetsPx(2720, { left: 0, top: 0, width: 0, height: 0 }, { left: 2596, top: 480, width: 124, height: 300 }),
+    { leftPx: 0, rightPx: 124 }
+  );
+  // Clamp unreasonable cutout to 20% of window width
+  assert.deepEqual(
+    layout.computeHorizontalCutoutInsetsPx(1000, { left: 0, top: 0, width: 450, height: 100 }),
+    { leftPx: 200, rightPx: 0 }
+  );
+});
+
+test('orientation validation and quick toggle state machine guarantee predictable landscape/portrait switches', () => {
+  assert.equal(layout.parseDisplayOrientation(undefined), 'auto');
+  assert.equal(layout.parseDisplayOrientation('landscape'), 'landscape');
+  assert.equal(layout.parseDisplayOrientation('portrait'), 'portrait');
+  assert.throws(() => layout.parseDisplayOrientation('upside-down'), /方向/);
+
+  // Auto mode in portrait -> tap enters forced landscape (ignoring Control Panel rotation lock)
+  assert.deepEqual(layout.nextQuickOrientation('auto', '', false), {
+    override: 'landscape',
+    windowOrientation: layout.WINDOW_ORIENTATION_AUTO_ROTATION_LANDSCAPE
+  });
+  // Auto mode in landscape -> tap exits back to portrait and resumes sensor auto-rotation
+  assert.deepEqual(layout.nextQuickOrientation('auto', 'landscape', true), {
+    override: '',
+    windowOrientation: layout.WINDOW_ORIENTATION_USER_ROTATION_PORTRAIT
+  });
+  // Locked landscape -> tap temporarily switches to portrait, second tap restores landscape
+  assert.deepEqual(layout.nextQuickOrientation('landscape', '', true), {
+    override: 'portrait',
+    windowOrientation: layout.WINDOW_ORIENTATION_PORTRAIT
+  });
+  assert.deepEqual(layout.nextQuickOrientation('landscape', 'portrait', false), {
+    override: '',
+    windowOrientation: layout.WINDOW_ORIENTATION_AUTO_ROTATION_LANDSCAPE
+  });
+  // Locked portrait -> tap temporarily enters landscape, second tap returns to locked portrait
+  assert.deepEqual(layout.nextQuickOrientation('portrait', '', false), {
+    override: 'landscape',
+    windowOrientation: layout.WINDOW_ORIENTATION_AUTO_ROTATION_LANDSCAPE
+  });
+  assert.deepEqual(layout.nextQuickOrientation('portrait', 'landscape', true), {
+    override: '',
+    windowOrientation: layout.WINDOW_ORIENTATION_PORTRAIT
+  });
+});
+
+test('resolveSheetKind, resolveSheetHeight, and resolveSplitSidebarMode handle landscape and subpages cleanly', () => {
+  assert.equal(layout.resolveSheetKind('thread', false), 'bottom');
+  assert.equal(layout.resolveSheetKind('thread', true), 'side');
+  assert.equal(layout.resolveSheetKind('markdown-image', true), 'center');
+  assert.equal(layout.resolveSheetKind('mcp-app', true), 'center');
+
+  assert.equal(layout.resolveSheetHeight('rename', false), '36%');
+  assert.equal(layout.resolveSheetHeight('rename', true), '76%');
+  assert.equal(layout.resolveSheetHeight('thread', true), '92%');
+
+  assert.equal(layout.resolveSplitSidebarMode('sessions', 'workflows'), 'sessions');
+  assert.equal(layout.resolveSplitSidebarMode('chat', 'workflows'), 'sessions');
+  assert.equal(layout.resolveSplitSidebarMode('terminal', 'workflows'), 'sessions');
+  assert.equal(layout.resolveSplitSidebarMode('files', 'workflows'), 'sessions');
+  assert.equal(layout.resolveSplitSidebarMode('review', 'workflows'), 'sessions');
+  assert.equal(layout.resolveSplitSidebarMode('workflows', 'workflows'), 'workflows');
+  assert.equal(layout.resolveSplitSidebarMode('workflow-run', 'workflows'), 'workflows');
+  assert.equal(layout.resolveSplitSidebarMode('workflow-run', 'home-pulls'), 'none');
+  assert.equal(layout.resolveSplitSidebarMode('workflow-run', 'pull-requests'), 'sessions');
+  assert.equal(layout.resolveSplitSidebarMode('workflow-run', 'project-issues'), 'settings');
+  assert.equal(layout.resolveSplitSidebarMode('settings', 'workflows'), 'settings');
+  assert.equal(layout.resolveSplitSidebarMode('project-overview', 'workflows'), 'settings');
+  assert.equal(layout.resolveSplitSidebarMode('archive', 'workflows'), 'settings');
+  assert.equal(layout.resolveSplitSidebarMode('home-pulls', 'workflows'), 'none');
+  assert.equal(layout.resolveSplitSidebarMode('home-issues', 'workflows'), 'none');
+  assert.equal(layout.resolveSplitSidebarMode('usage', 'workflows'), 'none');
+
+  assert.equal(layout.resolveRailActiveTab('sessions', 'workflows'), 'sessions');
+  assert.equal(layout.resolveRailActiveTab('chat', 'workflows'), 'sessions');
+  assert.equal(layout.resolveRailActiveTab('terminal', 'workflows'), 'sessions');
+  assert.equal(layout.resolveRailActiveTab('home-pulls', 'workflows'), 'home-pulls');
+  assert.equal(layout.resolveRailActiveTab('home-issues', 'workflows'), 'home-pulls');
+  assert.equal(layout.resolveRailActiveTab('workflows', 'workflows'), 'workflows');
+  assert.equal(layout.resolveRailActiveTab('workflow-run', 'workflows'), 'workflows');
+  assert.equal(layout.resolveRailActiveTab('workflow-run', 'home-pulls'), 'home-pulls');
+  assert.equal(layout.resolveRailActiveTab('workflow-run', 'project-issues'), 'settings');
+  assert.equal(layout.resolveRailActiveTab('workflow-run', 'pull-requests'), 'sessions');
+  assert.equal(layout.resolveRailActiveTab('usage', 'workflows'), 'usage');
+  assert.equal(layout.resolveRailActiveTab('settings', 'workflows'), 'settings');
+  assert.equal(layout.resolveRailActiveTab('project-overview', 'workflows'), 'settings');
+  assert.equal(layout.resolveRailActiveTab('archive', 'workflows'), 'settings');
+  assert.equal(layout.resolveRailActiveTab('project-issues', 'workflows'), 'settings');
+  assert.equal(layout.resolveRailActiveTab('linked-thread', 'workflows', 'workflows'), 'workflows');
+});
+
+test('HarmonyOS manifest, EntryAbility, Index, and Settings wire landscape orientation and dual-pane layout', async () => {
+  const manifest = await readFile(new URL('../entry/src/main/module.json5', import.meta.url), 'utf8');
+  assert.match(manifest, /"tablet"/);
+  assert.match(manifest, /"orientation"\s*:\s*"auto_rotation_unspecified"/);
+  assert.match(manifest, /"supportWindowMode"\s*:\s*\[[\s\S]*"split"/);
+
+  const ability = await readFile(new URL('../entry/src/main/ets/entryability/EntryAbility.ets', import.meta.url), 'utf8');
+  assert.ok(ability.includes('attachMainWindow('));
+  assert.ok(ability.includes('detachMainWindow('));
+
+  const index = await readFile(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
+  assert.ok(index.includes('WorkspaceNavRail({'));
+  assert.ok(index.includes('this.splitSidebarVisible()'));
+  assert.ok(index.includes('this.sheetPreferType()'));
+  assert.ok(index.includes('this.orientationQuickButton()'));
+
+  const settingsPanel = await readFile(new URL('../entry/src/main/ets/components/SettingsPanel.ets', import.meta.url), 'utf8');
+  assert.ok(settingsPanel.includes("this.sectionLabel('屏幕方向与横屏视图')"));
+  assert.ok(settingsPanel.includes("this.orientationChoice('跟随系统旋转'"));
+  assert.ok(settingsPanel.includes("this.orientationChoice('锁定横屏'"));
+  assert.ok(settingsPanel.includes("this.orientationChoice('锁定竖屏'"));
+});

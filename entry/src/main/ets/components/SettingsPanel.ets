@@ -1,4 +1,5 @@
 import { TopBar } from './ui/TopBar';
+import { IconButton } from './ui/IconButton';
 import { GroupCard } from './ui/GroupCard';
 import { FormRow } from './ui/FormRow';
 import { AppButton } from './ui/AppButton';
@@ -33,10 +34,13 @@ import { util } from '@kit.ArkTS';
 import { currentAppearance, saveAppearance } from '../services/Appearance';
 import { PRIVACY_POLICY_DETAIL } from '../services/PrivacyConsent';
 import { diagnosticSummary, settingsMatch } from '../protocol/Settings';
-import { setUseLastProjectForNewThreads, workspacePrefs, setCodeFontSize, setCodeWordBreak, DEFAULT_CODE_FONT_SIZE,
+import { setUseLastProjectForNewThreads, workspacePrefs, setCodeFontSize, setCodeWordBreak, setDisplayOrientation, DEFAULT_CODE_FONT_SIZE,
   MIN_CODE_FONT_SIZE, MAX_CODE_FONT_SIZE } from '../services/WorkspacePrefs';
+import { applySavedDisplayOrientation, toggleQuickOrientation } from '../services/WindowLayout';
+import { displayOrientationLabel, parseDisplayOrientation } from '../protocol/Layout';
 
 const CODE_APPEARANCE_SEARCH = '外观 代码 字号 字体 差异 自动换行 diff code font size word break wrap';
+const ORIENTATION_SEARCH = '屏幕 方向 横屏 竖屏 旋转 分栏 视图 布局 orientation landscape portrait split';
 
 const WORKTREE_SEARCH = '工作树 worktree 远程起点 远程分支 子模块 分支命名 前缀';
 const WORKTREE_STORAGE_SEARCH = '工作树存储 目录位置 自动清理规则 本地文件保护 worktree storage';
@@ -63,6 +67,9 @@ export struct SettingsPanel {
   @State license: string = '';
   @State appearance: string = currentAppearance;
   @State savingAppearance: boolean = false;
+  @StorageProp('t3DisplayOrientation') displayOrientation: string = workspacePrefs.displayOrientation || 'auto';
+  @State savingOrientation: boolean = false;
+  @State orientationNotice: string = '';
   @State codeFontSize: number | null = workspacePrefs.codeFontSize;
   @State codeWordBreak: boolean = workspacePrefs.codeWordBreak;
   @State savingCodeAppearance: boolean = false;
@@ -74,6 +81,7 @@ export struct SettingsPanel {
   private unsubscribeVoicePrefs: (() => void) | undefined = undefined;
   @Prop workingShelfEnabled: boolean = true;
   @Prop embedded: boolean = false;
+  @Prop splitRole: string = 'both';
   @Prop bottomInset: number = 0;
   onWorkingShelf: (enabled: boolean) => Promise<void> = async () => {};
 
@@ -118,6 +126,21 @@ export struct SettingsPanel {
       this.notice = '';
     } catch (_) { this.notice = '外观保存失败，请重试'; }
     finally { this.savingAppearance = false; }
+  }
+
+  private async changeDisplayOrientation(mode: string): Promise<void> {
+    if (this.savingOrientation) return;
+    this.savingOrientation = true;
+    this.orientationNotice = '';
+    try {
+      await setDisplayOrientation(mode);
+      await applySavedDisplayOrientation(mode);
+      this.notice = '';
+    } catch (_) {
+      this.orientationNotice = '屏幕方向保存失败，请重试';
+    } finally {
+      this.savingOrientation = false;
+    }
   }
 
   private visibleCodeFontSize(): number { return this.codeFontSize ?? DEFAULT_CODE_FONT_SIZE; }
@@ -286,6 +309,19 @@ export struct SettingsPanel {
   }
 
   @Builder
+  orientationChoice(title: string, detail: string, mode: string, isFirst: boolean) {
+    FormRow({
+      kind: 'choice',
+      label: title,
+      subtitle: detail,
+      checked: this.displayOrientation === mode,
+      disabled: this.savingOrientation,
+      isFirst,
+      onTap: () => { void this.changeDisplayOrientation(mode); }
+    })
+  }
+
+  @Builder
   choice(title: string, detail: string, value: string, isFirst: boolean) {
     Button({ type: ButtonType.Normal }) {
       Row({ space: Space.sm }) {
@@ -316,8 +352,58 @@ export struct SettingsPanel {
       .width('100%')
   }
 
+  @Builder
+  settingsListPane() {
+    Column({ space: 0 }) {
+      if (!this.embedded) {
+        TopBar({
+          title: '设置',
+          showBack: true,
+          backLabel: '返回会话',
+          onBack: () => this.onBack()
+        })
+      } else {
+        Row() {
+          Text('设置')
+            .fontSize(FontSize.title)
+            .lineHeight(LineHeight.title)
+            .fontWeight(Weight.bold)
+            .fontColor($r('app.color.ink'))
+            .layoutWeight(1)
+          if (this.splitRole === 'both') {
+            IconButton({
+              icon: $r('app.media.ui_rotate'),
+              label: '切换横屏视图',
+              onTap: () => { void toggleQuickOrientation().catch(() => {}); }
+            })
+          }
+        }
+        .width('100%')
+        .constraintSize({ minHeight: Sizes.topBar })
+        .padding({ left: Space.md, right: Space.xs, top: Space.xxs, bottom: Space.xxs })
+        .alignItems(VerticalAlign.Center)
+      }
+      Scroll() {
+        Column({ space: 0 }) {
+          if (this.notice) {
+            Text(this.notice)
+              .fontSize(FontSize.callout)
+              .lineHeight(LineHeight.callout)
+              .fontColor($r('app.color.primary_text'))
+              .padding({ left: Space.xxs, right: Space.xxs, bottom: Space.xs })
+              .width('100%')
+          }
+          this.settingsRootList()
+        }.width('100%').alignItems(HorizontalAlign.Start)
+          .padding({ left: Space.sm, right: Space.sm, top: Space.xxs, bottom: 20 + (this.embedded ? this.bottomInset : 0) })
+      }.width('100%').layoutWeight(1).align(Alignment.TopStart).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+    }.width('100%').height('100%').foregroundColor($r('app.color.ink')).backgroundColor($r('app.color.group'))
+  }
+
   build() {
-    if (this.section === 'source-control') {
+    if (this.splitRole === 'list') {
+      this.settingsListPane()
+    } else if (this.section === 'source-control') {
       SourceControlSettingsPanel({ connection: this.connection, connectionReady: this.connectionReady, settingsWriteAllowed: this.settingsWriteAllowed,
         environmentLabel: this.connection ?
           this.environments.find((entry: EnvironmentEntry) => this.connectionFor(entry.localId) === this.connection)?.label || '' : '',
@@ -372,6 +458,41 @@ export struct SettingsPanel {
     } else if (this.section === 'worktrees') {
       WorktreeSettingsPanel({ connection: this.connection, settingsWriteAllowed: this.settingsWriteAllowed,
         onBack: () => this.section = '', onProjects: () => this.section = 'worktree-project' })
+    } else if (this.splitRole === 'detail' && !this.section) {
+      Column({ space: Space.sm }) {
+        Blank()
+        Text('设置')
+          .fontSize(FontSize.title)
+          .lineHeight(LineHeight.title)
+          .fontWeight(Weight.bold)
+          .fontColor($r('app.color.ink'))
+        Text('从左侧选择一项设置以查看和修改详情。')
+          .fontSize(FontSize.callout)
+          .lineHeight(LineHeight.callout)
+          .fontColor($r('app.color.muted'))
+        Row({ space: Space.xs }) {
+          Text(String(this.environmentCount) + ' 个环境')
+            .fontSize(FontSize.caption).fontColor($r('app.color.muted'))
+            .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+            .backgroundColor($r('app.color.card')).borderRadius(Radius.full)
+          Text(String(this.projectCount) + ' 个项目')
+            .fontSize(FontSize.caption).fontColor($r('app.color.muted'))
+            .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+            .backgroundColor($r('app.color.card')).borderRadius(Radius.full)
+          Text('方向：' + displayOrientationLabel(parseDisplayOrientation(this.displayOrientation)))
+            .fontSize(FontSize.caption).fontColor($r('app.color.muted'))
+            .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+            .backgroundColor($r('app.color.card')).borderRadius(Radius.full)
+        }.padding({ top: Space.xs })
+        Blank()
+      }
+      .width('100%')
+      .height('100%')
+      .padding(Space.lg)
+      .justifyContent(FlexAlign.Center)
+      .alignItems(HorizontalAlign.Center)
+      .backgroundColor($r('app.color.group'))
+      .foregroundColor($r('app.color.ink'))
     } else {
     Column({ space: 0 }) {
       if (!this.embedded || this.section.length > 0) {
@@ -389,10 +510,17 @@ export struct SettingsPanel {
             .fontWeight(Weight.bold)
             .fontColor($r('app.color.ink'))
             .layoutWeight(1)
+          if (this.splitRole === 'both') {
+            IconButton({
+              icon: $r('app.media.ui_rotate'),
+              label: '切换横屏视图',
+              onTap: () => { void toggleQuickOrientation().catch(() => {}); }
+            })
+          }
         }
         .width('100%')
         .constraintSize({ minHeight: Sizes.topBar })
-        .padding({ left: Space.md, right: Space.md, top: Space.xxs, bottom: Space.xxs })
+        .padding({ left: Space.md, right: Space.xs, top: Space.xxs, bottom: Space.xxs })
         .alignItems(VerticalAlign.Center)
       }
       Scroll() {
@@ -481,6 +609,17 @@ export struct SettingsPanel {
                 .copyOption(CopyOptions.LocalDevice)
             }
           } else {
+            this.settingsRootList()
+          }
+        }.width('100%').alignItems(HorizontalAlign.Start)
+          .padding({ left: Space.sm, right: Space.sm, top: Space.xxs, bottom: 20 + (this.embedded && !this.section ? this.bottomInset : 0) })
+      }.width('100%').layoutWeight(1).align(Alignment.TopStart).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+    }.width('100%').height('100%').foregroundColor($r('app.color.ink')).backgroundColor($r('app.color.group'))
+    }
+  }
+
+  @Builder
+  settingsRootList() {
             Row({ space: Space.xs }) {
               Image($r('app.media.ui_search'))
                 .width(16)
@@ -694,6 +833,27 @@ export struct SettingsPanel {
                 .enabled(!this.savingAppearance)
             }
 
+            if (settingsMatch(this.query, ORIENTATION_SEARCH)) {
+              this.sectionLabel('屏幕方向与横屏视图')
+              Column() {
+                this.orientationChoice('跟随系统旋转', '尊重控制中心方向锁，横屏或宽屏自动进入双栏', 'auto', true)
+                this.orientationChoice('锁定横屏', '始终保持横屏双栏视图，不受方向锁限制', 'landscape', false)
+                this.orientationChoice('锁定竖屏', '始终保持单栏竖屏视图', 'portrait', false)
+                if (this.orientationNotice) {
+                  Text(this.orientationNotice)
+                    .fontSize(FontSize.caption)
+                    .lineHeight(LineHeight.caption)
+                    .fontColor($r('app.color.danger'))
+                    .width('100%')
+                    .padding({ left: 14, right: 14, bottom: Space.xs })
+                }
+              }.width('100%').backgroundColor($r('app.color.card')).borderRadius(Radius.card).clip(true)
+                .enabled(!this.savingOrientation)
+              Text('也可以点击顶栏或左侧导航栏的旋转按钮快速切换横竖屏，横屏时可随时折叠左侧栏。')
+                .fontSize(FontSize.caption).lineHeight(LineHeight.caption).fontColor($r('app.color.muted'))
+                .width('100%').padding({ left: 6, right: 6, top: 6 })
+            }
+
             if (settingsMatch(this.query, CODE_APPEARANCE_SEARCH)) {
               Column() {
                 Column({ space: Space.xs }) {
@@ -743,6 +903,7 @@ export struct SettingsPanel {
 
             if (this.query.trim() && !settingsMatch(this.query, '连接与项目 环境 连接 路径 T3 Connect 云 中继 账号 登录 远程 项目 归档 恢复 删除') &&
               !settingsMatch(this.query, '项目分组 仓库 路径 独立') && !settingsMatch(this.query, '外观 主题 浅色 深色 系统') &&
+              !settingsMatch(this.query, ORIENTATION_SEARCH) &&
               !settingsMatch(this.query, CODE_APPEARANCE_SEARCH) &&
               !settingsMatch(this.query, '帮助 诊断 复制 版本 关于 许可 开源 隐私 声明 码度 LessAgent') &&
               !settingsMatch(this.query, '工作中 Working 会话 分组 排序') &&
@@ -768,11 +929,5 @@ export struct SettingsPanel {
                   .padding({ left: 14, right: 14, top: Space.md, bottom: Space.md })
               }
             }
-          }
-        }.width('100%').alignItems(HorizontalAlign.Start)
-          .padding({ left: Space.sm, right: Space.sm, top: Space.xxs, bottom: 20 + (this.embedded && !this.section ? this.bottomInset : 0) })
-      }.width('100%').layoutWeight(1).align(Alignment.TopStart).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
-    }.width('100%').height('100%').foregroundColor($r('app.color.ink')).backgroundColor($r('app.color.group'))
-    }
   }
 }

@@ -61,6 +61,12 @@ globalThis.__abilityKit = {
   prepareCloud: async () => {},
   prepareAppearance: async () => {},
   prepareWorkspacePreferences: async () => {},
+  workspacePrefs: { displayOrientation: 'auto' },
+  attachMainWindow() {},
+  detachMainWindow() {},
+  initializeWindowLayoutStorage() {},
+  syncWindowLayoutMetrics() {},
+  parseDisplayOrientation(v) { return v || 'auto'; },
   sweepPdfPreviewCache() {},
   voiceSession: {
     setKeepAwakeHandlers(acquire, release) { keepAwakeHandlers = { acquire, release }; },
@@ -84,7 +90,7 @@ globalThis.__abilityKit = {
 
 const source = original.replace(/^import .*;\n/gm, '');
 const compiled = ts.transpileModule(
-  'const {UIAbility,hilog,acceptShortcutWant,acceptPairingLink,acceptCloudCallback,acceptIncomingShare,acceptNotificationWant,peekNotificationTarget,prepareLocalNotifications,preparePushRegistration,disposePushRegistration,client,prepareEnvironments,startNetworkMonitor,stopNetworkMonitor,preparePrivacyConsent,isPrivacyConsentAccepted,prepareDrafts,prepareVoicePrefs,prepareCloud,prepareAppearance,prepareWorkspacePreferences,sweepPdfPreviewCache,voiceSession,cloud,environments,KeyboardAvoidMode}=globalThis.__abilityKit;\n' + source,
+  'const {UIAbility,hilog,acceptShortcutWant,acceptPairingLink,acceptCloudCallback,acceptIncomingShare,acceptNotificationWant,peekNotificationTarget,prepareLocalNotifications,preparePushRegistration,disposePushRegistration,client,prepareEnvironments,startNetworkMonitor,stopNetworkMonitor,preparePrivacyConsent,isPrivacyConsentAccepted,prepareDrafts,prepareVoicePrefs,prepareCloud,prepareAppearance,prepareWorkspacePreferences,workspacePrefs,attachMainWindow,detachMainWindow,initializeWindowLayoutStorage,syncWindowLayoutMetrics,parseDisplayOrientation,sweepPdfPreviewCache,voiceSession,cloud,environments,KeyboardAvoidMode}=globalThis.__abilityKit;\n' + source,
   { compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 } }
 ).outputText;
 const {

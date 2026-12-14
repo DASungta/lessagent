@@ -14,7 +14,7 @@ export struct KeyboardHelpPanel {
         Column({ space: 0 }) {
           GroupCard({
             title: 'USB 或蓝牙键盘快捷键',
-            footnote: '输入法候选尚未确认、正在提交或提交结果未知时，不触发快捷动作。Cmd 依赖系统传递左右 Meta 键事件，部分布局可改用 Ctrl。'
+            footnote: '输入法候选尚未确认、正在提交或提交结果未知时，不触发快捷动作。支持蓝牙键盘 Cmd（Meta）与 Ctrl 修饰键；若部分蓝牙键盘的 Esc 键默认触发系统返回桌面（Home），可改按 Fn + Esc、Cmd/Ctrl + [ 或 Cmd/Ctrl + 0 回到列表。'
           }) {
             ForEach(KEYBOARD_HELP, (item: KeyboardHelpItem, index: number) => {
               Column({ space: Space.xxs }) {
