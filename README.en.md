@@ -14,8 +14,8 @@
 <p>
   <img src="https://img.shields.io/badge/HarmonyOS_API-20%2B-0C4146?style=flat-square" alt="HarmonyOS API 20+" />
   <img src="https://img.shields.io/badge/ArkTS_%2B_ArkUI-Native-166B64?style=flat-square" alt="ArkTS + ArkUI Native" />
-  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.17"><img src="https://img.shields.io/badge/Release-v0.1.17-22C9A8?style=flat-square" alt="Release v0.1.17" /></a>
-  <img src="https://img.shields.io/badge/Tests-1205_passing-16A34A?style=flat-square" alt="1205 Tests Passing" />
+  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.18"><img src="https://img.shields.io/badge/Release-v0.1.18-22C9A8?style=flat-square" alt="Release v0.1.18" /></a>
+  <img src="https://img.shields.io/badge/Tests-1208_passing-16A34A?style=flat-square" alt="1208 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -95,6 +95,13 @@
 
 ## Release Notes
 
+### `v0.1.18` (`versionCode: 19` · 2026-12-14 · GitHub Release / AGC Invite Testing) — Brand Rename, Generated/Tool Image Previews, Stale MCP Sign-In Suppression & Nested Video Links
+- **Chinese Brand Update (`码度` · LessAgent)**: Updated localized app names, launcher shortcuts, privacy notice, and push bridge copy to `码度` (English remains `LessAgent`).
+- **Inline Generated, Viewed & Tool-Output Images**: Renders `image_gen.imagegen` generated images (`savedPath`, including outside-workspace host paths) directly inline in work groups, displays `view_image` thumbnails in a 2-column grid, resolves `tool-output-image` (`t3-tool-image://`) via `assets.createUrl` with structured JSON formatting (stripping raw base64), raises signed asset path/URL validation bounds, and deduplicates against adjacent message embeds.
+- **Stale MCP Sign-In Notice Suppression**: Automatically hides superseded MCP sign-in prompts once subsequent MCP tool calls succeed for the same server, when `mcpGateway.servers` reports the server as signed in, or after a newer local sign-in timestamp—while preserving genuine sign-in prompts.
+- **Nested Markdown Video Links & `<video>` Tag Support**: Recursively parses links, media, and nested emphasis inside `**` / `*` / `_` / `~~` and `[...](...)` (fixing bold-wrapped `.mp4` links rendering as literal Markdown text), adds inline and multi-line `<video><source ...></video>` native player support, and enforces CJK/ASCII intraword underscore boundaries.
+- **Verification & Release**: All `1208/1208` host unit tests passing; verified end-to-end on a physical Huawei Mate 60 Pro across generated/viewed/tool-output images, bold `.mp4` link playback, `<video>` blocks, and suppressed vs. active MCP sign-in cards; built `API 20+` unsigned debug HAP and signed release `.app`.
+
 ### `v0.1.17` (`versionCode: 18` · 2026-12-05 · GitHub Release / AGC Invite Testing) — Live Browser Preview Fix
 - **Zero-Byte Binary Latency Probe Support**: Added compatibility for 0-byte binary latency probes sent ahead of idle-link frames by newer T3 Code servers (upstream `#47794`), immediately replying with `ack` instead of routing them into JPEG frame validation—fixing false `"Invalid JPEG frame or exceeds 2 MiB"` / stream-stopped failures in Browser Preview.
 - **HarmonyOS NetworkKit NAPI Handling**: Handled the `@kit.NetworkKit` WebSocket behavior where 0-byte binary messages deliver `undefined` to JS message listeners so valid latency probes are never misclassified as corrupt frames.
@@ -118,8 +125,8 @@
 
 ### Download Sideload Package
 
-- **GitHub Release Sideload HAP (recommended for self-signed install)**: Download the prebuilt **unsigned debug-mode HAP** (`lessagent-v0.1.17-unsigned.hap`, with `.sha256` checksum, bundle `com.dasungta.lessagent`, compatible with `HarmonyOS API 20+`) from [GitHub Releases (`v0.1.17`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.17).
-- **Huawei AGC Invite Testing**: The corresponding signed `API 20+` release `.app` for `v0.1.17` (`versionCode: 18`) is also built and distributed via Huawei AppGallery Connect Invite Testing.
+- **GitHub Release Sideload HAP (recommended for self-signed install)**: Download the prebuilt **unsigned debug-mode HAP** (`lessagent-v0.1.18-unsigned.hap`, with `.sha256` checksum, bundle `com.dasungta.lessagent`, compatible with `HarmonyOS API 20+`) from [GitHub Releases (`v0.1.18`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.18).
+- **Huawei AGC Invite Testing**: The corresponding signed `API 20+` release `.app` for `v0.1.18` (`versionCode: 19`) is also built for Huawei AppGallery Connect Invite Testing distribution.
 
 > **Sideloading Note**: Devices reject unsigned HAPs as well as debug packages signed for another device's UDID. Sign unsigned packages with your own developer certificate/profile, or clone the repo and build with automatic signing for `com.dasungta.lessagent` in DevEco Studio.
 
@@ -135,7 +142,7 @@
 git clone https://github.com/DASungta/lessagent.git
 cd lessagent
 
-# Run all host unit tests and theme contrast checks (1205/1205)
+# Run all host unit tests and theme contrast checks (1208/1208)
 node --experimental-strip-types --test tests/*.test.mjs
 
 # Build the Debug HAP (override DevEco Studio path via DEVECO_HOME if needed)

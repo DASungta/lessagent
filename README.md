@@ -14,8 +14,8 @@
 <p>
   <img src="https://img.shields.io/badge/HarmonyOS_API-20%2B-0C4146?style=flat-square" alt="HarmonyOS API 20+" />
   <img src="https://img.shields.io/badge/ArkTS_%2B_ArkUI-Native-166B64?style=flat-square" alt="ArkTS + ArkUI Native" />
-  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.17"><img src="https://img.shields.io/badge/Release-v0.1.17-22C9A8?style=flat-square" alt="Release v0.1.17" /></a>
-  <img src="https://img.shields.io/badge/Tests-1205_passing-16A34A?style=flat-square" alt="1205 Tests Passing" />
+  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.18"><img src="https://img.shields.io/badge/Release-v0.1.18-22C9A8?style=flat-square" alt="Release v0.1.18" /></a>
+  <img src="https://img.shields.io/badge/Tests-1208_passing-16A34A?style=flat-square" alt="1208 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -95,6 +95,13 @@
 
 ## 版本更新说明
 
+### `v0.1.18`（`versionCode: 19` · 2026-12-14 · GitHub Release / AGC 邀请测试）— 品牌更名「码度」、生图/视频富媒体展示与 MCP 登录态收敛
+- **中文品牌正式更名为「码度」（LessAgent）**：全量更新应用名称资源、桌面快捷入口、隐私政策与推送桥接器中的中文品牌名（英文保持 `LessAgent`）。
+- **生图、看图与工具输出图内联展示**：支持在时间线内联直接渲染 `image_gen.imagegen` 生成图片（`savedPath`，含工作区外路径）、展开步骤后的 `view_image` 双列缩略图，以及通过 `t3-tool-image://` + `assets.createUrl` 加载 `tool-output-image` 工具输出图并格式化结构化工具输出（自动剥离冗长 base64）；放宽长路径资源与签名 URL 校验上限并支持相邻消息去重。
+- **过期 MCP 登录提示自动收敛**：扫描时间线中后续已成功的同服务 MCP 工具调用、按需查询 `mcpGateway.servers` 登录状态并结合本机登录时间戳，自动隐藏已过期残留的「MCP 服务需要登录」卡片，同时保留真正未登录时的引导卡片。
+- **Markdown 嵌套视频链接与 `<video>` 渲染修复**：支持在 `**` / `*` / `_` / `~~` 与 `[...](...)` 内递归解析嵌套链接、图片/视频与组合样式（修复 `**[▶ 播放最新版](...mp4)**` 被当成原始文本展示的问题），支持行内及多行 `<video><source ...></video>` 原生视频播放卡片，并补充中英文文件名下划线边界保护。
+- **验证与打包**：全量 `1208/1208` 宿主单元测试通过，在华为 Mate 60 Pro 真机完成端到端联调（生图/双列看图/工具输出图、加粗视频链接点击硬解播放、过期与未登录 MCP 对照），构建 `API 20+` 未签名侧载 HAP 与正式签名 `.app`。
+
 ### `v0.1.17`（`versionCode: 18` · 2026-12-05 · GitHub Release / AGC 邀请测试）— 浏览器实时预览兼容性修复
 - **兼容服务端 0 字节二进制延迟探针**：适配新版 T3 Code 服务端（上游 `#47794`）在空闲链路帧前发送的 0 字节二进制 Latency Probe，客户端收到后立即回复 `ack` 而不再误送入 JPEG 解码校验，彻底修复打开浏览器预览时误报「预览 JPEG 帧无效或超过 2 MiB」并提示「画面已停止」的问题。
 - **适配鸿蒙 NetworkKit 原生回调特性**：兼容 HarmonyOS `@kit.NetworkKit` WebSocket 在接收 0 字节二进制消息时向 JS 回调 `undefined` 的底层行为，避免合法探针被误判为损坏帧。
@@ -118,8 +125,8 @@
 
 ### 下载侧载安装包
 
-- **GitHub 正式版侧载包（推荐自签名安装）**：前往 [GitHub Releases (`v0.1.17`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.17) 下载预编译的 **未签名调试模式 HAP**（`lessagent-v0.1.17-unsigned.hap`，附 `.sha256` 校验文件，包名 `com.dasungta.lessagent`，兼容 `HarmonyOS API 20+`）。
-- **华为 AGC 邀请测试版本**：同步已构建 `v0.1.17`（`versionCode: 18`）`API 20+` 正式签名 `.app` 并提交至华为 AppGallery Connect 邀请测试渠道。
+- **GitHub 正式版侧载包（推荐自签名安装）**：前往 [GitHub Releases (`v0.1.18`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.18) 下载预编译的 **未签名调试模式 HAP**（`lessagent-v0.1.18-unsigned.hap`，附 `.sha256` 校验文件，包名 `com.dasungta.lessagent`，兼容 `HarmonyOS API 20+`）。
+- **华为 AGC 邀请测试版本**：同步已构建 `v0.1.18`（`versionCode: 19`）`API 20+` 正式签名 `.app` 用于华为 AppGallery Connect 邀请测试分发。
 
 > **侧载说明**：出于系统安全机制，真机拒绝直接安装未签名包，而调试签名强绑定单台设备 UDID 与个人证书。下载未签名包后，请使用您自己的开发者账号注入调试签名后安装，或直接克隆源码在 DevEco Studio 中为 `com.dasungta.lessagent` 开启自动签名编译安装。
 
@@ -135,7 +142,7 @@
 git clone https://github.com/DASungta/lessagent.git
 cd lessagent
 
-# 运行全部宿主单元测试与主题对比度校验（1205/1205）
+# 运行全部宿主单元测试与主题对比度校验（1208/1208）
 node --experimental-strip-types --test tests/*.test.mjs
 
 # 构建 Debug HAP（可通过 DEVECO_HOME 指定 DevEco Studio 安装路径）
