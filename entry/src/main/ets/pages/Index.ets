@@ -117,7 +117,7 @@ import { ConnectionsPanel } from '../components/ConnectionsPanel';
 import { PairingScanCard } from '../components/PairingScanCard';
 import { ChatAttachment, ChatMessage, configEnvironmentId, objects, optionalRecord, parseModelSelection, record, text } from '../protocol/Wire';
 import { MarkdownMediaBlock, MarkdownView } from '../components/MarkdownView';
-import { classifyMarkdownMediaSource, ResolvedMarkdownMedia } from '../protocol/Markdown';
+import { classifyMarkdownMediaSource, parseToolOutputImageSource, ResolvedMarkdownMedia } from '../protocol/Markdown';
 import { canSaveToPhotoGallery, mediaCopyLabel, mediaCopyValue, mediaFileName } from '../protocol/MediaTransfer';
 import {
   decodeDataUriBytes,
@@ -435,6 +435,9 @@ struct Index {
   @State feedbackItems: AgentFeedbackRequestView[] = [];
   @State mcpSignInNotices: McpSignInNoticeView[] = [];
   @State activeMcpSignIn: McpSignInNoticeView | undefined = undefined;
+  private mcpSignedInAtByScope: Record<string, Record<string, number>> = {};
+  private mcpGatewaySignedInByEnv: Record<string, string[]> = {};
+  private mcpGatewayProbeKey: string = '';
   @State mcpAppEntries: McpAppEntry[] = [];
   @State fullscreenMcpApp: McpAppEntry | undefined = undefined;
   @State localFavorites: ModelFavoriteEntry[] = [];
@@ -880,8 +883,7 @@ struct Index {
       this.actions = !this.draftMode && client.thread ? cards(client.thread.requests, client.thread.items) : [];
       this.feedbackItems = !this.draftMode && client.thread
         ? parseAgentFeedbackRequests(client.thread.items, client.thread.threadId) : [];
-      this.mcpSignInNotices = !this.draftMode && client.thread
-        ? parseMcpSignInNotices(client.thread.items, client.thread.threadId, client.thread.details, client.thread.providerThreads) : [];
+      this.recomputeMcpSignInNotices();
       this.mcpAppEntries = !this.draftMode && client.thread
         ? extractMcpAppEntries(client.thread.items) : [];
       if (this.fullscreenMcpApp) {
@@ -4011,6 +4013,65 @@ struct Index {
     }
   }
 
+  private mcpSignInScopeKey(threadId: string): string {
+    return this.selectedLocalId + '\0' + threadId;
+  }
+
+  private recordMcpServerSignedIn(threadId: string, server: string, signedInAtRaw: string): void {
+    const cleanServer = server.trim().toLowerCase();
+    if (!threadId || !cleanServer) return;
+    const scopeKey = this.mcpSignInScopeKey(threadId);
+    const parsed = signedInAtRaw ? Date.parse(signedInAtRaw) : NaN;
+    const stamp = Number.isFinite(parsed) && parsed > 0 ? parsed : Date.now();
+    const prevMap = this.mcpSignedInAtByScope[scopeKey];
+    const nextMap: Record<string, number> = {};
+    if (prevMap) {
+      for (const k of Object.keys(prevMap)) nextMap[k] = prevMap[k];
+    }
+    const existing = nextMap[cleanServer] || 0;
+    nextMap[cleanServer] = Math.max(existing, stamp);
+    this.mcpSignedInAtByScope[scopeKey] = nextMap;
+  }
+
+  private recomputeMcpSignInNotices(): void {
+    if (this.draftMode || !client.thread) {
+      this.mcpSignInNotices = [];
+      return;
+    }
+    const thread = client.thread;
+    const scopeKey = this.mcpSignInScopeKey(thread.threadId);
+    const signedInMap = this.mcpSignedInAtByScope[scopeKey] || {};
+    const gatewaySignedIn = this.mcpGatewaySignedInByEnv[this.selectedLocalId] || [];
+    const notices = parseMcpSignInNotices(
+      thread.items,
+      thread.threadId,
+      thread.details,
+      thread.providerThreads,
+      signedInMap,
+      gatewaySignedIn
+    );
+    this.mcpSignInNotices = notices;
+    if (notices.length > 0 && client.ready) {
+      const probeKey = this.selectedLocalId + ':' + String(client.generationValue()) + ':' +
+        notices.map((n: McpSignInNoticeView) => n.id + ':' + n.server).join(',');
+      if (probeKey !== this.mcpGatewayProbeKey) {
+        this.mcpGatewayProbeKey = probeKey;
+        const targetEnvId = this.selectedLocalId;
+        const targetClient = client;
+        const targetGen = client.generationValue();
+        void targetClient.mcpGatewaySignedInServers().then((servers: string[]) => {
+          if (targetClient !== client || targetEnvId !== this.selectedLocalId || targetGen !== client.generationValue()) {
+            return;
+          }
+          if (servers.length > 0) {
+            this.mcpGatewaySignedInByEnv[targetEnvId] = servers;
+            this.recomputeMcpSignInNotices();
+          }
+        }).catch(() => {});
+      }
+    }
+  }
+
   private refreshExtras(): void {
     if (!client.thread) { this.extraPlans = []; this.extraSubagents = []; this.extraBackground = [];
       this.extraGuest = undefined; this.extraUsage = undefined; return; }
@@ -5772,7 +5833,7 @@ struct Index {
       } catch (firstError) {
         if (source) {
           const classified = classifyMarkdownMediaSource(source, cwd);
-          if (classified.access === 'environment') {
+          if (classified.access === 'environment' || parseToolOutputImageSource(source) !== undefined) {
             const refreshed = await owner.markdownMediaUrlForThread(threadId, source, cwd, true);
             if (refreshed.url) return owner.downloadUrlBytes(refreshed.url);
           }
@@ -6031,28 +6092,31 @@ struct Index {
         return;
       }
     }
-    const classified = classifyMarkdownMediaSource(value, cwd);
-    if (classified.access === 'direct') {
-      this.markdownImageOwner = owner;
-      this.markdownImageScopeId = scopeId || this.selectedLocalId;
-      this.markdownImageThreadId = threadId;
-      this.markdownImageCwd = cwd;
-      this.markdownImageGallery = [];
-      this.markdownImageIndex = 0;
-      this.resetMarkdownImageZoom();
-      this.markdownImageSource = value;
-      this.markdownImageAlt = alt;
-      this.markdownImageUrl = classified.uri;
-      this.markdownImageKind = classified.kind;
-      this.markdownImagePath = /^https?:\/\//i.test(classified.uri) ? classified.uri : '';
-      this.markdownImageStatus = '';
-      this.markdownImageBusy = false;
-      this.openPanel('markdown-image');
-      return;
-    }
-    if (classified.access === 'blocked') {
-      this.status = '不支持打开此媒体路径';
-      return;
+    const isToolOutputImage = parseToolOutputImageSource(value) !== undefined;
+    if (!isToolOutputImage) {
+      const classified = classifyMarkdownMediaSource(value, cwd);
+      if (classified.access === 'direct') {
+        this.markdownImageOwner = owner;
+        this.markdownImageScopeId = scopeId || this.selectedLocalId;
+        this.markdownImageThreadId = threadId;
+        this.markdownImageCwd = cwd;
+        this.markdownImageGallery = [];
+        this.markdownImageIndex = 0;
+        this.resetMarkdownImageZoom();
+        this.markdownImageSource = value;
+        this.markdownImageAlt = alt;
+        this.markdownImageUrl = classified.uri;
+        this.markdownImageKind = classified.kind;
+        this.markdownImagePath = /^https?:\/\//i.test(classified.uri) ? classified.uri : '';
+        this.markdownImageStatus = '';
+        this.markdownImageBusy = false;
+        this.openPanel('markdown-image');
+        return;
+      }
+      if (classified.access === 'blocked') {
+        this.status = '不支持打开此媒体路径';
+        return;
+      }
     }
     try {
       const resolved = await owner.markdownMediaUrlForThread(threadId, value, cwd, true);
@@ -9333,7 +9397,10 @@ struct Index {
         connection: client,
         target: this.activeMcpSignIn,
         onOpenExternalUrl: (url: string) => this.openExternalUrl(url),
-        onSignedIn: (server: string) => {
+        onSignedIn: (server: string, signedInAt: string) => {
+          const targetThreadId = this.activeMcpSignIn?.threadId || (client.thread ? client.thread.threadId : '');
+          this.recordMcpServerSignedIn(targetThreadId, server, signedInAt);
+          this.recomputeMcpSignInNotices();
           this.panelOpen = false;
           this.activeMcpSignIn = undefined;
           this.status = '已完成 MCP 服务「' + server + '」登录';
@@ -9800,7 +9867,11 @@ struct Index {
       items: group.items,
       prominentItems: group.prominent,
       htmlRenders: group.htmlRenders,
+      viewedImages: group.viewedImages,
+      generatedImages: group.generatedImages,
+      adjacentMessageImagePaths: group.adjacentMessageImagePaths,
       htmlRenderScopeKey: this.markdownMediaScopeKey(),
+      mediaReady: this.ready,
       headerLabel: group.runMeta ? group.runMeta.headerLabel : '',
       summaryLabel: group.summary.label,
       summaryIcon: group.summary.summaryIcon,
@@ -9821,7 +9892,24 @@ struct Index {
       onOpenDiff: () => this.openReview(),
       onOpenHtmlFullscreen: (entry: HtmlRenderEntry, uri: string) => this.openHtmlFullscreen(entry, uri),
       onOpenHtmlImage: (req: HtmlRenderImageRequest) => this.openHtmlRenderImage(req),
-      onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); }
+      onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); },
+      onOpenImage: (url: string) => { void this.openMarkdownImage(url); },
+      resolveMedia: (source: string, refresh: boolean): Promise<ResolvedMarkdownMedia> =>
+        this.resolveMarkdownMedia(source, refresh),
+      downloadLocalMedia: (url: string, kind: string, displayPath: string): Promise<string> =>
+        this.downloadMediaToLocalCache(client, url, kind, displayPath),
+      onShareMedia: (source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => {
+        const tid = !this.draftMode && client.thread ? client.thread.threadId : '';
+        void this.shareInlineMediaFor(client, this.selectedLocalId, tid, this.currentWorkspace(), source, alt, kind, resolvedUrl, displayPath);
+      },
+      onSaveMediaToGallery: (source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => {
+        const tid = !this.draftMode && client.thread ? client.thread.threadId : '';
+        void this.saveInlineMediaToGalleryFor(client, tid, this.currentWorkspace(), source, alt, kind, resolvedUrl, displayPath);
+      },
+      onSaveMediaToFile: (source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => {
+        const tid = !this.draftMode && client.thread ? client.thread.threadId : '';
+        void this.saveInlineMediaToFileFor(client, tid, this.currentWorkspace(), source, alt, kind, resolvedUrl, displayPath);
+      }
     })
   }
 
@@ -9929,13 +10017,31 @@ struct Index {
                 messageId: message.id,
                 slotKind: 'before',
                 htmlRenderScopeKey: this.markdownMediaScopeKey(),
+                mediaReady: this.ready,
                 onToggleGroup: (group: TurnWorkGroup) => this.toggleWorkGroup(group),
                 onCopy: (value: string) => { void this.copy(value); },
                 onReference: (line: ActivityLine) => this.addTerminalContext(line),
                 onOpenDiff: () => this.openReview(),
                 onOpenHtmlFullscreen: (entry: HtmlRenderEntry, uri: string) => this.openHtmlFullscreen(entry, uri),
                 onOpenHtmlImage: (req: HtmlRenderImageRequest) => this.openHtmlRenderImage(req),
-                onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); }
+                onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); },
+                onOpenImage: (url: string) => { void this.openMarkdownImage(url); },
+                resolveMedia: (source: string, refresh: boolean): Promise<ResolvedMarkdownMedia> =>
+                  this.resolveMarkdownMedia(source, refresh),
+                downloadLocalMedia: (url: string, kind: string, displayPath: string): Promise<string> =>
+                  this.downloadMediaToLocalCache(client, url, kind, displayPath),
+                onShareMedia: (source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => {
+                  const tid = !this.draftMode && client.thread ? client.thread.threadId : '';
+                  void this.shareInlineMediaFor(client, this.selectedLocalId, tid, this.currentWorkspace(), source, alt, kind, resolvedUrl, displayPath);
+                },
+                onSaveMediaToGallery: (source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => {
+                  const tid = !this.draftMode && client.thread ? client.thread.threadId : '';
+                  void this.saveInlineMediaToGalleryFor(client, tid, this.currentWorkspace(), source, alt, kind, resolvedUrl, displayPath);
+                },
+                onSaveMediaToFile: (source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => {
+                  const tid = !this.draftMode && client.thread ? client.thread.threadId : '';
+                  void this.saveInlineMediaToFileFor(client, tid, this.currentWorkspace(), source, alt, kind, resolvedUrl, displayPath);
+                }
               })
             }
             Column({ space: 4 }) {
@@ -9962,13 +10068,31 @@ struct Index {
                 messageId: message.id,
                 slotKind: 'afterUser',
                 htmlRenderScopeKey: this.markdownMediaScopeKey(),
+                mediaReady: this.ready,
                 onToggleGroup: (group: TurnWorkGroup) => this.toggleWorkGroup(group),
                 onCopy: (value: string) => { void this.copy(value); },
                 onReference: (line: ActivityLine) => this.addTerminalContext(line),
                 onOpenDiff: () => this.openReview(),
                 onOpenHtmlFullscreen: (entry: HtmlRenderEntry, uri: string) => this.openHtmlFullscreen(entry, uri),
                 onOpenHtmlImage: (req: HtmlRenderImageRequest) => this.openHtmlRenderImage(req),
-                onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); }
+                onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); },
+                onOpenImage: (url: string) => { void this.openMarkdownImage(url); },
+                resolveMedia: (source: string, refresh: boolean): Promise<ResolvedMarkdownMedia> =>
+                  this.resolveMarkdownMedia(source, refresh),
+                downloadLocalMedia: (url: string, kind: string, displayPath: string): Promise<string> =>
+                  this.downloadMediaToLocalCache(client, url, kind, displayPath),
+                onShareMedia: (source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => {
+                  const tid = !this.draftMode && client.thread ? client.thread.threadId : '';
+                  void this.shareInlineMediaFor(client, this.selectedLocalId, tid, this.currentWorkspace(), source, alt, kind, resolvedUrl, displayPath);
+                },
+                onSaveMediaToGallery: (source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => {
+                  const tid = !this.draftMode && client.thread ? client.thread.threadId : '';
+                  void this.saveInlineMediaToGalleryFor(client, tid, this.currentWorkspace(), source, alt, kind, resolvedUrl, displayPath);
+                },
+                onSaveMediaToFile: (source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => {
+                  const tid = !this.draftMode && client.thread ? client.thread.threadId : '';
+                  void this.saveInlineMediaToFileFor(client, tid, this.currentWorkspace(), source, alt, kind, resolvedUrl, displayPath);
+                }
               })
             } else if (message.role !== 'user' && !this.draftMode) {
               MessageWorkSlot({
@@ -9976,13 +10100,31 @@ struct Index {
                 messageId: message.id,
                 slotKind: 'afterAssistant',
                 htmlRenderScopeKey: this.markdownMediaScopeKey(),
+                mediaReady: this.ready,
                 onToggleGroup: (group: TurnWorkGroup) => this.toggleWorkGroup(group),
                 onCopy: (value: string) => { void this.copy(value); },
                 onReference: (line: ActivityLine) => this.addTerminalContext(line),
                 onOpenDiff: () => this.openReview(),
                 onOpenHtmlFullscreen: (entry: HtmlRenderEntry, uri: string) => this.openHtmlFullscreen(entry, uri),
                 onOpenHtmlImage: (req: HtmlRenderImageRequest) => this.openHtmlRenderImage(req),
-                onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); }
+                onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); },
+                onOpenImage: (url: string) => { void this.openMarkdownImage(url); },
+                resolveMedia: (source: string, refresh: boolean): Promise<ResolvedMarkdownMedia> =>
+                  this.resolveMarkdownMedia(source, refresh),
+                downloadLocalMedia: (url: string, kind: string, displayPath: string): Promise<string> =>
+                  this.downloadMediaToLocalCache(client, url, kind, displayPath),
+                onShareMedia: (source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => {
+                  const tid = !this.draftMode && client.thread ? client.thread.threadId : '';
+                  void this.shareInlineMediaFor(client, this.selectedLocalId, tid, this.currentWorkspace(), source, alt, kind, resolvedUrl, displayPath);
+                },
+                onSaveMediaToGallery: (source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => {
+                  const tid = !this.draftMode && client.thread ? client.thread.threadId : '';
+                  void this.saveInlineMediaToGalleryFor(client, tid, this.currentWorkspace(), source, alt, kind, resolvedUrl, displayPath);
+                },
+                onSaveMediaToFile: (source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => {
+                  const tid = !this.draftMode && client.thread ? client.thread.threadId : '';
+                  void this.saveInlineMediaToFileFor(client, tid, this.currentWorkspace(), source, alt, kind, resolvedUrl, displayPath);
+                }
               })
             }
           }.width('100%')

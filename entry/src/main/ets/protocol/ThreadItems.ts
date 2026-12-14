@@ -1,8 +1,369 @@
 import { ChatMessage, compactArray, compactObjects, record, text } from './Wire';
 import { HtmlRenderEntry, htmlRenderFromToolItem } from './HtmlRender';
 import { mcpAppFromToolItem } from './McpApp';
+import {
+  markdownEmbeddedImagePaths,
+  normalizeMediaPathForCompare,
+  viewedImagePreviewPath
+} from './Markdown';
 
-export interface ActivityLine { label: string; text: string; kind: string; itemId: string; status?: string; toolName?: string; }
+export interface ActivityLine {
+  label: string;
+  text: string;
+  kind: string;
+  itemId: string;
+  status?: string;
+  toolName?: string;
+  viewedImagePath?: string;
+  generatedImagePaths?: string[];
+  outputImageCount?: number;
+}
+
+export interface ViewedImageEntry {
+  itemId: string;
+  path: string;
+  pending: boolean;
+}
+
+export interface GeneratedImageEntry {
+  itemId: string;
+  status: string;
+  savedPaths: string[];
+  outputImageCount: number;
+  needsDetailFetch: boolean;
+  promptPreview: string;
+}
+
+const MAX_TOOL_OUTPUT_IMAGES = 8;
+const MAX_FORMATTED_TOOL_CHARS = 32000;
+const RASTER_TOOL_IMAGE_MIMES: string[] = [
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/gif',
+  'image/webp',
+  'image/bmp',
+  'image/avif',
+  'image/heic',
+  'image/heif'
+];
+
+function asObjectRecord(value: Object | undefined): Record<string, Object> | undefined {
+  if (value === undefined || value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined;
+  }
+  return value as Record<string, Object>;
+}
+
+function parseMaybeJson(value: Object | undefined): Object | undefined {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return value;
+  try {
+    return JSON.parse(trimmed) as Object;
+  } catch (_) {
+    return value;
+  }
+}
+
+function isRasterToolImageMime(mimeType: string): boolean {
+  const clean = mimeType.split(';', 1)[0].trim().toLowerCase();
+  return RASTER_TOOL_IMAGE_MIMES.includes(clean);
+}
+
+function isToolOutputImageBlock(block: Object | undefined): boolean {
+  const row = asObjectRecord(block);
+  if (!row || row.type !== 'image') return false;
+  const source = asObjectRecord(row.source);
+  if (source !== undefined) {
+    if (source.type !== 'base64') return false;
+    return typeof source.media_type === 'string' && isRasterToolImageMime(source.media_type);
+  }
+  return typeof row.mimeType === 'string' && isRasterToolImageMime(row.mimeType);
+}
+
+function unwrapToolOutputBlocks(output: Object | undefined): Object[] {
+  const parsed = parseMaybeJson(output);
+  if (parsed === undefined || parsed === null) return [];
+  if (Array.isArray(parsed)) return parsed as Object[];
+  const row = asObjectRecord(parsed);
+  if (!row) return [];
+  if (Array.isArray(row.content)) return row.content as Object[];
+  if (row.result !== undefined && row.result !== null) {
+    const nested = asObjectRecord(row.result);
+    if (Array.isArray(row.result)) return row.result as Object[];
+    if (nested && Array.isArray(nested.content)) return nested.content as Object[];
+    if (isToolOutputImageBlock(row.result)) return [row.result];
+  }
+  return [parsed];
+}
+
+/** Counts previewable raster image blocks in a `dynamic_tool` output, matching upstream `toolOutputImages`. */
+export function extractToolOutputImageCount(output: Object | undefined): number {
+  const blocks = unwrapToolOutputBlocks(output);
+  let count = 0;
+  for (const block of blocks) {
+    if (isToolOutputImageBlock(block)) {
+      count += 1;
+      if (count >= MAX_TOOL_OUTPUT_IMAGES) break;
+    }
+  }
+  return count;
+}
+
+function sanitizeToolValueForDisplay(value: Object | undefined, depth: number = 0): Object | string | number | boolean | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return value;
+  if (depth >= 6) return '[…]';
+  if (Array.isArray(value)) {
+    const out: Object[] = [];
+    const arr = value as Object[];
+    for (let i = 0; i < arr.length; i += 1) {
+      out.push(sanitizeToolValueForDisplay(arr[i], depth + 1) as Object);
+    }
+    return out as Object;
+  }
+  const row = asObjectRecord(value);
+  if (!row) return String(value);
+  if (isToolOutputImageBlock(row)) {
+    const source = asObjectRecord(row.source);
+    const mime = source && typeof source.media_type === 'string'
+      ? source.media_type
+      : (typeof row.mimeType === 'string' ? row.mimeType : 'image');
+    const summary: Record<string, Object> = {};
+    summary['type'] = 'image';
+    summary['mimeType'] = mime;
+    return summary as Object;
+  }
+  const clean: Record<string, Object> = {};
+  for (const key of Object.keys(row)) {
+    const entry = row[key];
+    if (key === 'data' && typeof entry === 'string' && entry.length > 256) {
+      clean[key] = '[omitted ' + entry.length + ' chars]';
+    } else {
+      clean[key] = sanitizeToolValueForDisplay(entry, depth + 1) as Object;
+    }
+  }
+  return clean as Object;
+}
+
+export function formatDynamicToolValue(value: Object | undefined): string {
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed.length > MAX_FORMATTED_TOOL_CHARS
+      ? trimmed.slice(0, MAX_FORMATTED_TOOL_CHARS) + '\n…'
+      : trimmed;
+  }
+  try {
+    const sanitized = sanitizeToolValueForDisplay(value, 0);
+    const formatted = JSON.stringify(sanitized, null, 2);
+    if (!formatted || formatted === '{}' || formatted === '[]' || formatted === 'null') return '';
+    return formatted.length > MAX_FORMATTED_TOOL_CHARS
+      ? formatted.slice(0, MAX_FORMATTED_TOOL_CHARS) + '\n…'
+      : formatted;
+  } catch (_) {
+    return '';
+  }
+}
+
+export function isImageGenerationToolItem(item: Record<string, Object>): boolean {
+  if (optional(item.type) !== 'dynamic_tool') return false;
+  const rawTool = optional(item.toolName).replace(/^default_api:/i, '').trim().toLowerCase();
+  if (rawTool) {
+    const mcpMatch = /^mcp__[^_]+(?:_[^_]+)*__(.+)$/.exec(rawTool);
+    const normalized = mcpMatch ? mcpMatch[1] : rawTool;
+    if (normalized === 'image_gen.imagegen' || normalized === 'imagegen' ||
+      normalized === 'image_generate' || normalized === 'experimental_image_generate' ||
+      normalized === 'generate_image' ||
+      normalized.endsWith('.imagegen') || normalized.endsWith('.image_generate') ||
+      normalized.endsWith('.generate_image') || normalized.endsWith('_image_generate') ||
+      normalized.endsWith('_generate_image')) {
+      return true;
+    }
+  }
+  const title = optional(item.title).trim().toLowerCase();
+  return title === 'generate image';
+}
+
+function collectSavedImagePaths(value: Object | undefined, out: string[], seen: Set<string>): void {
+  const row = asObjectRecord(parseMaybeJson(value));
+  if (!row) return;
+  const rowStatus = optional(row.status).trim().toLowerCase();
+  if (rowStatus === 'failed' || rowStatus === 'cancelled' || (row.failure !== undefined && row.failure !== null)) {
+    return;
+  }
+  const pushPath = (raw: Object | undefined): void => {
+    const valid = viewedImagePreviewPath(raw);
+    if (!valid) return;
+    const key = normalizeMediaPathForCompare(valid);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    out.push(valid);
+  };
+  pushPath(row.savedPath);
+  if (Array.isArray(row.savedPaths)) {
+    for (const entry of row.savedPaths as Object[]) pushPath(entry);
+  }
+  if (Array.isArray(row.images)) {
+    for (const entry of row.images as Object[]) {
+      if (typeof entry === 'string') {
+        pushPath(entry);
+      } else {
+        const imgRow = asObjectRecord(entry);
+        if (imgRow) {
+          const imgStatus = optional(imgRow.status).trim().toLowerCase();
+          if (imgStatus !== 'failed' && imgStatus !== 'cancelled' &&
+            (imgRow.failure === undefined || imgRow.failure === null)) {
+            pushPath(imgRow.savedPath !== undefined ? imgRow.savedPath : imgRow.path);
+          }
+        }
+      }
+    }
+  }
+  if (row.result !== undefined && row.result !== null && row.result !== value) {
+    collectSavedImagePaths(row.result, out, seen);
+  }
+}
+
+/** Extracts generated image file paths (e.g. Codex `image_gen.imagegen` `output.savedPath`). */
+export function extractGeneratedImagePaths(item: Record<string, Object>): string[] {
+  const status = optional(item.status).trim().toLowerCase();
+  if (status === 'failed' || status === 'cancelled' || status === 'interrupted') return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  collectSavedImagePaths(item.output, out, seen);
+  return out;
+}
+
+/** Extracts an image file path opened/viewed by a tool (`viewedImagePath`, `view_image`, or image `file_read`). */
+export function extractViewedImagePath(item: Record<string, Object>): string {
+  const direct = viewedImagePreviewPath(item.viewedImagePath);
+  if (direct) return direct;
+  const type = optional(item.type);
+  if (type === 'dynamic_tool') {
+    const tool = optional(item.toolName).replace(/^default_api:/i, '').trim().toLowerCase();
+    if (tool === 'view_image') {
+      const inputRow = asObjectRecord(parseMaybeJson(item.input));
+      if (inputRow) {
+        const fromInput = viewedImagePreviewPath(inputRow.path);
+        if (fromInput) return fromInput;
+      }
+    }
+  } else if (type === 'file_read') {
+    const fromPath = viewedImagePreviewPath(item.path) || viewedImagePreviewPath(item.fileName);
+    if (fromPath) return fromPath;
+  }
+  return '';
+}
+
+function promptPreviewOf(item: Record<string, Object>): string {
+  const inputRow = asObjectRecord(parseMaybeJson(item.input));
+  if (!inputRow) return '';
+  const raw = optional(inputRow.prompt).replace(/\s+/g, ' ').trim();
+  if (!raw) return '';
+  return raw.length > 120 ? raw.slice(0, 120) + '…' : raw;
+}
+
+export function formatTurnItemExpandedOutput(item: Record<string, Object>, fallback: string = ''): string {
+  const type = optional(item.type);
+  if (type === 'file_change') {
+    if (typeof item.diffStr === 'string' && item.diffStr) return item.diffStr;
+    if (typeof item.oldStr === 'string' || typeof item.newStr === 'string') {
+      return optional(item.oldStr) + '\n→\n' + optional(item.newStr);
+    }
+    return fallback;
+  }
+  if (type === 'reasoning') {
+    const textVal = typeof item.text === 'string' && item.text ? item.text : optional(item.summary);
+    return textVal || fallback;
+  }
+  if (type === 'dynamic_tool') {
+    const inputText = formatDynamicToolValue(item.input);
+    const outputText = formatDynamicToolValue(item.output);
+    if (isImageGenerationToolItem(item)) {
+      const inputRow = asObjectRecord(parseMaybeJson(item.input));
+      const prompt = inputRow ? optional(inputRow.prompt).trim() : '';
+      const savedPaths = extractGeneratedImagePaths(item);
+      const sections: string[] = [];
+      if (prompt) sections.push(prompt);
+      if (savedPaths.length > 0) sections.push(savedPaths.join('\n'));
+      else if (outputText) sections.push(outputText);
+      if (sections.length > 0) return sections.join('\n\n');
+    }
+    if (outputText) return outputText;
+    if (inputText) return inputText;
+    return fallback;
+  }
+  const directOutput = typeof item.output === 'string' ? item.output : formatDynamicToolValue(item.output);
+  if (directOutput) return directOutput;
+  return fallback;
+}
+
+export function workGroupViewedImages(items: Record<string, Object>[]): ViewedImageEntry[] {
+  const order: string[] = [];
+  const itemIds: Record<string, string> = {};
+  const pendingMap: Record<string, boolean> = {};
+  for (const item of items) {
+    const status = optional(item.status).trim().toLowerCase();
+    if (status === 'failed' || status === 'cancelled') continue;
+    const imgPath = extractViewedImagePath(item);
+    if (!imgPath) continue;
+    const isPending = isActiveItemStatus(status);
+    if (pendingMap[imgPath] === undefined) {
+      order.push(imgPath);
+      itemIds[imgPath] = optional(item.id);
+      pendingMap[imgPath] = isPending;
+    } else {
+      pendingMap[imgPath] = pendingMap[imgPath] && isPending;
+    }
+  }
+  const result: ViewedImageEntry[] = [];
+  for (const imgPath of order) {
+    result.push({
+      itemId: itemIds[imgPath] || imgPath,
+      path: imgPath,
+      pending: pendingMap[imgPath] === true
+    });
+  }
+  return result;
+}
+
+export function workGroupGeneratedImages(
+  items: Record<string, Object>[],
+  adjacentMessageImagePaths: string[] = []
+): GeneratedImageEntry[] {
+  const embeddedSet = new Set<string>(adjacentMessageImagePaths);
+  const result: GeneratedImageEntry[] = [];
+  for (const item of items) {
+    if (!isImageGenerationToolItem(item)) continue;
+    const id = optional(item.id);
+    if (!id) continue;
+    const status = optional(item.status).trim();
+    const lowerStatus = status.toLowerCase();
+    if (lowerStatus === 'failed' || lowerStatus === 'cancelled' || lowerStatus === 'interrupted') {
+      continue;
+    }
+    const rawSaved = extractGeneratedImagePaths(item);
+    const savedPaths = rawSaved.filter((p: string) => !embeddedSet.has(normalizeMediaPathForCompare(p)));
+    const outputImageCount = extractToolOutputImageCount(item.output);
+    const isActive = isActiveItemStatus(status);
+    const needsDetailFetch = !isActive && rawSaved.length === 0 && outputImageCount === 0 &&
+      item.outputOmitted === true;
+    if (!isActive && savedPaths.length === 0 && outputImageCount === 0 && !needsDetailFetch) {
+      continue;
+    }
+    result.push({
+      itemId: id,
+      status: status || 'completed',
+      savedPaths,
+      outputImageCount,
+      needsDetailFetch,
+      promptPreview: promptPreviewOf(item)
+    });
+  }
+  return result;
+}
 
 function optional(value: Object | undefined): string { return typeof value === 'string' ? value : ''; }
 
@@ -134,27 +495,40 @@ export function activityLines(items: Record<string, Object>[]): ActivityLine[] {
     if (type === 'dynamic_tool') {
       const rawToolName = optional(item.toolName).trim();
       const toolTitle = optional(item.title).trim() || rawToolName;
+      const inputStr = formatDynamicToolValue(item.input);
+      const outputStr = formatDynamicToolValue(item.output);
+      const body = inputStr && outputStr ? (inputStr + '\n' + outputStr) : (outputStr || inputStr);
+      const viewedPath = extractViewedImagePath(item);
+      const generatedPaths = extractGeneratedImagePaths(item);
+      const outputImgCount = extractToolOutputImageCount(item.output);
       const line: ActivityLine = {
         itemId: id,
         kind: type,
         status,
         label: type + (toolTitle ? ' · ' + toolTitle : '') + (status ? ' · ' + status : ''),
-        text: optional(item.input) + (optional(item.output) ? '\n' + optional(item.output) : '')
+        text: body
       };
       if (rawToolName) line.toolName = rawToolName;
+      if (viewedPath) line.viewedImagePath = viewedPath;
+      if (generatedPaths.length > 0) line.generatedImagePaths = generatedPaths;
+      if (outputImgCount > 0) line.outputImageCount = outputImgCount;
       result.push(line);
       continue;
     }
     const title = optional(item.title);
     const rawToolName = optional(item.toolName).trim();
+    const fallbackInput = formatDynamicToolValue(item.input);
+    const fallbackOutput = formatDynamicToolValue(item.output);
+    const viewedPath = extractViewedImagePath(item);
     const fallbackLine: ActivityLine = {
       itemId: id,
       kind: type,
       status,
       label: type + (title ? ' · ' + title : '') + (status ? ' · ' + status : ''),
-      text: optional(item.input) + (optional(item.output) ? '\n' + optional(item.output) : '')
+      text: fallbackInput && fallbackOutput ? (fallbackInput + '\n' + fallbackOutput) : (fallbackOutput || fallbackInput)
     };
     if (rawToolName) fallbackLine.toolName = rawToolName;
+    if (viewedPath) fallbackLine.viewedImagePath = viewedPath;
     result.push(fallbackLine);
   }
   return result;
@@ -167,7 +541,7 @@ export function appendOutput(previous: string, kind: string, textValue: string, 
   return (truncated ? '' : '…') + next.slice(next.length - 200000);
 }
 
-export type ActivityIcon = 'cmd' | 'file' | 'eye' | 'info' | 't3' | 'thinking' | 'browser' | 'pr';
+export type ActivityIcon = 'cmd' | 'file' | 'eye' | 'image' | 'info' | 't3' | 'thinking' | 'browser' | 'pr';
 
 export interface ActivitySummary {
   icon: ActivityIcon;
@@ -455,6 +829,22 @@ export function activitySummary(line: ActivityLine): ActivitySummary {
       const cleaned = rawTitle.replace(/^(?:default_api:)?(?:mcp[-_]{1,2})?t3[-_ ]?code(?:__|[-_.:/ ]|\s*·\s*)/i, '').trim();
       return { icon: 't3', title: cleaned || rawTitle || 'T3 工具', badge: status.badge, badgeTone: status.tone, additions: '', deletions: '' };
     }
+    const lowerTool = (line.toolName || '').replace(/^default_api:/i, '').trim().toLowerCase();
+    if (lowerTool === 'image_gen.imagegen' || lowerTool === 'imagegen' ||
+      lowerTool === 'image_generate' || lowerTool === 'experimental_image_generate' ||
+      lowerTool === 'generate_image' || lowerTool.endsWith('.imagegen') ||
+      rawTitle.toLowerCase() === 'generate image') {
+      const genTitle = isActivityInProgress(line) ? '正在生成图片' :
+        (status.tone === 'danger' ? '生成图片失败' : '已生成图片');
+      return { icon: 'image', title: genTitle, badge: status.badge, badgeTone: status.tone, additions: '', deletions: '' };
+    }
+    if (lowerTool === 'view_image' || (line.viewedImagePath && line.viewedImagePath.length > 0)) {
+      const normalizedPath = (line.viewedImagePath || '').replace(/\\/g, '/');
+      const slash = normalizedPath.lastIndexOf('/');
+      const base = slash >= 0 ? normalizedPath.slice(slash + 1) : normalizedPath;
+      const prefix = isActivityInProgress(line) ? '正在查看' : '已查看';
+      return { icon: 'eye', title: base ? prefix + ' ' + base : prefix + '图片', badge: status.badge, badgeTone: status.tone, additions: '', deletions: '' };
+    }
     if (rawTitle.startsWith('Read ') || rawTitle.startsWith('View ')) {
       const rawPath = rawTitle.replace(/^(?:Read|View)\s+/, '').trim().replace(/\\/g, '/');
       const slash = rawPath.lastIndexOf('/');
@@ -562,6 +952,9 @@ export interface TurnWorkGroup {
   items: Record<string, Object>[];
   prominent: Record<string, Object>[];
   htmlRenders: HtmlRenderEntry[];
+  viewedImages: ViewedImageEntry[];
+  generatedImages: GeneratedImageEntry[];
+  adjacentMessageImagePaths: string[];
   checkpoint?: CheckpointBadge;
   runMeta?: RunMeta;
   summary: WorkSummary;
@@ -805,6 +1198,7 @@ export function summarizeWork(lines: ActivityLine[]): WorkSummary {
   let t3Tools = 0;
   let browserTools = 0;
   let prTools = 0;
+  let generatedImageSteps = 0;
   let failures = 0;
   let additions = 0;
   let deletions = 0;
@@ -815,6 +1209,7 @@ export function summarizeWork(lines: ActivityLine[]): WorkSummary {
     if (summary.icon === 't3') t3Tools += 1;
     else if (summary.icon === 'browser') browserTools += 1;
     else if (summary.icon === 'pr') prTools += 1;
+    else if (summary.icon === 'image') generatedImageSteps += 1;
     else if (summary.icon === 'eye') reads += 1;
     if (line.kind === 'command_execution') {
       commands += 1;
@@ -842,14 +1237,16 @@ export function summarizeWork(lines: ActivityLine[]): WorkSummary {
   if (commands > 0) parts.push('运行 ' + commands + ' 条命令');
   if (files > 0) parts.push('修改 ' + files + ' 个文件');
   if (searches > 0) parts.push('搜索 ' + searches + ' 次');
-  if (reasoning > 0 && parts.length === 0 && t3Tools === 0 && browserTools === 0 && prTools === 0 && reads === 0) {
+  if (generatedImageSteps > 0) parts.push('生成 ' + generatedImageSteps + ' 张图片');
+  if (reasoning > 0 && parts.length === 0 && t3Tools === 0 && browserTools === 0 && prTools === 0 && reads === 0 && generatedImageSteps === 0) {
     parts.push('思考 ' + reasoning + ' 步');
   }
   if (parts.length === 0 && lines.length > 0) parts.push(lines.length + ' 项执行步骤');
 
   let summaryIcon: ActivityIcon = 'cmd';
   if (commands === 0 && files === 0) {
-    if (t3Tools > 0) summaryIcon = 't3';
+    if (generatedImageSteps > 0) summaryIcon = 'image';
+    else if (t3Tools > 0) summaryIcon = 't3';
     else if (prTools > 0) summaryIcon = 'pr';
     else if (browserTools > 0) summaryIcon = 'browser';
     else if (reads > 0) summaryIcon = 'eye';
@@ -907,6 +1304,7 @@ function buildWorkGroup(
   workItems: Record<string, Object>[],
   prominentItems: Record<string, Object>[],
   htmlRenders: HtmlRenderEntry[],
+  adjacentMessageImagePaths: string[],
   checkpoint: CheckpointBadge | undefined,
   runRecord: Record<string, Object> | undefined,
   isTail: boolean,
@@ -915,6 +1313,8 @@ function buildWorkGroup(
   const normalizedWork = normalizeGroupWorkItems(workItems, prominentItems, runRecord, isTail);
   const lines = activityLines(normalizedWork);
   const summary = summarizeWork(lines);
+  const viewedImages = workGroupViewedImages(normalizedWork);
+  const generatedImages = workGroupGeneratedImages(normalizedWork, adjacentMessageImagePaths);
   const runStatus = runRecord ? optional(runRecord.status) : '';
   const runEnded = runRecord !== undefined && !!optional(runRecord.completedAt);
   const runActivelyWorking = runRecord !== undefined && !runEnded &&
@@ -933,7 +1333,7 @@ function buildWorkGroup(
     groupInterrupted,
     includeRunDuration: isLastOfRun
   }) : undefined;
-  const hasVisible = hasWorkChrome || htmlRenders.length > 0;
+  const hasVisible = hasWorkChrome || htmlRenders.length > 0 || viewedImages.length > 0 || generatedImages.length > 0;
   if (!hasVisible) return undefined;
 
   const defaultExpanded = groupRunning || groupInterrupted || (isTail && runActivelyWorking);
@@ -947,6 +1347,12 @@ function buildWorkGroup(
   for (const renderEntry of htmlRenders) {
     revParts.push('html:' + renderEntry.id + ':' + renderEntry.render.attachmentId + ':' + renderEntry.render.height);
   }
+  for (const img of viewedImages) {
+    revParts.push('vimg:' + img.path + ':' + (img.pending ? '1' : '0'));
+  }
+  for (const gen of generatedImages) {
+    revParts.push('gimg:' + gen.itemId + ':' + gen.status + ':' + gen.savedPaths.join(',') + ':' + String(gen.outputImageCount));
+  }
   if (checkpoint) revParts.push('cp:' + checkpoint.checkpointId + ':' + checkpoint.fileCount + ':' + checkpoint.diffLabel);
   if (runMeta) revParts.push('run:' + runMeta.status + ':' + (runMeta.running ? '1' : '0') + ':' + runMeta.headerLabel);
   const revision = revParts.join('|');
@@ -957,6 +1363,9 @@ function buildWorkGroup(
     items: normalizedWork,
     prominent: prominentItems.slice(),
     htmlRenders: htmlRenders.slice(),
+    viewedImages,
+    generatedImages,
+    adjacentMessageImagePaths: adjacentMessageImagePaths.slice(),
     checkpoint,
     runMeta,
     summary,
@@ -973,6 +1382,7 @@ interface PendingWorkGroupSpec {
   workItems: Record<string, Object>[];
   prominentItems: Record<string, Object>[];
   htmlRenders: HtmlRenderEntry[];
+  adjacentMessageImagePaths: string[];
   checkpoint?: CheckpointBadge;
   runRecord?: Record<string, Object>;
   intrinsicallyVisible: boolean;
@@ -985,6 +1395,11 @@ export function groupWorkByMessage(items: Record<string, Object>[],
   for (const run of runs) {
     const id = optional(run.id);
     if (id) runById[id] = run;
+  }
+
+  const messageTextById: Record<string, string> = {};
+  for (const msg of messages) {
+    if (msg.id) messageTextById[msg.id] = msg.text;
   }
 
   const derived = deriveCheckpointBadges(checkpoints, items, messages);
@@ -1041,6 +1456,7 @@ export function groupWorkByMessage(items: Record<string, Object>[],
         workItems: pendingWork.slice(),
         prominentItems: pendingProminent.slice(),
         htmlRenders: pendingHtmlRenders.slice(),
+        adjacentMessageImagePaths: [],
         checkpoint: cp,
         runRecord,
         intrinsicallyVisible: true
@@ -1095,6 +1511,7 @@ export function groupWorkByMessage(items: Record<string, Object>[],
       const runInterrupted = runStatus === 'interrupted' || runStatus === 'cancelled';
       if (msgId && (intrinsicallyVisible || runInterrupted)) {
         const gId = (effectiveRunId ? effectiveRunId + ':' : 'msg:') + (msgId || String(groupCounter));
+        const msgBody = messageTextById[msgId] !== undefined ? messageTextById[msgId] : optional(item.text);
         specs.push({
           slot: 'before',
           slotKey: msgId,
@@ -1103,6 +1520,7 @@ export function groupWorkByMessage(items: Record<string, Object>[],
           workItems: pendingWork.slice(),
           prominentItems: pendingProminent.slice(),
           htmlRenders: pendingHtmlRenders.slice(),
+          adjacentMessageImagePaths: markdownEmbeddedImagePaths(msgBody),
           checkpoint: cp,
           runRecord,
           intrinsicallyVisible
@@ -1168,6 +1586,7 @@ export function groupWorkByMessage(items: Record<string, Object>[],
       workItems: [],
       prominentItems: [],
       htmlRenders: [],
+      adjacentMessageImagePaths: [],
       checkpoint: cp,
       runRecord,
       intrinsicallyVisible: true
@@ -1198,6 +1617,7 @@ export function groupWorkByMessage(items: Record<string, Object>[],
       spec.workItems,
       spec.prominentItems,
       spec.htmlRenders,
+      spec.adjacentMessageImagePaths,
       spec.checkpoint,
       spec.runRecord,
       isTail,

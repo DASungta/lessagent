@@ -26,6 +26,7 @@ export struct MarkdownMediaBlock {
   @Prop initialKind: string = '';
   @Prop @Watch('onSourceChange') scopeKey: string = '';
   @Prop @Watch('onSourceChange') mediaReady: boolean = true;
+  @Prop maxImageHeight: number = 360;
   resolveMedia: ((source: string, refresh: boolean) => Promise<ResolvedMarkdownMedia>) | undefined = undefined;
   downloadLocalMedia: ((url: string, kind: string, displayPath: string) => Promise<string>) | undefined = undefined;
   onOpenImage: (source: string) => void = () => {};
@@ -62,8 +63,12 @@ export struct MarkdownMediaBlock {
     return this.source.startsWith('t3-attachment://');
   }
 
+  private isToolImageSource(): boolean {
+    return this.source.startsWith('t3-tool-image://');
+  }
+
   private isEnvironmentSource(): boolean {
-    if (this.isAttachmentSource()) return true;
+    if (this.isAttachmentSource() || this.isToolImageSource()) return true;
     const classified = classifyMarkdownMediaSource(this.source, '/');
     return classified.access === 'environment';
   }
@@ -78,7 +83,7 @@ export struct MarkdownMediaBlock {
   }
 
   private startResolve(): void {
-    if (this.isAttachmentSource()) {
+    if (this.isAttachmentSource() || this.isToolImageSource()) {
       this.resolvedKind = this.initialKind === 'video' ? 'video' : 'image';
       if (this.resolveMedia) {
         if (!this.mediaReady) {
@@ -207,7 +212,7 @@ export struct MarkdownMediaBlock {
 
   private effectiveDisplayPath(): string {
     if (this.displayPath) return this.displayPath;
-    if (this.isAttachmentSource()) return this.alt;
+    if (this.isAttachmentSource() || this.isToolImageSource()) return this.alt;
     return this.source;
   }
 
@@ -322,7 +327,7 @@ export struct MarkdownMediaBlock {
           Image(this.resolvedUrl)
             .width('100%')
             .aspectRatio(this.mediaAspectRatio)
-            .constraintSize({ maxHeight: 360 })
+            .constraintSize({ maxHeight: this.maxImageHeight })
             .objectFit(ImageFit.Contain)
             .draggable(false)
             .accessibilityText(this.alt || '图片')
@@ -330,7 +335,7 @@ export struct MarkdownMediaBlock {
         } else {
           Image(this.resolvedUrl)
             .width('100%')
-            .constraintSize({ minHeight: 120, maxHeight: 360 })
+            .constraintSize({ minHeight: Math.min(this.maxImageHeight, 120), maxHeight: this.maxImageHeight })
             .objectFit(ImageFit.Contain)
             .draggable(false)
             .accessibilityText(this.alt || '图片')
@@ -478,30 +483,66 @@ export struct MarkdownView {
       Text() {
         ForEach(spans, (span: InlineSpan) => {
           if (span.kind === 'strong') {
-            Span(span.text).fontWeight(FontWeight.Bold)
+            Span(span.text)
+              .fontWeight(FontWeight.Bold)
+              .fontStyle(span.italic ? FontStyle.Italic : FontStyle.Normal)
+              .decoration({
+                type: span.strike ? TextDecorationType.LineThrough : TextDecorationType.None,
+                color: $r('app.color.muted')
+              })
           } else if (span.kind === 'em') {
-            Span(span.text).fontStyle(FontStyle.Italic)
+            Span(span.text)
+              .fontWeight(span.bold ? FontWeight.Bold : weight)
+              .fontStyle(FontStyle.Italic)
+              .decoration({
+                type: span.strike ? TextDecorationType.LineThrough : TextDecorationType.None,
+                color: $r('app.color.muted')
+              })
           } else if (span.kind === 'strike') {
-            Span(span.text).decoration({ type: TextDecorationType.LineThrough, color: $r('app.color.muted') })
+            Span(span.text)
+              .fontWeight(span.bold ? FontWeight.Bold : weight)
+              .fontStyle(span.italic ? FontStyle.Italic : FontStyle.Normal)
+              .decoration({ type: TextDecorationType.LineThrough, color: $r('app.color.muted') })
           } else if (span.kind === 'code') {
             if (isInlineFileLinkCode(span.text)) {
               Span(span.text).fontFamily('monospace').fontSize(size - 2)
                 .fontWeight(span.bold ? FontWeight.Bold : weight)
+                .fontStyle(span.italic ? FontStyle.Italic : FontStyle.Normal)
                 .fontColor($r('app.color.primary_text'))
-                .decoration({ type: TextDecorationType.Underline, color: $r('app.color.primary_text') })
+                .decoration({
+                  type: span.strike ? TextDecorationType.LineThrough : TextDecorationType.Underline,
+                  color: $r('app.color.primary_text')
+                })
                 .backgroundColor($r('app.color.group'))
                 .onClick(() => { this.onOpenLink(span.text); })
             } else {
               Span(span.text).fontFamily('monospace').fontSize(size - 2)
-                .fontWeight(span.bold ? FontWeight.Bold : weight).backgroundColor($r('app.color.group'))
+                .fontWeight(span.bold ? FontWeight.Bold : weight)
+                .fontStyle(span.italic ? FontStyle.Italic : FontStyle.Normal)
+                .decoration({
+                  type: span.strike ? TextDecorationType.LineThrough : TextDecorationType.None,
+                  color: $r('app.color.muted')
+                })
+                .backgroundColor($r('app.color.group'))
             }
           } else if (span.kind === 'link') {
             if (span.href && span.href.startsWith('t3-context://')) {
-              Span(span.text).fontColor($r('app.color.primary_text')).fontWeight(FontWeight.Medium)
+              Span(span.text).fontColor($r('app.color.primary_text'))
+                .fontWeight(span.bold ? FontWeight.Bold : FontWeight.Medium)
+                .fontStyle(span.italic ? FontStyle.Italic : FontStyle.Normal)
+                .decoration({
+                  type: span.strike ? TextDecorationType.LineThrough : TextDecorationType.None,
+                  color: $r('app.color.primary_text')
+                })
                 .onClick(() => { if (span.href) this.onOpenLink(span.href); })
             } else {
               Span(span.text).fontColor($r('app.color.primary_text'))
-                .decoration({ type: TextDecorationType.Underline, color: $r('app.color.primary_text') })
+                .fontWeight(span.bold ? FontWeight.Bold : weight)
+                .fontStyle(span.italic ? FontStyle.Italic : FontStyle.Normal)
+                .decoration({
+                  type: span.strike ? TextDecorationType.LineThrough : TextDecorationType.Underline,
+                  color: $r('app.color.primary_text')
+                })
                 .onClick(() => { if (span.href) this.onOpenLink(span.href); })
             }
           } else if (span.kind === 'image') {
@@ -510,10 +551,12 @@ export struct MarkdownView {
               .onClick(() => { if (span.href) this.onOpenImage(span.href); })
           } else if (span.kind === 'math') {
             Span(mathText(span.text)).fontFamily('monospace').fontColor($r('app.color.ink'))
+              .fontWeight(span.bold ? FontWeight.Bold : weight)
+              .fontStyle(span.italic ? FontStyle.Italic : FontStyle.Normal)
           } else {
             Span(span.text)
           }
-        }, (span: InlineSpan, index: number) => index + ':' + span.kind + ':' + span.text + ':' + (span.href || ''))
+        }, (span: InlineSpan, index: number) => index + ':' + span.kind + ':' + (span.bold ? 'b' : '') + (span.italic ? 'i' : '') + (span.strike ? 's' : '') + ':' + span.text + ':' + (span.href || ''))
       }.width('100%').fontSize(size).lineHeight(lineHeight + 'fp').fontColor(color).fontWeight(weight)
         .copyOption(this.selectable ? CopyOptions.InApp : CopyOptions.None)
     }

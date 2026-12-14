@@ -146,7 +146,8 @@ test('resolveRelativeMarkdownPath and safeAssetUrl handle doc-relative paths and
 });
 
 test('signed asset relativeUrl contract validates upstream pattern, rejects traversal/smuggling and never leaks tokens', () => {
-  assert.equal(md.ASSET_RELATIVE_URL_MAX_LENGTH, 4096);
+  assert.equal(md.ASSET_RELATIVE_URL_MAX_LENGTH, 16384);
+  assert.equal(md.ASSET_PATH_MAX_LENGTH, 4096);
 
   for (const valid of [
     '/api/assets/token.sig/my%20file.png',
@@ -160,7 +161,7 @@ test('signed asset relativeUrl contract validates upstream pattern, rejects trav
   }
 
   const secretToken = 'secret-sig-token-999';
-  const tooLong = '/api/assets/' + secretToken + '/' + 'a'.repeat(4096);
+  const tooLong = '/api/assets/' + secretToken + '/' + 'a'.repeat(16384);
   for (const invalid of [
     '',
     '   ',
@@ -565,4 +566,127 @@ test('MediaTransfer infers filenames, sanitized titles, UTDs, gallery eligibilit
   assert.equal(mediaTransfer.mediaCopyLabel('', 'https://example.com/a.png'), '复制链接');
   assert.equal(mediaTransfer.mediaCopyValue('data:image/png;base64,AAAA', 'data:image/png;base64,AAAA'), '');
   assert.equal(mediaTransfer.mediaCopyValue('file://com.dasungta.lessagent/data/storage/el2/base/haps/entry/cache/a.mp4', ''), '');
+  assert.equal(mediaTransfer.mediaCopyValue('t3-tool-image://item-1/0', ''), '');
+});
+
+test('Markdown parses Codex generated image embeds, tool-output-image URIs, and viewedImagePreviewPath', () => {
+  const codexEmbed = '![](</Users/zhangyc/.codex/generated_images/01a2694a/exec-6c702dd0.png>)\n\n![](</Users/me/a\\<b\\>.png>)';
+  const blocks = md.markdownDocument(codexEmbed);
+  assert.equal(blocks.length, 2);
+  assert.equal(blocks[0].kind, 'image');
+  assert.equal(blocks[0].url, '/Users/zhangyc/.codex/generated_images/01a2694a/exec-6c702dd0.png');
+  assert.equal(blocks[1].kind, 'image');
+  assert.equal(blocks[1].url, '/Users/me/a<b>.png');
+
+  assert.deepEqual(
+    md.markdownEmbeddedImagePaths('Done!\n\n![](</Users/zhangyc/.codex/generated_images/01a2694a/exec-1.png>)'),
+    ['/Users/zhangyc/.codex/generated_images/01a2694a/exec-1.png']
+  );
+
+  assert.equal(md.viewedImagePreviewPath('/Users/zhangyc/定妆/朱绡.png'), '/Users/zhangyc/定妆/朱绡.png');
+  assert.equal(md.viewedImagePreviewPath('file:///Users/zhangyc/shot%201.jpg'), '/Users/zhangyc/shot 1.jpg');
+  assert.equal(md.viewedImagePreviewPath('/Users/zhangyc/notes.txt'), '');
+  assert.equal(md.viewedImagePreviewPath('https://example.com/a.png'), '');
+
+  const uri = md.toolOutputImageSource('turn-item:provider:codex:native-item:exec-1', 2);
+  assert.equal(uri, 't3-tool-image://turn-item%3Aprovider%3Acodex%3Anative-item%3Aexec-1/2');
+  assert.deepEqual(md.parseToolOutputImageSource(uri), {
+    itemId: 'turn-item:provider:codex:native-item:exec-1',
+    index: 2
+  });
+  assert.equal(md.parseToolOutputImageSource('t3-tool-image://bad/-1'), undefined);
+  assert.equal(md.parseToolOutputImageSource('https://example.com/a.png'), undefined);
+  assert.deepEqual(md.toolOutputImageAssetResource('thread-1', 'item-1', 0), {
+    _tag: 'tool-output-image',
+    threadId: 'thread-1',
+    itemId: 'item-1',
+    index: 0
+  });
+});
+
+test('Markdown parses links/media nested inside emphasis, CJK/ASCII intraword underscores, and inline/multi-line <video> tags', () => {
+  const realPath = '/Users/zhangyc/projects/personal/harry-potter/youart-video/白模/叶问3打斗/潮生/视频/潮生_女侠衣形修订_电影原声.mp4';
+  const boldVideoDoc = md.markdownDocument(
+    '**[▶ 播放最新版 · 20.04 秒 · 电影原声](' + realPath + ')**'
+  );
+  assert.equal(boldVideoDoc.length, 1);
+  assert.equal(boldVideoDoc[0].kind, 'paragraph');
+  assert.deepEqual(boldVideoDoc[0].spans, [{
+    kind: 'link',
+    text: '▶ 播放最新版 · 20.04 秒 · 电影原声',
+    href: realPath,
+    bold: true
+  }]);
+
+  assert.deepEqual(md.inlineSpans('[**▶ 播放最新版**](/a/b.mp4)'), [{
+    kind: 'link',
+    text: '▶ 播放最新版',
+    href: '/a/b.mp4',
+    bold: true
+  }]);
+  assert.deepEqual(md.inlineSpans('*[斜体链接](/a/b.mp4)*'), [{
+    kind: 'link',
+    text: '斜体链接',
+    href: '/a/b.mp4',
+    italic: true
+  }]);
+  assert.deepEqual(md.inlineSpans('~~[删除线链接](/a/b.mp4)~~'), [{
+    kind: 'link',
+    text: '删除线链接',
+    href: '/a/b.mp4',
+    strike: true
+  }]);
+  assert.deepEqual(md.inlineSpans('***[粗斜体链接](/a/b.mp4)***'), [{
+    kind: 'link',
+    text: '粗斜体链接',
+    href: '/a/b.mp4',
+    bold: true,
+    italic: true
+  }]);
+  assert.deepEqual(md.inlineSpans('**bold *and italic***'), [
+    { kind: 'strong', text: 'bold ' },
+    { kind: 'em', text: 'and italic', bold: true }
+  ]);
+  assert.deepEqual(md.inlineSpans('**![封面视频](/a/b.mp4)**'), [{
+    kind: 'image',
+    text: '封面视频',
+    href: '/a/b.mp4',
+    bold: true
+  }]);
+
+  // Intraword underscores (ASCII & CJK filenames) must not break into bogus italics
+  assert.deepEqual(md.inlineSpans('**foo_bar_baz**'), [{ kind: 'strong', text: 'foo_bar_baz' }]);
+  assert.deepEqual(md.inlineSpans('**潮生_女侠衣形修订_电影原声.mp4**'), [{ kind: 'strong', text: '潮生_女侠衣形修订_电影原声.mp4' }]);
+  assert.deepEqual(md.inlineSpans('[潮生_女侠衣形修订_电影原声.mp4](' + realPath + ')'), [{
+    kind: 'link',
+    text: '潮生_女侠衣形修订_电影原声.mp4',
+    href: realPath
+  }]);
+  assert.deepEqual(md.inlineSpans('这是 _斜体_ 文本'), [
+    { kind: 'text', text: '这是 ' },
+    { kind: 'em', text: '斜体' },
+    { kind: 'text', text: ' 文本' }
+  ]);
+
+  // Multi-line <video> right after a paragraph and inline <video>
+  const videoDoc = md.markdownDocument([
+    '新版成片如下：',
+    '<video controls>',
+    '  <source src="/Users/me/clip.mp4" type="video/mp4">',
+    '  演示视频',
+    '</video>',
+    '',
+    '行内预览：<video controls src="/Users/me/inline.mp4"></video>'
+  ].join('\n'));
+  assert.equal(videoDoc.length, 3);
+  assert.equal(videoDoc[0].kind, 'paragraph');
+  assert.equal(videoDoc[1].kind, 'image');
+  assert.equal(videoDoc[1].url, '/Users/me/clip.mp4');
+  assert.equal(videoDoc[1].alt, '演示视频');
+  assert.equal(videoDoc[2].kind, 'paragraph');
+  assert.deepEqual(videoDoc[2].spans.filter((s) => s.kind === 'image'), [{
+    kind: 'image',
+    text: '',
+    href: '/Users/me/inline.mp4'
+  }]);
 });

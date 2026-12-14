@@ -78,12 +78,14 @@ import {
   mcpSignInStartPayload,
   parseMcpAppCallToolResult,
   parseMcpAppToolInfo,
+  parseMcpGatewaySignedInServers,
   parseMcpSignInCompleteResult,
   parseMcpSignInStartResult
 } from '../protocol/McpApp';
 import { htmlRenderFileName } from '../protocol/HtmlRender';
-import { classifyMarkdownMediaSource, markdownMediaAssetResource, ResolvedMarkdownMedia,
-  resolveAssetCacheExpiresAt, safeAssetUrl } from '../protocol/Markdown';
+import { classifyMarkdownMediaSource, markdownMediaAssetResource, parseToolOutputImageSource,
+  ResolvedMarkdownMedia, resolveAssetCacheExpiresAt, safeAssetUrl,
+  toolOutputImageAssetResource } from '../protocol/Markdown';
 import { MarkdownMediaCache } from './MarkdownMediaCache';
 import { WorktreeLayoutCommandView, formatWorktreeLayoutError, parseWorktreeLayoutCommands,
   worktreeLayoutBlockMessage } from '../protocol/WorktreeSettings';
@@ -504,6 +506,9 @@ export class T3Client implements VoiceHttpClient {
   private runtimeModeLimitsCache: Map<string, RuntimeModeLimitsCacheEntry> = new Map();
   private generation: number = 0;
   private mediaCache: MarkdownMediaCache = new MarkdownMediaCache();
+  private turnItemDetailCache: Map<string, Record<string, Object>> = new Map<string, Record<string, Object>>();
+  private turnItemDetailInFlight: Map<string, Promise<Record<string, Object> | undefined>> =
+    new Map<string, Promise<Record<string, Object> | undefined>>();
   private threadChunk: ((value: Object) => void) | undefined = undefined;
   private lastWatchedThreadId: string = '';
   private resumingWatchThreadId: string = '';
@@ -3166,6 +3171,8 @@ export class T3Client implements VoiceHttpClient {
     this.stopLinkedThreadRefreshSubscriptions(false, recover ? new Error(message) : undefined);
     this.heartbeat = createHeartbeatState(0);
     this.mediaCache.clear();
+    this.turnItemDetailCache.clear();
+    this.turnItemDetailInFlight.clear();
     this.runtimeModeLimitsCache.clear();
     this.stopRequestedToken = 0;
     this.stopRequestedThreadId = '';
@@ -3799,6 +3806,10 @@ export class T3Client implements VoiceHttpClient {
     return this.markdownMediaUrlForThread(threadId, source, cwd || this.threadCwd(), refresh);
   }
   async markdownMediaUrlForThread(threadId: string, source: string, cwd: string = '', refresh: boolean = false): Promise<ResolvedMarkdownMedia> {
+    const toolImage = parseToolOutputImageSource(source);
+    if (toolImage !== undefined) {
+      return this.toolOutputImageUrlForThread(threadId, toolImage.itemId, toolImage.index, refresh);
+    }
     const effectiveCwd = cwd || this.threadCwd();
     const classified = classifyMarkdownMediaSource(source, effectiveCwd);
     if (classified.access === 'blocked') throw new Error('不支持此图片或媒体路径');
@@ -3835,6 +3846,41 @@ export class T3Client implements VoiceHttpClient {
         url: parsed.url,
         kind: classified.kind,
         displayPath: classified.displayPath,
+        expiresAt: parsed.expiresAt,
+        width,
+        height
+      };
+    }, refresh);
+  }
+  async toolOutputImageUrlForThread(
+    threadId: string,
+    itemId: string,
+    index: number,
+    refresh: boolean = false
+  ): Promise<ResolvedMarkdownMedia> {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    const resource = toolOutputImageAssetResource(threadId, itemId, index);
+    const cacheKey = this.mediaCache.key(generation, threadId, '', 'tool-output-image:' + itemId + ':' + String(index));
+    return this.mediaCache.resolve(generation, cacheKey, async (): Promise<ResolvedMarkdownMedia> => {
+      const payload: Record<string, Object> = {};
+      payload.resource = resource;
+      const value = record(await rpc.request('assets.createUrl', payload, undefined, 15000, false));
+      if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
+      const parsed = this.parseSignedAssetUrl(value, '图片链接已过期');
+      let width = 0;
+      let height = 0;
+      if (value.imageDimensions && typeof value.imageDimensions === 'object') {
+        const dims = record(value.imageDimensions);
+        if (typeof dims.width === 'number' && dims.width > 0 && typeof dims.height === 'number' && dims.height > 0) {
+          width = dims.width;
+          height = dims.height;
+        }
+      }
+      return {
+        url: parsed.url,
+        kind: 'image',
+        displayPath: '',
         expiresAt: parsed.expiresAt,
         width,
         height
@@ -4315,6 +4361,17 @@ export class T3Client implements VoiceHttpClient {
       mcpSignInCompletePayload(threadId, providerThreadId, server, callbackUrl), undefined, 30000, false);
     if (rpc !== this.rpc) throw new Error('连接已变更');
     return parseMcpSignInCompleteResult(value);
+  }
+  async mcpGatewaySignedInServers(): Promise<string[]> {
+    const rpc = this.rpc;
+    if (!rpc || !this.ready) return [];
+    try {
+      const value = await rpc.request('mcpGateway.servers', {}, undefined, 10000, false);
+      if (rpc !== this.rpc) return [];
+      return parseMcpGatewaySignedInServers(value);
+    } catch (_) {
+      return [];
+    }
   }
   async mcpAppAssetUrl(app: McpAppReference): Promise<string> {
     const rpc = this.requireRpc();
@@ -4947,6 +5004,47 @@ export class T3Client implements VoiceHttpClient {
     const payload: TurnItemPayload = { threadId: this.thread.threadId, itemId };
     const value = record(await this.rpcRequest('orchestration.getTurnItem', payload, 15000, false));
     return value.item === undefined || value.item === null ? undefined : record(value.item);
+  }
+  private turnItemCacheKey(threadId: string, itemId: string): string {
+    return String(this.generation) + '\0' + threadId + '\0' + itemId;
+  }
+  peekTurnItemCached(itemId: string): Record<string, Object> | undefined {
+    if (!this.thread || !itemId) return undefined;
+    return this.turnItemDetailCache.get(this.turnItemCacheKey(this.thread.threadId, itemId));
+  }
+  async turnItemCached(itemId: string, refresh: boolean = false): Promise<Record<string, Object> | undefined> {
+    if (!this.thread) throw new Error('请先选择会话');
+    const threadId = this.thread.threadId;
+    const generation = this.generation;
+    const key = this.turnItemCacheKey(threadId, itemId);
+    if (!refresh) {
+      const cached = this.turnItemDetailCache.get(key);
+      if (cached !== undefined) return cached;
+      const pending = this.turnItemDetailInFlight.get(key);
+      if (pending !== undefined) return pending;
+    }
+    const request = this.turnItem(itemId).then((item: Record<string, Object> | undefined): Record<string, Object> | undefined => {
+      if (this.turnItemDetailInFlight.get(key) === request) this.turnItemDetailInFlight.delete(key);
+      if (item !== undefined && generation === this.generation && this.thread && this.thread.threadId === threadId) {
+        const status = typeof item.status === 'string' ? item.status.trim().toLowerCase() : '';
+        const isActive = status === 'inprogress' || status === 'running' || status === 'pending' || status === 'waiting';
+        if (!isActive) {
+          this.turnItemDetailCache.delete(key);
+          this.turnItemDetailCache.set(key, item);
+          while (this.turnItemDetailCache.size > 100) {
+            const oldest = this.turnItemDetailCache.keys().next();
+            if (oldest.done) break;
+            this.turnItemDetailCache.delete(oldest.value);
+          }
+        }
+      }
+      return item;
+    }, (error: Error): never => {
+      if (this.turnItemDetailInFlight.get(key) === request) this.turnItemDetailInFlight.delete(key);
+      throw error;
+    });
+    if (!refresh) this.turnItemDetailInFlight.set(key, request);
+    return request;
   }
   commandOutput(itemId: string, onFrame: (value: Object) => void): (value: Object) => void {
     if (!this.thread) throw new Error('请先选择会话');

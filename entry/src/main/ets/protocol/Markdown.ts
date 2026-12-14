@@ -7,6 +7,8 @@ export interface InlineSpan {
   text: string;
   href?: string;
   bold?: boolean;
+  italic?: boolean;
+  strike?: boolean;
 }
 
 export interface MarkdownListItem {
@@ -61,6 +63,7 @@ function isBlockStart(line: string, next: string | undefined, defs?: Record<stri
   if (LIST.test(line)) return true;
   if (/^\s*\$\$/.test(line)) return true;
   if (isTableHeader(line, next)) return true;
+  if (/^\s*<video\b/i.test(line)) return true;
   if (standaloneImage(line, defs) !== undefined) return true;
   if (REFERENCE_DEF.test(line)) return true;
   if (next !== undefined && /^ {0,3}(=+|-+)\s*$/.test(next) && line.trim()) return true;
@@ -116,13 +119,25 @@ function plainInline(value: string): string {
   return decodeEntity(value.replace(/<\/?[a-z][^>]*>/gi, '')).replace(/\\([\\`*_{}\[\]()#+\-.!>~|])/g, '$1');
 }
 
-function findClosing(value: string, marker: string, from: number): number {
+function isWordChar(ch: string | undefined): boolean {
+  return !!ch && /[A-Za-z0-9\u00C0-\u024F\u0400-\u04FF\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF]/.test(ch);
+}
+
+function findClosing(value: string, marker: string, from: number, requireNonWordAfter: boolean = false): number {
   let index = value.indexOf(marker, from);
   while (index >= 0) {
+    let candidate = index;
+    if (marker.length === 2 && (marker[0] === '*' || marker[0] === '_') && value[candidate + 2] === marker[0]) {
+      if (value.slice(from, candidate).indexOf(marker[0]) >= 0) {
+        candidate += 1;
+      }
+    }
     let slashes = 0;
-    while (value[index - 1 - slashes] === '\\') slashes += 1;
-    if (slashes % 2 === 0) return index;
-    index = value.indexOf(marker, index + marker.length);
+    while (value[candidate - 1 - slashes] === '\\') slashes += 1;
+    if (slashes % 2 === 0 && (!requireNonWordAfter || !isWordChar(value[candidate + marker.length]))) {
+      return candidate;
+    }
+    index = value.indexOf(marker, candidate + marker.length);
   }
   return -1;
 }
@@ -173,7 +188,11 @@ function scanLink(value: string, start: number, defs?: Record<string, string>): 
       let closedAngle = false;
       while (index < value.length) {
         const char = value[index];
-        if (char === '\\' && value[index + 1] === '>') { url += '>'; index += 2; continue; }
+        if (char === '\\' && (value[index + 1] === '>' || value[index + 1] === '<')) {
+          url += value[index + 1];
+          index += 2;
+          continue;
+        }
         if (char === '>') { closedAngle = true; index += 1; break; }
         if (char === '\n') break;
         url += char;
@@ -346,7 +365,34 @@ export function rewriteLeadingBomWithOffsets(
   };
 }
 
-export function inlineSpans(source: string, defs?: Record<string, string>): InlineSpan[] {
+function applyInlineStyle(
+  children: InlineSpan[],
+  addBold: boolean,
+  addItalic: boolean,
+  addStrike: boolean
+): InlineSpan[] {
+  const out: InlineSpan[] = [];
+  for (const child of children) {
+    let kind: InlineKind = child.kind;
+    let bold = child.bold === true || kind === 'strong' || addBold;
+    let italic = child.italic === true || kind === 'em' || addItalic;
+    let strike = child.strike === true || kind === 'strike' || addStrike;
+    if (kind === 'text') {
+      if (addBold) kind = 'strong';
+      else if (addItalic) kind = 'em';
+      else if (addStrike) kind = 'strike';
+    }
+    const next: InlineSpan = { kind, text: child.text };
+    if (child.href !== undefined) next.href = child.href;
+    if (bold && kind !== 'strong') next.bold = true;
+    if (italic && kind !== 'em') next.italic = true;
+    if (strike && kind !== 'strike') next.strike = true;
+    out.push(next);
+  }
+  return out;
+}
+
+export function inlineSpans(source: string, defs?: Record<string, string>, depth: number = 0): InlineSpan[] {
   source = stripLeadingBom(source);
   const spans: InlineSpan[] = [];
   let buffer = '';
@@ -385,12 +431,42 @@ export function inlineSpans(source: string, defs?: Record<string, string>): Inli
       const link = scanLink(source, index, defs);
       if (link && link.url) {
         flush();
-        push('link', plainInline(link.text).replace(/^`+([^`]+)`+$/, '$1'), link.url);
+        const rawLabel = link.text;
+        const cleaned = plainInline(rawLabel).replace(/^`+([^`]+)`+$/, '$1');
+        if (depth < 4 && /[*_~`<!]/.test(rawLabel)) {
+          const inner = inlineSpans(rawLabel, defs, depth + 1);
+          if (inner.length > 0 && !inner.some((item: InlineSpan) => item.kind === 'link')) {
+            for (const child of inner) {
+              if (child.kind === 'image') {
+                spans.push(child);
+              } else {
+                const linkSpan: InlineSpan = { kind: 'link', text: decodeEntity(child.text), href: link.url };
+                if (child.bold || child.kind === 'strong') linkSpan.bold = true;
+                if (child.italic || child.kind === 'em') linkSpan.italic = true;
+                if (child.strike || child.kind === 'strike') linkSpan.strike = true;
+                spans.push(linkSpan);
+              }
+            }
+            index = link.end;
+            continue;
+          }
+        }
+        push('link', cleaned, link.url);
         index = link.end;
         continue;
       }
     }
     if (char === '<') {
+      const videoTail = /^<video\b([^>]*)>([\s\S]*?)<\/video\s*>/i.exec(source.slice(index));
+      if (videoTail) {
+        const parsedVideo = standaloneHtmlMedia(videoTail[0]);
+        if (parsedVideo && parsedVideo.url) {
+          flush();
+          push('image', parsedVideo.alt, parsedVideo.url);
+          index += videoTail[0].length;
+          continue;
+        }
+      }
       const close = source.indexOf('>', index + 1);
       if (close > index) {
         const rawTag = source.slice(index, close + 1);
@@ -418,32 +494,31 @@ export function inlineSpans(source: string, defs?: Record<string, string>): Inli
         flush(); push('math', source.slice(index + 1, close)); index = close + 1; continue;
       }
     }
-    const strong = char === '*' || char === '_' ? char + char : '';
-    if (strong) {
-      const close = findClosing(source, strong, index + 2);
+    if ((char === '*' || char === '_') && source[index + 1] === char && source[index + 2] === char &&
+      (char !== '_' || !isWordChar(source[index - 1]))) {
+      const triple = char + char + char;
+      const close = findClosing(source, triple, index + 3, char === '_');
+      if (close > index + 3) {
+        flush();
+        const inner = source.slice(index + 3, close);
+        const nested = depth < 4
+          ? applyInlineStyle(inlineSpans(inner, defs, depth + 1), true, true, false)
+          : [{ kind: 'strong' as InlineKind, text: inner, italic: true }];
+        for (const item of nested) spans.push(item);
+        index = close + 3;
+        continue;
+      }
+    }
+    const strong = (char === '*' || char === '_') && source[index + 1] === char ? char + char : '';
+    if (strong && (char !== '_' || !isWordChar(source[index - 1]))) {
+      const close = findClosing(source, strong, index + 2, char === '_');
       if (close > index + 2) {
         flush();
         const inner = source.slice(index + 2, close);
-        let pos = 0;
-        let plainBuf = '';
-        while (pos < inner.length) {
-          if (inner[pos] === '`') {
-            let run = 1;
-            while (inner[pos + run] === '`') run += 1;
-            const marker = '`'.repeat(run);
-            const codeClose = inner.indexOf(marker, pos + run);
-            if (codeClose >= 0) {
-              if (plainBuf) { spans.push({ kind: 'strong', text: plainBuf }); plainBuf = ''; }
-              const codeBody = inner.slice(pos + run, codeClose).replace(/\n/g, ' ');
-              if (codeBody) spans.push({ kind: 'code', text: codeBody, bold: true });
-              pos = codeClose + run;
-              continue;
-            }
-          }
-          plainBuf += inner[pos];
-          pos += 1;
-        }
-        if (plainBuf) spans.push({ kind: 'strong', text: plainBuf });
+        const nested = depth < 4
+          ? applyInlineStyle(inlineSpans(inner, defs, depth + 1), true, false, false)
+          : [{ kind: 'strong' as InlineKind, text: inner }];
+        for (const item of nested) spans.push(item);
         index = close + 2;
         continue;
       }
@@ -451,13 +526,27 @@ export function inlineSpans(source: string, defs?: Record<string, string>): Inli
     if (char === '~' && source[index + 1] === '~') {
       const close = findClosing(source, '~~', index + 2);
       if (close > index + 2) {
-        flush(); push('strike', source.slice(index + 2, close)); index = close + 2; continue;
+        flush();
+        const inner = source.slice(index + 2, close);
+        const nested = depth < 4
+          ? applyInlineStyle(inlineSpans(inner, defs, depth + 1), false, false, true)
+          : [{ kind: 'strike' as InlineKind, text: inner }];
+        for (const item of nested) spans.push(item);
+        index = close + 2;
+        continue;
       }
     }
-    if (char === '*' || char === '_') {
-      const close = findClosing(source, char, index + 1);
+    if ((char === '*' || char === '_') && (char !== '_' || !isWordChar(source[index - 1]))) {
+      const close = findClosing(source, char, index + 1, char === '_');
       if (close > index + 1) {
-        flush(); push('em', source.slice(index + 1, close)); index = close + 1; continue;
+        flush();
+        const inner = source.slice(index + 1, close);
+        const nested = depth < 4
+          ? applyInlineStyle(inlineSpans(inner, defs, depth + 1), false, true, false)
+          : [{ kind: 'em' as InlineKind, text: inner }];
+        for (const item of nested) spans.push(item);
+        index = close + 1;
+        continue;
       }
     }
     buffer += char;
@@ -698,6 +787,40 @@ export function markdownDocument(source: string): MarkdownBlock[] {
       blocks.push(table);
       continue;
     }
+    if (/^\s*<video\b/i.test(line)) {
+      const singleVideo = standaloneHtmlMedia(line);
+      if (singleVideo) {
+        const videoBlock = block('image');
+        videoBlock.alt = singleVideo.alt;
+        videoBlock.url = singleVideo.url;
+        blocks.push(videoBlock);
+        index += 1;
+        continue;
+      }
+      const chunks: string[] = [line];
+      let probe = index + 1;
+      let closed = false;
+      while (probe < lines.length && probe - index < 32) {
+        chunks.push(lines[probe]);
+        if (/<\/video\s*>/i.test(lines[probe])) {
+          closed = true;
+          probe += 1;
+          break;
+        }
+        probe += 1;
+      }
+      if (closed) {
+        const multiVideo = standaloneHtmlMedia(chunks.join('\n'));
+        if (multiVideo) {
+          const videoBlock = block('image');
+          videoBlock.alt = multiVideo.alt;
+          videoBlock.url = multiVideo.url;
+          blocks.push(videoBlock);
+          index = probe;
+          continue;
+        }
+      }
+    }
     const image = standaloneImage(line, defs);
     if (image) {
       const imageBlock = block('image');
@@ -851,10 +974,139 @@ export interface DraftWorkspaceAssetResource {
   path: string;
 }
 
+export interface ToolOutputImageAssetResource {
+  _tag: string;
+  threadId: string;
+  itemId: string;
+  index: number;
+}
+
+export interface ParsedToolOutputImageSource {
+  itemId: string;
+  index: number;
+}
+
+export const ASSET_PATH_MAX_LENGTH = 4096;
 const DIRECT_MEDIA_PATTERN = /^(?:https?:\/\/|data:(?:image|video)\/)/i;
 const URI_SCHEME_PATTERN = /^[A-Za-z][A-Za-z0-9+.-]*:/;
 const VIDEO_EXT_PATTERN = /\.(?:mp4|webm|mov|m4v|ogv|mkv|avi|3gp)$/i;
 const AUDIO_EXT_PATTERN = /\.(?:mp3|wav|ogg|oga|flac|aac|m4a|opus|aiff|weba)$/i;
+const IMAGE_PREVIEW_EXT_PATTERN = /\.(?:avif|bmp|gif|ico|heic|heif|jpeg|jpg|png|svg|tif|tiff|webp)$/i;
+const TOOL_OUTPUT_IMAGE_PREFIX = 't3-tool-image://';
+
+export function isWorkspaceImagePreviewPath(path: string): boolean {
+  const trimmed = (path || '').trim();
+  if (!trimmed || trimmed.length > ASSET_PATH_MAX_LENGTH || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    return false;
+  }
+  return IMAGE_PREVIEW_EXT_PATTERN.test(trimmed);
+}
+
+/** Validates a literal image path reported by a tool (matches upstream `viewedImagePreviewPath`). */
+export function viewedImagePreviewPath(value: Object | undefined): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > ASSET_PATH_MAX_LENGTH || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    return '';
+  }
+  if (/^(?:https?:|data:|javascript:|mailto:|tel:|\/\/)/i.test(trimmed)) {
+    return '';
+  }
+  if (/^file:/i.test(trimmed)) {
+    const parsed = parseLocalFileUrl(trimmed);
+    return parsed && isWorkspaceImagePreviewPath(parsed) ? parsed : '';
+  }
+  return isWorkspaceImagePreviewPath(trimmed) ? trimmed : '';
+}
+
+export function toolOutputImageSource(itemId: string, index: number): string {
+  return TOOL_OUTPUT_IMAGE_PREFIX + encodeURIComponent(itemId) + '/' + String(index);
+}
+
+export function parseToolOutputImageSource(source: string): ParsedToolOutputImageSource | undefined {
+  if (!source || !source.startsWith(TOOL_OUTPUT_IMAGE_PREFIX)) return undefined;
+  const rest = source.slice(TOOL_OUTPUT_IMAGE_PREFIX.length);
+  const slash = rest.lastIndexOf('/');
+  if (slash <= 0 || slash >= rest.length - 1) return undefined;
+  const rawItemId = rest.slice(0, slash);
+  const rawIndex = rest.slice(slash + 1);
+  if (!/^\d+$/.test(rawIndex)) return undefined;
+  const index = Number.parseInt(rawIndex, 10);
+  if (!Number.isSafeInteger(index) || index < 0 || index >= 64) return undefined;
+  const itemId = safeDecodeUriPart(rawItemId).trim();
+  if (!itemId || /[\x00-\x1f\x7f]/.test(itemId)) return undefined;
+  return { itemId, index };
+}
+
+export function toolOutputImageAssetResource(
+  threadId: string,
+  itemId: string,
+  index: number
+): ToolOutputImageAssetResource {
+  const cleanThreadId = threadId.trim();
+  const cleanItemId = itemId.trim();
+  if (!cleanThreadId || !cleanItemId || !Number.isSafeInteger(index) || index < 0) {
+    throw new Error('工具输出图片参数无效');
+  }
+  return {
+    _tag: 'tool-output-image',
+    threadId: cleanThreadId,
+    itemId: cleanItemId,
+    index
+  };
+}
+
+/** Normalizes a host image path for case/slash-tolerant deduplication against Markdown embeds. */
+export function normalizeMediaPathForCompare(path: string): string {
+  const trimmed = (path || '').trim();
+  if (!trimmed) return '';
+  const local = /^file:/i.test(trimmed) ? parseLocalFileUrl(trimmed) : trimmed;
+  if (!local) return '';
+  const slashed = stripLeadingWindowsDriveSlash(local).replace(/\\/g, '/').replace(/\/+/g, '/');
+  return /^[A-Za-z]:\//.test(slashed) ? slashed.toLowerCase() : slashed;
+}
+
+/** Extracts normalized host/workspace image paths embedded in a Markdown message. */
+export function markdownEmbeddedImagePaths(markdown: string, workspaceRoot: string = ''): string[] {
+  if (!markdown || (!markdown.includes('![') && !/<img\b/i.test(markdown))) return [];
+  const seen = new Set<string>();
+  const paths: string[] = [];
+  const recordSource = (rawUrl: string): void => {
+    if (!rawUrl) return;
+    const classified = classifyMarkdownMediaSource(rawUrl, workspaceRoot || '/');
+    if (classified.access !== 'environment' || classified.kind !== 'image' || !classified.path) return;
+    const normalized = normalizeMediaPathForCompare(classified.path);
+    if (normalized && !seen.has(normalized)) {
+      seen.add(normalized);
+      paths.push(normalized);
+    }
+  };
+  const visitSpans = (spans: InlineSpan[]): void => {
+    for (const span of spans) {
+      if (span.kind === 'image' && span.href) recordSource(span.href);
+    }
+  };
+  const visitDoc = (source: string): void => {
+    for (const entry of markdownDocument(source)) {
+      if (entry.kind === 'image') {
+        recordSource(entry.url);
+      } else if (entry.kind === 'paragraph' || entry.kind === 'heading' || entry.kind === 'quote') {
+        visitSpans(entry.spans);
+      } else if (entry.kind === 'list') {
+        for (const item of entry.items) visitSpans(item.spans);
+      } else if (entry.kind === 'table') {
+        for (const cell of entry.header) visitSpans(inlineSpans(cell));
+        for (const row of entry.rows) {
+          for (const cell of row) visitSpans(inlineSpans(cell));
+        }
+      } else if (entry.kind === 'details' && entry.body) {
+        visitDoc(entry.body);
+      }
+    }
+  };
+  visitDoc(markdown);
+  return paths;
+}
 
 function safeDecodeUriPart(value: string): string {
   try {
@@ -944,13 +1196,13 @@ export function classifyMarkdownMediaSource(value: string, workspaceRoot: string
   }
   if (/^file:/i.test(source)) {
     const filePath = parseLocalFileUrl(source);
-    if (!filePath || filePath.length > 1024 || /[\x00-\x1f]/.test(filePath)) return blockedMedia();
+    if (!filePath || filePath.length > ASSET_PATH_MAX_LENGTH || /[\x00-\x1f]/.test(filePath)) return blockedMedia();
     const kind = classifyFileMediaKind(filePath);
     if (kind === 'audio') return blockedMedia();
     return { access: 'environment', kind, uri: '', path: filePath, relative: false, displayPath: filePath };
   }
   const hostPath = stripLeadingWindowsDriveSlash(safeDecodeUriPart(stripQueryAndHash(source)));
-  if (!hostPath || hostPath.length > 1024 || /[\x00-\x1f]/.test(hostPath)) return blockedMedia();
+  if (!hostPath || hostPath.length > ASSET_PATH_MAX_LENGTH || /[\x00-\x1f]/.test(hostPath)) return blockedMedia();
   if (hostPath.startsWith('/') || isWindowsDrivePath(hostPath)) {
     if (hostPath.startsWith('//') || hostPath.startsWith('\\\\')) return blockedMedia();
     const kind = classifyFileMediaKind(hostPath);
@@ -980,7 +1232,7 @@ export function classifyMarkdownMediaSource(value: string, workspaceRoot: string
   const root = workspaceRoot.trim();
   if (!root) return blockedMedia();
   const joined = joinWorkspaceMediaPath(root, relativeJoined);
-  if (joined.length > 1024) return blockedMedia();
+  if (joined.length > ASSET_PATH_MAX_LENGTH) return blockedMedia();
   return {
     access: 'environment',
     kind,
@@ -1096,7 +1348,7 @@ export function resolveRelativeMarkdownLink(markdownFilePath: string, href: stri
 /** Builds an upstream `assets.createUrl` resource payload for a classified Markdown media source. */
 export function markdownMediaAssetResource(threadId: string, cwd: string, source: MarkdownMediaSource,
   download: boolean = false): Object {
-  if (source.access !== 'environment' || !source.path.trim() || source.path.length > 1024 ||
+  if (source.access !== 'environment' || !source.path.trim() || source.path.length > ASSET_PATH_MAX_LENGTH ||
     /[\x00-\x1f]/.test(source.path)) {
     throw new Error('媒体路径无效');
   }
@@ -1121,7 +1373,7 @@ export function markdownMediaAssetResource(threadId: string, cwd: string, source
   throw new Error('缺少会话或工作目录');
 }
 
-export const ASSET_RELATIVE_URL_MAX_LENGTH = 4096;
+export const ASSET_RELATIVE_URL_MAX_LENGTH = 16384;
 const ASSET_RELATIVE_URL_PATTERN = /^\/api\/assets\/(?!\.{1,2}\/)[\w.-]+\/(?!(?:\.|%2[eE]){1,2}$)[^/\\?#\s]+$/u;
 const ASSET_URL_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 const ASSET_BASE_PATTERN = /^https?:\/\/[^/\s?#\\@]+(?:\/[^\s?#\\]*)?$/;

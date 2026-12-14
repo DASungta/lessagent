@@ -1,14 +1,21 @@
 import { T3Client } from '../services/T3Client';
 import {
   ActivityIcon, activityLines, ActivityLine, activitySummary, ActivitySummary, appendOutput,
-  ColoredDiffLine, isActivityInProgress, MessageWorkMap, parseDiffPreviewLines, resolveExpandedActivityBody, TurnWorkGroup
+  ColoredDiffLine, extractGeneratedImagePaths, extractToolOutputImageCount, extractViewedImagePath,
+  formatTurnItemExpandedOutput, GeneratedImageEntry, isActiveItemStatus, isActivityInProgress,
+  MessageWorkMap, parseDiffPreviewLines, resolveExpandedActivityBody, TurnWorkGroup, ViewedImageEntry
 } from '../protocol/ThreadItems';
 import { HtmlRenderEntry, HtmlRenderImageRequest } from '../protocol/HtmlRender';
 import { providerLogoKind } from '../protocol/ThreadRow';
 import { ThreadHtmlRenderCard } from './HtmlRenderView';
-import { MarkdownView } from './MarkdownView';
+import { MarkdownMediaBlock, MarkdownView } from './MarkdownView';
 import { ProviderLogo } from './ui/ProviderLogo';
-import { ResolvedMarkdownMedia } from '../protocol/Markdown';
+import {
+  normalizeMediaPathForCompare,
+  ResolvedMarkdownMedia,
+  toolOutputImageSource,
+  viewedImageMarkdownSource
+} from '../protocol/Markdown';
 import { record, text } from '../protocol/Wire';
 import { FontSize, LineHeight, Radius, Space, Weight } from '../common/Theme';
 
@@ -16,11 +23,269 @@ export function iconForActivityKind(kind: ActivityIcon): Resource {
   if (kind === 'cmd') return $r('app.media.ui_tool_cmd');
   if (kind === 'file') return $r('app.media.ui_tool_file');
   if (kind === 'eye') return $r('app.media.ui_tool_eye');
+  if (kind === 'image') return $r('app.media.ui_image');
   if (kind === 't3') return $r('app.media.ui_tool_t3');
   if (kind === 'thinking') return $r('app.media.ui_thinking');
   if (kind === 'browser') return $r('app.media.ui_globe');
   if (kind === 'pr') return $r('app.media.ui_tab_pulls');
   return $r('app.media.ui_tool_info');
+}
+
+function imageBaseName(path: string): string {
+  const clean = (path || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const slash = clean.lastIndexOf('/');
+  return slash >= 0 ? clean.slice(slash + 1) : clean;
+}
+
+interface MediaSourceItem {
+  source: string;
+  alt: string;
+}
+
+function imageItemsForTurnItem(item: Record<string, Object>, itemId: string): MediaSourceItem[] {
+  const viewed = extractViewedImagePath(item);
+  if (viewed) {
+    return [{ source: viewedImageMarkdownSource(viewed), alt: imageBaseName(viewed) || '图片' }];
+  }
+  const generated = extractGeneratedImagePaths(item);
+  if (generated.length > 0) {
+    return generated.map((p: string): MediaSourceItem => ({
+      source: viewedImageMarkdownSource(p),
+      alt: imageBaseName(p) || '生成的图片'
+    }));
+  }
+  const outputCount = extractToolOutputImageCount(item.output);
+  if (outputCount > 0 && itemId) {
+    const out: MediaSourceItem[] = [];
+    for (let i = 0; i < outputCount; i += 1) {
+      out.push({
+        source: toolOutputImageSource(itemId, i),
+        alt: outputCount > 1 ? ('图片 ' + String(i + 1)) : '图片'
+      });
+    }
+    return out;
+  }
+  return [];
+}
+
+function imageItemsForActivityLine(line: ActivityLine): MediaSourceItem[] {
+  if (line.viewedImagePath) {
+    return [{ source: viewedImageMarkdownSource(line.viewedImagePath), alt: imageBaseName(line.viewedImagePath) || '图片' }];
+  }
+  if (line.generatedImagePaths && line.generatedImagePaths.length > 0) {
+    return line.generatedImagePaths.map((p: string): MediaSourceItem => ({
+      source: viewedImageMarkdownSource(p),
+      alt: imageBaseName(p) || '生成的图片'
+    }));
+  }
+  const count = line.outputImageCount || 0;
+  if (count > 0 && line.itemId) {
+    const out: MediaSourceItem[] = [];
+    for (let i = 0; i < count; i += 1) {
+      out.push({
+        source: toolOutputImageSource(line.itemId, i),
+        alt: count > 1 ? ('图片 ' + String(i + 1)) : '图片'
+      });
+    }
+    return out;
+  }
+  return [];
+}
+
+@Component
+struct WorkGeneratedImageCard {
+  connection: T3Client | undefined = undefined;
+  @Prop @Watch('syncEntry') itemId: string = '';
+  @Prop @Watch('syncEntry') itemStatus: string = '';
+  @Prop @Watch('syncEntry') savedPathsKey: string = '';
+  @Prop @Watch('syncEntry') outputImageCount: number = 0;
+  @Prop @Watch('syncEntry') needsDetailFetch: boolean = false;
+  @Prop promptPreview: string = '';
+  @Prop savedPaths: string[] = [];
+  @Prop adjacentMessageImagePaths: string[] = [];
+  @Prop @Watch('syncEntry') adjacentKey: string = '';
+  @Prop @Watch('syncEntry') scopeKey: string = '';
+  @Prop @Watch('syncEntry') mediaReady: boolean = true;
+  resolveMedia: ((source: string, refresh: boolean) => Promise<ResolvedMarkdownMedia>) | undefined = undefined;
+  downloadLocalMedia: ((url: string, kind: string, displayPath: string) => Promise<string>) | undefined = undefined;
+  onOpenImage: (source: string) => void = () => {};
+  onCopy: ((value: string) => void) | undefined = undefined;
+  onShareMedia: ((source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => void) | undefined = undefined;
+  onSaveMediaToGallery: ((source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => void) | undefined = undefined;
+  onSaveMediaToFile: ((source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => void) | undefined = undefined;
+  @State resolvedItems: MediaSourceItem[] = [];
+  @State fetching: boolean = false;
+  @State fetchFailed: boolean = false;
+  private alive: boolean = true;
+  private fetchSeq: number = 0;
+
+  aboutToAppear(): void {
+    this.alive = true;
+    this.syncEntry();
+  }
+
+  aboutToDisappear(): void {
+    this.alive = false;
+    this.fetchSeq += 1;
+  }
+
+  private applyItemPaths(rawSavedPaths: string[], outCount: number): void {
+    const embedded = new Set<string>(this.adjacentMessageImagePaths);
+    const items: MediaSourceItem[] = [];
+    for (const p of rawSavedPaths) {
+      if (embedded.has(normalizeMediaPathForCompare(p))) continue;
+      items.push({ source: viewedImageMarkdownSource(p), alt: imageBaseName(p) || '生成的图片' });
+    }
+    if (items.length === 0 && outCount > 0 && this.itemId) {
+      for (let i = 0; i < outCount; i += 1) {
+        items.push({
+          source: toolOutputImageSource(this.itemId, i),
+          alt: outCount > 1 ? ('生成的图片 ' + String(i + 1)) : '生成的图片'
+        });
+      }
+    }
+    this.resolvedItems = items;
+    this.fetching = false;
+    this.fetchFailed = false;
+  }
+
+  private syncEntry(): void {
+    if (isActiveItemStatus(this.itemStatus)) {
+      this.fetchSeq += 1;
+      this.resolvedItems = [];
+      this.fetching = false;
+      this.fetchFailed = false;
+      return;
+    }
+    if (this.savedPaths.length > 0 || this.outputImageCount > 0) {
+      this.fetchSeq += 1;
+      this.applyItemPaths(this.savedPaths, this.outputImageCount);
+      return;
+    }
+    if (!this.needsDetailFetch || !this.itemId) {
+      this.fetchSeq += 1;
+      this.resolvedItems = [];
+      this.fetching = false;
+      this.fetchFailed = false;
+      return;
+    }
+    const cached = this.connection ? this.connection.peekTurnItemCached(this.itemId) : undefined;
+    if (cached !== undefined) {
+      this.fetchSeq += 1;
+      this.applyItemPaths(extractGeneratedImagePaths(cached), extractToolOutputImageCount(cached.output));
+      return;
+    }
+    if (!this.mediaReady || !this.connection || !this.connection.ready) {
+      this.fetching = this.resolvedItems.length === 0;
+      this.fetchFailed = false;
+      return;
+    }
+    void this.fetchDetail(false);
+  }
+
+  private async fetchDetail(refresh: boolean): Promise<void> {
+    const conn = this.connection;
+    const id = this.itemId;
+    if (!conn || !conn.ready || !id) return;
+    const seq = ++this.fetchSeq;
+    this.fetching = true;
+    this.fetchFailed = false;
+    try {
+      const item = await conn.turnItemCached(id, refresh);
+      if (!this.alive || seq !== this.fetchSeq) return;
+      if (!item) {
+        this.resolvedItems = [];
+        this.fetching = false;
+        this.fetchFailed = false;
+        return;
+      }
+      this.applyItemPaths(extractGeneratedImagePaths(item), extractToolOutputImageCount(item.output));
+    } catch (_) {
+      if (!this.alive || seq !== this.fetchSeq) return;
+      this.fetching = false;
+      this.fetchFailed = true;
+    }
+  }
+
+  build() {
+    if (isActiveItemStatus(this.itemStatus)) {
+      Row({ space: 8 }) {
+        LoadingProgress().width(16).height(16).color($r('app.color.muted'))
+        Column({ space: 2 }) {
+          Text('正在生成图片…')
+            .fontSize(FontSize.callout)
+            .fontColor($r('app.color.ink'))
+            .maxLines(1)
+          if (this.promptPreview) {
+            Text(this.promptPreview)
+              .fontSize(FontSize.caption)
+              .fontColor($r('app.color.muted'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      }
+      .width('100%')
+      .padding(10)
+      .backgroundColor($r('app.color.group'))
+      .borderRadius(10)
+      .alignItems(VerticalAlign.Center)
+    } else if (this.resolvedItems.length > 0) {
+      Column({ space: 6 }) {
+        ForEach(this.resolvedItems, (img: MediaSourceItem, idx: number) => {
+          MarkdownMediaBlock({
+            source: img.source,
+            alt: img.alt,
+            scopeKey: this.scopeKey,
+            mediaReady: this.mediaReady,
+            maxImageHeight: 280,
+            resolveMedia: this.resolveMedia,
+            downloadLocalMedia: this.downloadLocalMedia,
+            onOpenImage: this.onOpenImage,
+            onCopy: this.onCopy,
+            onShareMedia: this.onShareMedia,
+            onSaveMediaToGallery: this.onSaveMediaToGallery,
+            onSaveMediaToFile: this.onSaveMediaToFile
+          })
+        }, (img: MediaSourceItem, idx: number) => String(idx) + ':' + img.source)
+      }.width('100%')
+    } else if (this.fetching) {
+      Row({ space: 8 }) {
+        LoadingProgress().width(16).height(16).color($r('app.color.muted'))
+        Text('正在加载生成的图片…')
+          .fontSize(FontSize.callout)
+          .fontColor($r('app.color.muted'))
+          .layoutWeight(1)
+          .maxLines(1)
+      }
+      .width('100%')
+      .padding(10)
+      .backgroundColor($r('app.color.group'))
+      .borderRadius(10)
+      .alignItems(VerticalAlign.Center)
+    } else if (this.fetchFailed) {
+      Row({ space: 8 }) {
+        Text('无法加载生成的图片')
+          .fontSize(FontSize.callout)
+          .fontColor($r('app.color.muted'))
+          .layoutWeight(1)
+          .maxLines(1)
+        Button('重试', { type: ButtonType.Normal })
+          .fontSize(FontSize.caption)
+          .fontColor($r('app.color.primary_text'))
+          .backgroundColor($r('app.color.card'))
+          .borderRadius(8)
+          .constraintSize({ minHeight: 32 })
+          .padding({ left: 10, right: 10 })
+          .onClick(() => { void this.fetchDetail(true); })
+      }
+      .width('100%')
+      .padding(10)
+      .backgroundColor($r('app.color.group'))
+      .borderRadius(10)
+      .alignItems(VerticalAlign.Center)
+    }
+  }
 }
 
 function showActivityBadge(summary: ActivitySummary): boolean {
@@ -232,7 +497,11 @@ export struct ThreadActivity {
   @Prop items: Record<string, Object>[] = [];
   @Prop prominentItems: Record<string, Object>[] = [];
   @Prop htmlRenders: HtmlRenderEntry[] = [];
+  @Prop viewedImages: ViewedImageEntry[] = [];
+  @Prop generatedImages: GeneratedImageEntry[] = [];
+  @Prop adjacentMessageImagePaths: string[] = [];
   @Prop htmlRenderScopeKey: string = '';
+  @Prop mediaReady: boolean = true;
   @Prop headerLabel: string = '';
   @Prop summaryLabel: string = '';
   @Prop summaryIcon: ActivityIcon = 'cmd';
@@ -251,6 +520,7 @@ export struct ThreadActivity {
   @State expanded: string = '';
   @State output: string = '';
   @State detail: string = '';
+  @State expandedImages: MediaSourceItem[] = [];
   @State showCheckpointFiles: boolean = false;
   private alive: boolean = true;
   private stream: ((value: Object) => void) | undefined = undefined;
@@ -262,6 +532,12 @@ export struct ThreadActivity {
   onOpenHtmlFullscreen: (entry: HtmlRenderEntry, uri: string) => void = () => {};
   onOpenHtmlImage: (request: HtmlRenderImageRequest) => void = () => {};
   onOpenExternalLink: (url: string) => void = () => {};
+  onOpenImage: (source: string) => void = () => {};
+  resolveMedia: ((source: string, refresh: boolean) => Promise<ResolvedMarkdownMedia>) | undefined = undefined;
+  downloadLocalMedia: ((url: string, kind: string, displayPath: string) => Promise<string>) | undefined = undefined;
+  onShareMedia: ((source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => void) | undefined = undefined;
+  onSaveMediaToGallery: ((source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => void) | undefined = undefined;
+  onSaveMediaToFile: ((source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => void) | undefined = undefined;
 
   aboutToAppear(): void { this.alive = true; }
   aboutToDisappear(): void { this.alive = false; this.stopStream(); }
@@ -322,15 +598,18 @@ export struct ThreadActivity {
   }
 
   private async open(line: ActivityLine): Promise<void> {
-    if (this.expanded === line.itemId) { this.stopStream(); this.expanded = ''; return; }
+    if (this.expanded === line.itemId) { this.stopStream(); this.expanded = ''; this.expandedImages = []; return; }
     this.stopStream();
     this.expanded = line.itemId;
     this.output = line.text;
     this.detail = '';
+    this.expandedImages = imageItemsForActivityLine(line);
     const connection = this.connection;
     if (!connection || !connection.ready) return;
     try {
-      const item = await connection.turnItem(line.itemId);
+      const item = isActivityInProgress(line)
+        ? await connection.turnItem(line.itemId)
+        : await connection.turnItemCached(line.itemId);
       if (!this.alive || this.expanded !== line.itemId) return;
       if (item) {
         if (line.kind === 'file_change') {
@@ -345,14 +624,35 @@ export struct ThreadActivity {
             (typeof item.summary === 'string' ? item.summary : '');
           if (fetchedReasoning) this.output = fetchedReasoning;
         } else {
-          const fetchedOutput = typeof item.output === 'string' ? item.output : '';
+          const fetchedOutput = formatTurnItemExpandedOutput(item, '');
           if (fetchedOutput) this.output = fetchedOutput;
         }
+        const fetchedImages = imageItemsForTurnItem(item, line.itemId);
+        if (fetchedImages.length > 0) this.expandedImages = fetchedImages;
       }
       if (this.foreground && line.kind === 'command_execution' && isActivityInProgress(line)) {
         this.startCommandStream(connection, line.itemId);
       }
     } catch (error) { this.detail = (error as Error).message; }
+  }
+
+  private effectiveResolveMedia(): ((source: string, refresh: boolean) => Promise<ResolvedMarkdownMedia>) | undefined {
+    if (this.resolveMedia) return this.resolveMedia;
+    if (!this.connection) return undefined;
+    return (source: string, refresh: boolean): Promise<ResolvedMarkdownMedia> =>
+      this.connection!.markdownMediaUrl(source, this.connection!.threadCwd(), refresh);
+  }
+
+  private effectiveMediaScopeKey(): string {
+    return this.htmlRenderScopeKey || (this.groupId + ':' + (this.connection ? this.connection.generationValue() : 0));
+  }
+
+  private viewedImagePairs(): ViewedImageEntry[][] {
+    const pairs: ViewedImageEntry[][] = [];
+    for (let i = 0; i < this.viewedImages.length; i += 2) {
+      pairs.push(this.viewedImages.slice(i, i + 2));
+    }
+    return pairs;
   }
 
   private expandedHeaderTitle(line: ActivityLine): string {
@@ -460,6 +760,27 @@ export struct ThreadActivity {
             .padding({ left: Space.xs, right: 2, top: 2 })
             .alignItems(VerticalAlign.Center)
 
+            if (this.expandedImages.length > 0) {
+              Column({ space: 6 }) {
+                ForEach(this.expandedImages, (img: MediaSourceItem, imgIdx: number) => {
+                  MarkdownMediaBlock({
+                    source: img.source,
+                    alt: img.alt,
+                    scopeKey: this.effectiveMediaScopeKey(),
+                    mediaReady: this.mediaReady && !!this.connection && this.connection.ready,
+                    maxImageHeight: 240,
+                    resolveMedia: this.effectiveResolveMedia(),
+                    downloadLocalMedia: this.downloadLocalMedia,
+                    onOpenImage: this.onOpenImage,
+                    onCopy: this.onCopy,
+                    onShareMedia: this.onShareMedia,
+                    onSaveMediaToGallery: this.onSaveMediaToGallery,
+                    onSaveMediaToFile: this.onSaveMediaToFile
+                  })
+                }, (img: MediaSourceItem, imgIdx: number) => String(imgIdx) + ':' + img.source)
+              }.width('100%').padding({ left: Space.xs, right: Space.xs, top: 2, bottom: 4 })
+            }
+
             if (line.kind === 'file_change' || line.kind === 'command_execution') {
               Scroll() {
                 Scroll() {
@@ -487,7 +808,7 @@ export struct ThreadActivity {
                   }
                 }.scrollable(ScrollDirection.Horizontal).align(Alignment.Start).width('100%')
               }.scrollable(ScrollDirection.Vertical).constraintSize({ maxHeight: 240 }).width('100%')
-            } else {
+            } else if (this.expandedBodyText(line) || this.expandedImages.length === 0) {
               Scroll() {
                 Text(this.expandedBodyText(line) || '（无输出）')
                   .fontSize(FontSize.callout)
@@ -684,6 +1005,84 @@ export struct ThreadActivity {
         }.width('100%')
       }
 
+      if (this.generatedImages.length > 0) {
+        Column({ space: 8 }) {
+          ForEach(this.generatedImages, (gen: GeneratedImageEntry) => {
+            WorkGeneratedImageCard({
+              connection: this.connection,
+              itemId: gen.itemId,
+              itemStatus: gen.status,
+              savedPathsKey: gen.savedPaths.join('|'),
+              outputImageCount: gen.outputImageCount,
+              needsDetailFetch: gen.needsDetailFetch,
+              promptPreview: gen.promptPreview,
+              savedPaths: gen.savedPaths,
+              adjacentMessageImagePaths: this.adjacentMessageImagePaths,
+              adjacentKey: this.adjacentMessageImagePaths.join('|'),
+              scopeKey: this.effectiveMediaScopeKey(),
+              mediaReady: this.mediaReady && !!this.connection && this.connection.ready,
+              resolveMedia: this.effectiveResolveMedia(),
+              downloadLocalMedia: this.downloadLocalMedia,
+              onOpenImage: this.onOpenImage,
+              onCopy: this.onCopy,
+              onShareMedia: this.onShareMedia,
+              onSaveMediaToGallery: this.onSaveMediaToGallery,
+              onSaveMediaToFile: this.onSaveMediaToFile
+            })
+          }, (gen: GeneratedImageEntry) => 'gen:' + gen.itemId + ':' + gen.status + ':' +
+            gen.savedPaths.join('|') + ':' + String(gen.outputImageCount) + ':' + (gen.needsDetailFetch ? '1' : '0'))
+        }.width('100%')
+      }
+
+      if (this.viewedImages.length > 0 && (this.isRunning || this.isGroupOpen())) {
+        Column({ space: 6 }) {
+          ForEach(this.viewedImagePairs(), (pair: ViewedImageEntry[], rowIdx: number) => {
+            Row({ space: 6 }) {
+              ForEach(pair, (img: ViewedImageEntry) => {
+                Column() {
+                  if (img.pending) {
+                    Row({ space: 6 }) {
+                      LoadingProgress().width(14).height(14).color($r('app.color.muted'))
+                      Text(imageBaseName(img.path) || '正在读取图片…')
+                        .fontSize(FontSize.caption)
+                        .fontColor($r('app.color.muted'))
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .layoutWeight(1)
+                    }
+                    .width('100%')
+                    .height(96)
+                    .padding(10)
+                    .backgroundColor($r('app.color.group'))
+                    .borderRadius(10)
+                    .alignItems(VerticalAlign.Center)
+                  } else {
+                    MarkdownMediaBlock({
+                      source: viewedImageMarkdownSource(img.path),
+                      alt: imageBaseName(img.path) || '图片',
+                      scopeKey: this.effectiveMediaScopeKey(),
+                      mediaReady: this.mediaReady && !!this.connection && this.connection.ready,
+                      maxImageHeight: pair.length === 1 && this.viewedImages.length === 1 ? 220 : 156,
+                      resolveMedia: this.effectiveResolveMedia(),
+                      downloadLocalMedia: this.downloadLocalMedia,
+                      onOpenImage: this.onOpenImage,
+                      onCopy: this.onCopy,
+                      onShareMedia: this.onShareMedia,
+                      onSaveMediaToGallery: this.onSaveMediaToGallery,
+                      onSaveMediaToFile: this.onSaveMediaToFile
+                    })
+                  }
+                }.layoutWeight(1)
+              }, (img: ViewedImageEntry) => 'vimg:' + img.path + ':' + (img.pending ? '1' : '0'))
+              if (pair.length === 1 && this.viewedImages.length > 1) {
+                Blank().layoutWeight(1)
+              }
+            }.width('100%').alignItems(VerticalAlign.Top)
+          }, (pair: ViewedImageEntry[], rowIdx: number) => 'vrow:' + String(rowIdx) + ':' +
+            pair.map((img: ViewedImageEntry) => img.path + (img.pending ? ':1' : ':0')).join('|'))
+        }.width('100%')
+      }
+
       if (this.htmlRenders.length > 0) {
         Column({ space: 8 }) {
           ForEach(this.htmlRenders, (entry: HtmlRenderEntry) => {
@@ -708,6 +1107,7 @@ export struct MessageWorkSlot {
   @Prop messageId: string = '';
   @Prop slotKind: 'before' | 'afterUser' | 'afterAssistant' = 'before';
   @Prop htmlRenderScopeKey: string = '';
+  @Prop mediaReady: boolean = true;
   @Consume('t3WorkMap') workMap: MessageWorkMap;
   @Consume('t3CanOpenDiff') canOpenDiff: boolean;
   onToggleGroup: (group: TurnWorkGroup) => void = () => {};
@@ -717,6 +1117,12 @@ export struct MessageWorkSlot {
   onOpenHtmlFullscreen: (entry: HtmlRenderEntry, uri: string) => void = () => {};
   onOpenHtmlImage: (request: HtmlRenderImageRequest) => void = () => {};
   onOpenExternalLink: (url: string) => void = () => {};
+  onOpenImage: (source: string) => void = () => {};
+  resolveMedia: ((source: string, refresh: boolean) => Promise<ResolvedMarkdownMedia>) | undefined = undefined;
+  downloadLocalMedia: ((url: string, kind: string, displayPath: string) => Promise<string>) | undefined = undefined;
+  onShareMedia: ((source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => void) | undefined = undefined;
+  onSaveMediaToGallery: ((source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => void) | undefined = undefined;
+  onSaveMediaToFile: ((source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => void) | undefined = undefined;
 
   private currentGroup(): TurnWorkGroup | undefined {
     if (!this.messageId || !this.workMap) return undefined;
@@ -735,7 +1141,11 @@ export struct MessageWorkSlot {
             items: this.currentGroup()!.items,
             prominentItems: this.currentGroup()!.prominent,
             htmlRenders: this.currentGroup()!.htmlRenders,
+            viewedImages: this.currentGroup()!.viewedImages,
+            generatedImages: this.currentGroup()!.generatedImages,
+            adjacentMessageImagePaths: this.currentGroup()!.adjacentMessageImagePaths,
             htmlRenderScopeKey: this.htmlRenderScopeKey,
+            mediaReady: this.mediaReady,
             headerLabel: this.currentGroup()!.runMeta ? this.currentGroup()!.runMeta!.headerLabel : '',
             summaryLabel: this.currentGroup()!.summary.label,
             summaryIcon: this.currentGroup()!.summary.summaryIcon,
@@ -759,7 +1169,13 @@ export struct MessageWorkSlot {
             onOpenDiff: this.onOpenDiff,
             onOpenHtmlFullscreen: this.onOpenHtmlFullscreen,
             onOpenHtmlImage: this.onOpenHtmlImage,
-            onOpenExternalLink: this.onOpenExternalLink
+            onOpenExternalLink: this.onOpenExternalLink,
+            onOpenImage: this.onOpenImage,
+            resolveMedia: this.resolveMedia,
+            downloadLocalMedia: this.downloadLocalMedia,
+            onShareMedia: this.onShareMedia,
+            onSaveMediaToGallery: this.onSaveMediaToGallery,
+            onSaveMediaToFile: this.onSaveMediaToFile
           })
         }
         .width('100%')

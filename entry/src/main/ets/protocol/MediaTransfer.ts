@@ -80,7 +80,8 @@ function normalizedMime(mimeType: string): string {
 
 function extractRawExtension(pathOrUrl: string): string {
   const trimmed = (pathOrUrl || '').trim();
-  if (!trimmed || /^data:/i.test(trimmed) || trimmed.startsWith('t3-attachment://')) return '';
+  if (!trimmed || /^data:/i.test(trimmed) || trimmed.startsWith('t3-attachment://') ||
+    trimmed.startsWith('t3-tool-image://')) return '';
   const clean = safeDecodePart(stripQueryHash(trimmed));
   const slash = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'));
   const base = slash >= 0 ? clean.slice(slash + 1) : clean;
@@ -92,7 +93,8 @@ function extractRawExtension(pathOrUrl: string): string {
 
 function extractBaseName(pathOrUrl: string): string {
   const trimmed = (pathOrUrl || '').trim();
-  if (!trimmed || /^data:/i.test(trimmed) || trimmed.startsWith('t3-attachment://')) return '';
+  if (!trimmed || /^data:/i.test(trimmed) || trimmed.startsWith('t3-attachment://') ||
+    trimmed.startsWith('t3-tool-image://')) return '';
   let clean = safeDecodePart(stripQueryHash(trimmed));
   // Strip URL scheme + authority so we don't treat hostnames like "example.com" as filenames.
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(clean)) {
@@ -253,7 +255,8 @@ export function mediaUtdType(fileName: string, mimeType: string = '', kind: stri
 /** Returns the path or remote URL worth copying to clipboard (skips huge data URIs and sandbox paths). */
 export function mediaCopyValue(displayPath: string, url: string = ''): string {
   const path = (displayPath || '').trim();
-  if (path && !/^data:/i.test(path) && !path.startsWith('t3-attachment://') && !/^file:\/\/[^/]+\/data\/storage\//i.test(path)) {
+  if (path && !/^data:/i.test(path) && !path.startsWith('t3-attachment://') &&
+    !path.startsWith('t3-tool-image://') && !/^file:\/\/[^/]+\/data\/storage\//i.test(path)) {
     return path;
   }
   const remote = (url || '').trim();

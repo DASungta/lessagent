@@ -15,6 +15,7 @@ import {
   activitySummary,
   emptyWorkMap,
   formatMessageTimestamp,
+  formatTurnItemExpandedOutput,
   groupWorkByMessage,
   MessageWorkMap,
   resolveExpandedActivityBody,
@@ -310,8 +311,7 @@ export struct LinkedThreadPanel {
       const item = await owner.linkedThreadItem(target.environmentId, target.threadId, id);
       if (seq !== this.streamSeq) return;
       if (item) {
-        const rawFetched = typeof item.output === 'string' ? item.output
-          : (typeof item.text === 'string' ? item.text : '');
+        const rawFetched = formatTurnItemExpandedOutput(item, '');
         const body = resolveExpandedActivityBody(line, rawFetched);
         const bodiesNext: Record<string, string> = {};
         for (const k of Object.keys(this.itemBodies)) bodiesNext[k] = this.itemBodies[k];

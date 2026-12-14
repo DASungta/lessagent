@@ -10,7 +10,7 @@ export struct McpSignInPanel {
   connection: T3Client | undefined = undefined;
   @Prop target: McpSignInNoticeView | undefined = undefined;
   onOpenExternalUrl: (url: string) => Promise<void> = async () => {};
-  onSignedIn: (server: string) => void = () => {};
+  onSignedIn: (server: string, signedInAt: string) => void = () => {};
   onClose: () => void = () => {};
 
   @State authUrl: string = '';
@@ -42,7 +42,7 @@ export struct McpSignInPanel {
         if (this.closed) return;
         if (!started.authorizationUrl) {
           this.status = '该 MCP 服务已完成登录';
-          this.onSignedIn(t.server);
+          this.onSignedIn(t.server, started.signedInAt);
           return;
         }
         page = started.authorizationUrl;
@@ -74,9 +74,9 @@ export struct McpSignInPanel {
     this.error = '';
     this.status = '';
     try {
-      await conn.mcpSignInComplete(t.threadId, t.providerThreadId, t.server, pasted);
+      const completed = await conn.mcpSignInComplete(t.threadId, t.providerThreadId, t.server, pasted);
       if (this.closed) return;
-      this.onSignedIn(t.server);
+      this.onSignedIn(t.server, completed.signedInAt);
     } catch (reason) {
       if (!this.closed) {
         this.error = (reason as Error).message || 'MCP 回调完成失败，请核对完整地址后重试';

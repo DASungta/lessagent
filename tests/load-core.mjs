@@ -40,17 +40,18 @@ export const mcpAppUrl = data(compile(mcpAppSource));
 const filePreviewSource = (await readFile(new URL('../entry/src/main/ets/protocol/FilePreview.ts', import.meta.url), 'utf8'));
 export const filePreviewUrl = data(compile(filePreviewSource));
 
+const markdownSource = (await readFile(new URL('../entry/src/main/ets/protocol/Markdown.ts', import.meta.url), 'utf8'));
+export const markdownUrl = data(compile(markdownSource));
+
 const threadItemsSource = (await readFile(new URL('../entry/src/main/ets/protocol/ThreadItems.ts', import.meta.url), 'utf8'))
   .replace("'./Wire'", JSON.stringify(wireUrl))
   .replace("'./HtmlRender'", JSON.stringify(htmlRenderUrl))
-  .replace("'./McpApp'", JSON.stringify(mcpAppUrl));
+  .replace("'./McpApp'", JSON.stringify(mcpAppUrl))
+  .replace("'./Markdown'", JSON.stringify(markdownUrl));
 export const threadItemsUrl = data(compile(threadItemsSource));
 
 const markdownLinksSource = (await readFile(new URL('../entry/src/main/ets/protocol/MarkdownLinks.ts', import.meta.url), 'utf8'));
 export const markdownLinksUrl = data(compile(markdownLinksSource));
-
-const markdownSource = (await readFile(new URL('../entry/src/main/ets/protocol/Markdown.ts', import.meta.url), 'utf8'));
-export const markdownUrl = data(compile(markdownSource));
 
 const mediaTransferSource = (await readFile(new URL('../entry/src/main/ets/protocol/MediaTransfer.ts', import.meta.url), 'utf8'));
 export const mediaTransferUrl = data(compile(mediaTransferSource));

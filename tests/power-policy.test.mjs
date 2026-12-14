@@ -461,9 +461,11 @@ test('Finding #13b: SideThreadPanel and LinkedThreadPanel reset loadingOlder whe
   const sideThreadUrl = await compileProto('SideThread.ts');
   const htmlRenderUrl = await compileProto('HtmlRender.ts');
   const mcpAppUrl = await compileProto('McpApp.ts');
+  const markdownUrl = await compileProto('Markdown.ts');
   const threadItemsUrl = await compileProto('ThreadItems.ts', [
     ["'./HtmlRender'", htmlRenderUrl],
-    ["'./McpApp'", mcpAppUrl]
+    ["'./McpApp'", mcpAppUrl],
+    ["'./Markdown'", markdownUrl]
   ]);
 
   const loadPanelClass = async (fileName, className) => {
@@ -473,12 +475,13 @@ test('Finding #13b: SideThreadPanel and LinkedThreadPanel reset loadingOlder whe
     );
     const trimmed = raw.split('  @Builder')[0] + '\n}';
     const js = trimmed
-      .replace(/^import\s+[^;]*?from\s+['"](?:\.\/|\.\.\/common\/Theme|\.\.\/services\/T3Client|\.\.\/protocol\/Projects|\.\.\/protocol\/Markdown)[^'"]*['"];\n/gm, '')
+      .replace(/^import\s+[^;]*?from\s+['"](?:\.\/|\.\.\/common\/Theme|\.\.\/services\/T3Client|\.\.\/protocol\/Projects)[^'"]*['"];\n/gm, '')
       .replace("'../protocol/Wire'", JSON.stringify(wireUrl))
       .replace("'../protocol/PowerPolicy'", JSON.stringify(powerPolicyUrl))
       .replace("'../protocol/LinkedThread'", JSON.stringify(linkedThreadUrl))
       .replace("'../protocol/SideThread'", JSON.stringify(sideThreadUrl))
       .replace("'../protocol/ThreadItems'", JSON.stringify(threadItemsUrl))
+      .replace("'../protocol/Markdown'", JSON.stringify(markdownUrl))
       .replace(/@(?:Prop|State)\s+/g, '')
       .replace(/@(?:StorageLink|Watch)\([^)]*\)\s*/g, '')
       .replace(`@Component\nexport struct ${className}`, `export class ${className}`)

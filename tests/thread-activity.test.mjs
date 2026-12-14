@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { compile, data, htmlRenderUrl, mcpAppUrl } from './load-core.mjs';
+import { compile, data, htmlRenderUrl, markdownUrl, mcpAppUrl } from './load-core.mjs';
 
 const wireUrl = new URL('../entry/src/main/ets/protocol/Wire.ts', import.meta.url).href;
 const source = (await readFile(new URL('../entry/src/main/ets/protocol/ThreadItems.ts', import.meta.url), 'utf8'))
   .replace("'./Wire'", JSON.stringify(wireUrl))
   .replace("'./HtmlRender'", JSON.stringify(htmlRenderUrl))
-  .replace("'./McpApp'", JSON.stringify(mcpAppUrl));
+  .replace("'./McpApp'", JSON.stringify(mcpAppUrl))
+  .replace("'./Markdown'", JSON.stringify(markdownUrl));
 const {
   activityLines, activitySummary, isPlainUserText,
   USER_MESSAGE_FOLDED_HEIGHT, isTallEnoughToFold, toggleExpandedUserMessage,
@@ -16,7 +17,10 @@ const {
   parseDiffPreviewLines, resolveExpandedActivityBody, isActivityInProgress,
   canForkAssistantItem, buildMessageFooterMap, formatMessageTimestamp,
   deriveLiveThinkingRow, emptyLiveThinkingRow, providerDisplayName,
-  providerStartingPhaseLabel, resolveRunStartupPhase, runHasProviderOutput
+  providerStartingPhaseLabel, resolveRunStartupPhase, runHasProviderOutput,
+  extractGeneratedImagePaths, extractToolOutputImageCount, extractViewedImagePath,
+  formatTurnItemExpandedOutput, isImageGenerationToolItem,
+  workGroupGeneratedImages, workGroupViewedImages
 } = await import(data(compile(source)));
 
 test('command_execution summarizes first command line and exit tone', () => {
@@ -965,4 +969,123 @@ test('U2: long user messages fold only at >= 2x folded height, avoid clipped-hei
   const indexSource = await readFile(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
   assert.match(indexSource, /CollapsibleUserMessageBody/);
   assert.match(indexSource, /expandedUserMessages/);
+});
+
+test('extracts Codex generated images, viewedImagePath, tool-output images, and structured dynamic_tool output', () => {
+  const savedPath = '/Users/zhangyc/.codex/generated_images/01a2694a/exec-6c702dd0.png';
+  const wireImageGen = {
+    id: 'item-img-1',
+    type: 'dynamic_tool',
+    runId: 'r1',
+    status: 'completed',
+    toolName: 'image_gen.imagegen',
+    title: 'Generate image',
+    input: { prompt: 'Two wuxia heroines in a seaside bell tower', transparent_background: false },
+    outputOmitted: true
+  };
+  const detailImageGen = {
+    ...wireImageGen,
+    outputOmitted: false,
+    output: { status: 'completed', savedPath }
+  };
+  const failedImageGen = {
+    id: 'item-img-fail',
+    type: 'dynamic_tool',
+    runId: 'r1',
+    status: 'failed',
+    toolName: 'image_gen.imagegen',
+    title: 'Generate image',
+    output: { status: 'failed', savedPath: '/tmp/bad.png', failure: 'limit' }
+  };
+  const viewItem = {
+    id: 'item-view-1',
+    type: 'dynamic_tool',
+    runId: 'r1',
+    status: 'completed',
+    toolName: 'view_image',
+    input: { path: '/Users/zhangyc/youart-video/分析/母版.jpg' },
+    viewedImagePath: '/Users/zhangyc/youart-video/分析/母版.jpg'
+  };
+  const mcpImageItem = {
+    id: 'item-mcp-img',
+    type: 'dynamic_tool',
+    runId: 'r1',
+    status: 'completed',
+    toolName: 'experimental_image_generate',
+    output: {
+      content: [
+        { type: 'text', text: 'Saved image' },
+        { type: 'image', mimeType: 'image/png', data: 'A'.repeat(400) },
+        { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'B'.repeat(400) } },
+        { type: 'image', mimeType: 'image/svg+xml', data: 'PHN2Zz48L3N2Zz4=' }
+      ]
+    }
+  };
+
+  assert.equal(isImageGenerationToolItem(wireImageGen), true);
+  assert.equal(isImageGenerationToolItem(viewItem), false);
+  assert.equal(isImageGenerationToolItem(mcpImageItem), true);
+  assert.deepEqual(extractGeneratedImagePaths(detailImageGen), [savedPath]);
+  assert.deepEqual(extractGeneratedImagePaths(failedImageGen), []);
+  assert.equal(extractViewedImagePath(viewItem), '/Users/zhangyc/youart-video/分析/母版.jpg');
+  assert.equal(extractToolOutputImageCount(mcpImageItem.output), 2);
+
+  // Structured object output is formatted instead of dropped to empty string, and base64 blobs are omitted
+  const expandedGen = formatTurnItemExpandedOutput(detailImageGen);
+  assert.match(expandedGen, /Two wuxia heroines/);
+  assert.match(expandedGen, /exec-6c702dd0\.png/);
+  const expandedMcp = formatTurnItemExpandedOutput(mcpImageItem);
+  assert.match(expandedMcp, /"mimeType": "image\/png"/);
+  assert.doesNotMatch(expandedMcp, /A{100}/);
+
+  // Friendly Chinese summaries for image generation & viewing
+  const summaries = activityLines([wireImageGen, viewItem]).map(activitySummary);
+  assert.equal(summaries[0].icon, 'image');
+  assert.equal(summaries[0].title, '已生成图片');
+  assert.equal(summaries[1].icon, 'eye');
+  assert.equal(summaries[1].title, '已查看 母版.jpg');
+
+  // Mid-turn work group (before assistant message without markdown image):
+  // generated image needs detail fetch on wire snapshot, and viewed image is collected.
+  const midTurn = groupWorkByMessage(
+    [
+      { id: 'u1-item', type: 'user_message', messageId: 'u1', runId: 'r1', text: '生图' },
+      viewItem,
+      wireImageGen,
+      { id: 'a1-item', type: 'assistant_message', messageId: 'a1', runId: 'r1', text: '三张定妆图都出来了。' }
+    ],
+    [{ id: 'r1', status: 'running', startedAt: '2026-12-12T08:07:29Z' }],
+    [],
+    [
+      { id: 'u1', role: 'user', text: '生图', streaming: false, runId: 'r1' },
+      { id: 'a1', role: 'assistant', text: '三张定妆图都出来了。', streaming: false, runId: 'r1' }
+    ]
+  );
+  const group = midTurn.before['a1'];
+  assert.ok(group);
+  assert.equal(group.viewedImages.length, 1);
+  assert.equal(group.viewedImages[0].path, '/Users/zhangyc/youart-video/分析/母版.jpg');
+  assert.equal(group.viewedImages[0].pending, false);
+  assert.equal(group.generatedImages.length, 1);
+  assert.equal(group.generatedImages[0].itemId, 'item-img-1');
+  assert.equal(group.generatedImages[0].needsDetailFetch, true);
+  assert.deepEqual(group.adjacentMessageImagePaths, []);
+  assert.match(group.summary.label, /生成 1 张图片/);
+
+  // Settled turn where following assistant message already embeds the generated image: deduped
+  const settledDedup = groupWorkByMessage(
+    [
+      { id: 'u1-item', type: 'user_message', messageId: 'u1', runId: 'r1', text: '生图' },
+      detailImageGen,
+      { id: 'a1-item', type: 'assistant_message', messageId: 'a1', runId: 'r1', text: '好了\n\n![](<' + savedPath + '>)' }
+    ],
+    [{ id: 'r1', status: 'completed', startedAt: '2026-12-12T08:07:29Z', completedAt: '2026-12-12T08:08:00Z' }],
+    [],
+    [
+      { id: 'u1', role: 'user', text: '生图', streaming: false, runId: 'r1' },
+      { id: 'a1', role: 'assistant', text: '好了\n\n![](<' + savedPath + '>)', streaming: false, runId: 'r1' }
+    ]
+  );
+  assert.equal(settledDedup.before['a1'].generatedImages.length, 0);
+  assert.deepEqual(settledDedup.before['a1'].adjacentMessageImagePaths, [savedPath]);
 });

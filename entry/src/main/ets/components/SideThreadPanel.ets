@@ -10,15 +10,19 @@ import {
   ActivityLine,
   activitySummary,
   emptyWorkMap,
+  extractGeneratedImagePaths,
+  extractToolOutputImageCount,
+  extractViewedImagePath,
   formatMessageTimestamp,
+  formatTurnItemExpandedOutput,
   groupWorkByMessage,
   MessageWorkMap,
   resolveExpandedActivityBody,
   TurnWorkGroup
 } from '../protocol/ThreadItems';
-import { MarkdownView } from './MarkdownView';
+import { MarkdownMediaBlock, MarkdownView } from './MarkdownView';
 import { iconForActivityKind } from './ThreadActivity';
-import { ResolvedMarkdownMedia } from '../protocol/Markdown';
+import { ResolvedMarkdownMedia, toolOutputImageSource, viewedImageMarkdownSource } from '../protocol/Markdown';
 import { AppButton } from './ui/AppButton';
 import { StatusBadge } from './ui/StatusBadge';
 import { TopBar } from './ui/TopBar';
@@ -52,6 +56,7 @@ export struct SideThreadPanel {
   @State private expandedGroups: Record<string, boolean> = {};
   @State private expandedItems: Record<string, boolean> = {};
   @State private itemBodies: Record<string, string> = {};
+  @State private itemImages: Record<string, string[]> = {};
   @State private itemLoading: Record<string, boolean> = {};
 
   private state: ThreadState | undefined = undefined;
@@ -147,6 +152,7 @@ export struct SideThreadPanel {
       this.expandedGroups = {};
       this.expandedItems = {};
       this.itemBodies = {};
+      this.itemImages = {};
       this.itemLoading = {};
     }
     this.errorText = '';
@@ -293,13 +299,31 @@ export struct SideThreadPanel {
       const item = await owner.sideThreadItem(target.threadId, id);
       if (seq !== this.streamSeq) return;
       if (item) {
-        const rawFetched = typeof item.output === 'string' ? item.output
-          : (typeof item.text === 'string' ? item.text : '');
+        const rawFetched = formatTurnItemExpandedOutput(item, '');
         const body = resolveExpandedActivityBody(line, rawFetched);
         const bodiesNext: Record<string, string> = {};
         for (const k of Object.keys(this.itemBodies)) bodiesNext[k] = this.itemBodies[k];
         bodiesNext[id] = body;
         this.itemBodies = bodiesNext;
+        const imgSources: string[] = [];
+        const viewed = extractViewedImagePath(item);
+        if (viewed) {
+          imgSources.push(viewedImageMarkdownSource(viewed));
+        } else {
+          const genPaths = extractGeneratedImagePaths(item);
+          if (genPaths.length > 0) {
+            for (const p of genPaths) imgSources.push(viewedImageMarkdownSource(p));
+          } else {
+            const count = extractToolOutputImageCount(item.output);
+            for (let i = 0; i < count; i += 1) imgSources.push(toolOutputImageSource(id, i));
+          }
+        }
+        if (imgSources.length > 0) {
+          const imagesNext: Record<string, string[]> = {};
+          for (const k of Object.keys(this.itemImages)) imagesNext[k] = this.itemImages[k];
+          imagesNext[id] = imgSources;
+          this.itemImages = imagesNext;
+        }
       }
     } catch (_) {
     } finally {
@@ -375,6 +399,27 @@ export struct SideThreadPanel {
                     .padding({ left: Space.sm, right: Space.sm, bottom: Space.xs })
                     .width('100%')
                 } else {
+                  if (line.itemId && this.itemImages[line.itemId] && this.itemImages[line.itemId].length > 0) {
+                    Column({ space: 6 }) {
+                      ForEach(this.itemImages[line.itemId], (imgSrc: string, imgIdx: number) => {
+                        MarkdownMediaBlock({
+                          source: imgSrc,
+                          alt: '图片',
+                          scopeKey: this.sideMediaScopeKey(),
+                          mediaReady: this.ownerReady && !!this.ownerClient && this.ownerClient.ready,
+                          maxImageHeight: 220,
+                          resolveMedia: this.ownerClient && this.target ? (source: string, refresh: boolean): Promise<ResolvedMarkdownMedia> =>
+                            this.ownerClient!.markdownMediaUrlForThread(this.target!.threadId, source, this.sideThreadCwd(), refresh) : undefined,
+                          downloadLocalMedia: this.downloadLocalMedia,
+                          onOpenImage: this.onOpenImage,
+                          onCopy: this.onCopy,
+                          onShareMedia: this.onShareMedia,
+                          onSaveMediaToGallery: this.onSaveMediaToGallery,
+                          onSaveMediaToFile: this.onSaveMediaToFile
+                        })
+                      }, (imgSrc: string, imgIdx: number) => String(imgIdx) + ':' + imgSrc)
+                    }.width('100%').padding({ left: Space.sm, right: Space.sm, bottom: Space.xs })
+                  }
                   Text((line.itemId && this.itemBodies[line.itemId] !== undefined ? this.itemBodies[line.itemId] : line.text) || '无详细输出')
                     .fontSize(FontSize.caption)
                     .lineHeight(LineHeight.caption)
@@ -391,7 +436,9 @@ export struct SideThreadPanel {
             .borderRadius(Radius.tool)
           }, (line: ActivityLine, idx: number) => (line.itemId || String(idx)) + ':' + line.text.length + ':' +
             String(this.expandedItems[line.itemId || line.label + ':' + line.text.slice(0, 24)] === true) + ':' +
-            String(this.itemBodies[line.itemId] !== undefined) + ':' + String(this.itemLoading[line.itemId] === true))
+            String(this.itemBodies[line.itemId] !== undefined) + ':' +
+            String(this.itemImages[line.itemId] ? this.itemImages[line.itemId].length : 0) + ':' +
+            String(this.itemLoading[line.itemId] === true))
         }.width('100%').padding({ left: Space.xs })
       }
     }.width('100%')

@@ -16,6 +16,8 @@ export interface McpSignInNoticeView {
   server: string;
   message: string;
   level: string;
+  noticeAt?: number;
+  requested?: boolean;
 }
 
 export type McpSignInNotice = McpSignInNoticeView;
@@ -482,25 +484,164 @@ function resolveProviderThreadId(
   return '';
 }
 
+function normalizeMcpServerKey(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+function normalizeMcpServerSlug(value: string): string {
+  return value.trim().toLowerCase().replace(/-/g, '_');
+}
+
+function addMcpServerMatchKeys(target: Set<string>, server: string): void {
+  const exact = normalizeMcpServerKey(server);
+  if (!exact) return;
+  target.add(exact);
+  const slug = normalizeMcpServerSlug(server);
+  if (slug) target.add(slug);
+}
+
+function matchesMcpServerSet(server: string, set: Set<string>): boolean {
+  const exact = normalizeMcpServerKey(server);
+  if (exact && set.has(exact)) return true;
+  const slug = normalizeMcpServerSlug(server);
+  return !!slug && set.has(slug);
+}
+
+function mcpNoticeTimestampMs(item: Record<string, Object>): number {
+  const candidates: (Object | undefined)[] = [item.completedAt, item.updatedAt, item.startedAt, item.createdAt];
+  for (const raw of candidates) {
+    if (typeof raw === 'string' && raw.trim()) {
+      const parsed = Date.parse(raw);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+  }
+  return 0;
+}
+
+function isSuccessfulMcpToolItem(item: Record<string, Object>): boolean {
+  const type = typeof item.type === 'string' ? item.type : '';
+  if (type !== 'dynamic_tool' && type !== 'tool_call') return false;
+  const status = typeof item.status === 'string' ? item.status.trim().toLowerCase() : '';
+  if (status !== 'completed') return false;
+  const output = optionalRecord(item.output);
+  if (output && (output.isError === true || output.is_error === true || output.error != null)) {
+    return false;
+  }
+  return true;
+}
+
+/** Extracts normalized MCP server identifiers from a completed tool item. */
+export function extractMcpToolItemServerKeys(item: Record<string, Object>): string[] {
+  if (!isSuccessfulMcpToolItem(item)) return [];
+  const keys: Set<string> = new Set();
+  const rawToolName = typeof item.toolName === 'string' ? item.toolName.trim() : '';
+  if (rawToolName) {
+    const clean = rawToolName.replace(/^default_api:/i, '');
+    if (clean.toLowerCase().startsWith('mcp__')) {
+      const rest = clean.slice(5);
+      const sep = rest.indexOf('__');
+      if (sep > 0) {
+        const prefix = rest.slice(0, sep);
+        addMcpServerMatchKeys(keys, prefix);
+        if (prefix.toLowerCase().startsWith('claude_ai_') && prefix.length > 10) {
+          addMcpServerMatchKeys(keys, prefix.slice(10));
+        }
+        // Claude may flatten servers containing `__` as `mcp__a__b__tool`.
+        const nextSep = rest.indexOf('__', sep + 2);
+        if (nextSep > sep + 2) {
+          const compound = rest.slice(0, nextSep);
+          addMcpServerMatchKeys(keys, compound);
+          if (compound.toLowerCase().startsWith('claude_ai_') && compound.length > 10) {
+            addMcpServerMatchKeys(keys, compound.slice(10));
+          }
+        }
+      }
+    } else {
+      const dot = clean.indexOf('.');
+      if (dot > 0) {
+        addMcpServerMatchKeys(keys, clean.slice(0, dot));
+      }
+    }
+  }
+  const toolSource = optionalRecord(item.toolSource);
+  if (toolSource) {
+    if (typeof toolSource.name === 'string' && toolSource.name.trim()) {
+      addMcpServerMatchKeys(keys, toolSource.name);
+    }
+    if (typeof toolSource.key === 'string' && toolSource.key.trim()) {
+      const srcKey = toolSource.key.trim().replace(/^mcp[:_]+/i, '');
+      if (srcKey) addMcpServerMatchKeys(keys, srcKey);
+    }
+  }
+  const output = optionalRecord(item.output);
+  const mcpApp = output ? optionalRecord(output.mcpApp) : undefined;
+  if (mcpApp && typeof mcpApp.server === 'string' && mcpApp.server.trim()) {
+    addMcpServerMatchKeys(keys, mcpApp.server);
+  }
+  const out: string[] = [];
+  keys.forEach((entry: string) => { out.push(entry); });
+  return out;
+}
+
+export function parseMcpGatewaySignedInServers(value: Object): string[] {
+  const row = optionalRecord(value);
+  if (!row || row.enabled !== true || !Array.isArray(row.servers)) return [];
+  const result: string[] = [];
+  const seen: Set<string> = new Set();
+  for (const raw of row.servers as Object[]) {
+    const entry = optionalRecord(raw);
+    if (!entry) continue;
+    const name = typeof entry.name === 'string' ? entry.name.trim() : '';
+    const signIn = typeof entry.signIn === 'string' ? entry.signIn.trim().toLowerCase() : '';
+    if (!name || signIn !== 'signed-in') continue;
+    const key = normalizeMcpServerKey(name);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(name);
+  }
+  return result;
+}
+
 export function parseMcpSignInNotices(
   items: Record<string, Object>[],
   threadId: string,
   details: Record<string, Object> = {},
-  providerThreads: Record<string, Object>[] = []
+  providerThreads: Record<string, Object>[] = [],
+  signedInAtByServer: Record<string, number> = {},
+  gatewaySignedInServers: string[] = []
 ): McpSignInNoticeView[] {
   const result: McpSignInNoticeView[] = [];
   const seenServers: Set<string> = new Set();
+  const succeededServersAfter: Set<string> = new Set();
+  const gatewaySignedInSet: Set<string> = new Set();
+  for (const name of gatewaySignedInServers) {
+    addMcpServerMatchKeys(gatewaySignedInSet, name);
+  }
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const item = items[i];
-    if (item.type !== 'system_notice') continue;
+    if (item.type !== 'system_notice') {
+      const serverKeys = extractMcpToolItemServerKeys(item);
+      for (const k of serverKeys) succeededServersAfter.add(k);
+      continue;
+    }
     const mcpSignIn = optionalRecord(item.mcpSignIn);
     if (!mcpSignIn) continue;
     const server = typeof mcpSignIn.server === 'string' ? mcpSignIn.server.trim() : '';
     const id = typeof item.id === 'string' ? item.id.trim() : '';
     if (!server || !id) continue;
-    const key = server.toLowerCase();
+    const key = normalizeMcpServerKey(server);
     if (seenServers.has(key)) continue;
     seenServers.add(key);
+    if (matchesMcpServerSet(server, succeededServersAfter)) continue;
+    if (matchesMcpServerSet(server, gatewaySignedInSet)) continue;
+    const noticeAt = mcpNoticeTimestampMs(item);
+    const localSignedInAt = signedInAtByServer[key] !== undefined
+      ? signedInAtByServer[key]
+      : signedInAtByServer[normalizeMcpServerSlug(server)];
+    if (typeof localSignedInAt === 'number' && Number.isFinite(localSignedInAt) && localSignedInAt > 0 &&
+      (noticeAt === 0 || noticeAt <= localSignedInAt)) {
+      continue;
+    }
     const providerThreadId = resolveProviderThreadId(item, details, providerThreads);
     result.push({
       id,
@@ -508,7 +649,9 @@ export function parseMcpSignInNotices(
       providerThreadId,
       server,
       message: typeof item.message === 'string' ? item.message : ('需要登录到 ' + server),
-      level: typeof item.level === 'string' ? item.level : 'warning'
+      level: typeof item.level === 'string' ? item.level : 'warning',
+      noticeAt,
+      requested: mcpSignIn.requested === true
     });
   }
   result.reverse();

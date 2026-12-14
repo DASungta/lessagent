@@ -317,6 +317,60 @@ test('McpApp verifies tool outputs, parses sign-in notices, and hides MCP App it
   assert.equal(notices[0].id, 'n2');
   assert.equal(notices[0].providerThreadId, 'pt_1');
 
+  // Stale startup notice is suppressed once a subsequent tool call to the same MCP server succeeds.
+  const resolvedByTool = McpApp.parseMcpSignInNotices([
+    { id: 'n-youart', type: 'system_notice', message: 'The youart MCP server is not logged in.', mcpSignIn: { server: 'youart' } },
+    { id: 't-1', type: 'dynamic_tool', status: 'completed', toolName: 'youart.get_workflow_run', outputOmitted: true },
+    { id: 'n-claude', type: 'system_notice', message: 'Needs sign-in', mcpSignIn: { server: 'my-server' } },
+    { id: 't-2', type: 'dynamic_tool', status: 'completed', toolName: 'mcp__my_server__list_items' }
+  ], 'thr_1', { activeProviderThreadId: 'pt_1' }, []);
+  assert.equal(resolvedByTool.length, 0);
+
+  // Failed tool calls do NOT suppress the notice, and a newer notice after earlier success is kept.
+  const stillNeedsSignIn = McpApp.parseMcpSignInNotices([
+    { id: 't-old', type: 'dynamic_tool', status: 'completed', toolName: 'youart.get_credit_balance' },
+    { id: 'n-expired', type: 'system_notice', completedAt: '2026-12-12T08:30:00Z', message: 'Session expired', mcpSignIn: { server: 'youart' } },
+    { id: 't-fail-1', type: 'dynamic_tool', status: 'failed', toolName: 'youart.get_workflow_run' },
+    { id: 't-fail-2', type: 'dynamic_tool', status: 'completed', toolName: 'youart.get_workflow_run', output: { isError: true } }
+  ], 'thr_1', { activeProviderThreadId: 'pt_1' }, []);
+  assert.equal(stillNeedsSignIn.length, 1);
+  assert.equal(stillNeedsSignIn[0].id, 'n-expired');
+
+  // Local sign-in completion timestamp suppresses older notices but allows newer ones.
+  const signedInAt = Date.parse('2026-12-12T08:35:00Z');
+  assert.equal(
+    McpApp.parseMcpSignInNotices(
+      [{ id: 'n-old', type: 'system_notice', completedAt: '2026-12-12T08:30:00Z', message: 'Sign in', mcpSignIn: { server: 'youart' } }],
+      'thr_1', {}, [], { youart: signedInAt }, []
+    ).length,
+    0
+  );
+  assert.equal(
+    McpApp.parseMcpSignInNotices(
+      [{ id: 'n-new', type: 'system_notice', completedAt: '2026-12-12T08:40:00Z', message: 'Sign in again', mcpSignIn: { server: 'youart' } }],
+      'thr_1', {}, [], { youart: signedInAt }, []
+    ).length,
+    1
+  );
+
+  // MCP Gateway signed-in status clears notices when gateway is enabled.
+  const gwServers = McpApp.parseMcpGatewaySignedInServers({
+    enabled: true,
+    servers: [
+      { name: 'youart', signIn: 'signed-in' },
+      { name: 'linear', signIn: 'signed-out' }
+    ]
+  });
+  assert.deepEqual(gwServers, ['youart']);
+  assert.deepEqual(McpApp.parseMcpGatewaySignedInServers({ enabled: false, servers: [{ name: 'youart', signIn: 'signed-in' }] }), []);
+  assert.equal(
+    McpApp.parseMcpSignInNotices(
+      [{ id: 'n-gw', type: 'system_notice', message: 'Sign in', mcpSignIn: { server: 'youart' } }],
+      'thr_1', {}, [], {}, gwServers
+    ).length,
+    0
+  );
+
   assert.throws(() => McpApp.mcpSignInCompletePayload('thr_1', 'pt_1', 'github', 'javascript:alert(1)'));
   const complete = McpApp.mcpSignInCompletePayload('thr_1', 'pt_1', 'github', 'https://localhost:8765/cb?code=xyz');
   assert.equal(complete.callbackUrl, 'https://localhost:8765/cb?code=xyz');
