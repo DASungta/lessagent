@@ -14,8 +14,8 @@
 <p>
   <img src="https://img.shields.io/badge/HarmonyOS_API-20%2B-0C4146?style=flat-square" alt="HarmonyOS API 20+" />
   <img src="https://img.shields.io/badge/ArkTS_%2B_ArkUI-Native-166B64?style=flat-square" alt="ArkTS + ArkUI Native" />
-  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.18"><img src="https://img.shields.io/badge/Release-v0.1.18-22C9A8?style=flat-square" alt="Release v0.1.18" /></a>
-  <img src="https://img.shields.io/badge/Tests-1208_passing-16A34A?style=flat-square" alt="1208 Tests Passing" />
+  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.19"><img src="https://img.shields.io/badge/Release-v0.1.19-22C9A8?style=flat-square" alt="Release v0.1.19" /></a>
+  <img src="https://img.shields.io/badge/Tests-1222_passing-16A34A?style=flat-square" alt="1222 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -116,6 +116,15 @@
 
 ## 版本更新说明
 
+### `v0.1.19`（`versionCode: 20` · 2026-12-14 · GitHub Release / AGC 邀请测试）— 横屏双栏自适应视图与蓝牙 / 外接键盘快捷键导航
+- **横屏双栏自适应视图与旋转控制**：新增纯 TS 布局派生模块（`Layout.ts`）、窗口布局服务（`WindowLayout.ets`）与左侧精简导航栏（`WorkspaceNavRail`），手机横屏与平板宽屏下自动进入「左侧导航栏 + 可折叠会话侧栏 + 右侧主内容」双栏工作台，支持挖孔安全区避让、一键折叠侧栏与「跟随系统旋转 / 锁定横屏 / 锁定竖屏」切换，并全面适配文件、Diff、Git、PR、工作流、终端、预览与设置等全站面板。
+- **蓝牙 / USB 外接键盘上下文快捷键与焦点导航**：
+  - 支持上下文感知 `Cmd/Ctrl + F`（列表态搜索会话；会话态打开会话内消息搜索栏，实时统计匹配数、高亮匹配消息并自动滚动定位，支持 `Cmd/Ctrl + G` / `Shift+G` 与 `↑/↓` / `Enter` 切换）。
+  - 支持 `Cmd/Ctrl + 1~9` 按可见列表顺序直达前 9 个会话并自动聚焦输入框；支持 `Cmd/Ctrl + K`（全局搜索会话）、`Cmd/Ctrl + B`（折叠/展开横屏侧栏）、`Cmd/Ctrl + N`（新建任务）与 `Cmd/Ctrl + Enter`（发送消息）。
+  - 支持 `Esc`（以及兼容部分蓝牙键盘将物理 `Esc` 映射为系统 Home 键时的 `Cmd/Ctrl + [` 与 `Cmd/Ctrl + 0` 备选组合键）分层关闭搜索栏/提及/弹窗并从光标闪烁输入框回到会话列表；横屏分栏下自动展开已折叠侧栏并以主色焦点环高亮当前会话，支持 `↑/↓` 切换会话与 `Enter` 进入并聚焦输入框。
+  - 兼容真机蓝牙键盘 `KeySource.Unknown` 事件上报与中文拼音输入法 Pre-IME 拦截，同步更新「设置 → 键盘快捷键」说明面板。
+- **验证与打包**：全量已跟踪 `1222/1222` 宿主单元测试通过，在华为 Mate 60 Pro 真机完成竖屏/横屏双栏、深浅色、侧栏折叠与实体蓝牙键盘全链路验收，构建 `API 20+` 未签名侧载 HAP 与正式签名 `.app`。
+
 ### `v0.1.18`（`versionCode: 19` · 2026-12-14 · GitHub Release / AGC 邀请测试）— 品牌更名「码度」、生图/视频富媒体展示与 MCP 登录态收敛
 - **中文品牌正式更名为「码度」（LessAgent）**：全量更新应用名称资源、桌面快捷入口、隐私政策与推送桥接器中的中文品牌名（英文保持 `LessAgent`）。
 - **生图、看图与工具输出图内联展示**：支持在时间线内联直接渲染 `image_gen.imagegen` 生成图片（`savedPath`，含工作区外路径）、展开步骤后的 `view_image` 双列缩略图，以及通过 `t3-tool-image://` + `assets.createUrl` 加载 `tool-output-image` 工具输出图并格式化结构化工具输出（自动剥离冗长 base64）；放宽长路径资源与签名 URL 校验上限并支持相邻消息去重。
@@ -146,8 +155,8 @@
 
 ### 下载侧载安装包
 
-- **GitHub 正式版侧载包（推荐自签名安装）**：前往 [GitHub Releases (`v0.1.18`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.18) 下载预编译的 **未签名调试模式 HAP**（`lessagent-v0.1.18-unsigned.hap`，附 `.sha256` 校验文件，包名 `com.dasungta.lessagent`，兼容 `HarmonyOS API 20+`）。
-- **华为 AGC 邀请测试版本**：同步已构建 `v0.1.18`（`versionCode: 19`）`API 20+` 正式签名 `.app` 用于华为 AppGallery Connect 邀请测试分发。
+- **GitHub 正式版侧载包（推荐自签名安装）**：前往 [GitHub Releases (`v0.1.19`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.19) 下载预编译的 **未签名调试模式 HAP**（`lessagent-v0.1.19-unsigned.hap`，附 `.sha256` 校验文件，包名 `com.dasungta.lessagent`，兼容 `HarmonyOS API 20+`）。
+- **华为 AGC 邀请测试版本**：同步已构建 `v0.1.19`（`versionCode: 20`）`API 20+` 正式签名 `.app` 用于华为 AppGallery Connect 邀请测试分发。
 
 > **侧载说明**：出于系统安全机制，真机拒绝直接安装未签名包，而调试签名强绑定单台设备 UDID 与个人证书。下载未签名包后，请使用您自己的开发者账号注入调试签名后安装，或直接克隆源码在 DevEco Studio 中为 `com.dasungta.lessagent` 开启自动签名编译安装。
 
@@ -163,7 +172,7 @@
 git clone https://github.com/DASungta/lessagent.git
 cd lessagent
 
-# 运行全部宿主单元测试与主题对比度校验（1208/1208）
+# 运行全部宿主单元测试与主题对比度校验（1222/1222）
 node --experimental-strip-types --test tests/*.test.mjs
 
 # 构建 Debug HAP（可通过 DEVECO_HOME 指定 DevEco Studio 安装路径）

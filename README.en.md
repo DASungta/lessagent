@@ -14,8 +14,8 @@
 <p>
   <img src="https://img.shields.io/badge/HarmonyOS_API-20%2B-0C4146?style=flat-square" alt="HarmonyOS API 20+" />
   <img src="https://img.shields.io/badge/ArkTS_%2B_ArkUI-Native-166B64?style=flat-square" alt="ArkTS + ArkUI Native" />
-  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.18"><img src="https://img.shields.io/badge/Release-v0.1.18-22C9A8?style=flat-square" alt="Release v0.1.18" /></a>
-  <img src="https://img.shields.io/badge/Tests-1208_passing-16A34A?style=flat-square" alt="1208 Tests Passing" />
+  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.19"><img src="https://img.shields.io/badge/Release-v0.1.19-22C9A8?style=flat-square" alt="Release v0.1.19" /></a>
+  <img src="https://img.shields.io/badge/Tests-1222_passing-16A34A?style=flat-square" alt="1222 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -116,6 +116,15 @@
 
 ## Release Notes
 
+### `v0.1.19` (`versionCode: 20` · 2026-12-14 · GitHub Release / AGC Invite Testing) — Adaptive Landscape Dual-Pane View & Bluetooth / External Keyboard Navigation
+- **Adaptive Landscape Dual-Pane Workbench & Orientation Control**: Added pure TypeScript layout derivation (`Layout.ts`), window layout service (`WindowLayout.ets`), and compact left navigation rail (`WorkspaceNavRail`) for landscape phones and tablets (`phone / tablet`) with collapsible thread sidebar, automatic display-cutout safe-area avoidance, quick rotate & sidebar toggle controls, Follow System / Lock Landscape / Lock Portrait modes, and wide-layout adaptations across Files, Diff, Git, PRs, Workflows, Terminal, Preview, and Settings.
+- **Bluetooth / USB Hardware Keyboard Shortcuts & Focus Navigation**:
+  - Context-aware `Cmd/Ctrl + F`: searches threads in list focus, or opens the in-chat message search bar (with live match count, amber match highlighting, scroll-to-match, `Cmd/Ctrl + G` / `Shift+G`, and `↑/↓` / `Enter` cycling) inside chats.
+  - `Cmd/Ctrl + 1~9` jumps directly to the first 9 visible threads and focuses the composer; `Cmd/Ctrl + K` opens global thread search; `Cmd/Ctrl + B` toggles the landscape sidebar; `Cmd/Ctrl + N` starts a new task; `Cmd/Ctrl + Enter` sends messages.
+  - Layered `Esc` return (plus `Cmd/Ctrl + [` and `Cmd/Ctrl + 0` aliases for Bluetooth keyboards that map physical `Esc` to system Home) dismisses search bars/mentions/sheets and exits a blinking composer back to the thread list—auto-expanding a collapsed landscape sidebar and highlighting the active thread with a 2vp primary focus ring for `↑/↓` navigation and `Enter` open.
+  - Compatible with physical Bluetooth keyboards reporting `KeySource.Unknown` and hardened against Chinese Pinyin IME Pre-IME leakage, with an updated **Settings → Keyboard Shortcuts** reference panel.
+- **Verification & Release**: All `1222/1222` tracked host unit tests passing; verified end-to-end on a physical Huawei Mate 60 Pro across portrait/landscape split-pane, Light/Dark themes, sidebar collapsing, and physical Bluetooth keyboard flows; built `API 20+` unsigned debug HAP and signed release `.app`.
+
 ### `v0.1.18` (`versionCode: 19` · 2026-12-14 · GitHub Release / AGC Invite Testing) — Brand Rename, Generated/Tool Image Previews, Stale MCP Sign-In Suppression & Nested Video Links
 - **Chinese Brand Update (`码度` · LessAgent)**: Updated localized app names, launcher shortcuts, privacy notice, and push bridge copy to `码度` (English remains `LessAgent`).
 - **Inline Generated, Viewed & Tool-Output Images**: Renders `image_gen.imagegen` generated images (`savedPath`, including outside-workspace host paths) directly inline in work groups, displays `view_image` thumbnails in a 2-column grid, resolves `tool-output-image` (`t3-tool-image://`) via `assets.createUrl` with structured JSON formatting (stripping raw base64), raises signed asset path/URL validation bounds, and deduplicates against adjacent message embeds.
@@ -146,8 +155,8 @@
 
 ### Download Sideload Package
 
-- **GitHub Release Sideload HAP (recommended for self-signed install)**: Download the prebuilt **unsigned debug-mode HAP** (`lessagent-v0.1.18-unsigned.hap`, with `.sha256` checksum, bundle `com.dasungta.lessagent`, compatible with `HarmonyOS API 20+`) from [GitHub Releases (`v0.1.18`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.18).
-- **Huawei AGC Invite Testing**: The corresponding signed `API 20+` release `.app` for `v0.1.18` (`versionCode: 19`) is also built for Huawei AppGallery Connect Invite Testing distribution.
+- **GitHub Release Sideload HAP (recommended for self-signed install)**: Download the prebuilt **unsigned debug-mode HAP** (`lessagent-v0.1.19-unsigned.hap`, with `.sha256` checksum, bundle `com.dasungta.lessagent`, compatible with `HarmonyOS API 20+`) from [GitHub Releases (`v0.1.19`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.19).
+- **Huawei AGC Invite Testing**: The corresponding signed `API 20+` release `.app` for `v0.1.19` (`versionCode: 20`) is also built for Huawei AppGallery Connect Invite Testing distribution.
 
 > **Sideloading Note**: Devices reject unsigned HAPs as well as debug packages signed for another device's UDID. Sign unsigned packages with your own developer certificate/profile, or clone the repo and build with automatic signing for `com.dasungta.lessagent` in DevEco Studio.
 
@@ -163,7 +172,7 @@
 git clone https://github.com/DASungta/lessagent.git
 cd lessagent
 
-# Run all host unit tests and theme contrast checks (1208/1208)
+# Run all host unit tests and theme contrast checks (1222/1222)
 node --experimental-strip-types --test tests/*.test.mjs
 
 # Build the Debug HAP (override DevEco Studio path via DEVECO_HOME if needed)
