@@ -206,6 +206,10 @@ export function deriveAdaptiveLayout(input: WindowMetricsInput): AdaptiveLayoutM
   };
 }
 
+export function shouldHideNavigationIndicator(metrics: AdaptiveLayoutMetrics): boolean {
+  return metrics.isLandscape;
+}
+
 export function resolveSheetKind(panel: string, usesSplitView: boolean): AdaptiveSheetKind {
   if (!usesSplitView) return 'bottom';
   if (panel === 'markdown-image' || panel === 'mcp-app') return 'center';

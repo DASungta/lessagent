@@ -7,6 +7,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   ChatSearchMatch,
   chatMessageListIndex,
+  chatScrollStepVp,
   findChatSearchMatches,
   isReservedAppShortcutKey,
   KEY_ESCAPE,
@@ -16,6 +17,7 @@ import {
   KeyboardInput,
   parseJumpThreadAction,
   resolveFocusedThreadEntry,
+  shouldShowListSelectionHighlight,
   stepChatSearchIndex,
   stepFocusedThreadEntry,
   threadFocusKey,
@@ -530,7 +532,7 @@ struct Index {
   @StorageProp('t3WindowHeightVp') windowHeightVp: number = 0;
   @StorageProp('t3SafeLeftVp') safeLeftVp: number = 0;
   @StorageProp('t3SafeRightVp') safeRightVp: number = 0;
-  @StorageProp('t3IsLandscape') isLandscapeWindow: boolean = false;
+  @StorageProp('t3IsLandscape') @Watch('onLandscapeWindowChanged') isLandscapeWindow: boolean = false;
   @StorageProp('t3CompactHeight') compactHeightWindow: boolean = false;
   @StorageProp('t3UsesSplitView') splitViewWindow: boolean = false;
   @StorageProp('t3NavRailWidthVp') navRailWidthVp: number = 52;
@@ -644,6 +646,7 @@ struct Index {
   @State sideThreadReturnStack: SideThreadReturnPoint[] = [];
   @State linkBatchSourceLocalId: string = '';
   private chatScrollIndex: number = 0;
+  private chatListHeightVp: number = 0;
   private pendingScrollRestore: SideThreadReturnPoint | undefined = undefined;
   @State commandPanel: string = '';
   @State commandQuery: string = '';
@@ -1910,7 +1913,7 @@ struct Index {
       this.page = 'sessions';
     }
     this.keyboardFocusZone = 'list';
-    this.keyboardNavHighlight = true;
+    this.keyboardNavHighlight = this.isLandscapeWindow;
     this.searchOpen = true;
     this.keepListKeyboardFocusValid();
     this.focusListSearchSoon();
@@ -1925,7 +1928,7 @@ struct Index {
     this.searchOpen = false;
     if (this.threadQuery) this.setThreadQuery('');
     this.keyboardFocusZone = 'list';
-    this.keyboardNavHighlight = true;
+    this.keyboardNavHighlight = this.isLandscapeWindow;
     const activeKey = this.selectedLocalId && this.threadId ? threadFocusKey(this.selectedLocalId, this.threadId) : '';
     const resolved = resolveFocusedThreadEntry(this.visibleThreadEntries(), this.listFocusedThreadKey, activeKey);
     this.listFocusedThreadKey = resolved ? resolved.key : '';
@@ -2051,7 +2054,7 @@ struct Index {
       this.page = 'sessions';
     }
     this.keyboardFocusZone = 'list';
-    this.keyboardNavHighlight = true;
+    this.keyboardNavHighlight = this.isLandscapeWindow;
     const resolved = resolveFocusedThreadEntry(this.visibleThreadEntries(), activeKey || this.listFocusedThreadKey, activeKey);
     this.listFocusedThreadKey = resolved ? resolved.key : '';
     if (resolved) this.scrollThreadListTo(resolved.listIndex, switchingPage);
@@ -2065,7 +2068,7 @@ struct Index {
     const next = stepFocusedThreadEntry(entries, this.listFocusedThreadKey, delta, activeKey);
     if (!next) return;
     this.keyboardFocusZone = 'list';
-    this.keyboardNavHighlight = true;
+    this.keyboardNavHighlight = this.isLandscapeWindow;
     this.listFocusedThreadKey = next.key;
     this.scrollThreadListTo(next.listIndex, false);
   }
@@ -2112,6 +2115,38 @@ struct Index {
     this.openThreadFromKeyboard(entries[index].thread);
   }
 
+  private scrollChatFromKeyboard(kind: 'up' | 'down' | 'page-up' | 'page-down' | 'top' | 'bottom'): void {
+    if (this.page !== 'chat' || this.draftMode || this.messages.length === 0) return;
+    try {
+      if (kind === 'top') {
+        this.scroller.scrollEdge(Edge.Top);
+        this.chatAwayFromBottom = !this.scroller.isAtEnd();
+        return;
+      }
+      if (kind === 'bottom') {
+        this.scroller.scrollEdge(Edge.Bottom);
+        this.chatAwayFromBottom = false;
+        return;
+      }
+      if (kind === 'page-up' || kind === 'page-down') {
+        this.scroller.scrollPage({ next: kind === 'page-down', animation: true });
+        return;
+      }
+      const step = chatScrollStepVp(this.chatListHeightVp > 0 ? this.chatListHeightVp : this.windowHeightVp * 0.6);
+      const delta = kind === 'down' ? step : -step;
+      const offset = this.scroller.currentOffset();
+      if (offset && Number.isFinite(offset.yOffset)) {
+        this.scroller.scrollTo({
+          xOffset: 0,
+          yOffset: Math.max(0, offset.yOffset + delta),
+          animation: { duration: 120, curve: Curve.EaseOut }
+        });
+      } else {
+        this.scroller.scrollBy(0, delta);
+      }
+    } catch (_) {}
+  }
+
   private keyboardEvent(event: KeyEvent, beforeIme: boolean): boolean {
     const stamp = event.timestamp > 0 ? (event.timestamp + ':' + event.keyCode + ':' + event.type) : '';
     if (stamp && stamp === this.lastHandledKeyStamp) return false;
@@ -2147,6 +2182,7 @@ struct Index {
         (this.prompt.trim().length > 0 || this.attachments.length > 0 || this.draftContext.length > 0),
       canSearch: this.loaded && (this.ready || this.scopedThreads.length > 0),
       canSearchChat: this.page === 'chat',
+      canScrollChat: this.page === 'chat' && !this.draftMode,
       canListNavigate: listVisible,
       canJumpThread: this.loaded && (this.ready || this.scopedThreads.length > 0),
       canNewTask: this.ready,
@@ -2154,9 +2190,9 @@ struct Index {
       canToggleSidebar: this.usesSplitView() && this.splitSidebarMode() !== 'none' && !this.isSplitRootWithoutDetail()
     };
     const action = this.keyboard.handle(input, context);
-    if (input.down && (action || input.keyCode === KEY_ESCAPE || input.meta || input.ctrl)) {
-      hilog.info(0x0000, 'T3Keyboard', 'code=%{public}d src=%{public}d meta=%{public}d ctrl=%{public}d preIme=%{public}s zone=%{public}s page=%{public}s action=%{public}s',
-        input.keyCode, Number(event.keySource), input.meta ? 1 : 0, input.ctrl ? 1 : 0,
+    if (input.down && (action || input.keyCode === KEY_ESCAPE || input.meta || input.ctrl || input.alt)) {
+      hilog.info(0x0000, 'T3Keyboard', 'code=%{public}d src=%{public}d meta=%{public}d ctrl=%{public}d alt=%{public}d preIme=%{public}s zone=%{public}s page=%{public}s action=%{public}s',
+        input.keyCode, Number(event.keySource), input.meta ? 1 : 0, input.ctrl ? 1 : 0, input.alt ? 1 : 0,
         String(beforeIme), String(context.focusZone || ''), this.page, action || 'none');
     }
     if (!action) {
@@ -2194,6 +2230,12 @@ struct Index {
     else if (action === 'list-up') { this.stepThreadListSelection(-1); }
     else if (action === 'list-open') { this.openFocusedListThread(); }
     else if (action === 'toggle-sidebar') { this.toggleSplitSidebar(); }
+    else if (action === 'chat-scroll-up') { this.scrollChatFromKeyboard('up'); }
+    else if (action === 'chat-scroll-down') { this.scrollChatFromKeyboard('down'); }
+    else if (action === 'chat-scroll-page-up') { this.scrollChatFromKeyboard('page-up'); }
+    else if (action === 'chat-scroll-page-down') { this.scrollChatFromKeyboard('page-down'); }
+    else if (action === 'chat-scroll-top') { this.scrollChatFromKeyboard('top'); }
+    else if (action === 'chat-scroll-bottom') { this.scrollChatFromKeyboard('bottom'); }
     return true;
   }
   private notificationCandidates(): NotificationEnvironmentCandidate[] {
@@ -5595,6 +5637,7 @@ struct Index {
     this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
     this.issueNavEpoch = (this.issueNavEpoch || 0) + 1;
     this.workflowReturnPage = 'workflows';
+    this.keyboardNavHighlight = false;
     this.page = 'sessions';
   }
   private async leaveLinkedThreadPage(): Promise<void> {
@@ -6931,7 +6974,7 @@ struct Index {
         this.page = target.returnPage;
         return true;
       }
-      if (typeof this.usesSplitView === 'function' && this.usesSplitView() &&
+      if (this.isLandscapeWindow === true && typeof this.usesSplitView === 'function' && this.usesSplitView() &&
         typeof this.focusThreadListFromChat === 'function') {
         if (this.composerFocused || this.keyboardFocusZone !== 'list') {
           this.focusThreadListFromChat();
@@ -6942,17 +6985,22 @@ struct Index {
       this.issueNavEpoch = (this.issueNavEpoch || 0) + 1;
       this.workflowReturnPage = 'workflows';
       this.page = 'sessions';
+      if (this.isLandscapeWindow !== true) {
+        this.keyboardNavHighlight = false;
+      }
       if (typeof this.focusThreadListFromChat === 'function' && (!this.usesSplitView || !this.usesSplitView())) {
         try { this.composerController.stopEditing(); } catch (_) {}
         this.composerFocused = false;
         this.composingText = false;
         this.composerPreviewText = '';
         this.keyboardFocusZone = 'list';
-        this.keyboardNavHighlight = true;
-        const activeKey = this.selectedLocalId && this.threadId ? threadFocusKey(this.selectedLocalId, this.threadId) : '';
-        const resolved = resolveFocusedThreadEntry(this.visibleThreadEntries(), activeKey || this.listFocusedThreadKey, activeKey);
-        this.listFocusedThreadKey = resolved ? resolved.key : '';
-        if (resolved) this.scrollThreadListTo(resolved.listIndex, true);
+        this.keyboardNavHighlight = this.isLandscapeWindow === true;
+        if (this.isLandscapeWindow === true) {
+          const activeKey = this.selectedLocalId && this.threadId ? threadFocusKey(this.selectedLocalId, this.threadId) : '';
+          const resolved = resolveFocusedThreadEntry(this.visibleThreadEntries(), activeKey || this.listFocusedThreadKey, activeKey);
+          this.listFocusedThreadKey = resolved ? resolved.key : '';
+          if (resolved) this.scrollThreadListTo(resolved.listIndex, true);
+        }
         this.focusThreadListSoon();
       }
       return true;
@@ -10119,7 +10167,13 @@ struct Index {
         bottomInset: this.usesSplitView() ? Space.md : 88,
         splitMode: this.usesSplitView(),
         keyboardFocusedKey: this.listFocusedThreadKey,
-        keyboardListActive: (this.keyboardNavHighlight || this.searchFocused) && this.effectiveKeyboardFocusZone() === 'list' && !this.panelOpen,
+        keyboardListActive: shouldShowListSelectionHighlight(
+          this.isLandscapeWindow,
+          this.keyboardNavHighlight,
+          this.searchFocused,
+          this.effectiveKeyboardFocusZone(),
+          this.panelOpen
+        ),
         listScroller: this.threadListScroller,
         searchController: this.threadSearchController,
         onSelect: (thread: ScopedThread) => {
@@ -11036,6 +11090,10 @@ struct Index {
         .contentEndOffset(this.floatingCapsule.visible ? 56 : Space.sm)
         .scrollBar(BarState.Off)
         .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+        .onAreaChange((_, area: Area) => {
+          const height = Number(area.height);
+          if (Number.isFinite(height) && height > 0) this.chatListHeightVp = height;
+        })
         .onScrollIndex((start: number): void => {
           this.chatScrollIndex = start;
         })
@@ -11848,6 +11906,12 @@ struct Index {
     if (this.splitSidebarMode() === 'none') return false;
     if (this.isSplitRootWithoutDetail()) return true;
     return !this.splitSidebarCollapsed;
+  }
+
+  private onLandscapeWindowChanged(): void {
+    if (!this.isLandscapeWindow) {
+      this.keyboardNavHighlight = false;
+    }
   }
 
   private onSettingsSectionChanged(): void {

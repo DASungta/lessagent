@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { ts } from './load-core.mjs';
 import {
   KeyboardCommands,
   KEYBOARD_HELP,
@@ -18,6 +19,12 @@ import {
   KEY_ENTER,
   KEY_LEFT_BRACKET,
   KEY_NUMPAD_ENTER,
+  KEY_PAGE_UP,
+  KEY_PAGE_DOWN,
+  KEY_MOVE_HOME,
+  KEY_MOVE_END,
+  KEY_ALT_LEFT,
+  KEY_SHIFT_LEFT,
   KEY_SLASH,
   KEY_ESCAPE,
   KEY_CTRL_LEFT,
@@ -30,6 +37,8 @@ import {
   findChatSearchMatches,
   stepChatSearchIndex,
   chatMessageListIndex,
+  chatScrollStepVp,
+  shouldShowListSelectionHighlight,
   isReservedAppShortcutKey,
   parseJumpThreadAction,
   threadFocusKey
@@ -442,16 +451,169 @@ test('in-chat search matches message text and attachment names, steps with wrap-
   assert.equal(chatMessageListIndex(4, true), 5);
 });
 
+test('chat scrolling shortcuts work while focus stays in composer, repeat on hold, and respect guards', () => {
+  const inComposer = {
+    focusZone: 'chat',
+    composerFocused: true,
+    textFocused: true,
+    canSearchChat: true,
+    canScrollChat: true
+  };
+  // Cmd/Ctrl/Option + Up/Down scrolls chat messages even when cursor is blinking in composer.
+  assert.equal(handle(KEY_UP, { meta: true }, inComposer), 'chat-scroll-up');
+  assert.equal(handle(KEY_DOWN, { meta: true }, inComposer), 'chat-scroll-down');
+  assert.equal(handle(KEY_UP, { ctrl: true }, inComposer), 'chat-scroll-up');
+  assert.equal(handle(KEY_DOWN, { ctrl: true }, inComposer), 'chat-scroll-down');
+  assert.equal(handle(KEY_UP, { alt: true }, inComposer), 'chat-scroll-up');
+  assert.equal(handle(KEY_DOWN, { alt: true }, inComposer), 'chat-scroll-down');
+  assert.equal(handle(KEY_UP, { alt: true, shift: true }, inComposer), 'chat-scroll-top');
+  assert.equal(handle(KEY_DOWN, { alt: true, shift: true }, inComposer), 'chat-scroll-bottom');
+  assert.equal(handle(KEY_MOVE_HOME, { alt: true }, inComposer), 'chat-scroll-top');
+  assert.equal(handle(KEY_MOVE_END, { alt: true }, inComposer), 'chat-scroll-bottom');
+  // Tracked Alt key down (without direct alt flag) works, and Alt+Cmd or Alt+F never fires.
+  const heldAlt = new KeyboardCommands();
+  assert.equal(heldAlt.handle(event(KEY_ALT_LEFT), context(inComposer)), '');
+  assert.equal(heldAlt.handle(event(KEY_UP), context(inComposer)), 'chat-scroll-up');
+  assert.equal(heldAlt.handle(event(KEY_DOWN), context(inComposer)), 'chat-scroll-down');
+  assert.equal(handle(KEY_UP, { alt: true, meta: true }, inComposer), '');
+  assert.equal(handle(KEY_F, { alt: true }, inComposer), '');
+
+  // Cmd/Ctrl + Shift + Up/Down jumps to top/bottom (works with shift flag or tracked shift key).
+  assert.equal(handle(KEY_UP, { meta: true, shift: true }, inComposer), 'chat-scroll-top');
+  assert.equal(handle(KEY_DOWN, { ctrl: true, shift: true }, inComposer), 'chat-scroll-bottom');
+  const heldShift = new KeyboardCommands();
+  assert.equal(heldShift.handle(event(KEY_META_LEFT), context(inComposer)), '');
+  assert.equal(heldShift.handle(event(KEY_SHIFT_LEFT), context(inComposer)), '');
+  assert.equal(heldShift.handle(event(KEY_UP), context(inComposer)), 'chat-scroll-top');
+  assert.equal(heldShift.handle(event(KEY_DOWN), context(inComposer)), 'chat-scroll-bottom');
+
+  // PageUp / PageDown (e.g. Fn + Up/Down) pages chat messages even from composer.
+  assert.equal(handle(KEY_PAGE_UP, {}, inComposer), 'chat-scroll-page-up');
+  assert.equal(handle(KEY_PAGE_DOWN, {}, inComposer), 'chat-scroll-page-down');
+
+  // Key repeat while holding PageUp or Cmd+Up continues scrolling smoothly.
+  const repeater = new KeyboardCommands();
+  assert.equal(repeater.handle(event(KEY_PAGE_UP), context(inComposer)), 'chat-scroll-page-up');
+  assert.equal(repeater.handle(event(KEY_PAGE_UP), context(inComposer)), 'chat-scroll-page-up');
+  assert.equal(repeater.handle(event(KEY_UP, { meta: true }), context(inComposer)), 'chat-scroll-up');
+  assert.equal(repeater.handle(event(KEY_UP, { meta: true }), context(inComposer)), 'chat-scroll-up');
+
+  // Bare Home/End respects composer text editing, while Cmd/Ctrl + Home/End or unfocused Home/End jumps chat.
+  assert.equal(handle(KEY_MOVE_HOME, {}, inComposer), '');
+  assert.equal(handle(KEY_MOVE_END, {}, inComposer), '');
+  assert.equal(handle(KEY_MOVE_HOME, { meta: true }, inComposer), 'chat-scroll-top');
+  assert.equal(handle(KEY_MOVE_END, { ctrl: true }, inComposer), 'chat-scroll-bottom');
+  assert.equal(
+    handle(KEY_MOVE_HOME, {}, { focusZone: 'chat', textFocused: false, canScrollChat: true }),
+    'chat-scroll-top'
+  );
+  assert.equal(
+    handle(KEY_MOVE_END, {}, { focusZone: 'chat', textFocused: false, canScrollChat: true }),
+    'chat-scroll-bottom'
+  );
+
+  // Bare Up/Down in composer stays with text caret editing.
+  assert.equal(handle(KEY_UP, {}, inComposer), '');
+  assert.equal(handle(KEY_DOWN, {}, inComposer), '');
+
+  // Guards: mention popover, IME composition, list focus, draft/disabled, and open panels never scroll chat.
+  assert.equal(handle(KEY_UP, { meta: true }, { ...inComposer, mentionOpen: true }), '');
+  assert.equal(handle(KEY_PAGE_UP, {}, { ...inComposer, composing: true }), '');
+  assert.equal(handle(KEY_UP, { meta: true }, { focusZone: 'list', canScrollChat: true }), '');
+  assert.equal(handle(KEY_PAGE_UP, {}, { focusZone: 'list', canScrollChat: true }), '');
+  assert.equal(handle(KEY_UP, { meta: true }, { ...inComposer, canScrollChat: false }), '');
+  assert.equal(handle(KEY_PAGE_DOWN, {}, { ...inComposer, panelOpen: true }), '');
+
+  // Adaptive scroll step clamps comfortably for compact landscape vs tall portrait viewports.
+  assert.equal(chatScrollStepVp(220), 132);
+  assert.equal(chatScrollStepVp(140), 120);
+  assert.equal(chatScrollStepVp(720), 360);
+  assert.equal(chatScrollStepVp(0), 192);
+});
+
+test('list selection highlight frame only activates in landscape mode', () => {
+  // Portrait / non-landscape mode never displays the list selection highlight box.
+  assert.equal(shouldShowListSelectionHighlight(false, true, false, 'list', false), false);
+  assert.equal(shouldShowListSelectionHighlight(false, false, true, 'list', false), false);
+  assert.equal(shouldShowListSelectionHighlight(false, true, true, 'list', false), false);
+
+  // Landscape mode highlights list selection when list focus is active and no modal panel is open.
+  assert.equal(shouldShowListSelectionHighlight(true, true, false, 'list', false), true);
+  assert.equal(shouldShowListSelectionHighlight(true, false, true, 'list', false), true);
+  assert.equal(shouldShowListSelectionHighlight(true, false, false, 'list', false), false);
+  assert.equal(shouldShowListSelectionHighlight(true, true, false, 'chat', false), false);
+  assert.equal(shouldShowListSelectionHighlight(true, true, false, 'list', true), false);
+
+  // Verify Index.ets wires the landscape gate into ThreadList and portrait onBackPress never turns on highlight.
+  const indexSource = fs.readFileSync(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
+  assert.ok(indexSource.includes('shouldShowListSelectionHighlight('));
+  assert.ok(indexSource.includes("@Watch('onLandscapeWindowChanged') isLandscapeWindow"));
+
+  const method = indexSource.slice(indexSource.indexOf('  onBackPress()'), indexSource.indexOf('  private projectOptions()'));
+  const watchMethod = indexSource.slice(indexSource.indexOf('  private onLandscapeWindowChanged()'), indexSource.indexOf('  private onSettingsSectionChanged()'));
+  const compiled = ts.transpileModule(`return class { ${method}\n${watchMethod} }`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText;
+  const Page = new Function(compiled)();
+
+  let focusListCalled = 0;
+  let listFocusedSoonCalled = 0;
+  const portraitPage = Object.assign(new Page(), {
+    page: 'chat',
+    panelOpen: false,
+    keyboard: { reset: () => {} },
+    isLandscapeWindow: false,
+    usesSplitView: () => false,
+    composerController: { stopEditing: () => {} },
+    composerFocused: true,
+    composingText: false,
+    composerPreviewText: '',
+    keyboardFocusZone: 'chat',
+    keyboardNavHighlight: true,
+    focusThreadListFromChat: () => { focusListCalled += 1; },
+    focusThreadListSoon: () => { listFocusedSoonCalled += 1; }
+  });
+  assert.equal(portraitPage.onBackPress(), true);
+  assert.equal(portraitPage.page, 'sessions');
+  assert.equal(portraitPage.keyboardNavHighlight, false);
+  assert.equal(focusListCalled, 0);
+  assert.equal(listFocusedSoonCalled, 1);
+
+  const landscapePage = Object.assign(new Page(), {
+    page: 'chat',
+    panelOpen: false,
+    keyboard: { reset: () => {} },
+    isLandscapeWindow: true,
+    usesSplitView: () => true,
+    composerFocused: true,
+    keyboardFocusZone: 'chat',
+    keyboardNavHighlight: true,
+    focusThreadListFromChat: () => { focusListCalled += 1; }
+  });
+  assert.equal(landscapePage.onBackPress(), true);
+  assert.equal(landscapePage.page, 'chat');
+  assert.equal(focusListCalled, 1);
+
+  // Rotating from landscape back to portrait clears stale keyboardNavHighlight.
+  landscapePage.isLandscapeWindow = false;
+  landscapePage.onLandscapeWindowChanged();
+  assert.equal(landscapePage.keyboardNavHighlight, false);
+});
+
 test('KEYBOARD_HELP entries are unique and Index/ThreadList wire pre-IME and focus hosts', () => {
   const actions = KEYBOARD_HELP.map((item) => item.action);
   assert.equal(new Set(actions).size, actions.length);
   assert.ok(KEYBOARD_HELP.some((item) => item.keys.includes('F')));
   assert.ok(KEYBOARD_HELP.some((item) => item.keys.includes('1~9')));
   assert.ok(KEYBOARD_HELP.some((item) => item.keys.includes('Esc')));
+  assert.ok(KEYBOARD_HELP.some((item) => item.keys.includes('PageUp')));
+  assert.ok(KEYBOARD_HELP.some((item) => item.keys.includes('Shift + ↑ / ↓')));
 
   const indexSource = fs.readFileSync(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
   const listSource = fs.readFileSync(new URL('../entry/src/main/ets/components/ThreadList.ets', import.meta.url), 'utf8');
   assert.ok(indexSource.includes('meta: event.metaKey === 1'));
+  assert.ok(indexSource.includes("this.scrollChatFromKeyboard('up')"));
+  assert.ok(indexSource.includes("this.scrollChatFromKeyboard('top')"));
   assert.ok(indexSource.includes(".id('chat-search-input')"));
   assert.ok(indexSource.includes(".id('keyboard-root')"));
   assert.ok(listSource.includes(".id('thread-list-focus')"));

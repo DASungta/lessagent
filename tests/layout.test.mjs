@@ -11,6 +11,7 @@ test('deriveAdaptiveLayout switches cleanly between portrait phone, landscape ph
   const portrait = layout.deriveAdaptiveLayout({ widthVp: 388, heightVp: 837 });
   assert.equal(portrait.usesSplitView, false);
   assert.equal(portrait.isLandscape, false);
+  assert.equal(layout.shouldHideNavigationIndicator(portrait), false);
   assert.equal(portrait.isCompactHeight, false);
   assert.equal(portrait.navRailWidthVp, 0);
   assert.equal(portrait.sidebarWidthVp, 0);
@@ -19,6 +20,7 @@ test('deriveAdaptiveLayout switches cleanly between portrait phone, landscape ph
   const phoneLandscape = layout.deriveAdaptiveLayout({ widthVp: 837, heightVp: 388, safeLeftVp: 38, safeRightVp: 0 });
   assert.equal(phoneLandscape.usesSplitView, true);
   assert.equal(phoneLandscape.isLandscape, true);
+  assert.equal(layout.shouldHideNavigationIndicator(phoneLandscape), true);
   assert.equal(phoneLandscape.isCompactHeight, true);
   assert.equal(phoneLandscape.usableWidthVp, 799);
   assert.equal(phoneLandscape.navRailWidthVp, 52);
@@ -37,6 +39,7 @@ test('deriveAdaptiveLayout switches cleanly between portrait phone, landscape ph
   const tablet = layout.deriveAdaptiveLayout({ widthVp: 1120, heightVp: 720 });
   assert.equal(tablet.usesSplitView, true);
   assert.equal(tablet.isLandscape, true);
+  assert.equal(layout.shouldHideNavigationIndicator(tablet), true);
   assert.equal(tablet.isCompactHeight, false);
   assert.equal(tablet.navRailWidthVp, 60);
   assert.equal(tablet.sidebarWidthVp, 340);
@@ -45,6 +48,8 @@ test('deriveAdaptiveLayout switches cleanly between portrait phone, landscape ph
   // Narrow split-screen window (560 x 720 vp) -> collapses back to single-pane
   const narrowSplit = layout.deriveAdaptiveLayout({ widthVp: 560, heightVp: 720 });
   assert.equal(narrowSplit.usesSplitView, false);
+  assert.equal(layout.shouldHideNavigationIndicator(narrowSplit), false);
+  assert.equal(layout.shouldHideNavigationIndicator(layout.deriveAdaptiveLayout({ widthVp: 0, heightVp: 0 })), false);
 });
 
 test('computeHorizontalCutoutInsetsPx handles left/right camera punch-holes and clamps oversized rects', () => {
@@ -151,6 +156,9 @@ test('HarmonyOS manifest, EntryAbility, Index, and Settings wire landscape orien
   assert.match(manifest, /"tablet"/);
   assert.match(manifest, /"orientation"\s*:\s*"auto_rotation_unspecified"/);
   assert.match(manifest, /"supportWindowMode"\s*:\s*\[[\s\S]*"split"/);
+
+  const windowLayout = await readFile(new URL('../entry/src/main/ets/services/WindowLayout.ets', import.meta.url), 'utf8');
+  assert.ok(windowLayout.includes("setSpecificSystemBarEnabled('navigationIndicator'"));
 
   const ability = await readFile(new URL('../entry/src/main/ets/entryability/EntryAbility.ets', import.meta.url), 'utf8');
   assert.ok(ability.includes('attachMainWindow('));

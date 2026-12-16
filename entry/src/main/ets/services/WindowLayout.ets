@@ -9,7 +9,8 @@ import {
   nextQuickOrientation,
   parseDisplayOrientation,
   QuickOrientationOverride,
-  resolveEffectiveWindowOrientation
+  resolveEffectiveWindowOrientation,
+  shouldHideNavigationIndicator
 } from '../protocol/Layout';
 
 let boundWindow: window.Window | undefined = undefined;
@@ -18,6 +19,7 @@ let avoidAreaHandler: ((data: window.AvoidAreaOptions) => void) | undefined = un
 let currentSavedOrientation: DisplayOrientationMode = 'auto';
 let currentQuickOverride: QuickOrientationOverride = '';
 let lastMetrics: AdaptiveLayoutMetrics = deriveAdaptiveLayout({ widthVp: 0, heightVp: 0 });
+let lastNavigationIndicatorVisible: boolean | undefined = undefined;
 
 function pxToVp(main: window.Window | undefined, px: number): number {
   if (!Number.isFinite(px) || px <= 0) return 0;
@@ -66,7 +68,18 @@ export function initializeWindowLayoutStorage(savedOrientation: DisplayOrientati
   publishMetrics(lastMetrics);
 }
 
-export function syncWindowLayoutMetrics(explicitSizePx?: window.Size): void {
+function syncNavigationIndicatorVisibility(metrics: AdaptiveLayoutMetrics, force: boolean = false): void {
+  const main = boundWindow;
+  if (!main || metrics.widthVp <= 0 || metrics.heightVp <= 0) return;
+  const shouldShow = !shouldHideNavigationIndicator(metrics);
+  if (!force && lastNavigationIndicatorVisible === shouldShow) return;
+  lastNavigationIndicatorVisible = shouldShow;
+  void main.setSpecificSystemBarEnabled('navigationIndicator', shouldShow, true).catch(() => {
+    hilog.warn(0x0000, 'WindowLayout', 'setSpecificSystemBarEnabled(navigationIndicator=%{public}s) failed', String(shouldShow));
+  });
+}
+
+export function syncWindowLayoutMetrics(explicitSizePx?: window.Size, forceSystemBars: boolean = false): void {
   const main = boundWindow;
   if (!main) return;
   try {
@@ -93,6 +106,7 @@ export function syncWindowLayoutMetrics(explicitSizePx?: window.Size): void {
       safeRightVp: pxToVp(main, rightCutoutPx)
     });
     publishMetrics(metrics);
+    syncNavigationIndicatorVisibility(metrics, forceSystemBars);
     hilog.info(
       0x0000,
       'WindowLayout',
@@ -136,7 +150,9 @@ export function attachMainWindow(main: window.Window, savedOrientation: DisplayO
     syncWindowLayoutMetrics(size);
   };
   avoidAreaHandler = (data: window.AvoidAreaOptions): void => {
-    if (data.type === window.AvoidAreaType.TYPE_CUTOUT || data.type === window.AvoidAreaType.TYPE_SYSTEM) {
+    if (data.type === window.AvoidAreaType.TYPE_CUTOUT ||
+      data.type === window.AvoidAreaType.TYPE_SYSTEM ||
+      data.type === window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR) {
       syncWindowLayoutMetrics();
     }
   };
@@ -164,6 +180,7 @@ export function detachMainWindow(): void {
   boundWindow = undefined;
   sizeChangeHandler = undefined;
   avoidAreaHandler = undefined;
+  lastNavigationIndicatorVisible = undefined;
 }
 
 export async function applySavedDisplayOrientation(mode: string): Promise<void> {

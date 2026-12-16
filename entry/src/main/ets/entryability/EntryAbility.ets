@@ -177,6 +177,7 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate('t3Foreground', true);
     voiceSession.appMovedToForeground();
     this.applyKeepAwake();
+    syncWindowLayoutMetrics(undefined, true);
     if (!isPrivacyConsentAccepted()) return;
     void cloud?.onForeground().catch(() => {});
     void environments?.resume(true).catch(() => { client.status = '请解锁后安全重连'; client.onUpdate(); });

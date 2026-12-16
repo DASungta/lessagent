@@ -19,14 +19,22 @@ export const KEY_F = 2022;
 export const KEY_G = 2023;
 export const KEY_K = 2027;
 export const KEY_N = 2030;
+export const KEY_ALT_LEFT = 2045;
+export const KEY_ALT_RIGHT = 2046;
+export const KEY_SHIFT_LEFT = 2047;
+export const KEY_SHIFT_RIGHT = 2048;
 export const KEY_ENTER = 2054;
 export const KEY_LEFT_BRACKET = 2059;
 export const KEY_SLASH = 2064;
+export const KEY_PAGE_UP = 2068;
+export const KEY_PAGE_DOWN = 2069;
 export const KEY_ESCAPE = 2070;
 export const KEY_CTRL_LEFT = 2072;
 export const KEY_CTRL_RIGHT = 2073;
 export const KEY_META_LEFT = 2076;
 export const KEY_META_RIGHT = 2077;
+export const KEY_MOVE_HOME = 2081;
+export const KEY_MOVE_END = 2082;
 export const KEY_NUMPAD_ENTER = 2119;
 
 export type KeyboardFocusZone = 'list' | 'chat';
@@ -60,6 +68,7 @@ export interface KeyboardContext {
   chatSearchOpen?: boolean;
   chatSearchFocused?: boolean;
   canSearchChat?: boolean;
+  canScrollChat?: boolean;
   canListNavigate?: boolean;
   canJumpThread?: boolean;
   canToggleSidebar?: boolean;
@@ -105,6 +114,9 @@ export const KEYBOARD_HELP: KeyboardHelpItem[] = [
   { keys: 'Cmd / Ctrl + K', action: '搜索会话', detail: '在任意页面直接打开并聚焦会话列表搜索（列表中也可按 /）。' },
   { keys: 'Cmd / Ctrl + N', action: '新建任务', detail: '快速发起新任务或打开项目选择。' },
   { keys: 'Cmd / Ctrl + B', action: '收起 / 展开侧栏', detail: '横屏分栏模式下快速切换左侧会话栏。' },
+  { keys: 'Ctrl / Option + ↑ / ↓', action: '滚动对话消息', detail: '焦点在对话框或输入框中时上下滚动当前消息列表，长按可连续滚动（HarmonyOS 系统层会拦截 Cmd + ↑，建议优先使用 Ctrl 或 Option/Alt + ↑ / ↓）。' },
+  { keys: 'PageUp / PageDown', action: '对话消息翻页', detail: '在对话视图中向上 / 向下翻页（紧凑蓝牙键盘通常可用 Fn + ↑ / ↓）。' },
+  { keys: 'Cmd / Ctrl / Option + Shift + ↑ / ↓', action: '置顶 / 回到最新消息', detail: '跳至当前对话顶部或最新消息底部（也支持 Cmd/Ctrl + Home / End，未聚焦输入框时可直接按 Home / End）。' },
   { keys: 'Cmd / Ctrl + Enter', action: '发送消息', detail: '仅在消息输入框中生效，沿用当前发送模式与安全检查。' },
   { keys: 'Enter / Shift + Enter', action: '输入框换行', detail: '在消息输入框中仅换行，不会通过快捷键误发送消息。' }
 ];
@@ -249,6 +261,21 @@ export function chatMessageListIndex(messageIndex: number, hasOlderHistoryItem: 
   return (hasOlderHistoryItem ? 1 : 0) + messageIndex;
 }
 
+export function chatScrollStepVp(viewportHeightVp: number): number {
+  const height = Number.isFinite(viewportHeightVp) && viewportHeightVp > 0 ? viewportHeightVp : 320;
+  return Math.max(120, Math.min(360, Math.round(height * 0.6)));
+}
+
+export function shouldShowListSelectionHighlight(
+  isLandscape: boolean,
+  keyboardNavHighlight: boolean,
+  searchFocused: boolean,
+  focusZone: KeyboardFocusZone,
+  panelOpen: boolean
+): boolean {
+  return isLandscape && (keyboardNavHighlight || searchFocused) && focusZone === 'list' && !panelOpen;
+}
+
 export function parseJumpThreadAction(action: string): number {
   if (!action.startsWith('jump-thread:')) return -1;
   const parsed = Number(action.slice('jump-thread:'.length));
@@ -271,7 +298,9 @@ export class KeyboardCommands {
   hasPrimaryModifier(input: KeyboardInput): boolean {
     const ctrl = input.ctrl || this.pressed.has(KEY_CTRL_LEFT) || this.pressed.has(KEY_CTRL_RIGHT);
     const meta = input.meta === true || this.pressed.has(KEY_META_LEFT) || this.pressed.has(KEY_META_RIGHT);
-    return (ctrl || meta) && !(ctrl && meta) && !input.alt && !input.shift;
+    const alt = input.alt || this.pressed.has(KEY_ALT_LEFT) || this.pressed.has(KEY_ALT_RIGHT);
+    const shift = input.shift || this.pressed.has(KEY_SHIFT_LEFT) || this.pressed.has(KEY_SHIFT_RIGHT);
+    return (ctrl || meta) && !(ctrl && meta) && !alt && !shift;
   }
 
   handle(input: KeyboardInput, context: KeyboardContext): string {
@@ -280,24 +309,44 @@ export class KeyboardCommands {
     if (!input.down) { this.pressed.delete(input.keyCode); return ''; }
     const repeated = this.pressed.has(input.keyCode);
     this.pressed.add(input.keyCode);
-    const repeatable = input.keyCode === KEY_UP || input.keyCode === KEY_DOWN;
+    const repeatable = input.keyCode === KEY_UP || input.keyCode === KEY_DOWN ||
+      input.keyCode === KEY_PAGE_UP || input.keyCode === KEY_PAGE_DOWN;
     if ((repeated && !repeatable) || context.composing) return '';
 
     const ctrl = input.ctrl || this.pressed.has(KEY_CTRL_LEFT) || this.pressed.has(KEY_CTRL_RIGHT);
     const meta = input.meta === true || this.pressed.has(KEY_META_LEFT) || this.pressed.has(KEY_META_RIGHT);
-    const modifier = (ctrl || meta) && !(ctrl && meta);
-    const unmodified = !ctrl && !meta && !input.alt && !input.shift;
+    const alt = input.alt || this.pressed.has(KEY_ALT_LEFT) || this.pressed.has(KEY_ALT_RIGHT);
+    const shift = input.shift || this.pressed.has(KEY_SHIFT_LEFT) || this.pressed.has(KEY_SHIFT_RIGHT);
+    const modifier = (ctrl || meta) && !(ctrl && meta) && !alt;
+    const altOnly = alt && !ctrl && !meta;
+    const unmodified = !ctrl && !meta && !alt && !shift;
     const isEnter = input.keyCode === KEY_ENTER || input.keyCode === KEY_NUMPAD_ENTER;
 
     const isEscapeChord = (input.keyCode === KEY_ESCAPE && unmodified) ||
-      (modifier && !input.shift && (input.keyCode === KEY_LEFT_BRACKET || input.keyCode === KEY_0));
+      (modifier && !shift && (input.keyCode === KEY_LEFT_BRACKET || input.keyCode === KEY_0));
 
     if (context.panelOpen) {
       if (isEscapeChord && !context.busy) return 'dismiss-panel';
       return '';
     }
     if (context.blocked || context.busy || context.unknownSubmission) return '';
-    if (input.alt) return '';
+
+    const inChatZone = context.focusZone === 'chat' || context.composerFocused || context.chatSearchFocused;
+    const canScrollChat = !context.mentionOpen && inChatZone &&
+      (context.canScrollChat !== undefined ? context.canScrollChat : context.canSearchChat === true);
+
+    // Option/Alt + Up/Down (and + Shift / Home / End) scrolls chat cleanly without colliding with HarmonyOS Cmd+Up.
+    if (alt) {
+      if (canScrollChat && altOnly) {
+        if (!shift && input.keyCode === KEY_UP) return 'chat-scroll-up';
+        if (!shift && input.keyCode === KEY_DOWN) return 'chat-scroll-down';
+        if (shift && input.keyCode === KEY_UP) return 'chat-scroll-top';
+        if (shift && input.keyCode === KEY_DOWN) return 'chat-scroll-bottom';
+        if (!shift && input.keyCode === KEY_MOVE_HOME) return 'chat-scroll-top';
+        if (!shift && input.keyCode === KEY_MOVE_END) return 'chat-scroll-bottom';
+      }
+      return '';
+    }
 
     // Layered escape / return-to-list: Esc, Cmd/Ctrl + [, or Cmd/Ctrl + 0.
     if (isEscapeChord) {
@@ -320,12 +369,26 @@ export class KeyboardCommands {
 
     // In-chat search navigation keys.
     if (context.chatSearchOpen && modifier && input.keyCode === KEY_G) {
-      return input.shift ? 'chat-search-prev' : 'chat-search-next';
+      return shift ? 'chat-search-prev' : 'chat-search-next';
     }
     if (context.chatSearchFocused && !ctrl && !meta) {
-      if (isEnter) return input.shift ? 'chat-search-prev' : 'chat-search-next';
+      if (isEnter) return shift ? 'chat-search-prev' : 'chat-search-next';
       if (unmodified && input.keyCode === KEY_DOWN) return 'chat-search-next';
       if (unmodified && input.keyCode === KEY_UP) return 'chat-search-prev';
+    }
+
+    // Chat message scrolling (works even when focus is blinking in the composer).
+    if (canScrollChat) {
+      if (unmodified && input.keyCode === KEY_PAGE_UP) return 'chat-scroll-page-up';
+      if (unmodified && input.keyCode === KEY_PAGE_DOWN) return 'chat-scroll-page-down';
+      if (unmodified && !context.textFocused && input.keyCode === KEY_MOVE_HOME) return 'chat-scroll-top';
+      if (unmodified && !context.textFocused && input.keyCode === KEY_MOVE_END) return 'chat-scroll-bottom';
+      if (modifier && !shift && input.keyCode === KEY_UP) return 'chat-scroll-up';
+      if (modifier && !shift && input.keyCode === KEY_DOWN) return 'chat-scroll-down';
+      if (modifier && !shift && input.keyCode === KEY_MOVE_HOME) return 'chat-scroll-top';
+      if (modifier && !shift && input.keyCode === KEY_MOVE_END) return 'chat-scroll-bottom';
+      if (modifier && shift && input.keyCode === KEY_UP) return 'chat-scroll-top';
+      if (modifier && shift && input.keyCode === KEY_DOWN) return 'chat-scroll-bottom';
     }
 
     // Thread list search focused: arrow keys step matches, Enter opens highlighted match.
@@ -344,7 +407,7 @@ export class KeyboardCommands {
     }
 
     // Primary modifier (Cmd / Ctrl) shortcuts.
-    if (!modifier || input.shift) return '';
+    if (!modifier || shift) return '';
     if (isEnter) {
       return context.composerFocused && context.canSend ? 'send' : '';
     }
