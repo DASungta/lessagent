@@ -14,8 +14,8 @@
 <p>
   <img src="https://img.shields.io/badge/HarmonyOS_API-20%2B-0C4146?style=flat-square" alt="HarmonyOS API 20+" />
   <img src="https://img.shields.io/badge/ArkTS_%2B_ArkUI-Native-166B64?style=flat-square" alt="ArkTS + ArkUI Native" />
-  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.19"><img src="https://img.shields.io/badge/Release-v0.1.19-22C9A8?style=flat-square" alt="Release v0.1.19" /></a>
-  <img src="https://img.shields.io/badge/Tests-1222_passing-16A34A?style=flat-square" alt="1222 Tests Passing" />
+  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.20"><img src="https://img.shields.io/badge/Release-v0.1.20-22C9A8?style=flat-square" alt="Release v0.1.20" /></a>
+  <img src="https://img.shields.io/badge/Tests-1224_passing-16A34A?style=flat-square" alt="1224 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -75,12 +75,13 @@
   - Direct pairing over LAN, SSH, Tailnet, or loopback (manual entry, QR code scan, `lessagent://` and compatible `t3code://` deep links), peer-linked multi-environment management, plus optional T3 Connect (email / OTP / 2FA / SSO login, `OAuth + PKCE + DPoP`) or custom self-hosted Cloud Relay compatibility.
   - Floating 5-tab bottom bar (`Chats / Pull Requests / Workflows / Usage / Settings`) with deduplicated needs-you workflow badge and quick **New Task** action; repository/path/flat thread grouping, search, environment & project filters, pin, snooze, settle, archive, multi-draft restoration, and model search / favorites / provider & legacy filters.
 - **Adaptive Landscape Dual-Pane View & Orientation Control**
-  - Native landscape phone and tablet (`phone / tablet`) split-pane workbench: compact left navigation rail (`WorkspaceNavRail`), collapsible thread sidebar, and wide main chat/tool canvas with automatic display-cutout safe-area avoidance.
+  - Native landscape phone and tablet (`phone / tablet`) split-pane workbench: compact left navigation rail (`WorkspaceNavRail`), collapsible thread sidebar, and wide main chat/tool canvas with automatic display-cutout safe-area avoidance and automatic bottom navigation indicator hiding in landscape (restored automatically in portrait).
   - Supports **Follow System**, **Lock Landscape**, and **Lock Portrait** modes with quick rotate and sidebar-collapse controls in the top bar and rail; Files, Diff, Git, PRs, Workflows, Terminal, Preview, and Settings are all adapted for wide landscape layouts.
 - **Bluetooth / USB Hardware Keyboard Shortcuts & Focus Navigation**
   - Context-aware **`Cmd/Ctrl + F`**: searches threads when focused in the thread list, and opens the in-chat message search bar (with live match counts, amber match highlighting, scroll-to-match, `Cmd/Ctrl + G` / `Shift+G`, and `↑/↓` / `Enter` cycling) when inside a conversation.
   - **`Cmd/Ctrl + 1~9`** jumps directly to the first 9 visible threads and focuses the composer; **`Cmd/Ctrl + K`** opens global thread search; **`Cmd/Ctrl + B`** toggles the landscape sidebar; **`Cmd/Ctrl + N`** starts a new task; **`Cmd/Ctrl + Enter`** sends a message.
-  - Layered **`Esc`** return (plus **`Cmd/Ctrl + [`** and **`Cmd/Ctrl + 0`** aliases for Bluetooth keyboards that map physical `Esc` to system Home) dismisses search bars/mentions/sheets first and then exits an active blinking composer back to the thread list—auto-expanding a collapsed landscape sidebar and highlighting the active thread with a crisp primary focus ring for `↑/↓` selection and `Enter` open—complete with `KeySource.Unknown` and Chinese Pinyin Pre-IME protection.
+  - In-chat message scrolling without leaving the blinking composer: **`Ctrl / Option + ↑ / ↓`** scrolls smoothly with hold-to-repeat (avoiding HarmonyOS's OS-level interception of `Cmd + ↑`), **`PageUp / PageDown`** (`Fn + ↑ / ↓` on compact keyboards) turns pages, and **`Cmd / Ctrl / Option + Shift + ↑ / ↓`** (plus `Cmd/Ctrl + Home / End`) jumps straight to the top or latest message.
+  - Layered **`Esc`** return (plus **`Cmd/Ctrl + [`** and **`Cmd/Ctrl + 0`** aliases for Bluetooth keyboards that map physical `Esc` to system Home) dismisses search bars/mentions/sheets first and then exits an active blinking composer back to the thread list—auto-expanding a collapsed landscape sidebar and highlighting the active thread with a crisp primary focus ring in landscape mode (portrait mode keeps the list free of focus borders) for `↑/↓` selection and `Enter` open—complete with `KeySource.Unknown` and Chinese Pinyin Pre-IME protection.
 - **Durable Workflows & Issue Tracking**
   - Native **Workflows** tab with live multi-environment subscriptions (`workflows.subscribe`), `Needs You / Running / All` views, question-kind filtering, full step timeline (`quick` collapsible steps, `agent` summaries & fact pills, parallel groups, queue steps, nested child runs, draft-preserving interactive prompts, pause recovery, and cancellation), plus bidirectional Pull Request links.
   - Native **Issues** workspace with cross-environment/project filtering (state, labels, assignees, search, and persisted Saved Views), issue creation/editing/comment threads, agent task launching, linked thread/PR/workflow navigation, and **Issue Trackers** account/binding settings.
@@ -115,6 +116,12 @@
 | **Code typography, projects, worktrees & schedules** | Switch to the **Settings** tab at the bottom to configure code font size (`8–18`) / word wrap, Voice Input, Labs flags, Issue Trackers, add projects, manage source control, override per-project worktree settings, create scheduled tasks, and switch themes. |
 
 ## Release Notes
+
+### `v0.1.20` (`versionCode: 21` · 2026-12-16 · GitHub Release / AGC Invite Testing) — Immersive Landscape Bottom Bar, In-Composer Chat Scroll Shortcuts & Landscape-Only List Highlight
+- **Auto-Hide Bottom Navigation Indicator in Landscape**: Added `shouldHideNavigationIndicator` and wired `setSpecificSystemBarEnabled('navigationIndicator', !hide, true)` in `WindowLayout.ets` / `EntryAbility.ets` so landscape mode reclaims the full bottom height cleanly while portrait mode and foreground transitions automatically restore the system navigation bar.
+- **Keyboard Chat-Message Scrolling from Composer Focus**: Added `Ctrl / Option + ↑ / ↓` (smooth adaptive scrolling with hold-to-repeat, working cleanly around HarmonyOS's OS-level `Cmd + ↑` shortcut), `PageUp / PageDown` (`Fn + ↑ / ↓`), and `Cmd / Ctrl / Option + Shift + ↑ / ↓` plus `Cmd / Ctrl + Home / End` (jump to top / latest message) while keeping cursor focus inside the composer, guarded against IME composition, `@` mention popovers, modal sheets, and plain text-caret navigation, with updated **Settings → Keyboard Shortcuts** help copy.
+- **Landscape-Only Thread List Focus Ring**: Added `shouldShowListSelectionHighlight` and automatic highlight clearing on portrait return / search / orientation rotation back to portrait so portrait navigation stays clean while landscape split-pane keyboard focus remains crisp.
+- **Verification & Release**: All `1224/1224` tracked host unit tests passing; verified end-to-end on physical Huawei Mate 70 Pro and Mate 60 Pro devices; built `API 20+` unsigned debug HAP and signed release `.app`.
 
 ### `v0.1.19` (`versionCode: 20` · 2026-12-14 · GitHub Release / AGC Invite Testing) — Adaptive Landscape Dual-Pane View & Bluetooth / External Keyboard Navigation
 - **Adaptive Landscape Dual-Pane Workbench & Orientation Control**: Added pure TypeScript layout derivation (`Layout.ts`), window layout service (`WindowLayout.ets`), and compact left navigation rail (`WorkspaceNavRail`) for landscape phones and tablets (`phone / tablet`) with collapsible thread sidebar, automatic display-cutout safe-area avoidance, quick rotate & sidebar toggle controls, Follow System / Lock Landscape / Lock Portrait modes, and wide-layout adaptations across Files, Diff, Git, PRs, Workflows, Terminal, Preview, and Settings.
@@ -155,8 +162,8 @@
 
 ### Download Sideload Package
 
-- **GitHub Release Sideload HAP (recommended for self-signed install)**: Download the prebuilt **unsigned debug-mode HAP** (`lessagent-v0.1.19-unsigned.hap`, with `.sha256` checksum, bundle `com.dasungta.lessagent`, compatible with `HarmonyOS API 20+`) from [GitHub Releases (`v0.1.19`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.19).
-- **Huawei AGC Invite Testing**: The corresponding signed `API 20+` release `.app` for `v0.1.19` (`versionCode: 20`) is also built for Huawei AppGallery Connect Invite Testing distribution.
+- **GitHub Release Sideload HAP (recommended for self-signed install)**: Download the prebuilt **unsigned debug-mode HAP** (`lessagent-v0.1.20-unsigned.hap`, with `.sha256` checksum, bundle `com.dasungta.lessagent`, compatible with `HarmonyOS API 20+`) from [GitHub Releases (`v0.1.20`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.20).
+- **Huawei AGC Invite Testing**: The corresponding signed `API 20+` release `.app` for `v0.1.20` (`versionCode: 21`) is also built for Huawei AppGallery Connect Invite Testing distribution.
 
 > **Sideloading Note**: Devices reject unsigned HAPs as well as debug packages signed for another device's UDID. Sign unsigned packages with your own developer certificate/profile, or clone the repo and build with automatic signing for `com.dasungta.lessagent` in DevEco Studio.
 
@@ -172,7 +179,7 @@
 git clone https://github.com/DASungta/lessagent.git
 cd lessagent
 
-# Run all host unit tests and theme contrast checks (1222/1222)
+# Run all host unit tests and theme contrast checks (1224/1224)
 node --experimental-strip-types --test tests/*.test.mjs
 
 # Build the Debug HAP (override DevEco Studio path via DEVECO_HOME if needed)

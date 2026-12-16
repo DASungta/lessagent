@@ -14,8 +14,8 @@
 <p>
   <img src="https://img.shields.io/badge/HarmonyOS_API-20%2B-0C4146?style=flat-square" alt="HarmonyOS API 20+" />
   <img src="https://img.shields.io/badge/ArkTS_%2B_ArkUI-Native-166B64?style=flat-square" alt="ArkTS + ArkUI Native" />
-  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.19"><img src="https://img.shields.io/badge/Release-v0.1.19-22C9A8?style=flat-square" alt="Release v0.1.19" /></a>
-  <img src="https://img.shields.io/badge/Tests-1222_passing-16A34A?style=flat-square" alt="1222 Tests Passing" />
+  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.20"><img src="https://img.shields.io/badge/Release-v0.1.20-22C9A8?style=flat-square" alt="Release v0.1.20" /></a>
+  <img src="https://img.shields.io/badge/Tests-1224_passing-16A34A?style=flat-square" alt="1224 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -75,12 +75,13 @@
   - 支持局域网 / SSH / Tailnet / 回环地址直连配对（手动输入、扫码、`lessagent://` 及兼容 `t3code://` 深链），支持多环境互链管理，并兼容接入上游 T3 Connect（邮箱 / OTP / 2FA / SSO 登录、`OAuth + PKCE + DPoP`）或自建云中继。
   - 底部悬浮五栏（`会话 / 拉取请求 / 工作流 / 用量 / 设置`）与新建任务快捷入口，内置待处理工作流角标汇总；支持仓库、路径与平铺分组、全文搜索、环境与项目筛选、置顶、稍后提醒（Snooze）、Settle、归档、多草稿恢复，以及模型搜索、收藏与按 Provider / 旧模型筛选。
 - **横屏双栏自适应视图与旋转控制**
-  - 原生支持手机横屏与平板（`phone / tablet`）宽屏双栏工作台：左侧精简导航栏（`WorkspaceNavRail`）+ 可一键收起/展开的会话侧栏 + 右侧主会话与工具视图，自动避让横屏屏幕挖孔与安全区。
+  - 原生支持手机横屏与平板（`phone / tablet`）宽屏双栏工作台：左侧精简导航栏（`WorkspaceNavRail`）+ 可一键收起/展开的会话侧栏 + 右侧主会话与工具视图，自动避让横屏屏幕挖孔与安全区，横屏下自动隐藏底部系统导航条并在切回竖屏时自动恢复。
   - 支持「跟随系统旋转 / 锁定横屏 / 锁定竖屏」三种方向模式，顶栏与侧栏提供快捷旋转与侧栏折叠入口，文件、Diff、Git、PR、工作流、终端、预览与设置中心全面适配宽屏展示。
 - **蓝牙 / USB 外接键盘快捷键与焦点导航**
   - 支持上下文感知 **`Cmd/Ctrl + F`**（焦点在列表时搜索会话，焦点在会话时打开会话内消息搜索、实时统计匹配数并高亮滚动定位，配合 `Cmd/Ctrl + G` / `Shift+G` 与 `↑/↓` / `Enter` 切换匹配项）。
   - 支持 **`Cmd/Ctrl + 1~9`** 按当前可见列表顺序直达前 9 个会话并自动聚焦输入框；支持 **`Cmd/Ctrl + K`**（全局搜索会话）、**`Cmd/Ctrl + B`**（收起/展开横屏侧栏）、**`Cmd/Ctrl + N`**（新建任务）、**`Cmd/Ctrl + Enter`**（发送消息）。
-  - 支持 **`Esc`**（以及兼容将物理 `Esc` 映射为系统 Home 键的蓝牙键盘备选键 **`Cmd/Ctrl + [`** / **`Cmd/Ctrl + 0`**）分层退出搜索栏、提及面板与弹窗，从光标闪烁输入框回到会话列表；横屏分栏下自动展开已收起侧栏并以主色焦点环高亮当前会话，通过 `↑/↓` 切换会话、`Enter` 直接打开并聚焦输入框，完整兼容蓝牙键盘 `KeySource.Unknown` 与中文输入法 Pre-IME 保护。
+  - 支持对话框/输入框焦点内滚动消息：**`Ctrl / Option + ↑ / ↓`** 平滑滚动并支持长按连发（规避 HarmonyOS 系统层对 `Cmd + ↑` 的拦截）、**`PageUp / PageDown`**（紧凑键盘 `Fn + ↑ / ↓`）翻页、**`Cmd / Ctrl / Option + Shift + ↑ / ↓`**（及 `Cmd/Ctrl + Home / End`）一键置顶或回到最新消息，焦点始终保持在输入框中。
+  - 支持 **`Esc`**（以及兼容将物理 `Esc` 映射为系统 Home 键的蓝牙键盘备选键 **`Cmd/Ctrl + [`** / **`Cmd/Ctrl + 0`**）分层退出搜索栏、提及面板与弹窗，从光标闪烁输入框回到会话列表；横屏分栏下自动展开已收起侧栏并以主色焦点环高亮当前会话（竖屏返回列表不显示高亮框），通过 `↑/↓` 切换会话、`Enter` 直接打开并聚焦输入框，完整兼容蓝牙键盘 `KeySource.Unknown` 与中文输入法 Pre-IME 保护。
 - **持久化工作流（Durable Workflows）与议题系统（Issues）**
   - 原生 **工作流** 标签页支持多环境实时订阅（`workflows.subscribe`）、`待你处理 / 运行中 / 全部` 三段视图、问题类型筛选、完整运行时间线（快速步折叠、`agent` 摘要与事实胶囊、并行组、排队、子运行下钻、开放提问交互与草稿保护、暂停恢复、取消运行），以及与 PR 详情双向关联跳转。
   - 原生 **议题（Issues）** 系统支持跨环境/项目浏览与筛选（状态、标签、经办人、搜索与持久化已保存视图）、议题新建/编辑/评论流、发起智能体任务与关联会话/PR/工作流跳转，以及设置页中的 **议题追踪器（Issue Trackers）** 账号与项目绑定管理。
@@ -115,6 +116,12 @@
 | **代码阅读、项目、工作树与定时任务** | 切换到底部「设置」标签页，按分组配置代码字号（8–18）/ 自动换行、语音输入、实验功能（Labs）、议题追踪器、添加项目、源码管理、工作树项目级覆盖、定时任务与深浅色主题。 |
 
 ## 版本更新说明
+
+### `v0.1.20`（`versionCode: 21` · 2026-12-16 · GitHub Release / AGC 邀请测试）— 横屏沉浸底部栏、对话框消息滚动快捷键与竖屏列表高亮收敛
+- **横屏自动隐藏底部系统导航条**：新增 `shouldHideNavigationIndicator`，横屏时自动调用 `setSpecificSystemBarEnabled('navigationIndicator', false, true)` 隐藏底部白条与手势小白条、释放紧凑横屏垂直阅读空间，切回竖屏与回到前台时自动恢复并同步避让区。
+- **对话框焦点内消息滚动快捷键**：支持焦点停留在闪烁输入框时通过 `Ctrl / Option + ↑ / ↓` 平滑滚动消息（支持长按连发并适配 HarmonyOS 拦截 `Cmd + ↑` 的系统特性）、`PageUp / PageDown`（紧凑蓝牙键盘 `Fn + ↑ / ↓`）翻页，以及 `Cmd / Ctrl / Option + Shift + ↑ / ↓`、`Cmd / Ctrl + Home / End` 一键置顶或回到最新消息；同时避让输入法组合、`@` 提及弹窗、模态面板与普通文本光标移动，并同步更新「设置 → 外接键盘」说明。
+- **会话列表高亮框仅对横屏模式生效**：新增 `shouldShowListSelectionHighlight` 并在旋转回竖屏、竖屏返回列表或打开搜索时自动清空高亮态，避免竖屏返回列表出现残留选择框，同时保持横屏分栏侧栏焦点导航体验。
+- **验证与打包**：全量已跟踪 `1224/1224` 宿主单元测试通过，在华为 Mate 70 Pro 与 Mate 60 Pro 真机完成横竖屏导航条切换、蓝牙/外接键盘消息滚动与竖屏无高亮回归验证，构建 `API 20+` 未签名侧载 HAP 与正式签名 `.app`。
 
 ### `v0.1.19`（`versionCode: 20` · 2026-12-14 · GitHub Release / AGC 邀请测试）— 横屏双栏自适应视图与蓝牙 / 外接键盘快捷键导航
 - **横屏双栏自适应视图与旋转控制**：新增纯 TS 布局派生模块（`Layout.ts`）、窗口布局服务（`WindowLayout.ets`）与左侧精简导航栏（`WorkspaceNavRail`），手机横屏与平板宽屏下自动进入「左侧导航栏 + 可折叠会话侧栏 + 右侧主内容」双栏工作台，支持挖孔安全区避让、一键折叠侧栏与「跟随系统旋转 / 锁定横屏 / 锁定竖屏」切换，并全面适配文件、Diff、Git、PR、工作流、终端、预览与设置等全站面板。
@@ -155,8 +162,8 @@
 
 ### 下载侧载安装包
 
-- **GitHub 正式版侧载包（推荐自签名安装）**：前往 [GitHub Releases (`v0.1.19`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.19) 下载预编译的 **未签名调试模式 HAP**（`lessagent-v0.1.19-unsigned.hap`，附 `.sha256` 校验文件，包名 `com.dasungta.lessagent`，兼容 `HarmonyOS API 20+`）。
-- **华为 AGC 邀请测试版本**：同步已构建 `v0.1.19`（`versionCode: 20`）`API 20+` 正式签名 `.app` 用于华为 AppGallery Connect 邀请测试分发。
+- **GitHub 正式版侧载包（推荐自签名安装）**：前往 [GitHub Releases (`v0.1.20`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.20) 下载预编译的 **未签名调试模式 HAP**（`lessagent-v0.1.20-unsigned.hap`，附 `.sha256` 校验文件，包名 `com.dasungta.lessagent`，兼容 `HarmonyOS API 20+`）。
+- **华为 AGC 邀请测试版本**：同步已构建 `v0.1.20`（`versionCode: 21`）`API 20+` 正式签名 `.app` 用于华为 AppGallery Connect 邀请测试分发。
 
 > **侧载说明**：出于系统安全机制，真机拒绝直接安装未签名包，而调试签名强绑定单台设备 UDID 与个人证书。下载未签名包后，请使用您自己的开发者账号注入调试签名后安装，或直接克隆源码在 DevEco Studio 中为 `com.dasungta.lessagent` 开启自动签名编译安装。
 
@@ -172,7 +179,7 @@
 git clone https://github.com/DASungta/lessagent.git
 cd lessagent
 
-# 运行全部宿主单元测试与主题对比度校验（1222/1222）
+# 运行全部宿主单元测试与主题对比度校验（1224/1224）
 node --experimental-strip-types --test tests/*.test.mjs
 
 # 构建 Debug HAP（可通过 DEVECO_HOME 指定 DevEco Studio 安装路径）
