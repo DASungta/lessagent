@@ -14,8 +14,8 @@
 <p>
   <img src="https://img.shields.io/badge/HarmonyOS_API-20%2B-0C4146?style=flat-square" alt="HarmonyOS API 20+" />
   <img src="https://img.shields.io/badge/ArkTS_%2B_ArkUI-Native-166B64?style=flat-square" alt="ArkTS + ArkUI Native" />
-  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.20"><img src="https://img.shields.io/badge/Release-v0.1.20-22C9A8?style=flat-square" alt="Release v0.1.20" /></a>
-  <img src="https://img.shields.io/badge/Tests-1224_passing-16A34A?style=flat-square" alt="1224 Tests Passing" />
+  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.21"><img src="https://img.shields.io/badge/Release-v0.1.21-22C9A8?style=flat-square" alt="Release v0.1.21" /></a>
+  <img src="https://img.shields.io/badge/Tests-1230_passing-16A34A?style=flat-square" alt="1230 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -117,6 +117,12 @@
 
 ## 版本更新说明
 
+### `v0.1.21`（`versionCode: 22` · 2026-12-18 · GitHub Release / AGC 邀请测试）— T3 Connect 多云环境中继令牌分片缺失修复与自愈
+- **安全存储分片串行化（`CloudStores.ets`）**：为 `ChunkedAssetStore` 新增按 `manifestAlias` 维度的模块级串行队列，串行化跨实例的 `load / save / clear` 操作，根治同时开启多个 T3 Connect 云环境并发刷新/重连时同一 `generation` 分片互相覆盖、回读校验失败并触发回滚删除导致「T3 Connect 中继令牌存储分片缺失」的竞态缺陷。
+- **可重建令牌缓存自动自愈**：区分存储数据损坏（`CloudAssetCorruptError`：分片缺失、清单无效、长度不一致）与设备锁屏访问受限，对 `RelayTokenStore`、`CloudEnvironmentTokenStore` 与 `PendingSsoStore` 在读取到已损坏分片/清单时自动清理并回退重新换取令牌（旧版本已损坏的本机缓存升级后可免退出自动恢复），同时保持锁屏与瞬态错误不误删凭据。
+- **中继令牌交换并发去重（`CloudRelay.ets` / `CloudConnection.ets`）**：增加内存缓存与 `inFlight` 并发去重（支持同范围与超集范围复用、合并并发 `401 invalid_bearer` 刷新，并防止窄权限写回覆盖已有宽权限缓存），大幅降低多云环境同时唤醒时的重复交换与存储竞争。
+- **验证与打包**：全量已跟踪 `1230/1230` 宿主单元测试通过（新增并发读写删、损坏缓存自愈、并发令牌去重与 `401` 刷新合并测试），在华为 Mate 70 Pro 真机双云环境下完成高频并发刷新、同时重连、前后台恢复与多次冷重启回归验证，构建 `API 20+` 未签名侧载 HAP 与正式签名 `.app`。
+
 ### `v0.1.20`（`versionCode: 21` · 2026-12-16 · GitHub Release / AGC 邀请测试）— 横屏沉浸底部栏、对话框消息滚动快捷键与竖屏列表高亮收敛
 - **横屏自动隐藏底部系统导航条**：新增 `shouldHideNavigationIndicator`，横屏时自动调用 `setSpecificSystemBarEnabled('navigationIndicator', false, true)` 隐藏底部白条与手势小白条、释放紧凑横屏垂直阅读空间，切回竖屏与回到前台时自动恢复并同步避让区。
 - **对话框焦点内消息滚动快捷键**：支持焦点停留在闪烁输入框时通过 `Ctrl / Option + ↑ / ↓` 平滑滚动消息（支持长按连发并适配 HarmonyOS 拦截 `Cmd + ↑` 的系统特性）、`PageUp / PageDown`（紧凑蓝牙键盘 `Fn + ↑ / ↓`）翻页，以及 `Cmd / Ctrl / Option + Shift + ↑ / ↓`、`Cmd / Ctrl + Home / End` 一键置顶或回到最新消息；同时避让输入法组合、`@` 提及弹窗、模态面板与普通文本光标移动，并同步更新「设置 → 外接键盘」说明。
@@ -162,8 +168,8 @@
 
 ### 下载侧载安装包
 
-- **GitHub 正式版侧载包（推荐自签名安装）**：前往 [GitHub Releases (`v0.1.20`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.20) 下载预编译的 **未签名调试模式 HAP**（`lessagent-v0.1.20-unsigned.hap`，附 `.sha256` 校验文件，包名 `com.dasungta.lessagent`，兼容 `HarmonyOS API 20+`）。
-- **华为 AGC 邀请测试版本**：同步已构建 `v0.1.20`（`versionCode: 21`）`API 20+` 正式签名 `.app` 用于华为 AppGallery Connect 邀请测试分发。
+- **GitHub 正式版侧载包（推荐自签名安装）**：前往 [GitHub Releases (`v0.1.21`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.21) 下载预编译的 **未签名调试模式 HAP**（`lessagent-v0.1.21-unsigned.hap`，附 `.sha256` 校验文件，包名 `com.dasungta.lessagent`，兼容 `HarmonyOS API 20+`）。
+- **华为 AGC 邀请测试版本**：同步已构建 `v0.1.21`（`versionCode: 22`）`API 20+` 正式签名 `.app` 用于华为 AppGallery Connect 邀请测试分发。
 
 > **侧载说明**：出于系统安全机制，真机拒绝直接安装未签名包，而调试签名强绑定单台设备 UDID 与个人证书。下载未签名包后，请使用您自己的开发者账号注入调试签名后安装，或直接克隆源码在 DevEco Studio 中为 `com.dasungta.lessagent` 开启自动签名编译安装。
 
@@ -179,7 +185,7 @@
 git clone https://github.com/DASungta/lessagent.git
 cd lessagent
 
-# 运行全部宿主单元测试与主题对比度校验（1224/1224）
+# 运行全部宿主单元测试与主题对比度校验（1230/1230）
 node --experimental-strip-types --test tests/*.test.mjs
 
 # 构建 Debug HAP（可通过 DEVECO_HOME 指定 DevEco Studio 安装路径）

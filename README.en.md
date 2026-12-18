@@ -14,8 +14,8 @@
 <p>
   <img src="https://img.shields.io/badge/HarmonyOS_API-20%2B-0C4146?style=flat-square" alt="HarmonyOS API 20+" />
   <img src="https://img.shields.io/badge/ArkTS_%2B_ArkUI-Native-166B64?style=flat-square" alt="ArkTS + ArkUI Native" />
-  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.20"><img src="https://img.shields.io/badge/Release-v0.1.20-22C9A8?style=flat-square" alt="Release v0.1.20" /></a>
-  <img src="https://img.shields.io/badge/Tests-1224_passing-16A34A?style=flat-square" alt="1224 Tests Passing" />
+  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.21"><img src="https://img.shields.io/badge/Release-v0.1.21-22C9A8?style=flat-square" alt="Release v0.1.21" /></a>
+  <img src="https://img.shields.io/badge/Tests-1230_passing-16A34A?style=flat-square" alt="1230 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -117,6 +117,12 @@
 
 ## Release Notes
 
+### `v0.1.21` (`versionCode: 22` · 2026-12-18 · GitHub Release / AGC Invite Testing) — Multi-Cloud Relay Token Chunk Serialization, Deduplication & Self-Healing
+- **Serialized Chunked Asset Storage (`CloudStores.ets`)**: Added a per-`manifestAlias` module-level serialization queue around `ChunkedAssetStore` `load / save / clear` operations across instances, eliminating the race condition where multiple concurrent T3 Connect environments wrote the same generation chunks simultaneously, failed readback verification, and rolled back each other's active chunks (`"T3 Connect 中继令牌存储分片缺失"`).
+- **Automatic Self-Healing for Disposable Token Caches**: Separated structural corruption (`CloudAssetCorruptError`: missing chunk, invalid manifest, length mismatch) from locked-screen/system-store errors so `RelayTokenStore`, `CloudEnvironmentTokenStore`, and `PendingSsoStore` automatically clear corrupted manifests and fall back to fresh token exchange (allowing devices already stuck on a broken cache to self-recover after upgrading without signing out), while never wiping valid credentials on lock or transient read failures.
+- **Relay Token Exchange Deduplication (`CloudRelay.ets` / `CloudConnection.ets`)**: Added in-memory caching and `inFlight` coalescing across matching/superset scopes and concurrent `401 invalid_bearer` refreshes—and prevented narrower-scope tokens from overwriting broader cached scopes—cutting redundant `/v1/client/dpop-token` exchanges and AssetStore contention during multi-environment wakeups.
+- **Verification & Release**: All `1230/1230` tracked host unit tests passing (including new concurrency, corruption self-healing, exchange deduplication, and coalesced-401 tests); verified end-to-end on a physical Huawei Mate 70 Pro with dual T3 Connect cloud environments across rapid refreshes, simultaneous reconnects, background/foreground resume, and repeated cold restarts; built `API 20+` unsigned debug HAP and signed release `.app`.
+
 ### `v0.1.20` (`versionCode: 21` · 2026-12-16 · GitHub Release / AGC Invite Testing) — Immersive Landscape Bottom Bar, In-Composer Chat Scroll Shortcuts & Landscape-Only List Highlight
 - **Auto-Hide Bottom Navigation Indicator in Landscape**: Added `shouldHideNavigationIndicator` and wired `setSpecificSystemBarEnabled('navigationIndicator', !hide, true)` in `WindowLayout.ets` / `EntryAbility.ets` so landscape mode reclaims the full bottom height cleanly while portrait mode and foreground transitions automatically restore the system navigation bar.
 - **Keyboard Chat-Message Scrolling from Composer Focus**: Added `Ctrl / Option + ↑ / ↓` (smooth adaptive scrolling with hold-to-repeat, working cleanly around HarmonyOS's OS-level `Cmd + ↑` shortcut), `PageUp / PageDown` (`Fn + ↑ / ↓`), and `Cmd / Ctrl / Option + Shift + ↑ / ↓` plus `Cmd / Ctrl + Home / End` (jump to top / latest message) while keeping cursor focus inside the composer, guarded against IME composition, `@` mention popovers, modal sheets, and plain text-caret navigation, with updated **Settings → Keyboard Shortcuts** help copy.
@@ -162,8 +168,8 @@
 
 ### Download Sideload Package
 
-- **GitHub Release Sideload HAP (recommended for self-signed install)**: Download the prebuilt **unsigned debug-mode HAP** (`lessagent-v0.1.20-unsigned.hap`, with `.sha256` checksum, bundle `com.dasungta.lessagent`, compatible with `HarmonyOS API 20+`) from [GitHub Releases (`v0.1.20`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.20).
-- **Huawei AGC Invite Testing**: The corresponding signed `API 20+` release `.app` for `v0.1.20` (`versionCode: 21`) is also built for Huawei AppGallery Connect Invite Testing distribution.
+- **GitHub Release Sideload HAP (recommended for self-signed install)**: Download the prebuilt **unsigned debug-mode HAP** (`lessagent-v0.1.21-unsigned.hap`, with `.sha256` checksum, bundle `com.dasungta.lessagent`, compatible with `HarmonyOS API 20+`) from [GitHub Releases (`v0.1.21`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.21).
+- **Huawei AGC Invite Testing**: The corresponding signed `API 20+` release `.app` for `v0.1.21` (`versionCode: 22`) is also built for Huawei AppGallery Connect Invite Testing distribution.
 
 > **Sideloading Note**: Devices reject unsigned HAPs as well as debug packages signed for another device's UDID. Sign unsigned packages with your own developer certificate/profile, or clone the repo and build with automatic signing for `com.dasungta.lessagent` in DevEco Studio.
 
@@ -179,7 +185,7 @@
 git clone https://github.com/DASungta/lessagent.git
 cd lessagent
 
-# Run all host unit tests and theme contrast checks (1224/1224)
+# Run all host unit tests and theme contrast checks (1230/1230)
 node --experimental-strip-types --test tests/*.test.mjs
 
 # Build the Debug HAP (override DevEco Studio path via DEVECO_HOME if needed)
