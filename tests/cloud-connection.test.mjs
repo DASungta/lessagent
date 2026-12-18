@@ -365,3 +365,32 @@ test('P2-2: T3Client.httpJson preserves cloud relay 15000ms default timeout unle
   await instance.httpJson('http://127.0.0.1:3773', '/api/auth/session', 'GET', '', '', false, false);
   assert.equal(rawCalls[0].timeoutMs, 10000);
 });
+
+test('CloudEnvironmentTransport recovers from corrupted environment token cache while preserving lock errors', async () => {
+  let cleared = 0;
+  let mode = 'corrupt';
+  const ctx = await load(async (url) => {
+    if (url.endsWith('/oauth/token')) return { value: { access_token: 'ENV_RECOVERED', token_type: 'DPoP', expires_in: 300 } };
+    if (url.endsWith('/api/auth/websocket-ticket/rpc')) return { value: { ticket: 'TICKET_OK' } };
+    throw Error('unexpected ' + url);
+  });
+  ctx.transport.store = {
+    async load() {
+      if (mode === 'corrupt') throw new Error('T3 Connect 环境令牌存储分片缺失');
+      if (mode === 'locked') throw new Error('请解锁设备后访问 T3 Connect 安全存储');
+      return undefined;
+    },
+    async save() {},
+    async clear() { cleared++; if (mode === 'corrupt') mode = 'empty'; }
+  };
+
+  const recovered = new URL(await ctx.transport.socketUrl());
+  assert.equal(recovered.searchParams.get('wsTicket'), 'TICKET_OK');
+  assert.equal(cleared, 1);
+
+  ctx.transport.token = undefined;
+  ctx.transport.bootstrap = undefined;
+  mode = 'locked';
+  await assert.rejects(ctx.transport.socketUrl(), /解锁/);
+  assert.equal(cleared, 1);
+});

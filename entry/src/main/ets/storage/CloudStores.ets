@@ -18,12 +18,33 @@ const CLOUD_CHUNK_BYTES = 800;
 const CLOUD_RECORD_LIMIT = 65536;
 const PENDING_SSO_MAX_AGE_MS = 15 * 60 * 1000;
 
+const assetStoreQueues: Map<string, Promise<void>> = new Map<string, Promise<void>>();
+
+function runAssetSerialized<T>(key: string, action: () => Promise<T>): Promise<T> {
+  const previous = assetStoreQueues.get(key) || Promise.resolve();
+  const next = previous.then(action, action);
+  const tail = next.then((): void => undefined, (): void => undefined);
+  assetStoreQueues.set(key, tail);
+  void tail.then((): void => {
+    if (assetStoreQueues.get(key) === tail) {
+      assetStoreQueues.delete(key);
+    }
+  });
+  return next;
+}
+
+class CloudAssetCorruptError extends Error {
+  constructor(message: string) {
+    super(message);
+  }
+}
+
 function alias(value: string): Uint8Array {
   return new util.TextEncoder().encodeInto(value);
 }
 
-// HarmonyOS AssetStore limits each secret item to 1024 bytes; chunked records commit only after
-// every chunk reads back byte-for-byte identical.
+// HarmonyOS AssetStore limits each secret item to 1024 bytes; chunked records serialize per
+// manifest alias and commit only after every chunk reads back byte-for-byte identical.
 class ChunkedAssetStore {
   private manifestAlias: string;
   private prefix: string;
@@ -47,7 +68,9 @@ class ChunkedAssetStore {
       const rows = await asset.query(new Map<asset.Tag, asset.Value>([[asset.Tag.ALIAS, alias(name)],
         [asset.Tag.RETURN_TYPE, asset.ReturnType.ALL]]));
       await this.requireUnlocked();
-      return rows[0].get(asset.Tag.SECRET) as Uint8Array;
+      if (!rows || rows.length === 0) return undefined;
+      const secret = rows[0].get(asset.Tag.SECRET);
+      return secret instanceof Uint8Array ? secret : undefined;
     } catch (error) {
       if ((error as BusinessError).code === 24000002) return undefined;
       throw new Error('无法读取 T3 Connect 安全存储，请解锁设备后重试');
@@ -74,16 +97,21 @@ class ChunkedAssetStore {
   }
 
   private manifest(value: Uint8Array): CloudAssetManifest {
-    const parsed = JSON.parse(new util.TextDecoder().decodeToString(value)) as CloudAssetManifest;
-    if (parsed.version !== 1 || !Number.isSafeInteger(parsed.generation) || parsed.generation < 1 ||
+    let parsed: CloudAssetManifest;
+    try {
+      parsed = JSON.parse(new util.TextDecoder().decodeToString(value)) as CloudAssetManifest;
+    } catch (_) {
+      throw new CloudAssetCorruptError(this.label + '存储清单无效');
+    }
+    if (!parsed || parsed.version !== 1 || !Number.isSafeInteger(parsed.generation) || parsed.generation < 1 ||
       !Number.isSafeInteger(parsed.chunks) || parsed.chunks < 1 || parsed.chunks > 84 ||
       !Number.isSafeInteger(parsed.bytes) || parsed.bytes < 1 || parsed.bytes > CLOUD_RECORD_LIMIT) {
-      throw new Error(this.label + '存储清单无效');
+      throw new CloudAssetCorruptError(this.label + '存储清单无效');
     }
     return parsed;
   }
 
-  async loadObject(): Promise<Object | undefined> {
+  private async loadObjectUnlocked(): Promise<Object | undefined> {
     const encoded = await this.read(this.manifestAlias);
     if (!encoded) return undefined;
     const manifest = this.manifest(encoded);
@@ -91,21 +119,28 @@ class ChunkedAssetStore {
     let length = 0;
     for (let index = 0; index < manifest.chunks; index++) {
       const part = await this.read(this.prefix + manifest.generation + '-' + index);
-      if (!part) throw new Error(this.label + '存储分片缺失');
+      if (!part) throw new CloudAssetCorruptError(this.label + '存储分片缺失');
       parts.push(part); length += part.length;
     }
-    if (length !== manifest.bytes) throw new Error(this.label + '存储长度不一致');
+    if (length !== manifest.bytes) throw new CloudAssetCorruptError(this.label + '存储长度不一致');
     const joined = new Uint8Array(length);
     let offset = 0;
     for (const part of parts) { joined.set(part, offset); offset += part.length; }
-    return JSON.parse(new util.TextDecoder().decodeToString(joined)) as Object;
+    try {
+      return JSON.parse(new util.TextDecoder().decodeToString(joined)) as Object;
+    } catch (_) {
+      throw new CloudAssetCorruptError(this.label + '存储内容无效');
+    }
   }
 
-  async saveObject(value: Object): Promise<void> {
+  private async saveObjectUnlocked(value: Object): Promise<void> {
     const bytes = new util.TextEncoder().encodeInto(JSON.stringify(value));
     if (bytes.length > CLOUD_RECORD_LIMIT) throw new Error(this.label + '记录过大，未保存');
     const old = await this.read(this.manifestAlias);
-    const previous = old ? this.manifest(old) : undefined;
+    let previous: CloudAssetManifest | undefined = undefined;
+    if (old) {
+      try { previous = this.manifest(old); } catch (_) { previous = undefined; }
+    }
     const generation = (previous?.generation || 0) + 1;
     const count = Math.ceil(bytes.length / CLOUD_CHUNK_BYTES);
     const written: string[] = [];
@@ -131,17 +166,55 @@ class ChunkedAssetStore {
     }
   }
 
-  async clear(): Promise<void> {
+  private async clearUnlocked(): Promise<void> {
     const encoded = await this.read(this.manifestAlias);
+    let previous: CloudAssetManifest | undefined = undefined;
     if (encoded) {
-      const manifest = this.manifest(encoded);
-      await this.remove(this.manifestAlias);
-      for (let index = 0; index < manifest.chunks; index++) {
-        try { await this.remove(this.prefix + manifest.generation + '-' + index); } catch (_) {}
-      }
-      return;
+      try { previous = this.manifest(encoded); } catch (_) { previous = undefined; }
     }
     await this.remove(this.manifestAlias);
+    if (previous) {
+      for (let index = 0; index < previous.chunks; index++) {
+        try { await this.remove(this.prefix + previous.generation + '-' + index); } catch (_) {}
+      }
+    }
+  }
+
+  async loadObject(): Promise<Object | undefined> {
+    return runAssetSerialized<Object | undefined>(this.manifestAlias,
+      (): Promise<Object | undefined> => this.loadObjectUnlocked());
+  }
+
+  async loadValidated<T>(validate: (raw: Object) => T, clearOnCorrupt: boolean = false): Promise<T | undefined> {
+    return runAssetSerialized<T | undefined>(this.manifestAlias, async (): Promise<T | undefined> => {
+      try {
+        const raw = await this.loadObjectUnlocked();
+        if (!raw) return undefined;
+        try {
+          return validate(raw);
+        } catch (error) {
+          if (clearOnCorrupt) {
+            try { await this.clearUnlocked(); } catch (_) {}
+            return undefined;
+          }
+          throw error as Error;
+        }
+      } catch (error) {
+        if (clearOnCorrupt && error instanceof CloudAssetCorruptError) {
+          try { await this.clearUnlocked(); } catch (_) {}
+          return undefined;
+        }
+        throw error as Error;
+      }
+    });
+  }
+
+  async saveObject(value: Object): Promise<void> {
+    return runAssetSerialized<void>(this.manifestAlias, (): Promise<void> => this.saveObjectUnlocked(value));
+  }
+
+  async clear(): Promise<void> {
+    return runAssetSerialized<void>(this.manifestAlias, (): Promise<void> => this.clearUnlocked());
   }
 }
 
@@ -150,8 +223,8 @@ export class CloudSessionStore {
     't3-cloud-account-manifest-v1', 't3-cloud-account-session-', 'T3 Connect 账号');
 
   async load(): Promise<CloudAccountSession | undefined> {
-    const value = await this.store.loadObject();
-    return value ? cloudAccountSession(value) : undefined;
+    return this.store.loadValidated<CloudAccountSession>(
+      (raw: Object): CloudAccountSession => cloudAccountSession(raw), false);
   }
 
   async save(value: CloudAccountSession): Promise<void> {
@@ -169,23 +242,25 @@ export class PendingSsoStore {
   private legacy: SessionStore<PendingSsoSignIn> = new SessionStore<PendingSsoSignIn>('t3-cloud-pending-sso-v1');
 
   async load(): Promise<PendingSsoSignIn | undefined> {
-    let raw = await this.store.loadObject();
-    if (!raw) {
+    let checked = await this.store.loadValidated<PendingSsoSignIn>(
+      (raw: Object): PendingSsoSignIn => pendingSsoSignIn(raw), true);
+    if (!checked) {
       const legacy = await this.legacy.load();
-      if (legacy) raw = legacy as Object;
-    }
-    if (!raw) return undefined;
-    try {
-      const checked = pendingSsoSignIn(raw);
-      if (Date.now() - checked.createdAt > PENDING_SSO_MAX_AGE_MS) {
-        await this.clear();
-        return undefined;
+      if (legacy) {
+        try {
+          checked = pendingSsoSignIn(legacy as Object);
+        } catch (_) {
+          try { await this.legacy.clear(); } catch (_) {}
+          return undefined;
+        }
       }
-      return checked;
-    } catch (_) {
+    }
+    if (!checked) return undefined;
+    if (Date.now() - checked.createdAt > PENDING_SSO_MAX_AGE_MS) {
       await this.clear();
       return undefined;
     }
+    return checked;
   }
 
   async save(value: PendingSsoSignIn): Promise<void> {
@@ -205,10 +280,17 @@ export class RelayTokenStore {
   private legacy: SessionStore<RelayTokenCache> = new SessionStore<RelayTokenCache>('t3-cloud-relay-token-v1');
 
   async load(): Promise<RelayTokenCache | undefined> {
-    const raw = await this.store.loadObject();
-    if (raw) return relayTokenCache(raw);
+    const current = await this.store.loadValidated<RelayTokenCache>(
+      (raw: Object): RelayTokenCache => relayTokenCache(raw), true);
+    if (current) return current;
     const legacy = await this.legacy.load();
-    return legacy ? relayTokenCache(legacy as Object) : undefined;
+    if (!legacy) return undefined;
+    try {
+      return relayTokenCache(legacy as Object);
+    } catch (_) {
+      try { await this.legacy.clear(); } catch (_) {}
+      return undefined;
+    }
   }
 
   async save(value: RelayTokenCache): Promise<void> {
@@ -237,10 +319,18 @@ function environmentTokenChunkStore(environmentId: string): ChunkedAssetStore {
 
 export class CloudEnvironmentTokenStore {
   async load(environmentId: string): Promise<CloudEnvironmentToken | undefined> {
-    const raw = await environmentTokenChunkStore(environmentId).loadObject();
-    if (raw) return cloudEnvironmentToken(raw);
-    const legacy = await new SessionStore<CloudEnvironmentToken>(legacyEnvironmentAlias(environmentId)).load();
-    return legacy ? cloudEnvironmentToken(legacy as Object) : undefined;
+    const current = await environmentTokenChunkStore(environmentId).loadValidated<CloudEnvironmentToken>(
+      (raw: Object): CloudEnvironmentToken => cloudEnvironmentToken(raw), true);
+    if (current) return current;
+    const legacyStore = new SessionStore<CloudEnvironmentToken>(legacyEnvironmentAlias(environmentId));
+    const legacy = await legacyStore.load();
+    if (!legacy) return undefined;
+    try {
+      return cloudEnvironmentToken(legacy as Object);
+    } catch (_) {
+      try { await legacyStore.clear(); } catch (_) {}
+      return undefined;
+    }
   }
 
   async save(value: CloudEnvironmentToken): Promise<void> {

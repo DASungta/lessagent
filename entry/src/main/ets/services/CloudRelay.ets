@@ -39,6 +39,12 @@ function invalidBearer(error: RelayFailure): boolean {
 
 export type ClerkTokenReader = (forceRefresh?: boolean) => Promise<string>;
 
+interface RelayAccessFlight {
+  scopes: string[];
+  rejected: string;
+  promise: Promise<RelayTokenCache>;
+}
+
 export class CloudRelay {
   readonly relayUrl: string;
   private config: CloudConfig;
@@ -47,6 +53,8 @@ export class CloudRelay {
   private active: () => boolean;
   private signer: DpopSigner;
   private tokens: RelayTokenStore;
+  private cachedToken: RelayTokenCache | undefined = undefined;
+  private inFlight: RelayAccessFlight[] = [];
 
   constructor(config: CloudConfig, accountId: string, readClerkToken: ClerkTokenReader,
     active: () => boolean, signer: DpopSigner, tokens: RelayTokenStore = new RelayTokenStore()) {
@@ -63,7 +71,8 @@ export class CloudRelay {
     return this.relayUrl + path;
   }
 
-  private async exchange(scopes: string[], forceClerkRefresh: boolean = false, retryClerk: boolean = true): Promise<RelayTokenCache> {
+  private async exchange(scopes: string[], forceClerkRefresh: boolean = false, retryClerk: boolean = true,
+    rejected: string = ''): Promise<RelayTokenCache> {
     this.assertActive();
     const subjectToken = await this.readClerkToken(forceClerkRefresh);
     this.assertActive();
@@ -86,7 +95,7 @@ export class CloudRelay {
       if (error instanceof CloudHttpFailure) {
         const parsed = failure(error);
         if (retryClerk && invalidBearer(parsed)) {
-          return this.exchange(scopes, true, false);
+          return this.exchange(scopes, true, false, rejected);
         }
         throw parsed;
       }
@@ -103,20 +112,92 @@ export class CloudRelay {
       accessToken: token.accessToken,
       expiresAtMillis: Date.now() + token.expiresIn * 1000
     };
-    try { await this.tokens.save(cache); } catch (_) {}
+    const keepExisting = this.cachedToken !== undefined &&
+      this.cachedToken.accessToken !== rejected &&
+      relayTokenMatches(this.cachedToken, this.accountId, 't3-mobile', this.relayUrl,
+        cache.thumbprint, cache.scopes, Date.now()) &&
+      this.cachedToken.scopes.length > cache.scopes.length;
+    if (!keepExisting) {
+      this.cachedToken = cache;
+      try { await this.tokens.save(cache); } catch (_) {}
+    }
     return cache;
+  }
+
+  private async loadCachedToken(): Promise<RelayTokenCache | undefined> {
+    try {
+      return await this.tokens.load();
+    } catch (error) {
+      const err = error instanceof Error ? error : new Error('T3 Connect 中继令牌缓存读取失败');
+      if (err.message.includes('解锁')) throw err;
+      try { await this.tokens.clear(); } catch (_) {}
+      return undefined;
+    }
+  }
+
+  private async resolveAccess(scopes: string[], rejected: string): Promise<RelayTokenCache> {
+    this.assertActive();
+    const thumbprint = await this.signer.thumbprint();
+    if (rejected && this.cachedToken && this.cachedToken.accessToken === rejected) {
+      this.cachedToken = undefined;
+    }
+    if (this.cachedToken && this.cachedToken.accessToken !== rejected &&
+      relayTokenMatches(this.cachedToken, this.accountId, 't3-mobile', this.relayUrl, thumbprint, scopes, Date.now())) {
+      return this.cachedToken;
+    }
+    const cached = await this.loadCachedToken();
+    if (cached && cached.accessToken !== rejected &&
+      relayTokenMatches(cached, this.accountId, 't3-mobile', this.relayUrl, thumbprint, scopes, Date.now())) {
+      this.cachedToken = cached;
+      return cached;
+    }
+    if (rejected) {
+      this.cachedToken = undefined;
+      try { await this.tokens.clear(); } catch (_) {}
+    }
+    return this.exchange(scopes, !!rejected, true, rejected);
+  }
+
+  private findInFlight(scopes: string[], rejected: string): RelayAccessFlight | undefined {
+    for (const flight of this.inFlight) {
+      if (!scopes.every((scope: string) => flight.scopes.includes(scope))) continue;
+      if (!rejected || flight.rejected === rejected) return flight;
+    }
+    return undefined;
   }
 
   private async access(scopes: string[], rejected?: string): Promise<RelayTokenCache> {
     this.assertActive();
-    const thumbprint = await this.signer.thumbprint();
-    const cached = await this.tokens.load();
-    if (cached && cached.accessToken !== rejected &&
-      relayTokenMatches(cached, this.accountId, 't3-mobile', this.relayUrl, thumbprint, scopes, Date.now())) {
-      return cached;
+    const rejectedToken = rejected || '';
+    const existing = this.findInFlight(scopes, rejectedToken);
+    if (existing) {
+      const token = await existing.promise;
+      this.assertActive();
+      return token;
     }
-    if (rejected) { try { await this.tokens.clear(); } catch (_) {} }
-    return this.exchange(scopes, !!rejected, true);
+    let finished = false;
+    let flight: RelayAccessFlight | undefined = undefined;
+    const task = (async (): Promise<RelayTokenCache> => {
+      try {
+        return await this.resolveAccess(scopes, rejectedToken);
+      } finally {
+        finished = true;
+        if (flight) {
+          const idx = this.inFlight.indexOf(flight);
+          if (idx >= 0) this.inFlight.splice(idx, 1);
+        }
+      }
+    })();
+    if (!finished) {
+      const created: RelayAccessFlight = {
+        scopes: scopes.slice(),
+        rejected: rejectedToken,
+        promise: task
+      };
+      flight = created;
+      this.inFlight.push(created);
+    }
+    return task;
   }
 
   private async request(method: http.RequestMethod, path: string, scopes: string[],
@@ -226,6 +307,7 @@ export class CloudRelay {
   }
 
   async resetTokenCache(): Promise<void> {
+    this.cachedToken = undefined;
     await this.tokens.clear();
   }
 }

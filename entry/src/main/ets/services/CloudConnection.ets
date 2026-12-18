@@ -46,10 +46,21 @@ export class CloudEnvironmentTransport {
     return this.token ? this.token.expiresAt : 0;
   }
 
+  private async loadStoredToken(): Promise<CloudEnvironmentToken | undefined> {
+    try {
+      return await this.store.load(this.environmentId);
+    } catch (error) {
+      const err = error instanceof Error ? error : new Error('T3 Connect 环境令牌缓存读取失败');
+      if (err.message.includes('解锁')) throw err;
+      try { await this.store.clear(this.environmentId); } catch (_) {}
+      return undefined;
+    }
+  }
+
   private async cachedToken(): Promise<CloudEnvironmentToken | undefined> {
     this.assertActive();
     const thumbprint = await this.signer.thumbprint();
-    const cached = this.token || await this.store.load(this.environmentId);
+    const cached = this.token || await this.loadStoredToken();
     if (cached && cached.accountId === this.accountId && cached.environmentId === this.environmentId &&
       cached.thumbprint === thumbprint && cached.expiresAt > Date.now() + refreshSkew()) {
       this.token = cached;
@@ -125,7 +136,7 @@ export class CloudEnvironmentTransport {
     if (force) this.bootstrap = undefined;
     const thumbprint = await this.signer.thumbprint();
     if (!force) {
-      const cached = this.token || await this.store.load(this.environmentId);
+      const cached = this.token || await this.loadStoredToken();
       if (cached && cached.accountId === this.accountId && cached.environmentId === this.environmentId &&
         cached.thumbprint === thumbprint && cached.expiresAt > Date.now() + refreshSkew()) {
         this.token = cached;

@@ -164,3 +164,103 @@ test('relay invalid_bearer on DPoP request invalidates old token and retries onc
   assert.equal(exchanges, 2);
   assert.equal(statusCalls, 2);
 });
+
+test('relay deduplicates concurrent token exchanges across parallel status and connect calls', async () => {
+  let exchanges = 0;
+  const env2 = { ...environment, environmentId: 'env-2', label: 'Desktop' };
+  const { relay, store } = await load(async (url) => {
+    if (url.endsWith('/v1/client/dpop-token')) {
+      exchanges++;
+      await new Promise(resolve => setTimeout(resolve, 15));
+      return { value: { access_token: 'DPOP_SHARED_' + exchanges, token_type: 'DPoP',
+        issued_token_type: 'urn:ietf:params:oauth:token-type:access_token', expires_in: 300,
+        scope: 'environment:status environment:connect' } };
+    }
+    if (url.endsWith('/env-1/status')) {
+      return { value: { ...environment, status: 'online', checkedAt: '2026-01-01T00:00:01.000Z' } };
+    }
+    if (url.endsWith('/env-2/status')) {
+      return { value: { ...env2, status: 'online', checkedAt: '2026-01-01T00:00:01.000Z' } };
+    }
+    if (url.endsWith('/env-1/connect')) {
+      return { value: { environmentId: 'env-1', endpoint, credential: 'CRED_1',
+        expiresAt: '2030-01-01T00:00:00.000Z' } };
+    }
+    throw Error('unexpected ' + url);
+  });
+
+  const [s1, s2, c1] = await Promise.all([
+    relay.status(environment),
+    relay.status(env2),
+    relay.connect('env-1', 'device-1')
+  ]);
+  assert.equal(s1.status, 'online');
+  assert.equal(s2.status, 'online');
+  assert.equal(c1.credential, 'CRED_1');
+  assert.equal(exchanges, 1);
+  assert.equal(store.value.accessToken, 'DPOP_SHARED_1');
+});
+
+test('relay recovers from corrupted token cache errors by clearing and re-exchanging while preserving lock errors', async () => {
+  let exchanges = 0;
+  let cleared = 0;
+  let loadMode = 'corrupt';
+  const { relay, store } = await load(async (url) => {
+    if (url.endsWith('/v1/client/dpop-token')) {
+      exchanges++;
+      return { value: { access_token: 'DPOP_RECOVERED', token_type: 'DPoP',
+        issued_token_type: 'urn:ietf:params:oauth:token-type:access_token', expires_in: 300,
+        scope: 'environment:status environment:connect' } };
+    }
+    if (url.endsWith('/status')) {
+      return { value: { ...environment, status: 'online', checkedAt: '2026-01-01T00:00:01.000Z' } };
+    }
+    throw Error('unexpected ' + url);
+  });
+  store.load = async () => {
+    if (loadMode === 'corrupt') throw new Error('T3 Connect 中继令牌存储分片缺失');
+    if (loadMode === 'locked') throw new Error('请解锁设备后访问 T3 Connect 安全存储');
+    return store.value;
+  };
+  const origClear = store.clear.bind(store);
+  store.clear = async () => { cleared++; return origClear(); };
+
+  assert.equal((await relay.status(environment)).status, 'online');
+  assert.equal(cleared, 1);
+  assert.equal(exchanges, 1);
+  assert.equal(store.value.accessToken, 'DPOP_RECOVERED');
+
+  await relay.resetTokenCache();
+  loadMode = 'locked';
+  await assert.rejects(relay.status(environment), /解锁/);
+  assert.equal(cleared, 2);
+});
+
+test('relay coalesces concurrent 401 invalid_bearer refreshes into one token exchange', async () => {
+  let exchanges = 0;
+  const env2 = { ...environment, environmentId: 'env-2', label: 'Desktop' };
+  const { relay } = await load(async (url, method, headers) => {
+    if (url.endsWith('/v1/client/dpop-token')) {
+      exchanges++;
+      await new Promise(resolve => setTimeout(resolve, 15));
+      return { value: { access_token: 'TOKEN_' + exchanges, token_type: 'DPoP',
+        issued_token_type: 'urn:ietf:params:oauth:token-type:access_token', expires_in: 300,
+        scope: 'environment:status environment:connect' } };
+    }
+    if (headers.Authorization === 'DPoP TOKEN_1') {
+      return { error: { status: 401, value: { code: 'auth_invalid', reason: 'invalid_bearer', traceId: 't' } } };
+    }
+    if (url.endsWith('/env-1/status')) {
+      return { value: { ...environment, status: 'online', checkedAt: '2026-01-01T00:00:01.000Z' } };
+    }
+    if (url.endsWith('/env-2/status')) {
+      return { value: { ...env2, status: 'online', checkedAt: '2026-01-01T00:00:01.000Z' } };
+    }
+    throw Error('unexpected ' + url);
+  });
+
+  const [r1, r2] = await Promise.all([relay.status(environment), relay.status(env2)]);
+  assert.equal(r1.status, 'online');
+  assert.equal(r2.status, 'online');
+  assert.equal(exchanges, 2);
+});

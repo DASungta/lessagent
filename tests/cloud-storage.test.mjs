@@ -12,6 +12,10 @@ async function setup() {
   let locked = false;
   let failWrite = '';
   let failRead = '';
+  let asyncYield = false;
+  const yieldTick = async () => {
+    if (asyncYield) await new Promise(resolve => setImmediate(resolve));
+  };
   const decodeKey = value => new TextDecoder().decode(value);
   const asset = {
     Tag: { ALIAS: 'alias', SECRET: 'secret', RETURN_TYPE: 'return', ACCESSIBILITY: 'accessibility', CONFLICT_RESOLUTION: 'conflict' },
@@ -19,6 +23,7 @@ async function setup() {
     Accessibility: { DEVICE_UNLOCKED: 'unlocked' },
     ConflictResolution: { OVERWRITE: 'overwrite' },
     async add(tags) {
+      await yieldTick();
       const name = decodeKey(tags.get('alias'));
       const secret = new Uint8Array(tags.get('secret'));
       if (secret.length > 1024) throw Error('HarmonyOS Asset secret limit exceeded: ' + secret.length);
@@ -26,12 +31,14 @@ async function setup() {
       records.set(name, secret);
     },
     async query(tags) {
+      await yieldTick();
       const name = decodeKey(tags.get('alias'));
       if (failRead && name.includes(failRead)) throw Error('read');
       if (!records.has(name)) throw Object.assign(Error('missing'), { code: 24000002 });
       return [new Map([['secret', new Uint8Array(records.get(name))]])];
     },
     async remove(tags) {
+      await yieldTick();
       const name = decodeKey(tags.get('alias'));
       if (!records.delete(name)) throw Object.assign(Error('missing'), { code: 24000002 });
     }
@@ -62,10 +69,12 @@ async function setup() {
     ssoStore: new module.PendingSsoStore(),
     relayStore: new module.RelayTokenStore(),
     envStore: new module.CloudEnvironmentTokenStore(),
+    RelayTokenStore: module.RelayTokenStore,
     records,
     setLocked: value => locked = value,
     setFailWrite: value => failWrite = value,
-    setFailRead: value => failRead = value
+    setFailRead: value => failRead = value,
+    setAsyncYield: value => asyncYield = value
   };
 }
 
@@ -187,6 +196,105 @@ test('RelayTokenStore persists >1024-byte relay DPoP tokens across Asset chunks 
   assert.equal((await s.relayStore.load()).accessToken, cache.accessToken);
   await s.relayStore.clear();
   assert.equal(await s.relayStore.load(), undefined);
+});
+
+test('ChunkedAssetStore serializes concurrent saves, reads, and clears across store instances without chunk corruption', async () => {
+  const s = await setup();
+  s.setAsyncYield(true);
+  const relayCache = (tag) => ({
+    accountId: 'user_31example',
+    clientId: 't3-mobile',
+    relayUrl: 'https://relay.t3.codes',
+    thumbprint: 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde',
+    scopes: [cloud.RELAY_STATUS_SCOPE, cloud.RELAY_CONNECT_SCOPE],
+    accessToken: 'eyJ_' + tag + '_' + tag.repeat(1500),
+    expiresAtMillis: Date.now() + 600000
+  });
+  const secondRelayStore = new s.RelayTokenStore();
+
+  // Interleaved concurrent saves from multiple instances + concurrent reads must never fail readback or drop active chunks
+  await Promise.all([
+    s.relayStore.save(relayCache('A')),
+    secondRelayStore.save(relayCache('B')),
+    s.relayStore.load(),
+    secondRelayStore.save(relayCache('C')),
+    s.relayStore.load()
+  ]);
+  const loaded = await s.relayStore.load();
+  assert.ok(loaded);
+  assert.ok(['A', 'B', 'C'].some(tag => loaded.accessToken === relayCache(tag).accessToken));
+  const manifest = JSON.parse(new TextDecoder().decode(s.records.get('t3-cloud-relay-token-v2-manifest')));
+  for (let i = 0; i < manifest.chunks; i++) {
+    assert.ok(s.records.has('t3-cloud-relay-token-v2-' + manifest.generation + '-' + i));
+  }
+
+  // Concurrent clear + save must not delete newly written generation-1 chunks
+  await Promise.all([
+    s.relayStore.clear(),
+    secondRelayStore.save(relayCache('D'))
+  ]);
+  const afterClearAndSave = await s.relayStore.load();
+  assert.equal(afterClearAndSave?.accessToken, relayCache('D').accessToken);
+});
+
+test('disposable token caches self-heal missing chunks and corrupt manifests while preserving lock errors', async () => {
+  const s = await setup();
+  const relayCache = (tag) => ({
+    accountId: 'user_31example',
+    clientId: 't3-mobile',
+    relayUrl: 'https://relay.t3.codes',
+    thumbprint: 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde',
+    scopes: [cloud.RELAY_STATUS_SCOPE, cloud.RELAY_CONNECT_SCOPE],
+    accessToken: 'eyJ_' + tag.repeat(1500),
+    expiresAtMillis: Date.now() + 600000
+  });
+  await s.relayStore.save(relayCache('X'));
+
+  // Locked screen or transient asset read error must reject without wiping stored relay token
+  s.setLocked(true);
+  await assert.rejects(s.relayStore.load(), /解锁/);
+  s.setLocked(false);
+  s.setFailRead('t3-cloud-relay-token-v2-1-0');
+  await assert.rejects(s.relayStore.load(), /解锁/);
+  s.setFailRead('');
+  assert.equal((await s.relayStore.load())?.accessToken, relayCache('X').accessToken);
+
+  // Missing chunk (24000002) clears the dangling manifest and returns undefined so callers can re-exchange
+  s.records.delete('t3-cloud-relay-token-v2-1-0');
+  assert.equal(await s.relayStore.load(), undefined);
+  assert.equal(s.records.has('t3-cloud-relay-token-v2-manifest'), false);
+  assert.equal(s.records.has('t3-cloud-relay-token-v2-1-1'), false);
+
+  // Corrupt manifest JSON also self-heals on load, clear, and overwrite
+  s.records.set('t3-cloud-relay-token-v2-manifest', new TextEncoder().encode('{broken'));
+  assert.equal(await s.relayStore.load(), undefined);
+  assert.equal(s.records.has('t3-cloud-relay-token-v2-manifest'), false);
+
+  s.records.set('t3-cloud-relay-token-v2-manifest', new TextEncoder().encode('{broken'));
+  await s.relayStore.save(relayCache('Y'));
+  assert.equal((await s.relayStore.load())?.accessToken, relayCache('Y').accessToken);
+
+  // CloudEnvironmentTokenStore self-heals missing chunks too
+  const envToken = {
+    environmentId: 'env-corrupt-1',
+    accountId: 'user_31example',
+    label: 'Mac',
+    endpoint: {
+      httpBaseUrl: 'https://prod-env.t3coderelay.com',
+      wsBaseUrl: 'wss://prod-env.t3coderelay.com/ws',
+      providerKind: 'cloudflare_tunnel'
+    },
+    accessToken: 'eyJ' + 'E'.repeat(1600),
+    expiresAt: Date.now() + 300000,
+    thumbprint: 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde'
+  };
+  await s.envStore.save(envToken);
+  const envChunkKey = [...s.records.keys()].find(name => name.startsWith('t3-ce-c-') && name.endsWith('-0'));
+  assert.ok(envChunkKey);
+  s.records.delete(envChunkKey);
+  assert.equal(await s.envStore.load(envToken.environmentId), undefined);
+  await s.envStore.save(envToken);
+  assert.equal((await s.envStore.load(envToken.environmentId))?.accessToken, envToken.accessToken);
 });
 
 test('#42311: ConnectDevicesSeenStore persists watermarks atomically, validates values, and caps at 200 entries', async () => {
