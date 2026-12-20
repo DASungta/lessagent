@@ -50,10 +50,36 @@ function releaseSigningPlugin(): HvigorPlugin {
   };
 }
 
+function unsignedDebugPlugin(): HvigorPlugin {
+  return {
+    pluginId: 't3UnsignedDebugPlugin',
+    apply(node: HvigorNode): void {
+      if (readEnv('T3_UNSIGNED_DEBUG') !== '1') {
+        return;
+      }
+      hvigor.nodesEvaluated(() => {
+        const appContext = node.getContext(OhosPluginId.OHOS_APP_PLUGIN) as OhosAppContext | undefined;
+        if (!appContext) return;
+        const opt = appContext.getBuildProfileOpt();
+        const products = opt.app.products || [];
+        for (const product of products) {
+          if (product.name === 'default') {
+            delete product.signingConfig;
+          }
+        }
+        appContext.setBuildProfileOpt(opt);
+      });
+    }
+  };
+}
+
 function debugProfileOverridePlugin(): HvigorPlugin {
   return {
     pluginId: 't3DebugProfileOverridePlugin',
     apply(node: HvigorNode): void {
+      if (readEnv('T3_UNSIGNED_DEBUG') === '1') {
+        return;
+      }
       const profile = readEnv('T3_DEBUG_PROFILE_PATH');
       if (!profile) {
         return;
@@ -76,5 +102,5 @@ function debugProfileOverridePlugin(): HvigorPlugin {
 
 export default {
   system: appTasks,
-  plugins: [releaseSigningPlugin(), debugProfileOverridePlugin()]
+  plugins: [releaseSigningPlugin(), unsignedDebugPlugin(), debugProfileOverridePlugin()]
 };

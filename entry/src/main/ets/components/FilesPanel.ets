@@ -844,10 +844,8 @@ export struct FilesPanel {
                 if (this.mediaBusy) return;
                 if (result === SaveButtonOnClickResult.SUCCESS) {
                   void this.saveMediaToGallery(true);
-                } else if (result === SaveButtonOnClickResult.CANCELED_BY_USER) {
-                  this.reportStatus('已取消保存');
                 } else {
-                  void this.saveMediaToGallery(false);
+                  this.reportStatus('未授予临时保存权限或已取消，可改用“保存到文件”');
                 }
               })
           }.layoutWeight(1)

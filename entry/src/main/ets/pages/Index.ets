@@ -9077,10 +9077,8 @@ struct Index {
                           if (this.busy) return;
                           if (result === SaveButtonOnClickResult.SUCCESS) {
                             void this.saveAttachmentToGallery(true);
-                          } else if (result === SaveButtonOnClickResult.CANCELED_BY_USER) {
-                            this.attachmentStatus = '已取消保存';
                           } else {
-                            void this.saveAttachmentToGallery(false);
+                            this.attachmentStatus = '未授予临时保存权限或已取消，可改用“保存到文件”';
                           }
                         })
                     }.layoutWeight(1)
@@ -9330,10 +9328,8 @@ struct Index {
                           if (this.markdownImageBusy) return;
                           if (result === SaveButtonOnClickResult.SUCCESS) {
                             void this.saveMarkdownMediaToGallery(true);
-                          } else if (result === SaveButtonOnClickResult.CANCELED_BY_USER) {
-                            this.markdownImageStatus = '已取消保存';
                           } else {
-                            void this.saveMarkdownMediaToGallery(false);
+                            this.markdownImageStatus = '未授予临时保存权限或已取消，可改用“保存到文件”';
                           }
                         })
                     }.layoutWeight(1)
