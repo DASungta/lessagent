@@ -1,0 +1,859 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import {
+  compile,
+  data,
+  filesUrl,
+  projectsUrl,
+  r5Url,
+  threadRepositoriesUrl
+} from './load-core.mjs';
+
+const Files = await import(filesUrl);
+const TR = await import(threadRepositoriesUrl);
+const R5 = await import(r5Url);
+
+// ---------------------------------------------------------------------------
+// 1. P0-12: Files.ts — 4096 deep paths, edge whitespace, traversal/ctrl guard, platform backslashes
+// ---------------------------------------------------------------------------
+
+test('P0-12 Files.ts: supports 4096-char deep paths, preserves edge spaces, rejects >4096 / traversal / control chars', () => {
+  assert.equal(Files.FILE_PATH_MAX_LENGTH, 4096);
+
+  // Build exact 4096-char relative & absolute paths (> old 1024/2048 caps)
+  const deepRelDir = 'd/'.repeat(1500); // 3000 chars
+  const deepRel4096 = deepRelDir + 'f'.repeat(4096 - deepRelDir.length);
+  assert.equal(deepRel4096.length, 4096);
+  const deepRel4097 = deepRel4096 + 'x';
+  assert.equal(deepRel4097.length, 4097);
+
+  const deepAbs4096 = '/' + 'a/'.repeat(1500) + 'b'.repeat(4096 - 1 - 3000);
+  assert.equal(deepAbs4096.length, 4096);
+  const deepAbs4097 = deepAbs4096 + 'x';
+
+  // workspaceEntries: accepts 4096, rejects 4097, preserves edge whitespace, rejects traversal/abs/ctrl
+  const entries = Files.workspaceEntries({
+    entries: [
+      { path: deepRel4096, kind: 'file' },
+      { path: ' leading / trailing.ts ', kind: 'file' },
+      { path: deepRel4097, kind: 'file' },
+      { path: '../escape.ts', kind: 'file' },
+      { path: 'a/./b.ts', kind: 'file' },
+      { path: '/abs/file.ts', kind: 'file' },
+      { path: 'bad\x7fdel.ts', kind: 'file' },
+      { path: 'bad\x00nul.ts', kind: 'file' }
+    ]
+  });
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0].path, deepRel4096);
+  assert.equal(entries[1].path, ' leading / trailing.ts ');
+  assert.equal(entries[1].name, ' trailing.ts ');
+
+  // workspaceFile: accepts 4096, preserves edge spaces, rejects >4096 and DEL (0x7f)
+  const wf = Files.workspaceFile({ relativePath: deepRel4096, contents: 'ok', byteLength: 2 });
+  assert.equal(wf.relativePath, deepRel4096);
+  const wfSpace = Files.workspaceFile({ relativePath: ' dir / notes.md ', contents: 'hi', byteLength: 2 });
+  assert.equal(wfSpace.relativePath, ' dir / notes.md ');
+  assert.throws(() => Files.workspaceFile({ relativePath: deepRel4097, contents: '', byteLength: 0 }));
+  assert.throws(() => Files.workspaceFile({ relativePath: 'a\x7fb.ts', contents: '', byteLength: 0 }));
+
+  // fileMetadataInput: accepts 4096 and edge spaces, rejects 4097 / blank / ctrl
+  assert.deepEqual(Files.fileMetadataInput(deepAbs4096), { paths: [deepAbs4096] });
+  assert.deepEqual(Files.fileMetadataInput(' /work/space dir /file.md '), { paths: [' /work/space dir /file.md '] });
+  assert.throws(() => Files.fileMetadataInput(deepAbs4097));
+  assert.throws(() => Files.fileMetadataInput('   '));
+  assert.throws(() => Files.fileMetadataInput('/work/bad\x7f'));
+
+  // readFileInput: preserves cwd & relativePath spaces up to 4096, rejects >4096 / blank cwd / ctrl
+  assert.deepEqual(Files.readFileInput('/work/repo ', deepRel4096), { cwd: '/work/repo ', relativePath: deepRel4096 });
+  assert.deepEqual(Files.readFileInput(' /work/repo ', ' notes.md '), { cwd: ' /work/repo ', relativePath: ' notes.md ' });
+  assert.throws(() => Files.readFileInput('/work/repo', deepRel4097));
+  assert.throws(() => Files.readFileInput(deepAbs4097, 'a.ts'));
+  assert.throws(() => Files.readFileInput('/work/repo', 'bad\x7f.ts'));
+  assert.throws(() => Files.readFileInput('/work/bad\x00', 'a.ts'));
+
+  // writeFileInput: preserves spaces up to 4096, rejects traversal/absolute/home/ctrl/>4096
+  assert.deepEqual(Files.writeFileInput('/work/repo ', ' dir / note.md ', 'hello'), {
+    cwd: '/work/repo ',
+    relativePath: ' dir / note.md ',
+    contents: 'hello'
+  });
+  assert.deepEqual(Files.writeFileInput('/work/repo', deepRel4096, ''), {
+    cwd: '/work/repo',
+    relativePath: deepRel4096,
+    contents: ''
+  });
+  assert.throws(() => Files.writeFileInput('/work/repo', deepRel4097, 'x'));
+  assert.throws(() => Files.writeFileInput('/work/repo', '../secret.txt', 'x'));
+  assert.throws(() => Files.writeFileInput('/work/repo', 'a/./b.txt', 'x'));
+  assert.throws(() => Files.writeFileInput('/work/repo', '/etc/passwd', 'x'));
+  assert.throws(() => Files.writeFileInput('/work/repo', '~/secret.txt', 'x'));
+  assert.throws(() => Files.writeFileInput('/work/repo', 'C:\\secret.txt', 'x'));
+  assert.throws(() => Files.writeFileInput('/work/repo', 'bad\x7f.txt', 'x'));
+  assert.throws(() => Files.writeFileInput('   ', 'ok.txt', 'x'));
+
+  // listEntriesInput: preserves cwd and directoryPath spaces up to 4096
+  assert.deepEqual(Files.listEntriesInput('/work/repo ', ' sub dir '), {
+    cwd: '/work/repo ',
+    directoryPath: ' sub dir '
+  });
+  assert.throws(() => Files.listEntriesInput(deepAbs4097, ''));
+  assert.throws(() => Files.listEntriesInput('/work/repo', 'bad\x7f'));
+
+  // Asset resource helpers: lift cap from 1024 -> 4096 while preserving spaces and rejecting >4096
+  const longAssetRel = 'nested/'.repeat(250) + 'photo.png'; // 1759 chars (> 1024, < 4096)
+  const asset = Files.workspaceAssetResource('t1', '/work/repo ', longAssetRel, false);
+  assert.deepEqual(asset, { _tag: 'workspace-file', threadId: 't1', path: '/work/repo /' + longAssetRel });
+  assert.throws(() => Files.workspaceAssetResource('t1', '/work/repo', deepRel4096, false)); // cwd + '/' + 4096 > 4096
+  assert.deepEqual(
+    Files.hostOrWorkspaceAssetResource('t1', '/work/repo', deepAbs4096, false),
+    { _tag: 'media-file', threadId: 't1', path: deepAbs4096 }
+  );
+  assert.throws(() => Files.hostOrWorkspaceAssetResource('t1', '/work/repo', deepAbs4097, false));
+  assert.deepEqual(
+    Files.fullFileTextAssetResource('t1', '/work/repo', deepAbs4096),
+    { _tag: 'media-file', threadId: 't1', path: deepAbs4096, disposition: 'attachment' }
+  );
+  assert.throws(() => Files.fullFileTextAssetResource('t1', '/work/repo', deepAbs4097));
+});
+
+test('P0-12 Files.ts: platform-conditional backslash handling preserves POSIX filenames and normalizes Windows paths', () => {
+  // POSIX (darwin / linux / unspecified default): literal `\` inside filename stays intact
+  for (const plat of ['', 'darwin', 'linux']) {
+    const entries = Files.workspaceEntries({ entries: [{ path: 'src/a\\b.ts', kind: 'file' }] }, plat);
+    assert.equal(entries.length, 1, 'platform=' + plat);
+    assert.equal(entries[0].path, 'src/a\\b.ts', 'platform=' + plat);
+    assert.equal(entries[0].name, 'a\\b.ts', 'platform=' + plat);
+    assert.equal(entries[0].depth, 1, 'platform=' + plat);
+
+    const file = Files.workspaceFile({ relativePath: 'src/a\\b.ts', contents: 'x', byteLength: 1 }, plat);
+    assert.equal(file.relativePath, 'src/a\\b.ts', 'platform=' + plat);
+
+    const write = Files.writeFileInput('/repo', 'src/a\\b.ts', 'x', plat);
+    assert.equal(write.relativePath, 'src/a\\b.ts', 'platform=' + plat);
+
+    const asset = Files.workspaceAssetResource('t1', '/repo', 'src/a\\b.png', false, plat);
+    assert.equal(asset.path, '/repo/src/a\\b.png', 'platform=' + plat);
+  }
+
+  // Windows (win32 / Windows): backslashes normalize to `/` and `..\` traversal is rejected
+  for (const plat of ['win32', 'Windows']) {
+    const entries = Files.workspaceEntries({
+      entries: [
+        { path: 'src\\sub\\app.ts', kind: 'file' },
+        { path: '.\\README.md', kind: 'file' },
+        { path: '..\\escape.ts', kind: 'file' }
+      ]
+    }, plat);
+    assert.deepEqual(entries.map((e) => ({ path: e.path, name: e.name, depth: e.depth })), [
+      { path: 'src/sub/app.ts', name: 'app.ts', depth: 2 },
+      { path: 'README.md', name: 'README.md', depth: 0 }
+    ]);
+
+    const file = Files.workspaceFile({ relativePath: 'src\\sub\\app.ts', contents: 'x', byteLength: 1 }, plat);
+    assert.equal(file.relativePath, 'src/sub/app.ts');
+
+    assert.throws(() => Files.writeFileInput('C:\\repo', '..\\escape.ts', 'x', plat));
+    assert.throws(() => Files.workspaceAssetResource('t1', 'C:/repo', '..\\escape.png', false, plat));
+  }
+
+  // Obvious Windows drive/UNC paths are still caught even when platform is omitted
+  assert.deepEqual(Files.workspaceEntries({ entries: [{ path: 'C:\\secret\\a.ts', kind: 'file' }] }), []);
+  assert.deepEqual(Files.workspaceEntries({ entries: [{ path: '\\\\server\\share\\a.ts', kind: 'file' }] }), []);
+});
+
+// ---------------------------------------------------------------------------
+// 2. P0-12: ThreadRepositories.ts — trailing whitespace & 4096 deep paths
+// ---------------------------------------------------------------------------
+
+test('P0-12 ThreadRepositories.ts: preserves trailing spaces and 4096-char paths across all folder/task/scope paths', () => {
+  assert.equal(TR.FOLDER_PATH_MAX_LENGTH, 4096);
+
+  const deepDir = '/' + 'seg/'.repeat(900) + 'tail '; // 3606 chars (> 2048, <= 4096) with trailing space
+  assert.ok(deepDir.length > 2048 && deepDir.length <= 4096);
+  const exact4096 = '/' + 'a'.repeat(4094) + ' ';
+  assert.equal(exact4096.length, 4096);
+  const over4096 = exact4096 + 'x';
+  assert.equal(over4096.length, 4097);
+
+  // parseWorkspaceFolders preserves trailing spaces and 4096 paths, drops >4096 / blank / ctrl
+  const folders = TR.parseWorkspaceFolders({
+    folders: [
+      { name: 'api', path: '/work/hub/api ', state: 'git' },
+      { name: 'deep', path: deepDir, state: 'git' },
+      { name: 'exact', path: exact4096, state: 'plain' },
+      { name: 'too-long', path: over4096, state: 'git' },
+      { name: 'blank', path: '   ', state: 'git' },
+      { name: 'ctrl', path: '/work/bad\x7f', state: 'git' }
+    ]
+  });
+  assert.deepEqual(folders.map((f) => f.path), ['/work/hub/api ', deepDir, exact4096]);
+
+  // parseWorkspaceScan preserves trailing spaces on workspaceRoot, folders, codeWorkspaceFile
+  const scan = TR.parseWorkspaceScan({
+    workspaceRoot: '/work/hub ',
+    isGitRepository: false,
+    codeWorkspaceFile: '/work/hub /my.code-workspace ',
+    folders: [{ path: '/work/hub /api ', name: 'api', isGitRepository: true, source: 'child' }]
+  });
+  assert.equal(scan.workspaceRoot, '/work/hub ');
+  assert.equal(scan.codeWorkspaceFile, '/work/hub /my.code-workspace ');
+  assert.equal(scan.folders[0].path, '/work/hub /api ');
+
+  // parseTaskFolder preserves trailing spaces and >2048 paths across root/projectRoot/anchor/projectPath/repositoryPath/worktreePath
+  const tf = TR.parseTaskFolder({
+    root: deepDir,
+    projectId: 'proj-1',
+    projectRoot: '/work/hub ',
+    anchor: '/work ',
+    projectPath: deepDir + '/hub ',
+    projectIsWorktree: false,
+    repositories: [
+      { repositoryPath: '/work/hub /api ', worktreePath: deepDir + '/hub /api ', name: 'api' }
+    ]
+  });
+  assert.equal(tf.root, deepDir);
+  assert.equal(tf.projectRoot, '/work/hub ');
+  assert.equal(tf.anchor, '/work ');
+  assert.equal(tf.projectPath, deepDir + '/hub ');
+  assert.equal(tf.repositories[0].repositoryPath, '/work/hub /api ');
+  assert.equal(tf.repositories[0].worktreePath, deepDir + '/hub /api ');
+  assert.throws(() => TR.parseTaskFolder({
+    root: over4096,
+    projectId: 'proj-1',
+    projectRoot: '/work/hub',
+    anchor: '/work',
+    projectPath: '/work/hub',
+    projectIsWorktree: false,
+    repositories: []
+  }));
+
+  // threadRepositoryScopes must NOT trim repositoryPath / cwd
+  const scopes = TR.threadRepositoryScopes([
+    { id: 's-root', kind: 'root', parentScopeId: null, cwd: '/work/hub ' },
+    { id: 's-api', kind: 'manual', parentScopeId: 's-root', cwd: '/work/hub /api ', repositoryPath: '/work/hub /api ' },
+    { id: 's-backslash', kind: 'manual', parentScopeId: 's-root', cwd: '/work/hub /a\\b', repositoryPath: '/work/hub /a\\b' }
+  ]);
+  const apiScope = scopes.find((s) => s.scopeId === 's-api');
+  assert.ok(apiScope);
+  assert.equal(apiScope.repositoryPath, '/work/hub /api ');
+  assert.equal(apiScope.cwd, '/work/hub /api ');
+  assert.equal(apiScope.relativePath, 'api ');
+  assert.equal(apiScope.name, 'api ');
+
+  const bsScope = scopes.find((s) => s.scopeId === 's-backslash');
+  assert.ok(bsScope);
+  assert.equal(bsScope.repositoryPath, '/work/hub /a\\b');
+  assert.equal(bsScope.relativePath, 'a\\b');
+  assert.equal(bsScope.name, 'a\\b');
+
+  // Windows relativeFolderPath still works
+  assert.equal(TR.relativeFolderPath('C:\\work\\hub', 'C:\\work\\hub\\api'), 'api');
+});
+
+// ---------------------------------------------------------------------------
+// 3. P0-05: R5.ts — expectedBranch, Unicode-whitespace GitRefName, publishHost helpers, classifyChangedFile
+// ---------------------------------------------------------------------------
+
+test('P0-05 R5.ts: gitActionInput, switchRefInput, createRefInput, listRefs preserve cwd spaces, Unicode whitespace refs, and 4096 limits', () => {
+  const cwdWithSpace = '/work/my repo ';
+  const deepCwd = '/' + 'p/'.repeat(1800) + 'repo '; // 3606 chars
+  const overCwd = '/' + 'a'.repeat(4096);
+  const nbspRef = 'feature/\u00a0review\u00a0';
+  const ideographicRef = '\u3000release/v1\u3000';
+  const ref4096 = 'r'.repeat(4096);
+  const ref4097 = 'r'.repeat(4097);
+
+  // gitActionInput: expectedBranch optional, preserves Unicode whitespace, rejects control chars & >4096
+  const withoutBranch = R5.gitActionInput('action_1234', cwdWithSpace, 'push');
+  assert.equal(withoutBranch.cwd, cwdWithSpace);
+  assert.equal('expectedBranch' in withoutBranch, false);
+
+  const blankAsciiBranch = R5.gitActionInput('action_1234', cwdWithSpace, 'push', '', false, [], '', '', '   ');
+  assert.equal('expectedBranch' in blankAsciiBranch, false);
+
+  const withMain = R5.gitActionInput('action_1234', deepCwd, 'commit_push', 'feat: guard', false, [], 't1', 'p1', '  main  ');
+  assert.equal(withMain.cwd, deepCwd);
+  assert.equal(withMain.expectedBranch, 'main');
+
+  const withNbsp = R5.gitActionInput('action_1234', cwdWithSpace, 'push', '', false, [], '', '', nbspRef);
+  assert.equal(withNbsp.expectedBranch, nbspRef);
+
+  const withIdeographic = R5.gitActionInput('action_1234', cwdWithSpace, 'push', '', false, [], '', '', ' ' + ideographicRef + ' ');
+  assert.equal(withIdeographic.expectedBranch, ideographicRef);
+
+  assert.equal(R5.gitActionInput('action_1234', cwdWithSpace, 'push', '', false, [], '', '', ref4096).expectedBranch, ref4096);
+  assert.throws(() => R5.gitActionInput('action_1234', cwdWithSpace, 'push', '', false, [], '', '', ref4097));
+  assert.throws(() => R5.gitActionInput('action_1234', cwdWithSpace, 'push', '', false, [], '', '', 'main\nother'));
+  assert.throws(() => R5.gitActionInput('action_1234', cwdWithSpace, 'push', '', false, [], '', '', 'main\x00'));
+  assert.throws(() => R5.gitActionInput('action_1234', cwdWithSpace, 'push', '', false, [], '', '', 'main\x7f'));
+  assert.throws(() => R5.gitActionInput('action_1234', overCwd, 'push'));
+  assert.throws(() => R5.gitActionInput('action_1234', '/repo\x7f', 'push'));
+
+  // gitCommitDraftKey distinguishes `/repo` and `/repo `
+  assert.notEqual(R5.gitCommitDraftKey('env-1', '/repo'), R5.gitCommitDraftKey('env-1', '/repo '));
+  assert.equal(R5.gitCommitDraftKey('env-1', '/repo '), 'env-1\u0000/repo ');
+
+  // switchRefInput & createRefInput preserve Unicode whitespace refs and cwd spaces up to 4096
+  assert.deepEqual(R5.switchRefInput(cwdWithSpace, nbspRef), { cwd: cwdWithSpace, refName: nbspRef });
+  assert.deepEqual(R5.switchRefInput(cwdWithSpace, ' ' + ideographicRef + ' '), { cwd: cwdWithSpace, refName: ideographicRef });
+  assert.deepEqual(R5.switchRefInput(cwdWithSpace, '\u00a0'), { cwd: cwdWithSpace, refName: '\u00a0' });
+  assert.equal(R5.switchRefInput(deepCwd, ref4096).refName, ref4096);
+  assert.throws(() => R5.switchRefInput(cwdWithSpace, '   '));
+  assert.throws(() => R5.switchRefInput(cwdWithSpace, 'bad\x7f'));
+  assert.throws(() => R5.switchRefInput(cwdWithSpace, ref4097));
+
+  assert.deepEqual(R5.createRefInput(cwdWithSpace, nbspRef, true), { cwd: cwdWithSpace, refName: nbspRef, switchRef: true });
+  assert.deepEqual(R5.createRefInput(cwdWithSpace, ideographicRef, false), { cwd: cwdWithSpace, refName: ideographicRef });
+  assert.throws(() => R5.createRefInput(cwdWithSpace, 'bad\nref'));
+  assert.throws(() => R5.createRefInput(cwdWithSpace, ref4097));
+
+  // listRefs preserves cwd spaces, Unicode whitespace query, up to 4096 chars
+  assert.deepEqual(R5.listRefs(cwdWithSpace, nbspRef, 'local', 0, 100), {
+    cwd: cwdWithSpace,
+    refKind: 'local',
+    limit: 100,
+    query: nbspRef,
+    cursor: 0
+  });
+  assert.equal(R5.listRefs(cwdWithSpace, ref4096).query.length, 4096);
+  assert.throws(() => R5.listRefs(cwdWithSpace, 'bad\x00query'));
+  assert.throws(() => R5.listRefs(overCwd, ''));
+});
+
+test('P0-05 R5.ts: publishHostInput, parsePublishHostResult, and publishRepositoryInput validate contracts cleanly', () => {
+  // publishHostInput
+  assert.deepEqual(R5.publishHostInput('/work/repo ', 'gitlab'), { cwd: '/work/repo ', provider: 'gitlab' });
+  assert.deepEqual(R5.publishHostInput('/work/repo', ' github '), { cwd: '/work/repo', provider: 'github' });
+  assert.throws(() => R5.publishHostInput('   ', 'gitlab'));
+  assert.throws(() => R5.publishHostInput('/work/repo', ''));
+  assert.throws(() => R5.publishHostInput('/work/repo', 'GitLab!'));
+
+  // parsePublishHostResult — 3 states + malformed inputs fail closed to supported: false
+  assert.deepEqual(R5.parsePublishHostResult({ host: 'gitlab.corp.com' }), { supported: true, host: 'gitlab.corp.com' });
+  assert.deepEqual(R5.parsePublishHostResult({ host: '  gitlab.com  ' }), { supported: true, host: 'gitlab.com' });
+  assert.deepEqual(R5.parsePublishHostResult({ host: null }), { supported: true, host: null });
+  assert.deepEqual(R5.parsePublishHostResult(undefined), { supported: false, host: null });
+  assert.deepEqual(R5.parsePublishHostResult({}), { supported: false, host: null });
+  assert.deepEqual(R5.parsePublishHostResult({ supported: false, host: null }), { supported: false, host: null });
+  assert.deepEqual(R5.parsePublishHostResult({ host: '' }), { supported: false, host: null });
+  assert.deepEqual(R5.parsePublishHostResult({ host: 'bad\nhost' }), { supported: false, host: null });
+  assert.deepEqual(R5.parsePublishHostResult({ host: 'bad host' }), { supported: false, host: null });
+
+  // publishRepositoryInput — omits expectedHost when empty/undefined, carries trimmed host when set
+  const withoutExpected = R5.publishRepositoryInput('/work/repo ', 'github', 'me/demo', 'private');
+  assert.deepEqual(withoutExpected, {
+    cwd: '/work/repo ',
+    provider: 'github',
+    repository: 'me/demo',
+    visibility: 'private'
+  });
+  assert.equal('expectedHost' in withoutExpected, false);
+
+  const blankExpected = R5.publishRepositoryInput('/work/repo', 'github', 'me/demo', 'public', '   ');
+  assert.equal('expectedHost' in blankExpected, false);
+
+  const withExpected = R5.publishRepositoryInput('/work/repo ', 'gitlab', 'team/demo', 'private', ' gitlab.corp.com ');
+  assert.deepEqual(withExpected, {
+    cwd: '/work/repo ',
+    provider: 'gitlab',
+    repository: 'team/demo',
+    visibility: 'private',
+    expectedHost: 'gitlab.corp.com'
+  });
+
+  assert.throws(() => R5.publishRepositoryInput('/work/repo', 'gitlab', 'demo', 'internal'));
+  assert.throws(() => R5.publishRepositoryInput('/work/repo', 'gitlab', 'demo', 'private', 'bad host'));
+  assert.throws(() => R5.publishRepositoryInput('/work/repo', 'gitlab', 'demo', 'private', 'bad\nhost'));
+});
+
+test('73cfeaa6d59 R5.ts: classifyChangedFile matches full upstream changedFileKind.test.ts vector set', () => {
+  const vectors = [
+    // Complete upstream packages/shared/src/changedFileKind.test.ts vectors
+    ['App.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'generated'],
+    ['go.work.sum', 'generated'],
+    ['MODULE.bazel.lock', 'generated'],
+    ['pixi.lock', 'generated'],
+    ['gen/user_pb.d.ts', 'generated'],
+    ['proto/user_pb2_grpc.pyi', 'generated'],
+    ['lib/models/user.freezed.dart', 'generated'],
+    ['Sources/Proto/user.pb.swift', 'generated'],
+    ['Sources/Proto/user.grpc.swift', 'generated'],
+    ['lib/src/user.pbgrpc.dart', 'generated'],
+    ['api/user.pb.gw.go', 'generated'],
+    ['api/v1/zz_generated.deepcopy.go', 'generated'],
+    ['Forms/MainForm.Designer.cs', 'generated'],
+    ['Models/User.g.cs', 'generated'],
+    ['obj/MainWindow.g.i.cs', 'generated'],
+    ['Program.cs', 'code'],
+    ['Sources/App/GrpcClient.swift', 'code'],
+    ['src/types.pyi', 'code'],
+    ['src/contest.py', 'code'],
+    ['polls/Tests.py', 'tests'],
+    ['polls/contests.py', 'code'],
+    ['test/fixtures/pr.json', 'mocks'],
+    ['src/MockTransport.ts', 'mocks'],
+    ['pnpm-lock.yaml', 'generated'],
+    ['convex/_generated/api.d.ts', 'generated'],
+    ['src/agent.eval.ts', 'tests'],
+    ['packages/parser/test.js', 'tests'],
+    ['src/Spec.TSX', 'tests'],
+    ['scripts/test.json', 'code'],
+    ['src/latest.ts', 'code'],
+    ['__mocks__/Button.stories.tsx', 'mocks'],
+    ['README.md', 'docs'],
+    ['README', 'docs'],
+    ['packages/example/CHANGELOG', 'docs'],
+    ['LICENCE', 'docs'],
+    ['__fixtures__/README', 'mocks'],
+    ['src/License.ts', 'code'],
+    ['bin/readme-tool', 'code'],
+    // Additional P0-05 / upstream 73cfeaa6d59 required edge vectors
+    ['test.js', 'tests'],
+    ['spec.ts', 'tests'],
+    ['tests.py', 'tests'],
+    ['foo.cy.ts', 'tests'],
+    ['foo.test-d.ts', 'tests'],
+    ['foo.spec-d.mts', 'tests'],
+    ['src/Latest.java', 'code'],
+    ['src/FooTest.java', 'tests'],
+    ['src/Mockup.ts', 'code'],
+    ['src/MockClock.ts', 'mocks'],
+    ['dev-requirements.txt', 'code'],
+    ['requirements/prod.txt', 'code'],
+    ['infra/.terraform.lock.hcl', 'generated'],
+    ['pdm.lock', 'generated'],
+    ['src/foo\\bar.ts', 'code']
+  ];
+  for (const [filePath, expectedKind] of vectors) {
+    assert.equal(R5.classifyChangedFile(filePath), expectedKind, 'classifyChangedFile(' + filePath + ')');
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 4. P0-05: GitPanel.ets — FrozenGitActionContext across confirm dialogs & switch guards
+// ---------------------------------------------------------------------------
+
+async function createGitPanelHarness() {
+  const wireUrl = new URL('../entry/src/main/ets/protocol/Wire.ts', import.meta.url).href;
+  const gitSource = await readFile(new URL('../entry/src/main/ets/components/GitPanel.ets', import.meta.url), 'utf8');
+  const retainedHelper = gitSource.slice(gitSource.indexOf('const MAX_RETAINED_COMMIT_MESSAGES'), gitSource.indexOf('@Component'));
+  const gitMethods = gitSource
+    .slice(gitSource.indexOf('  aboutToAppear(): void {'), gitSource.indexOf('  private async pickOtherRepository('))
+    .replace(/\bprivate\s+/g, '');
+  const dialogs = [];
+  const { GitPanelHarness } = await import(data(compile(`
+    import { record, text } from ${JSON.stringify(wireUrl)};
+    import { emptyVcs, gitCommitDraftKey, mergeRefPages, pullRequestStateLabel, shouldClearCommitMessage } from ${JSON.stringify(r5Url)};
+    import { otherTaskFolderRepositories, pinThreadRepository, threadChangedRepositories, threadGitRepositories, threadRepositorySections, unpinThreadRepository } from ${JSON.stringify(threadRepositoriesUrl)};
+    const AlertDialog = { show(opts) { globalThis.__gitPanelDialogs.push(opts); } };
+    ${retainedHelper}
+    export class GitPanelHarness {
+      connection = undefined;
+      cwd = '/repo';
+      threadId = 't1';
+      projectId = 'p1';
+      worktreePath = '';
+      project = undefined;
+      checkpointScopes = [];
+      checkpoints = [];
+      status = emptyVcs();
+      refs = [];
+      branchNextCursor = null;
+      branchTotalCount = 0;
+      branchesLoadingMore = false;
+      view = 'overview';
+      commitMessage = '';
+      featureBranch = false;
+      busy = false;
+      error = '';
+      notice = '';
+      branchQuery = '';
+      taskFolder = undefined;
+      folders = [];
+      pinnedRepos = [];
+      showAllRepos = false;
+      repoPickerOpen = false;
+      addingRepoName = '';
+      activeRepo = undefined;
+      repoStatuses = {};
+      repoStatusTick = 0;
+      rootStream = undefined;
+      repoStreams = new Map();
+      loadGeneration = 0;
+      branchReqSeq = 0;
+      branchSearchTimer = 0;
+      ${gitMethods}
+    }
+  `)));
+  globalThis.__gitPanelDialogs = dialogs;
+  return { GitPanelHarness, dialogs };
+}
+
+test('P0-05 GitPanel.ets: freezes action context before confirm dialog, passes expectedBranch, and rejects env/workspace switch', async () => {
+  const { GitPanelHarness, dialogs } = await createGitPanelHarness();
+
+  const gitActionCalls = [];
+  const makeConnection = (envId) => ({
+    ready: true,
+    currentEnvironmentId: () => envId,
+    canReadFiles: () => false,
+    watchVcsStatus: () => () => {},
+    stopRpcStream: () => {},
+    refreshVcs: async () => ({ ...R5.emptyVcs(), isRepo: true, refName: 'main', hasPrimaryRemote: true, isDefaultRef: true }),
+    gitAction: async (cwd, action, commitMessage, featureBranch, filePaths, onProgress, expectedBranch) => {
+      gitActionCalls.push({ envId, cwd, action, commitMessage, featureBranch, expectedBranch });
+      return { commit: { status: 'created' }, push: { status: 'pushed' } };
+    },
+    checkoutRef: async () => {}
+  });
+
+  // Case 1: Default-branch commit_push freezes commitMessage, featureBranch, and expectedBranch before dialog
+  const panel = new GitPanelHarness();
+  const conn1 = makeConnection('env-1');
+  panel.connection = conn1;
+  panel.cwd = '/work/my repo ';
+  panel.status = {
+    ...R5.emptyVcs(),
+    isRepo: true,
+    refName: 'main',
+    hasPrimaryRemote: true,
+    isDefaultRef: true,
+    hasWorkingTreeChanges: true
+  };
+  panel.commitMessage = 'frozen commit msg';
+  panel.featureBranch = false;
+
+  await panel.run('commit_push');
+  assert.equal(dialogs.length, 1);
+  assert.equal(dialogs[0].title, '推送到默认分支？');
+  assert.equal(gitActionCalls.length, 0);
+
+  // Mutate commitMessage, featureBranch, and streamed status.refName while dialog is open
+  panel.commitMessage = 'mutated while dialog open';
+  panel.featureBranch = true;
+  panel.status = { ...panel.status, refName: 'feature/drifted' };
+
+  // Confirm dialog -> must use frozen values, NOT mutated live state!
+  dialogs[0].secondaryButton.action();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  assert.equal(gitActionCalls.length, 1);
+  assert.deepEqual(gitActionCalls[0], {
+    envId: 'env-1',
+    cwd: '/work/my repo ',
+    action: 'commit_push',
+    commitMessage: 'frozen commit msg',
+    featureBranch: false,
+    expectedBranch: 'main'
+  });
+
+  // Case 2: Switching connection while default-branch dialog is open MUST refuse execution
+  dialogs.length = 0;
+  panel.status = { ...R5.emptyVcs(), isRepo: true, refName: 'main', hasPrimaryRemote: true, isDefaultRef: true };
+  await panel.run('push');
+  assert.equal(dialogs.length, 1);
+
+  panel.connection = makeConnection('env-2');
+  dialogs[0].secondaryButton.action();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(gitActionCalls.length, 1, 'must NOT call gitAction after connection switch');
+  assert.match(panel.error, /环境或工作区已变化/);
+
+  // Case 3: Switching cwd while dialog is open MUST refuse execution
+  dialogs.length = 0;
+  panel.error = '';
+  panel.connection = conn1;
+  panel.cwd = '/work/repo-a';
+  panel.status = { ...R5.emptyVcs(), isRepo: true, refName: 'main', hasPrimaryRemote: true, isDefaultRef: true };
+  await panel.run('push');
+  assert.equal(dialogs.length, 1);
+
+  panel.cwd = '/work/repo-b';
+  dialogs[0].secondaryButton.action();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(gitActionCalls.length, 1, 'must NOT call gitAction after cwd switch');
+  assert.match(panel.error, /环境或工作区已变化/);
+
+  // Case 4: Multi-repo confirm dialog freezes sub-repo cwd & expectedBranch; switching activeRepo aborts
+  dialogs.length = 0;
+  panel.error = '';
+  panel.cwd = '/work/hub';
+  panel.project = { id: 'p1', label: 'hub', trackedFolders: [{ path: '/work/hub/api', name: 'api' }] };
+  panel.activeRepo = { key: '/work/hub/api', name: 'api', cwd: '/work/hub/api', origin: 'tracked' };
+  panel.repoStatuses = {
+    '/work/hub/api': { ...R5.emptyVcs(), isRepo: true, refName: 'feat/api', hasPrimaryRemote: true, isDefaultRef: false },
+    '/work/hub/web': { ...R5.emptyVcs(), isRepo: true, refName: 'feat/web', hasPrimaryRemote: true, isDefaultRef: false }
+  };
+  await panel.run('push');
+  assert.equal(dialogs.length, 1);
+  assert.equal(dialogs[0].title, '确认目标仓库');
+
+  panel.activeRepo = { key: '/work/hub/web', name: 'web', cwd: '/work/hub/web', origin: 'tracked' };
+  dialogs[0].secondaryButton.action();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(gitActionCalls.length, 1, 'must NOT call gitAction after activeRepo switch');
+  assert.match(panel.error, /环境或工作区已变化/);
+
+  // Case 5: Detached HEAD sends expectedBranch === ''
+  dialogs.length = 0;
+  panel.error = '';
+  panel.project = undefined;
+  panel.activeRepo = undefined;
+  panel.cwd = '/work/detached';
+  panel.status = { ...R5.emptyVcs(), isRepo: true, refName: '', hasPrimaryRemote: true, isDefaultRef: false, hasWorkingTreeChanges: true };
+  panel.commitMessage = 'detached commit';
+  await panel.run('commit');
+  assert.equal(gitActionCalls.length, 2);
+  assert.equal(gitActionCalls[1].expectedBranch, '');
+  assert.equal(gitActionCalls[1].cwd, '/work/detached');
+
+  delete globalThis.__gitPanelDialogs;
+});
+
+// ---------------------------------------------------------------------------
+// 5. P0-05: AddProjectPanel.ets — 3-state publish host lookup, mismatch abort & legacy guard
+// ---------------------------------------------------------------------------
+
+async function createAddProjectPanelClass() {
+  const source = await readFile(new URL('../entry/src/main/ets/components/AddProjectPanel.ets', import.meta.url), 'utf8');
+  const code = (source.split('  @Builder')[0] + '}')
+    .replace(/^import .*? from '\.\.\/services\/Workspace';\n/m, '')
+    .replace(/^import .*? from '\.\.\/protocol\/R5';\n/m, '')
+    .replace(/^import\s+[^\n]*?from\s+['"](?:\.\/ui\/|\.\.\/common\/Theme)[^'"]*['"];\n/gm, '')
+    .replace("'../protocol/Projects'", JSON.stringify(projectsUrl))
+    .replace(/@(?:Prop|State)\s+|@Watch\([^)]*\)\s*/g, '')
+    .replace('@Component\nexport struct', 'export class');
+  const mod = await import(data(compile(code)));
+  return mod.AddProjectPanel;
+}
+
+function makeEnv(envId, newProjectsRoot = '/work/new') {
+  return {
+    localId: 'local-' + envId,
+    environmentId: envId,
+    label: envId,
+    platform: 'darwin',
+    baseDirectory: '/work',
+    newProjectsRoot,
+    scratchWorkspaceRoot: '',
+    ghqCloneLayout: false,
+    ready: true,
+    client: {
+      offeredSourceControlProviders: {},
+      canReadFiles: () => true,
+      shell: {
+        projects: [
+          {
+            id: 'proj-new',
+            label: 'demo',
+            workspaceRoot: newProjectsRoot + '/demo',
+            archivedAt: '',
+            pinnedAt: '',
+            scripts: []
+          }
+        ]
+      },
+      stopRpcStream: () => {}
+    }
+  };
+}
+
+test('P0-05 AddProjectPanel.ets: concrete publishHost freezes expectedHost, verifies workspaceRoot, and aborts on mismatch', async () => {
+  const AddProjectPanel = await createAddProjectPanelClass();
+  const env = makeEnv('env-1', '/work/new ');
+  const hostCalls = [];
+  const publishCalls = [];
+  let openedProject = null;
+  let actualWorkspaceHost = { supported: true, host: 'gitlab.corp.com' };
+
+  const panel = new AddProjectPanel();
+  panel.environments = [env];
+  panel.actions = {
+    environment: (id) => (id === env.environmentId ? env : undefined),
+    publishHost: async (_env, cwd, provider) => {
+      hostCalls.push({ cwd, provider });
+      if (cwd === '/work/new ') return { supported: true, host: 'gitlab.corp.com' };
+      return actualWorkspaceHost;
+    },
+    createNewProject: async (_env, name) => ({
+      projectId: 'proj-new',
+      workspaceRoot: '/work/new /' + name
+    }),
+    publish: async (_env, cwd, provider, repository, expectedHost) => {
+      publishCalls.push({ cwd, provider, repository, expectedHost });
+    },
+    waitForProject: async () => true
+  };
+  panel.onOpenProject = (p) => { openedProject = p; };
+  panel.aboutToAppear();
+  panel.providers = [{
+    kind: 'gitlab',
+    label: 'GitLab',
+    status: 'available',
+    hint: '',
+    authStatus: 'authenticated',
+    authHost: 'gitlab.corp.com',
+    accountHosts: ['gitlab.corp.com'],
+    accountCount: 1,
+    ready: true
+  }];
+  panel.startSource('new');
+  panel.name = 'demo';
+
+  // State 1: enabling publishing queries publishHost and freezes concrete host
+  panel.setPublishing(true);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(panel.publishHostState, 'resolved');
+  assert.equal(panel.publishHostValue, 'gitlab.corp.com');
+  assert.equal(panel.publishHostBlocked, false);
+  assert.match(panel.publishHostDetail, /gitlab\.corp\.com/);
+
+  // Matching workspaceRoot host -> calls actions.publish with expectedHost === 'gitlab.corp.com'
+  await panel.createNew();
+  assert.deepEqual(hostCalls, [
+    { cwd: '/work/new ', provider: 'gitlab' },
+    { cwd: '/work/new /demo', provider: 'gitlab' }
+  ]);
+  assert.deepEqual(publishCalls, [{
+    cwd: '/work/new /demo',
+    provider: 'gitlab',
+    repository: 'demo',
+    expectedHost: 'gitlab.corp.com'
+  }]);
+  assert.ok(openedProject);
+
+  // Mismatching actual workspaceRoot host -> ABORTS publish and keeps error visible!
+  publishCalls.length = 0;
+  openedProject = null;
+  actualWorkspaceHost = { supported: true, host: 'gitlab.com' };
+  await panel.createNew();
+  assert.equal(publishCalls.length, 0, 'must NOT call publish when actual host differs from confirmed host');
+  assert.equal(openedProject, null, 'must NOT auto-close panel and hide mismatch error');
+  assert.match(panel.error, /gitlab\.com/);
+  assert.match(panel.error, /gitlab\.corp\.com/);
+  assert.match(panel.error, /中止/);
+});
+
+test('P0-05 AddProjectPanel.ets: handles supported host:null (State 2) and legacy unsupported multi-host/ambiguous blocking (State 3)', async () => {
+  const AddProjectPanel = await createAddProjectPanelClass();
+  const env = makeEnv('env-1', '/work/new');
+  const publishCalls = [];
+  let hostReply = { supported: true, host: null };
+  let postCreateReply = { supported: true, host: null };
+
+  const panel = new AddProjectPanel();
+  panel.environments = [env];
+  panel.actions = {
+    environment: (id) => (id === env.environmentId ? env : undefined),
+    publishHost: async (_env, cwd) => (cwd === '/work/new' ? hostReply : postCreateReply),
+    createNewProject: async (_env, name) => ({ projectId: 'proj-new', workspaceRoot: '/work/new/' + name }),
+    publish: async (_env, cwd, provider, repository, expectedHost) => {
+      publishCalls.push({ cwd, provider, repository, expectedHost });
+    },
+    waitForProject: async () => true
+  };
+  panel.aboutToAppear();
+  panel.providers = [
+    {
+      kind: 'github',
+      label: 'GitHub',
+      status: 'available',
+      hint: '',
+      authStatus: 'authenticated',
+      authHost: 'github.com',
+      accountHosts: ['github.com'],
+      accountCount: 1,
+      ready: true
+    },
+    {
+      kind: 'gitlab',
+      label: 'GitLab',
+      status: 'available',
+      hint: '',
+      authStatus: 'authenticated',
+      authHost: '',
+      accountHosts: ['gitlab.com', 'gitlab.corp.com'],
+      accountCount: 2,
+      ready: true
+    }
+  ];
+  panel.startSource('new');
+  panel.name = 'demo';
+
+  // State 2: supported:true, host:null -> shows default host and publishes with expectedHost:undefined
+  panel.setPublishing(true);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(panel.publishHostState, 'default');
+  assert.equal(panel.publishHostValue, '');
+  assert.equal(panel.publishHostBlocked, false);
+  assert.match(panel.publishHostDetail, /默认主机/);
+
+  await panel.createNew();
+  assert.equal(publishCalls.length, 1);
+  assert.equal(publishCalls[0].expectedHost, undefined);
+
+  // State 2 mismatch: pre-create host:null, post-create unexpectedly resolves concrete host -> abort!
+  publishCalls.length = 0;
+  postCreateReply = { supported: true, host: 'ghe.unexpected.local' };
+  await panel.createNew();
+  assert.equal(publishCalls.length, 0);
+  assert.match(panel.error, /ghe\.unexpected\.local/);
+
+  // State 3a: legacy server (supported:false) + multi-account/multi-host GitLab -> BLOCKED
+  hostReply = { supported: false, host: null };
+  panel.selectPublishKind('gitlab');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(panel.publishHostState, 'unsupported');
+  assert.equal(panel.publishHostBlocked, true);
+  assert.match(panel.publishHostDetail, /多个账号或主机/);
+
+  let createCalled = false;
+  panel.actions.createNewProject = async () => { createCalled = true; return { projectId: 'x', workspaceRoot: '/x' }; };
+  await panel.createNew();
+  assert.equal(createCalled, false, 'blocked legacy multi-host publish must stop before creating/publishing');
+  assert.match(panel.error, /阻止自动发布/);
+
+  // State 3b: legacy server (supported:false) + GitHub with 2 accounts -> BLOCKED
+  panel.providers[0] = {
+    ...panel.providers[0],
+    accountHosts: ['github.com', 'ghe.corp.com'],
+    accountCount: 2
+  };
+  panel.selectPublishKind('github');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(panel.publishHostState, 'unsupported');
+  assert.equal(panel.publishHostBlocked, true);
+
+  // State 3c: legacy server (supported:false) + GitHub with unknown host -> BLOCKED
+  panel.providers[0] = {
+    ...panel.providers[0],
+    authHost: '',
+    accountHosts: [],
+    accountCount: 0
+  };
+  await panel.refreshPublishHost();
+  assert.equal(panel.publishHostState, 'unsupported');
+  assert.equal(panel.publishHostBlocked, true);
+  assert.match(panel.publishHostDetail, /无法确认目标发布主机/);
+
+  // Stale publishHost response from previous provider is ignored when switching provider
+  let resolveSlow;
+  panel.providers[0] = { ...panel.providers[0], authHost: 'github.com', accountHosts: ['github.com'], accountCount: 1 };
+  panel.actions.publishHost = async (_env, _cwd, provider) => {
+    if (provider === 'gitlab') {
+      return new Promise((resolve) => { resolveSlow = resolve; });
+    }
+    return { supported: true, host: 'github.com' };
+  };
+  panel.selectPublishKind('gitlab');
+  const slowDone = new Promise((resolve) => setTimeout(resolve, 10));
+  await slowDone;
+  panel.selectPublishKind('github');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(panel.publishHostValue, 'github.com');
+  resolveSlow({ supported: true, host: 'gitlab.stale.example' });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(panel.publishHostValue, 'github.com', 'stale gitlab host response must not overwrite github host');
+});

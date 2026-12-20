@@ -282,6 +282,14 @@ function cleanDisplayText(value: Object | undefined, label: string, fallback: st
   return result.length > 1024 ? result.slice(0, 1024) : result;
 }
 
+export const MAX_RAW_PATH_LENGTH = 4096;
+
+function optionalRawPath(value: Object | undefined): string {
+  if (value === undefined || value === null || typeof value !== 'string') return '';
+  if (!value.trim() || value.length > MAX_RAW_PATH_LENGTH || /[\u0000-\u001f\u007f]/.test(value)) return '';
+  return value;
+}
+
 function optionalDisplayText(value: Object | undefined): string {
   if (value === undefined || value === null || typeof value !== 'string') return '';
   const result = value.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
@@ -318,7 +326,7 @@ function repositoryIdentity(value: Object | undefined): RepositoryIdentityView |
       groupingKey: originKey || canonicalKey,
       displayName,
       name: optionalDisplayText(row.name),
-      rootPath: optionalDisplayText(row.rootPath)
+      rootPath: optionalRawPath(row.rootPath)
     };
   } catch (_) {
     return undefined;
@@ -370,9 +378,9 @@ export function parseProjectTrackedFolders(value: Object | undefined): ProjectTr
     if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) continue;
     const row = entry as Record<string, Object>;
     if (typeof row.path !== 'string' || typeof row.name !== 'string') continue;
-    const folderPath = row.path.trim();
+    const folderPath = row.path;
     const folderName = row.name.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
-    if (!folderPath || folderPath.length > 2048 || /[\u0000-\u001f\u007f]/.test(folderPath)) continue;
+    if (!folderPath.trim() || folderPath.length > MAX_RAW_PATH_LENGTH || /[\u0000-\u001f\u007f]/.test(folderPath)) continue;
     if (!folderName || folderName.length > 128) continue;
     if (seen.has(folderPath)) continue;
     seen.add(folderPath);
@@ -398,7 +406,7 @@ export function projectView(value: Object): ProjectView {
     id,
     label: cleanDisplayText(row.title, '项目名称', id),
     projectId: id,
-    workspaceRoot: optionalDisplayText(row.workspaceRoot),
+    workspaceRoot: optionalRawPath(row.workspaceRoot),
     repository: repositoryIdentity(row.repositoryIdentity),
     ...(trackedFolders !== undefined ? { trackedFolders } : {}),
     projectIcon: parseProjectIcon(row.projectIcon),
@@ -1334,8 +1342,23 @@ export function projectUpdateCommand(commandId: string, projectId: string, patch
   return { type: 'project.update', commandId, projectId, ...patch };
 }
 
-export function projectDeleteCommand(commandId: string, projectId: string): Object {
-  return { type: 'project.delete', commandId, projectId, force: true };
+export function projectDeleteCommand(
+  commandId: string,
+  projectId: string,
+  expectedThreadIds?: string[],
+  snapshotSequence?: number
+): Object {
+  const cmd: Record<string, Object> = { type: 'project.delete', commandId, projectId, force: true };
+  if (
+    expectedThreadIds !== undefined &&
+    snapshotSequence !== undefined &&
+    Number.isSafeInteger(snapshotSequence) &&
+    snapshotSequence >= 0
+  ) {
+    cmd['expectedThreadIds'] = expectedThreadIds.slice();
+    cmd['snapshotSequence'] = snapshotSequence;
+  }
+  return cmd;
 }
 
 export function threadCommand(commandId: string, type: string, threadId: string, extra: Object = {}): Object {

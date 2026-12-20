@@ -3,6 +3,7 @@ import { AppButton } from './ui/AppButton';
 import { GroupCard } from './ui/GroupCard';
 import { TopBar } from './ui/TopBar';
 import { AddProjectEnvironment, CloneView, WorkspaceActions } from '../services/Workspace';
+import { PublishHostLookupResult } from '../protocol/R5';
 import {
   ProjectView, ScopedProject, cloneDestination, cloneDirectoryName, cloneDirectoryPath,
   inferProjectTitle, newProjectPathPreview, normalizeCloneUrl, resolveProjectPath, samePath,
@@ -15,6 +16,9 @@ interface ProviderRow {
   status: string;
   hint: string;
   authStatus: string;
+  authHost: string;
+  accountHosts: string[];
+  accountCount: number;
   ready: boolean;
 }
 interface BrowseRow { name: string; fullPath: string; }
@@ -22,6 +26,17 @@ interface ProjectArchivePatch { archived: boolean; }
 
 function clean(value: Object | undefined): string {
   return value === undefined || value === null || typeof value !== 'string' ? '' : value;
+}
+function optionalText(value: Object | undefined): string {
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'object' && !Array.isArray(value)) {
+    const obj = value as Record<string, Object>;
+    if (obj._tag === 'Some' && typeof obj.value === 'string') {
+      return obj.value.trim();
+    }
+  }
+  return '';
 }
 function row(value: Object): Record<string, Object> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('服务返回格式无效');
@@ -33,15 +48,35 @@ function providerRows(value: Object | undefined): ProviderRow[] {
   if (!Array.isArray(providers)) return [];
   const result: ProviderRow[] = [];
   for (const item of providers as Object[]) {
-    const value = row(item);
-    const auth = value.auth === undefined || value.auth === null ? undefined : row(value.auth);
-    const status = clean(value.status);
+    const entry = row(item);
+    const auth = entry.auth === undefined || entry.auth === null ? undefined : row(entry.auth);
+    const status = clean(entry.status);
     const authStatus = auth === undefined ? 'unknown' : clean(auth.status);
+    const authHost = auth === undefined ? '' : optionalText(auth.host);
+    const accountHosts: string[] = [];
+    let accountCount = 0;
+    if (auth !== undefined && Array.isArray(auth.accounts)) {
+      for (const accountItem of auth.accounts as Object[]) {
+        if (accountItem === null || typeof accountItem !== 'object' || Array.isArray(accountItem)) continue;
+        const account = accountItem as Record<string, Object>;
+        accountCount += 1;
+        const host = clean(account.host).trim();
+        if (host && !accountHosts.includes(host)) {
+          accountHosts.push(host);
+        }
+      }
+    }
     const ready = status === 'available' && authStatus !== 'unauthenticated';
     const provider: ProviderRow = {
-      kind: clean(value.kind), label: clean(value.label) || clean(value.kind),
-      status, hint: clean(value.installHint) || clean(auth === undefined ? undefined : auth.detail),
-      authStatus, ready
+      kind: clean(entry.kind),
+      label: clean(entry.label) || clean(entry.kind),
+      status,
+      hint: clean(entry.installHint) || optionalText(auth === undefined ? undefined : auth.detail),
+      authStatus,
+      authHost,
+      accountHosts,
+      accountCount,
+      ready
     };
     result.push(provider);
   }
@@ -80,6 +115,10 @@ export struct AddProjectPanel {
   @State repositoryName: string = '';
   @State publishing: boolean = false;
   @State publishKind: string = '';
+  @State publishHostState: string = 'idle'; // 'idle' | 'loading' | 'resolved' | 'default' | 'unsupported' | 'error'
+  @State publishHostValue: string = '';
+  @State publishHostDetail: string = '';
+  @State publishHostBlocked: boolean = false;
   @State providers: ProviderRow[] = [];
   @State browse: BrowseRow[] = [];
   @State browseParent: string = '';
@@ -90,6 +129,9 @@ export struct AddProjectPanel {
   @State clone: CloneView | undefined = undefined;
   private cloneCallback: ((value: Object) => void) | undefined = undefined;
   private cloneEnvironment: AddProjectEnvironment | undefined = undefined;
+  private publishHostReqSeq: number = 0;
+  private publishHostEnvironmentId: string = '';
+  private publishHostProviderKind: string = '';
   onClose: () => void = () => {};
   onOpenProject: (project: ScopedProject) => void = () => {};
   onEnvironments: () => void = () => {};
@@ -103,9 +145,12 @@ export struct AddProjectPanel {
       this.environmentId = this.environments.find((environment: AddProjectEnvironment) => environment.ready)?.environmentId ||
         this.environments[0]?.environmentId || '';
       this.providers = [];
+      this.publishKind = '';
+      this.resetPublishHost();
     }
   }
   aboutToDisappear(): void {
+    this.publishHostReqSeq += 1;
     if (this.cloneCallback && this.cloneEnvironment?.client) this.cloneEnvironment.client.stopRpcStream(this.cloneCallback);
     this.cloneCallback = undefined;
   }
@@ -128,15 +173,164 @@ export struct AddProjectPanel {
   }
   private loadProviders(): void {
     const environment = this.environment();
-    if (!environment?.ready) { this.providers = []; return; }
+    if (!environment?.ready) { this.providers = []; this.resetPublishHost(); return; }
     void environment.client.discoverSourceControl().then((value: Object) => {
       if (this.environmentId === environment.environmentId) {
         const offered = environment.client.offeredSourceControlProviders;
         const keys = Object.keys(offered);
         const rows = providerRows(value);
         this.providers = keys.length ? rows.filter((provider: ProviderRow) => offered[provider.kind] === true) : rows;
+        if (this.publishing) {
+          void this.refreshPublishHost();
+        }
       }
-    }).catch(() => { if (this.environmentId === environment.environmentId) this.providers = []; });
+    }).catch(() => { if (this.environmentId === environment.environmentId) { this.providers = []; this.resetPublishHost(); } });
+  }
+  private selectedPublishProvider(): ProviderRow | undefined {
+    if (this.publishKind) {
+      const matched = this.providers.find((provider: ProviderRow) => provider.kind === this.publishKind && provider.ready);
+      if (matched) return matched;
+    }
+    return this.providers.find((provider: ProviderRow) => provider.ready);
+  }
+  private selectedPublishKind(): string {
+    return this.selectedPublishProvider()?.kind || this.publishKind || '';
+  }
+  private resetPublishHost(): void {
+    this.publishHostReqSeq += 1;
+    this.publishHostState = 'idle';
+    this.publishHostValue = '';
+    this.publishHostDetail = '';
+    this.publishHostBlocked = false;
+    this.publishHostEnvironmentId = '';
+    this.publishHostProviderKind = '';
+  }
+  private setPublishing(enabled: boolean): void {
+    this.publishing = enabled;
+    this.error = '';
+    if (!enabled) {
+      this.resetPublishHost();
+      return;
+    }
+    if (!this.publishKind) {
+      const firstReady = this.providers.find((provider: ProviderRow) => provider.ready);
+      if (firstReady) this.publishKind = firstReady.kind;
+    }
+    void this.refreshPublishHost();
+  }
+  private selectPublishKind(kind: string): void {
+    this.publishKind = kind;
+    this.error = '';
+    if (this.publishing) {
+      void this.refreshPublishHost();
+    }
+  }
+  private applyPublishHostLookup(
+    lookup: PublishHostLookupResult,
+    provider: ProviderRow | undefined,
+    kind: string
+  ): void {
+    const providerLabel = provider ? provider.label : kind;
+    if (lookup.supported && lookup.host !== null && lookup.host.trim().length > 0) {
+      const resolvedHost = lookup.host.trim();
+      this.publishHostState = 'resolved';
+      this.publishHostValue = resolvedHost;
+      this.publishHostDetail = '将发布到主机：' + resolvedHost;
+      this.publishHostBlocked = false;
+      return;
+    }
+    if (lookup.supported && lookup.host === null) {
+      this.publishHostState = 'default';
+      this.publishHostValue = '';
+      this.publishHostDetail = provider && provider.authHost
+        ? ('使用 ' + providerLabel + ' 默认主机：' + provider.authHost)
+        : (providerLabel + ' 无特定主机（使用默认主机）');
+      this.publishHostBlocked = false;
+      return;
+    }
+    // Legacy server does not support `sourceControl.publishHost` (`supported: false`).
+    const knownHosts: string[] = [];
+    if (provider) {
+      if (provider.authHost) knownHosts.push(provider.authHost);
+      for (const host of provider.accountHosts) {
+        if (host && !knownHosts.includes(host)) knownHosts.push(host);
+      }
+    }
+    const hasMultiAccountOrHost = provider !== undefined && (knownHosts.length > 1 || provider.accountCount > 1);
+    const singleConfirmedHost = !hasMultiAccountOrHost && provider !== undefined &&
+      provider.kind !== 'gitlab' && knownHosts.length === 1 ? knownHosts[0] : '';
+    this.publishHostState = 'unsupported';
+    this.publishHostValue = '';
+    if (hasMultiAccountOrHost) {
+      this.publishHostBlocked = true;
+      this.publishHostDetail = '当前服务端不支持发布主机校验，且检测到多个账号或主机，已阻止自动发布。请升级服务端或在创建后手动发布。';
+      return;
+    }
+    if (!singleConfirmedHost) {
+      this.publishHostBlocked = true;
+      this.publishHostDetail = '当前服务端不支持发布主机校验，无法确认目标发布主机，已阻止自动发布。请升级服务端或在创建后手动发布。';
+      return;
+    }
+    this.publishHostBlocked = false;
+    this.publishHostDetail = '当前服务端不支持发布主机校验，将使用默认主机：' + singleConfirmedHost;
+  }
+  private async refreshPublishHost(): Promise<void> {
+    const seq = ++this.publishHostReqSeq;
+    if (!this.publishing) {
+      this.publishHostState = 'idle';
+      this.publishHostValue = '';
+      this.publishHostDetail = '';
+      this.publishHostBlocked = false;
+      this.publishHostEnvironmentId = '';
+      this.publishHostProviderKind = '';
+      return;
+    }
+    const environment = this.environment();
+    const actions = this.actions;
+    const provider = this.selectedPublishProvider();
+    const kind = provider ? provider.kind : this.publishKind;
+    if (!environment || !environment.ready || !actions || !kind) {
+      this.publishHostState = 'error';
+      this.publishHostValue = '';
+      this.publishHostDetail = '当前环境或代码托管来源不可用，无法确认发布目标主机。';
+      this.publishHostBlocked = true;
+      this.publishHostEnvironmentId = environment ? environment.environmentId : '';
+      this.publishHostProviderKind = kind;
+      return;
+    }
+    const cwd = environment.newProjectsRoot || environment.baseDirectory;
+    if (!cwd || !cwd.trim()) {
+      this.publishHostState = 'error';
+      this.publishHostValue = '';
+      this.publishHostDetail = '缺少新项目目录，无法确认发布目标主机。';
+      this.publishHostBlocked = true;
+      this.publishHostEnvironmentId = environment.environmentId;
+      this.publishHostProviderKind = kind;
+      return;
+    }
+    this.publishHostState = 'loading';
+    this.publishHostValue = '';
+    this.publishHostDetail = '正在确认发布目标主机…';
+    this.publishHostBlocked = false;
+    this.publishHostEnvironmentId = environment.environmentId;
+    this.publishHostProviderKind = kind;
+    try {
+      const lookup: PublishHostLookupResult = await actions.publishHost(environment, cwd, kind);
+      if (seq !== this.publishHostReqSeq || !this.publishing ||
+        this.environmentId !== environment.environmentId || this.selectedPublishKind() !== kind) {
+        return;
+      }
+      this.applyPublishHostLookup(lookup, provider, kind);
+    } catch (reason) {
+      if (seq !== this.publishHostReqSeq || !this.publishing ||
+        this.environmentId !== environment.environmentId || this.selectedPublishKind() !== kind) {
+        return;
+      }
+      this.publishHostState = 'error';
+      this.publishHostValue = '';
+      this.publishHostDetail = '查询发布目标主机失败：' + ((reason as Error).message || '未知错误') + '，已阻止自动发布。';
+      this.publishHostBlocked = true;
+    }
   }
   private async loadBrowse(): Promise<void> {
     const environment = this.environment();
@@ -157,7 +351,8 @@ export struct AddProjectPanel {
     }
   }
   private chooseEnvironment(environmentId: string): void {
-    this.environmentId = environmentId; this.providers = []; this.error = '';
+    this.environmentId = environmentId; this.providers = []; this.publishKind = ''; this.error = '';
+    this.resetPublishHost();
     const environment = this.environment();
     if (environment) {
       this.pathInput = browseBase(environment.baseDirectory);
@@ -171,8 +366,16 @@ export struct AddProjectPanel {
       this.pathInput = browseBase(environment?.baseDirectory);
       void this.loadBrowse();
     }
-    if (kind === 'new') this.name = '';
-    if (kind !== 'new') this.publishing = false;
+    if (kind === 'new') {
+      this.name = '';
+      this.resetPublishHost();
+      if (this.publishing) {
+        void this.refreshPublishHost();
+      }
+    } else {
+      this.publishing = false;
+      this.resetPublishHost();
+    }
   }
   private back(): void {
     if (this.step === 'source') { this.onClose(); return; }
@@ -218,6 +421,32 @@ export struct AddProjectPanel {
     const environment = this.environment();
     const actions = this.actions;
     if (!environment || !actions || this.busy) return;
+    const publishRequested = this.publishing;
+    const publishKind = publishRequested ? this.selectedPublishKind() : '';
+    if (publishRequested) {
+      if (!publishKind) {
+        this.error = '请选择要发布的代码托管来源';
+        return;
+      }
+      if (this.publishHostState === 'loading') {
+        this.error = '正在确认发布目标主机，请稍候再试';
+        return;
+      }
+      if (this.publishHostState === 'idle' ||
+        this.publishHostEnvironmentId !== environment.environmentId ||
+        this.publishHostProviderKind !== publishKind) {
+        await this.refreshPublishHost();
+        if (this.environmentId !== environment.environmentId || !this.publishing) return;
+      }
+      if (this.publishHostBlocked || this.publishHostState === 'error') {
+        this.error = this.publishHostDetail || '无法确认发布目标主机，已阻止自动发布。请核对后重试。';
+        return;
+      }
+    }
+    const confirmedHostState = publishRequested ? this.publishHostState : 'idle';
+    const confirmedExpectedHost = confirmedHostState === 'resolved' && this.publishHostValue
+      ? this.publishHostValue
+      : undefined;
     this.error = ''; this.busy = true;
     try {
       const result = await actions.createNewProject(environment, this.name);
@@ -225,15 +454,45 @@ export struct AddProjectPanel {
       if (!projectId) throw new Error('项目创建未返回标识');
       const commitError = clean(result.commitError);
       if (commitError) this.error = '项目已创建但没有首个提交：' + commitError;
-      const publishKind = this.publishKind || this.providers.find((provider: ProviderRow) => provider.ready)?.kind || '';
-      if (this.publishing && publishKind) {
+      if (publishRequested && publishKind) {
         const workspaceRoot = clean(result.workspaceRoot);
-        const repository = workspaceRoot.split(/[\\/]/).filter(Boolean).slice(-1)[0] || this.name;
-        try { await actions.publish(environment, workspaceRoot, publishKind, repository); }
-        catch (error) { this.error = '项目已创建，但私有仓库发布失败：' + (error as Error).message; }
+        const rootParts = workspaceRoot.split(/[\\/]/).filter((part: string) => part.length > 0);
+        const repository = (rootParts.length > 0 ? rootParts[rootParts.length - 1] : this.name).trim() || this.name.trim();
+        let hostVerified = true;
+        if (confirmedHostState === 'resolved' || confirmedHostState === 'default') {
+          try {
+            const actual: PublishHostLookupResult = await actions.publishHost(environment, workspaceRoot, publishKind);
+            const actualHost = actual.supported && actual.host !== null ? actual.host.trim() : '';
+            if (confirmedHostState === 'resolved') {
+              if (!actual.supported || actualHost !== confirmedExpectedHost) {
+                hostVerified = false;
+                this.error = '项目已创建，但实际发布目标主机（' + (actualHost || '未知') +
+                  '）与确认主机（' + confirmedExpectedHost + '）不一致，已中止私有仓库发布，请核对后手动发布。';
+              }
+            } else if (!actual.supported || actualHost.length > 0) {
+              hostVerified = false;
+              this.error = '项目已创建，但实际发布目标主机（' + (actualHost || '未知') +
+                '）与确认的默认主机状态不一致，已中止私有仓库发布，请核对后手动发布。';
+            }
+          } catch (error) {
+            hostVerified = false;
+            this.error = '项目已创建，但核对实际发布目标主机失败：' + (error as Error).message + '，已中止私有仓库发布。';
+          }
+        }
+        if (!hostVerified) {
+          return;
+        }
+        try {
+          await actions.publish(environment, workspaceRoot, publishKind, repository, confirmedExpectedHost);
+        } catch (error) {
+          this.error = '项目已创建，但私有仓库发布失败：' + (error as Error).message;
+        }
       }
       const found = await actions.waitForProject(environment, projectId);
-      if (!found) { this.error = '项目已创建，但尚未同步到本机；请稍后从项目选择器刷新。'; return; }
+      if (!found) {
+        if (!this.error) this.error = '项目已创建，但尚未同步到本机；请稍后从项目选择器刷新。';
+        return;
+      }
       const project = environment.client.shell.projects.find((item: ProjectView) => item.id === projectId);
       if (project) this.onOpenProject(this.scoped(project, environment));
     } catch (error) { this.error = (error as Error).message; }
@@ -428,12 +687,12 @@ export struct AddProjectPanel {
           Row() {
             Column({ space: 2 }) {
               Text('创建私有远程仓库').fontSize(FontSize.body).lineHeight(LineHeight.body).fontColor($r('app.color.ink')).width('100%')
-              Text(this.publishKind || this.providers.find((provider: ProviderRow) => provider.ready)?.label || '')
+              Text(this.selectedPublishProvider()?.label || this.publishKind || '')
                 .fontSize(FontSize.caption).lineHeight(LineHeight.caption).fontColor($r('app.color.muted')).width('100%')
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
             Toggle({ type: ToggleType.Switch, isOn: this.publishing })
               .selectedColor($r('app.color.primary')).switchPointColor(Color.White)
-              .onChange((value: boolean) => this.publishing = value)
+              .onChange((value: boolean) => this.setPublishing(value))
           }.width('100%').constraintSize({ minHeight: Sizes.formRowMin }).padding({ left: 14, right: 14, top: Space.xs, bottom: Space.xs })
             .border({ width: { top: Sizes.hairline }, color: { top: $r('app.color.separator') } })
           if (this.publishing) {
@@ -441,12 +700,35 @@ export struct AddProjectPanel {
               Text('托管来源').fontSize(FontSize.body).fontColor($r('app.color.ink')).flexShrink(0)
               Select(this.providers.filter((provider: ProviderRow) => provider.ready)
                 .map((provider: ProviderRow) => { return { value: provider.label } as SelectOption; }))
-                .value(this.publishKind || this.providers.find((provider: ProviderRow) => provider.ready)?.label || '')
+                .value(this.selectedPublishProvider()?.label || this.publishKind || '')
                 .onSelect((index: number) => {
                   const ready = this.providers.filter((provider: ProviderRow) => provider.ready);
-                  this.publishKind = ready[index]?.kind || '';
+                  this.selectPublishKind(ready[index]?.kind || '');
                 }).layoutWeight(1).height(Sizes.buttonHeightCompact).font({ size: FontSize.body }).backgroundColor(Color.Transparent)
             }.width('100%').constraintSize({ minHeight: Sizes.formRowMin }).padding({ left: 14, right: 14 })
+              .border({ width: { top: Sizes.hairline }, color: { top: $r('app.color.separator') } })
+            Row({ space: 10 }) {
+              Column({ space: 2 }) {
+                Text('发布目标主机').fontSize(FontSize.caption).lineHeight(LineHeight.caption)
+                  .fontColor($r('app.color.muted')).width('100%')
+                Text(this.publishHostDetail || '正在确认发布目标主机…')
+                  .fontSize(FontSize.callout).lineHeight(LineHeight.callout)
+                  .fontColor(this.publishHostBlocked || this.publishHostState === 'error'
+                    ? $r('app.color.danger')
+                    : $r('app.color.ink'))
+                  .width('100%')
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              if (this.publishHostState === 'error' || this.publishHostBlocked) {
+                AppButton({
+                  label: '重新核对',
+                  kind: 'text',
+                  compact: true,
+                  disabled: this.busy,
+                  onTap: () => { void this.refreshPublishHost(); }
+                })
+              }
+            }.width('100%').constraintSize({ minHeight: Sizes.formRowMin })
+              .padding({ left: 14, right: 14, top: Space.xs, bottom: Space.xs })
               .border({ width: { top: Sizes.hairline }, color: { top: $r('app.color.separator') } })
           }
         }
@@ -457,7 +739,8 @@ export struct AddProjectPanel {
         kind: 'primary',
         fill: true,
         loading: this.busy,
-        disabled: this.busy || !this.name.trim(),
+        disabled: this.busy || !this.name.trim() ||
+          (this.publishing && (this.publishHostState === 'loading' || this.publishHostBlocked || this.publishHostState === 'error')),
         onTap: () => void this.createNew()
       })
     }.width('100%').alignItems(HorizontalAlign.Start)

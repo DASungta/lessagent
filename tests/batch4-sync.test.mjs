@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import {
   agentFeedbackUrl,
+  capabilitiesUrl,
   compile,
   composerUrl,
   data,
@@ -26,6 +27,7 @@ const MarkdownLinks = await import(markdownLinksUrl);
 const labsSource = (await readFile(new URL('../entry/src/main/ets/protocol/LabsSettings.ts', import.meta.url), 'utf8'))
   .replace("'./Wire'", JSON.stringify(wireUrl))
   .replace("'./AgentFeedback'", JSON.stringify(agentFeedbackUrl))
+  .replace("'./Capabilities'", JSON.stringify(capabilitiesUrl))
   .replace("import { WorktreeSettingsConnection } from './WorktreeSettings';", '');
 const LabsSettings = await import(data(compile(labsSource)));
 

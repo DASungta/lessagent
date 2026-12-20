@@ -8,6 +8,23 @@ import {
   projectDeleteCommand, projectUpdateCommand, resolveProjectPath, threadCommand,
   threadMetadataCommand, threadRegenerateCommand, threadMovePayload, threadView, ThreadView, topOfPinnedRun
 } from '../protocol/Projects';
+import { PublishHostLookupResult, publishRepositoryInput } from '../protocol/R5';
+
+export interface FrozenProjectDeleteTarget {
+  project: ScopedProject;
+  expectedThreadIds: string[];
+  snapshotSequence: number;
+  activeCount: number;
+  archivedCount: number;
+  machineLabel: string;
+}
+
+export interface ProjectDeleteOutcome {
+  project: ScopedProject;
+  machineLabel: string;
+  ok: boolean;
+  error: string;
+}
 
 export interface UndoStep {
   action: string;
@@ -60,7 +77,6 @@ interface CloneStartPayload {
 interface TrackFolderEntryPayload { path: string; name: string; }
 interface TrackFoldersPatchPayload { trackFolders: TrackFolderEntryPayload[]; }
 interface UntrackFoldersPatchPayload { untrackFolders: string[]; }
-interface PublishPayload { cwd: string; provider: string; repository: string; visibility: string; }
 interface SearchPayload { query: string; limit: number; projectIds?: string[]; }
 interface EmptyPayload { }
 
@@ -300,17 +316,48 @@ export class WorkspaceActions {
     });
   }
   async untrackProjectFolder(project: ScopedProject, folderPath: string): Promise<void> {
-    const cleanPath = folderPath.trim();
-    if (!cleanPath) throw new Error('缺少目录路径');
-    const patch: UntrackFoldersPatchPayload = { untrackFolders: [cleanPath] };
-    await this.run(this.key(project.localId, project.id, 'project-untrack:' + cleanPath), async () => {
+    if (!folderPath.trim()) throw new Error('缺少目录路径');
+    const patch: UntrackFoldersPatchPayload = { untrackFolders: [folderPath] };
+    await this.run(this.key(project.localId, project.id, 'project-untrack:' + folderPath), async () => {
       await this.client(project.localId).projectMutate(projectUpdateCommand(commandId(), project.id, patch));
     });
   }
-  async deleteProject(project: ScopedProject): Promise<void> {
+  async deleteProject(
+    project: ScopedProject,
+    expectedThreadIds?: string[],
+    snapshotSequence?: number
+  ): Promise<void> {
     await this.run(this.key(project.localId, project.id, 'project-delete'), async () => {
-      await this.client(project.localId).projectMutate(projectDeleteCommand(commandId(), project.id));
+      await this.client(project.localId).projectMutate(
+        projectDeleteCommand(commandId(), project.id, expectedThreadIds, snapshotSequence)
+      );
     });
+  }
+  async deleteProjectsBatch(targets: FrozenProjectDeleteTarget[]): Promise<ProjectDeleteOutcome[]> {
+    const outcomes: ProjectDeleteOutcome[] = [];
+    for (const target of targets) {
+      try {
+        await this.deleteProject(
+          target.project,
+          target.snapshotSequence >= 0 ? target.expectedThreadIds : undefined,
+          target.snapshotSequence >= 0 ? target.snapshotSequence : undefined
+        );
+        outcomes.push({
+          project: target.project,
+          machineLabel: target.machineLabel,
+          ok: true,
+          error: ''
+        });
+      } catch (reason) {
+        outcomes.push({
+          project: target.project,
+          machineLabel: target.machineLabel,
+          ok: false,
+          error: (reason as Error).message || '删除失败'
+        });
+      }
+    }
+    return outcomes;
   }
   async createProject(environment: AddProjectEnvironment, workspaceRoot: string, projectId: string = ''): Promise<string> {
     const path = resolveProjectPath(workspaceRoot, environment.platform);
@@ -346,8 +393,21 @@ export class WorkspaceActions {
     });
     return id;
   }
-  async publish(environment: AddProjectEnvironment, cwd: string, provider: string, repository: string): Promise<void> {
-    const payload: PublishPayload = { cwd, provider, repository, visibility: 'private' };
+  async publishHost(
+    environment: AddProjectEnvironment,
+    cwd: string,
+    provider: string
+  ): Promise<PublishHostLookupResult> {
+    return this.client(environment.localId).publishHost(cwd, provider);
+  }
+  async publish(
+    environment: AddProjectEnvironment,
+    cwd: string,
+    provider: string,
+    repository: string,
+    expectedHost?: string
+  ): Promise<void> {
+    const payload = publishRepositoryInput(cwd, provider, repository, 'private', expectedHost);
     await this.client(environment.localId).publishRepository(payload);
   }
   async waitForProject(environment: AddProjectEnvironment, projectId: string, timeoutMs: number = 15000): Promise<boolean> {

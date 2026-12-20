@@ -48,13 +48,23 @@ import { bootstrapForm, createThread, DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS, objects
 import { dpopSigner } from './Dpop';
 import { directHostKind, shouldBypassSystemProxy, urlHostname } from '../protocol/Hosts';
 
+import {
+  buildPeerLinkPairingMintPayload,
+  offersPeerLinksFromConfig,
+  supportsPeerLinkPairingCodes,
+  validatePeerLinkPairingResponse
+} from '../protocol/Capabilities';
+import {
+  evaluateRpcPermission,
+  RpcPermissionVerdict
+} from '../protocol/RpcPermissions';
 import { CachedShellEntry, ShellState, ModelChoice, models, SavedSession, SessionStorage, stopCommand, secretAnswer,
   secretValuesAnswer, parseSecretFields, mapSecretRequestError,
   secretReferenceAnswer, dismissInputCommand, respondCommand, RecoveryState, RecoveryStorage,
   recoveryState, Attachment, PeerLinkView, peerAccessGranted, peerLinkViews,
   LinkAnswer, linkAnswerPayload, peerPairingScopes } from '../protocol/Core';
-import { contentMatches, ContentMatch, contentSearchInput, fileMetadataInput, fullFileTextAssetResource,
-  hostOrWorkspaceAssetResource, listEntriesInput, readFileInput,
+import { contentMatches, ContentMatch, contentSearchInput, FILE_PATH_MAX_LENGTH, fileMetadataInput, fullFileTextAssetResource,
+  hostOrWorkspaceAssetResource, listEntriesInput, readFileInput, writeFileInput,
   WorkspaceEntry, workspaceAssetResource, workspaceEntries, workspaceFile, WorkspaceFile } from '../protocol/Files';
 import {
   checkZipPreviewByteLength,
@@ -69,6 +79,7 @@ import {
 } from '../protocol/FilePreview';
 import {
   McpAppCallToolResult,
+  McpAppDocumentAsset,
   McpAppReference,
   McpAppToolInfoResult,
   McpSignInCompleteResult,
@@ -90,7 +101,7 @@ import { MarkdownMediaCache } from './MarkdownMediaCache';
 import { WorktreeLayoutCommandView, formatWorktreeLayoutError, parseWorktreeLayoutCommands,
   worktreeLayoutBlockMessage } from '../protocol/WorktreeSettings';
 import { actionInput, applyVcsStatus, commentInput, emptyVcs, firstPullRequestCursor, gitActionInput, listRefs,
-  parsePullRequestCursors, parsePullRequestFilesViewed, parsePullRequestStackLayers, pullInput, pullRequestActivity, PullRequestActivityView,
+  parsePublishHostResult, parsePullRequestCursors, parsePullRequestFilesViewed, parsePullRequestStackLayers, publishHostInput, PublishHostLookupResult, pullInput, pullRequestActivity, PullRequestActivityView,
   PullRequestActionExtra, pullRequestDetail, PullRequestDetailView, PullRequestFilesViewedResult, PullRequestFileViewedWrite,
   PullRequestListFilterOptions, PullRequestStackLayer,
   pullRequestChecks, PullRequestChecksView, pullRequestGuide, PullRequestGuideView,
@@ -615,8 +626,23 @@ export class T3Client implements VoiceHttpClient {
   canReadFiles(): boolean {
     return this.ready && this.canScope('filesystem:read') !== false;
   }
+  canWriteFiles(): boolean {
+    return this.ready && this.canScope('filesystem:write') !== false;
+  }
   canWriteSourceControl(): boolean {
     return this.ready && this.canScope('source-control:write') !== false;
+  }
+  checkRpcPermission(method: string, input?: Object): RpcPermissionVerdict {
+    return evaluateRpcPermission(method, input, (scope: string) => this.canScope(scope));
+  }
+  requireRpcPermission(method: string, input?: Object, deniedMessage: string = ''): void {
+    const verdict = this.checkRpcPermission(method, input);
+    if (verdict.status === 'denied') {
+      throw new Error(deniedMessage || ('此连接缺少必需权限：' + verdict.missingScopes.join(', ')));
+    }
+  }
+  previewTunnelEnabled(): boolean {
+    return this.serverSettings.enablePreviewTunnel !== false;
   }
   supportsIssues(): boolean { return this.supports('issues'); }
   supportsIssueLinkedThreads(): boolean { return this.supports('issueLinkedThreads'); }
@@ -736,6 +762,7 @@ export class T3Client implements VoiceHttpClient {
     return this.rpcRequest('orchestration.dispatchCommand', command);
   }
   async projectMutate(mutation: Object): Promise<Object> {
+    this.requireRpcPermission('projects.mutate', mutation, '此连接没有修改或删除项目的权限');
     return this.rpcRequest('projects.mutate', mutation);
   }
   async ensureScratch(): Promise<Object> {
@@ -782,7 +809,35 @@ export class T3Client implements VoiceHttpClient {
     const payload: RepositoryPayload = { provider, repository };
     return this.rpcRequest('sourceControl.lookupRepository', payload, 15000, false);
   }
+  async publishHost(cwd: string, provider: string): Promise<PublishHostLookupResult> {
+    try {
+      const value = await this.rpcRequest('sourceControl.publishHost', publishHostInput(cwd, provider), 10000, false);
+      return parsePublishHostResult(value);
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : String(reason || '');
+      if (this.isUnsupportedRpcMethodError(reason, message)) {
+        return { supported: false, host: null };
+      }
+      throw reason instanceof Error ? reason : new Error(message || '查询发布主机失败');
+    }
+  }
+  private isUnsupportedRpcMethodError(reason: Object | undefined, message: string): boolean {
+    const parts: string[] = [message.toLowerCase()];
+    if (reason instanceof RpcFailure) {
+      const tag = (reason.errorTag || '').toLowerCase();
+      if (tag.includes('notfound') || tag.includes('unimplemented') || tag.includes('unsupported') || tag.includes('methodnotfound')) {
+        return true;
+      }
+      if (reason.errorMessage) parts.push(reason.errorMessage.toLowerCase());
+      if (reason.errorReason) parts.push(reason.errorReason.toLowerCase());
+    }
+    const combined = parts.join(' ');
+    return combined.includes('unknown method') || combined.includes('not implemented') ||
+      combined.includes('not found') || combined.includes('unsupported method') ||
+      combined.includes('method not found') || combined.includes('no handler');
+  }
   async publishRepository(payload: Object): Promise<Object> {
+    this.requireRpcPermission('sourceControl.publishRepository', payload, '此连接没有发布仓库的权限');
     return this.rpcRequest('sourceControl.publishRepository', payload);
   }
   async startProjectClone(payload: Object): Promise<Object> {
@@ -2051,8 +2106,10 @@ export class T3Client implements VoiceHttpClient {
     if (text(record(config.environment).environmentId) !== environmentId) throw new Error('环境身份不一致');
     this.captureDirectAddresses(config);
     const capabilities = record(config.environment).capabilities; const settings = config.settings;
-    this.offersPeerLinks = !!capabilities && record(capabilities).peerLinks === true &&
-      !!settings && record(settings).linkedEnvironmentsEnabled === true;
+    if (capabilities !== undefined && capabilities !== null) {
+      this.capabilities = record(capabilities);
+    }
+    this.offersPeerLinks = offersPeerLinksFromConfig(config);
     this.workflowsEnabled = !!settings && record(settings).workflowsEnabled === true;
     if (Object.keys(this.config).length > 0) {
       this.config['workflowsEnabled'] = this.workflowsEnabled;
@@ -2065,16 +2122,23 @@ export class T3Client implements VoiceHttpClient {
     this.peerAccessState = state;
   }
   canManagePeerAccess(): boolean { return this.ready && peerAccessGranted(this.peerAccessState, true); }
+  supportsDedicatedPeerPairingCodes(): boolean { return supportsPeerLinkPairingCodes(this.capabilities); }
+  canAutoMintPeerPairingCode(): boolean { return this.canManagePeerAccess() && this.supportsDedicatedPeerPairingCodes(); }
   async mintPeerPairingCode(access: string): Promise<string> {
     const rpc = this.requireRpc(); await this.refreshPeerAccess();
-    if (rpc !== this.rpc || !this.canManagePeerAccess() || !this.activeEnvironmentId()) throw new Error('此连接不能创建配对码，请粘贴该环境提供的配对码');
-    const payload: PeerPairingPayload = { label: 'LessAgent link', scopes: peerPairingScopes(access) };
+    const environmentId = this.activeEnvironmentId();
+    if (rpc !== this.rpc || !this.canManagePeerAccess() || !environmentId) {
+      throw new Error('此连接不能创建配对码，请粘贴该环境提供的配对码');
+    }
+    if (!supportsPeerLinkPairingCodes(this.capabilities)) {
+      throw new Error('该环境不支持自动签发专用链接配对码，请从该环境手动获取配对码后粘贴');
+    }
+    const payload = buildPeerLinkPairingMintPayload(access, 'LessAgent link', true, peerPairingScopes(access));
     const result = record(await this.httpJson(this.activeBase(), '/api/auth/pairing-token', http.RequestMethod.POST,
       JSON.stringify(payload), this.saved?.token || '', true, !!this.cloud));
     if (rpc !== this.rpc) throw new Error('连接已变更，请重新获取配对码');
-    const code = text(result.credential);
-    if (!code.trim() || code.length > 4096) throw new Error('配对码响应无效');
-    return code;
+    const verified = validatePeerLinkPairingResponse(result, access, environmentId, true);
+    return verified.credential;
   }
   async linkProof(payload: Object): Promise<string> {
     const rpc = this.requireRpc();
@@ -3065,8 +3129,7 @@ export class T3Client implements VoiceHttpClient {
     this.offeredSourceControlProviders = offeredProvidersFrom(this.serverSettings.offeredSourceControlProviders);
     this.captureDirectAddresses(nextConfig);
     this.requireDeviceApproval = !!nextConfig.settings && record(nextConfig.settings).requireConnectDeviceApproval === true;
-    this.offersPeerLinks = this.capabilities.peerLinks === true &&
-      this.serverSettings.linkedEnvironmentsEnabled === true;
+    this.offersPeerLinks = offersPeerLinksFromConfig(nextConfig);
   }
 
   private scheduleDirectDpopRenewal(generation: number): void {
@@ -3704,18 +3767,19 @@ export class T3Client implements VoiceHttpClient {
   }
   threadCwd(): string {
     if (this.thread && typeof this.thread.details.worktreePath === 'string' && this.thread.details.worktreePath.trim()) {
-      return this.thread.details.worktreePath.trim();
+      return this.thread.details.worktreePath;
     }
     const projectId = this.thread && typeof this.thread.details.projectId === 'string' ? this.thread.details.projectId : '';
     const project = this.shell.projects.find((entry: ProjectView) => entry.id === projectId);
-    if (project && project.workspaceRoot.trim()) return project.workspaceRoot.trim();
+    if (project && project.workspaceRoot.trim()) return project.workspaceRoot;
     if (this.thread && typeof this.thread.details.workspaceRoot === 'string' && this.thread.details.workspaceRoot.trim()) {
-      return this.thread.details.workspaceRoot.trim();
+      return this.thread.details.workspaceRoot;
     }
     return '';
   }
   threadWorktreePath(): string {
-    return this.thread && typeof this.thread.details.worktreePath === 'string' ? this.thread.details.worktreePath.trim() : '';
+    return this.thread && typeof this.thread.details.worktreePath === 'string' && this.thread.details.worktreePath.trim()
+      ? this.thread.details.worktreePath : '';
   }
   private resolveAssetExpiresAt(raw: Object | undefined, errorMessage: string = '文件链接已过期'): number {
     // Convert server expiry into local epoch using calibrated ServerClock offset; near-expiry links are not cached.
@@ -3742,7 +3806,7 @@ export class T3Client implements VoiceHttpClient {
     const rpc = this.requireRpc();
     const value = await rpc.request('projects.listEntries', listEntriesInput(cwd, directoryPath), undefined, 15000, false);
     if (rpc !== this.rpc) throw new Error('连接已变更，请重新打开文件');
-    return workspaceEntries(value);
+    return workspaceEntries(value, this.platform);
   }
   async searchWorkspaceContents(cwd: string, query: string, regex: boolean = false): Promise<ContentMatch[]> {
     const rpc = this.requireRpc();
@@ -3754,11 +3818,11 @@ export class T3Client implements VoiceHttpClient {
     const rpc = this.requireRpc();
     const value = await rpc.request('projects.readFile', readFileInput(cwd, relativePath), undefined, 20000, false);
     if (rpc !== this.rpc) throw new Error('连接已变更，请重新打开文件');
-    return workspaceFile(value);
+    return workspaceFile(value, this.platform);
   }
   async workspaceFileUrl(cwd: string, path: string, inline: boolean = true): Promise<string> {
     const rpc = this.requireRpc();
-    const resource = workspaceAssetResource(!this.draftScope && this.thread ? this.thread.threadId : '', cwd, path, !inline);
+    const resource = workspaceAssetResource(!this.draftScope && this.thread ? this.thread.threadId : '', cwd, path, !inline, this.platform);
     const payload: Record<string, Object> = {};
     payload.resource = resource;
     const value = record(await rpc.request('assets.createUrl', payload, undefined, 15000, false));
@@ -3767,7 +3831,7 @@ export class T3Client implements VoiceHttpClient {
   }
   async filePreviewUrl(cwd: string, path: string, inline: boolean = true): Promise<string> {
     const rpc = this.requireRpc();
-    const resource = hostOrWorkspaceAssetResource(!this.draftScope && this.thread ? this.thread.threadId : '', cwd, path, !inline);
+    const resource = hostOrWorkspaceAssetResource(!this.draftScope && this.thread ? this.thread.threadId : '', cwd, path, !inline, this.platform);
     const payload: Record<string, Object> = {};
     payload.resource = resource;
     const value = record(await rpc.request('assets.createUrl', payload, undefined, 15000, false));
@@ -3775,7 +3839,7 @@ export class T3Client implements VoiceHttpClient {
     return this.parseSignedAssetUrl(value, '文件链接已过期').url;
   }
   async fileMetadata(path: string): Promise<WorkspaceFileMetadata | undefined> {
-    if (!path || path.length > 512) return undefined;
+    if (!path || path.length > FILE_PATH_MAX_LENGTH) return undefined;
     try {
       const rpc = this.requireRpc();
       const payload = fileMetadataInput(path);
@@ -4120,7 +4184,7 @@ export class T3Client implements VoiceHttpClient {
   ): Promise<BoundedBytesResult | undefined> {
     const rpc = this.requireRpc();
     const tid = !this.draftScope && this.thread ? this.thread.threadId : '';
-    const resource = fullFileTextAssetResource(tid, cwd, path);
+    const resource = fullFileTextAssetResource(tid, cwd, path, this.platform);
     const body: Record<string, Object> = {};
     body['resource'] = resource;
     const result = record(await rpc.request('assets.createUrl', body, undefined, 15000, false));
@@ -4152,7 +4216,7 @@ export class T3Client implements VoiceHttpClient {
   ): Promise<string | undefined> {
     const rpc = this.requireRpc();
     const tid = !this.draftScope && this.thread ? this.thread.threadId : '';
-    const resource = fullFileTextAssetResource(tid, cwd, path);
+    const resource = fullFileTextAssetResource(tid, cwd, path, this.platform);
     const body: Record<string, Object> = {};
     body['resource'] = resource;
     const result = record(await rpc.request('assets.createUrl', body, undefined, 15000, false));
@@ -4187,13 +4251,14 @@ export class T3Client implements VoiceHttpClient {
     });
   }
   async gitAction(cwd: string, action: string, commitMessage: string = '', featureBranch: boolean = false,
-    filePaths: string[] = [], onProgress: (label: string) => void = () => {}): Promise<Object> {
+    filePaths: string[] = [], onProgress: (label: string) => void = () => {},
+    expectedBranch: string = ''): Promise<Object> {
     if (!this.ready) throw new Error('连接尚未就绪');
-    if (this.canScope('source-control:write') === false) throw new Error('此连接不能修改源码管理');
     const threadId = this.thread ? this.thread.threadId : '';
     const projectId = this.thread && typeof this.thread.details.projectId === 'string' ? this.thread.details.projectId : '';
     const payload = gitActionInput(util.generateRandomUUID(), cwd, action, commitMessage, featureBranch, filePaths,
-      threadId, projectId);
+      threadId, projectId, expectedBranch);
+    this.requireRpcPermission('git.runStackedAction', payload, '此连接不能修改源码管理');
     const rpc = this.requireRpc();
     const generation = this.generation;
     let result: Object | undefined = undefined;
@@ -4373,13 +4438,22 @@ export class T3Client implements VoiceHttpClient {
       return [];
     }
   }
-  async mcpAppAssetUrl(app: McpAppReference): Promise<string> {
+  async mcpAppAssetDocument(app: McpAppReference, documentId: string): Promise<McpAppDocumentAsset> {
     const rpc = this.requireRpc();
     const body: Record<string, Object> = {};
-    body['resource'] = mcpAppAssetResource(app);
+    body['resource'] = mcpAppAssetResource(app, documentId);
     const result = record(await rpc.request('assets.createUrl', body, undefined, 15000, false));
     if (rpc !== this.rpc) throw new Error('连接已变更');
-    return this.parseSignedAssetUrl(result, '应用链接已过期').url;
+    const signed = this.parseSignedAssetUrl(result, '应用链接已过期');
+    const proof = typeof result.mcpAppDocumentProof === 'string' && result.mcpAppDocumentProof.trim()
+      ? result.mcpAppDocumentProof.trim() : undefined;
+    const asset: McpAppDocumentAsset = { url: signed.url };
+    if (proof !== undefined) asset.documentProof = proof;
+    return asset;
+  }
+  async mcpAppAssetUrl(app: McpAppReference): Promise<string> {
+    const asset = await this.mcpAppAssetDocument(app, '');
+    return asset.url;
   }
   async mcpAppToolInfo(threadId: string, itemId: string, name: string): Promise<McpAppToolInfoResult> {
     const rpc = this.requireRpc();
@@ -4904,8 +4978,10 @@ export class T3Client implements VoiceHttpClient {
   }
   async createGuestShare(): Promise<string> {
     if (!this.thread) throw new Error('请先选择会话');
+    const payload: Record<string, Object> = { threadId: this.thread.threadId };
+    this.requireRpcPermission('guestShare.create', payload, '此连接没有创建访客分享链接的权限');
     const rpc = this.requireRpc();
-    const result = record(await rpc.request('guestShare.create', { threadId: this.thread.threadId }, undefined, 15000, false));
+    const result = record(await rpc.request('guestShare.create', payload, undefined, 15000, false));
     if (rpc !== this.rpc) throw new Error('连接已变更');
     return text(result.url);
   }
@@ -4976,11 +5052,8 @@ export class T3Client implements VoiceHttpClient {
     }
   }
   async writeWorkspaceFile(cwd: string, relativePath: string, contents: string): Promise<string> {
-    if (!this.canWriteSourceControl()) throw new Error('此连接没有写入权限');
-    if (!cwd.trim() || !relativePath.trim() || relativePath.startsWith('/') || relativePath.length > 512) {
-      throw new Error('工作区路径无效');
-    }
-    const input: WriteFileInput = { cwd, relativePath, contents };
+    this.requireRpcPermission('projects.writeFile', undefined, '此连接没有写入工作区文件的权限');
+    const input = writeFileInput(cwd, relativePath, contents, this.platform);
     const value = record(await this.rpcRequest('projects.writeFile', input, 30000, false));
     return text(value.relativePath);
   }

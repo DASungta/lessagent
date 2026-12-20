@@ -74,12 +74,31 @@ export interface McpAppCallToolResult {
   _meta?: Object;
 }
 
+export interface McpAppDocumentAsset {
+  url: string;
+  documentProof?: string;
+}
+
+export interface McpAppThreadLinkInput {
+  environmentId: string;
+  threadId: string;
+  decodedThreadId: string;
+}
+
+export interface McpAppOpenLinkDecision {
+  kind: 'thread' | 'loopback_preview' | 'external' | 'blocked';
+  url: string;
+  environmentId?: string;
+  threadId?: string;
+}
+
 export type McpAppControlType = 'linked' | 'frame_loaded' | 'unlinked' | 'navigated';
 
 export interface ParsedMcpAppEnvelope {
   kind: 'control' | 'rpc';
   control?: McpAppControlType;
   linked?: boolean;
+  receivedProof?: string;
   active: boolean;
   message?: Record<string, Object>;
 }
@@ -211,8 +230,8 @@ export function mcpAppFileName(app: McpAppReference): string {
   return safe + '.html';
 }
 
-export function mcpAppAssetResource(app: McpAppReference): Record<string, Object> {
-  return {
+export function mcpAppAssetResource(app: McpAppReference, documentId?: string): Record<string, Object> {
+  const resource: Record<string, Object> = {
     _tag: 'attachment',
     attachmentId: app.attachmentId,
     fileName: mcpAppFileName(app),
@@ -220,6 +239,11 @@ export function mcpAppAssetResource(app: McpAppReference): Record<string, Object
     disposition: 'inline',
     renderIntent: 'mcp-app'
   };
+  const trimmedDocId = typeof documentId === 'string' ? documentId.trim() : '';
+  if (trimmedDocId) {
+    resource['mcpAppDocumentId'] = trimmedDocId;
+  }
+  return resource;
 }
 
 export function clampMcpAppInlineHeight(height: number): number {
@@ -257,9 +281,13 @@ export function mcpAppRelayDocument(src: string, allow: string, secret: string):
     'var probe=0;' +
     'var unconfirmed=Object.create(null);' +
     'var waiting=0;' +
-    'var sendControl=function(ctrl,extra){' +
+    'var sendControl=function(ctrl,extra,receivedProof){' +
     'if(window.__t3McpHost&&typeof window.__t3McpHost.post==="function"){' +
-    'window.__t3McpHost.post(JSON.stringify({secret:secret,active:false,control:ctrl,linked:extra===true}));' +
+    'var payload={secret:secret,active:false,control:ctrl,linked:extra===true};' +
+    'if(ctrl==="linked"){' +
+    'payload.receivedProof=typeof receivedProof==="string"?receivedProof:"";' +
+    '}' +
+    'window.__t3McpHost.post(JSON.stringify(payload));' +
     '}};' +
     'var send=function(m){' +
     'var u=navigator&&navigator.userActivation;' +
@@ -267,28 +295,52 @@ export function mcpAppRelayDocument(src: string, allow: string, secret: string):
     'if(window.__t3McpHost&&typeof window.__t3McpHost.post==="function"){' +
     'window.__t3McpHost.post(JSON.stringify({secret:secret,active:active,message:m}));' +
     '}};' +
+    'var dispose=function(){' +
+    'live=false;' +
+    'if(port){' +
+    'port.onmessage=null;' +
+    'try{if(typeof port.close==="function")port.close();}catch(_){}' +
+    'port=null;' +
+    '}' +
+    'unconfirmed=Object.create(null);' +
+    'waiting=0;' +
+    '};' +
+    'var stop=function(reason){' +
+    'if(!live)return;' +
+    'dispose();' +
+    'sendControl(reason,false);' +
+    '};' +
+    'window.addEventListener("pagehide",function(e){' +
+    'if(e&&e.isTrusted&&live)stop(port?"navigated":"unlinked");' +
+    '});' +
     'frame.addEventListener("load",function(){' +
     'loads+=1;' +
-    'if(loads>1&&live){' +
-    'live=false;port=null;unconfirmed=Object.create(null);waiting=0;' +
-    'sendControl("navigated",false);' +
-    '}else if(loads===1&&live){' +
+    'if(!live)return;' +
+    'if(loads>1){' +
+    'stop(port?"navigated":"unlinked");' +
+    '}else if(loads===1){' +
     'sendControl("frame_loaded",!!port);' +
     '}});' +
     'window.addEventListener("message",function(e){' +
     'if(!live||e.source!==frame.contentWindow)return;' +
     'if(!port){' +
-    'if(e.data&&typeof e.data==="object"&&e.data.t3===docMsg&&e.ports&&e.ports[0]){' +
+    'if(e.data&&typeof e.data==="object"&&e.data.t3===docMsg&&e.ports&&e.ports.length===1&&e.ports[0]){' +
     'port=e.ports[0];' +
     'port.onmessage=function(r){' +
-    'var k=r&&r.data?r.data.alive:undefined;' +
-    'if(live&&(typeof k==="number"||typeof k==="string")&&k in unconfirmed){' +
+    'if(!live||!r||!r.data)return;' +
+    'if(r.data.closed===true){stop("navigated");return;}' +
+    'var k=r.data.alive;' +
+    'if(typeof k==="number"&&k in unconfirmed){' +
     'var m=unconfirmed[k];delete unconfirmed[k];waiting-=1;send(m);' +
     '}};' +
-    'sendControl("linked",true);' +
+    'sendControl("linked",true,typeof e.data.proof==="string"?e.data.proof:"");' +
     '}else{' +
-    'live=false;port=null;unconfirmed=Object.create(null);waiting=0;' +
-    'sendControl("unlinked",false);' +
+    'if(e.ports){' +
+    'for(var i=0;i<e.ports.length;i+=1){' +
+    'if(e.ports[i]&&typeof e.ports[i].close==="function"){' +
+    'try{e.ports[i].close();}catch(_){}' +
+    '}}}' +
+    'stop("unlinked");' +
     '}' +
     'return;' +
     '}' +
@@ -306,7 +358,7 @@ export function mcpAppRelayDocument(src: string, allow: string, secret: string):
     '<meta name="viewport" content="width=device-width, initial-scale=1">' +
     '<style>html,body{margin:0;height:100%;background:transparent;overflow:hidden}' +
     'iframe{border:0;display:block;width:100%;height:100%}</style></head>' +
-    '<body><iframe id="app" sandbox="allow-scripts allow-forms" allow="' + escapeHtmlAttr(allow) + '"></iframe>' +
+    '<body><iframe id="app" sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer" allow="' + escapeHtmlAttr(allow) + '"></iframe>' +
     '<script>' + script + '</script></body></html>';
 }
 
@@ -326,13 +378,22 @@ function estimateUtf8Bytes(value: string): number {
   return bytes;
 }
 
-function constantTimeEqual(a: string, b: string): boolean {
+export function constantTimeEqual(a: string, b: string): boolean {
   if (a.length === 0 || a.length !== b.length) return false;
   let diff = 0;
   for (let i = 0; i < a.length; i += 1) {
     diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   }
   return diff === 0;
+}
+
+export function verifyMcpAppDocumentProof(
+  receivedProof: string | undefined,
+  expectedProof: string | undefined
+): boolean {
+  if (typeof receivedProof !== 'string' || typeof expectedProof !== 'string') return false;
+  if (receivedProof.trim().length === 0 || expectedProof.trim().length === 0) return false;
+  return constantTimeEqual(receivedProof, expectedProof);
 }
 
 export function parseMcpAppRelayEnvelope(
@@ -367,12 +428,16 @@ export function parseMcpAppRelayEnvelope(
     else if (rawControl === 'linked') control = 'linked';
     else if (rawControl === 'frame_loaded') control = 'frame_loaded';
     if (control === undefined) return undefined;
-    return {
+    const out: ParsedMcpAppEnvelope = {
       kind: 'control',
       control,
       linked: envelope.linked === true,
       active: false
     };
+    if (control === 'linked' && typeof envelope.receivedProof === 'string') {
+      out.receivedProof = envelope.receivedProof as string;
+    }
+    return out;
   }
 
   const msg = optionalRecord(envelope.message);
@@ -404,8 +469,136 @@ export function validateMcpAppLinkUrl(value: Object | undefined): string {
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > 4096) return '';
   if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) return '';
-  if (!/^https?:\/\/[^/?#]*[a-zA-Z0-9][^/?#]*(?:[/?#].*)?$/i.test(trimmed)) return '';
+  if (!/^https?:\/\/(?:[^/?#@\\]*@)?(?:\[[a-fA-F0-9:]+\](?::\d{1,5})?|[^/?#\\]*[a-zA-Z0-9][^/?#\\]*)(?:[/?#].*)?$/i.test(trimmed)) {
+    return '';
+  }
+  const portMatch = /^https?:\/\/(?:[^/?#@\\]*@)?(?:\[[a-fA-F0-9:]+\]|[^/:?#@\\]+):(\d+)(?:[/?#]|$)/i.exec(trimmed);
+  if (portMatch) {
+    const portNum = Number.parseInt(portMatch[1], 10);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return '';
+  }
   return trimmed;
+}
+
+const LOOPBACK_URL_RE = /^(https?:\/\/)([^/?#@\\]*@)?(\[[a-fA-F0-9:]+\]|[^/:?#@\\]+)((?::\d{1,5})?)([/?#].*)?$/i;
+const EXPANDED_IPV6_LOOPBACK_RE = /^\[(?:0{1,4}:){7}0{0,3}1\]$/;
+const EXPANDED_IPV6_UNSPECIFIED_RE = /^\[(?:0{1,4}:){7}0{1,4}\]$/;
+const THREAD_V1_PREFIX = 't3-thread://v1/';
+const THREAD_V2_PREFIX = 't3-thread://v2/';
+const THREAD_HOSTED_PREFIX = 'https://app.t3.codes/threads/';
+const THREAD_HOSTED_PATH_RE = /^([A-Za-z0-9_%-]+)\/([A-Za-z0-9_%-]+)$/;
+const THREAD_LINK_ID_MAX_LENGTH = 2048;
+
+function safeDecodeUriPart(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch (_) {
+    return value;
+  }
+}
+
+function parseFallbackThreadLinkHref(rawHref: string): McpAppThreadLinkInput | undefined {
+  const trimmed = (rawHref || '').trim();
+  const href = trimmed.startsWith('<') && trimmed.endsWith('>') ? trimmed.slice(1, -1) : trimmed;
+  if (!href || /[\x00-\x1f\s]/.test(href)) return undefined;
+  if (href.startsWith(THREAD_HOSTED_PREFIX)) {
+    const match = THREAD_HOSTED_PATH_RE.exec(href.slice(THREAD_HOSTED_PREFIX.length));
+    if (!match) return undefined;
+    const environmentId = safeDecodeUriPart(match[1]).trim();
+    const threadId = safeDecodeUriPart(match[2]).trim();
+    if (!environmentId || !threadId || environmentId.length > 256 || threadId.length > THREAD_LINK_ID_MAX_LENGTH) {
+      return undefined;
+    }
+    return { environmentId, threadId, decodedThreadId: threadId };
+  }
+  if (href.startsWith(THREAD_V1_PREFIX)) {
+    const threadId = href.slice(THREAD_V1_PREFIX.length).trim();
+    if (!threadId || threadId.length > THREAD_LINK_ID_MAX_LENGTH) return undefined;
+    const decoded = safeDecodeUriPart(threadId).trim();
+    return { environmentId: '', threadId, decodedThreadId: decoded || threadId };
+  }
+  if (href.startsWith(THREAD_V2_PREFIX)) {
+    const rest = href.slice(THREAD_V2_PREFIX.length);
+    const slash = rest.indexOf('/');
+    if (slash <= 0 || slash === rest.length - 1) return undefined;
+    const environmentId = rest.slice(0, slash).trim();
+    const threadId = rest.slice(slash + 1).trim();
+    if (!environmentId || !threadId || environmentId.length > 256 || threadId.length > THREAD_LINK_ID_MAX_LENGTH) {
+      return undefined;
+    }
+    const decoded = safeDecodeUriPart(threadId).trim();
+    return { environmentId, threadId, decodedThreadId: decoded || threadId };
+  }
+  return undefined;
+}
+
+export function normalizeLoopbackPreviewUrl(rawUrl: string): string {
+  const valid = validateMcpAppLinkUrl(rawUrl);
+  if (!valid) return '';
+  const match = LOOPBACK_URL_RE.exec(valid);
+  if (!match) return '';
+  const scheme = match[1];
+  const userInfo = match[2] || '';
+  const rawHost = match[3];
+  const portPart = match[4] || '';
+  const rest = match[5] || '';
+  const hostLower = rawHost.toLowerCase();
+  let effectiveHost = '';
+  if (hostLower === 'localhost' || hostLower === '127.0.0.1' || hostLower === '[::1]') {
+    effectiveHost = hostLower;
+  } else if (EXPANDED_IPV6_LOOPBACK_RE.test(hostLower)) {
+    effectiveHost = '[::1]';
+  } else if (hostLower === '0.0.0.0' || hostLower === '[::]' || EXPANDED_IPV6_UNSPECIFIED_RE.test(hostLower)) {
+    effectiveHost = 'localhost';
+  } else {
+    return '';
+  }
+  return scheme.toLowerCase() + userInfo + effectiveHost + portPart + rest;
+}
+
+export function isLoopbackPreviewUrl(rawUrl: string): boolean {
+  return normalizeLoopbackPreviewUrl(rawUrl).length > 0;
+}
+
+export function resolveMcpAppOpenLinkTarget(
+  rawUrl: string,
+  currentEnvironmentId: string,
+  enablePreviewTunnel: boolean,
+  parsedThreadLink?: McpAppThreadLinkInput
+): McpAppOpenLinkDecision {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) {
+    return { kind: 'blocked', url: '' };
+  }
+  const envId = (currentEnvironmentId || '').trim();
+  const threadLink = parsedThreadLink !== undefined ? parsedThreadLink : parseFallbackThreadLinkHref(trimmed);
+  if (threadLink !== undefined) {
+    const linkEnvId = (threadLink.environmentId || '').trim();
+    const targetEnvId = linkEnvId || envId;
+    if (targetEnvId === envId) {
+      const targetThreadId = (threadLink.decodedThreadId || threadLink.threadId || '').trim();
+      if (targetThreadId) {
+        return {
+          kind: 'thread',
+          url: trimmed,
+          environmentId: envId,
+          threadId: targetThreadId
+        };
+      }
+    }
+  }
+  const validUrl = validateMcpAppLinkUrl(trimmed);
+  if (!validUrl) {
+    return { kind: 'blocked', url: '' };
+  }
+  const normalizedLoopback = normalizeLoopbackPreviewUrl(validUrl);
+  if (normalizedLoopback) {
+    if (enablePreviewTunnel) {
+      return { kind: 'loopback_preview', url: normalizedLoopback };
+    }
+    return { kind: 'blocked', url: validUrl };
+  }
+  return { kind: 'external', url: validUrl };
 }
 
 export function validateMcpAppMessageText(params: Record<string, Object>): string {

@@ -4,7 +4,7 @@ import { AppButton } from './ui/AppButton';
 import { StatusBadge } from './ui/StatusBadge';
 import { FontSize, LineHeight, Radius, Sizes, Space, Weight } from '../common/Theme';
 import { T3Client } from '../services/T3Client';
-import { RefPage, RefView, VcsChange, VcsView, emptyVcs, gitCommitDraftKey, mergeRefPages,
+import { FrozenGitActionContext, RefPage, RefView, VcsChange, VcsView, emptyVcs, gitCommitDraftKey, mergeRefPages,
   pullRequestStateLabel, shouldClearCommitMessage } from '../protocol/R5';
 import { ProjectView } from '../protocol/Projects';
 import {
@@ -346,6 +346,19 @@ export struct GitPanel {
     return parts.join(' · ');
   }
 
+  private freezeActionContext(action: string, vcs: VcsView): FrozenGitActionContext {
+    const conn = this.connection;
+    return {
+      environmentId: conn ? conn.currentEnvironmentId() : '',
+      cwd: this.targetCwd(),
+      repoLabel: this.targetName(),
+      action,
+      commitMessage: this.commitMessage,
+      featureBranch: this.featureBranch,
+      expectedBranch: vcs.refName ? vcs.refName : ''
+    };
+  }
+
   private async run(action: string): Promise<void> {
     const connection = this.connection;
     if (!connection || this.busy) return;
@@ -358,15 +371,20 @@ export struct GitPanel {
       this.error = '仓库没有可推送的远端';
       return;
     }
-    const repoLabel = this.targetName();
-    const branchLabel = vcs.refName || 'Detached HEAD';
+    const frozenContext: FrozenGitActionContext = this.freezeActionContext(action, vcs);
+    const frozenRootCwd = this.cwd;
+    const frozenActiveRepoKey = this.activeRepo ? this.activeRepo.key : '';
+    const branchLabel = frozenContext.expectedBranch || 'Detached HEAD';
     if (isPushAction && vcs.isDefaultRef && !vcs.prNumber) {
       AlertDialog.show({
         title: '推送到默认分支？',
-        message: (this.isMultiRepo() ? '目标仓库：' + repoLabel + '\n' : '') +
+        message: (this.isMultiRepo() ? '目标仓库：' + frozenContext.repoLabel + '\n' : '') +
           '当前在 ' + branchLabel + '，推送会直接影响默认分支。',
         primaryButton: { value: '取消', action: () => {} },
-        secondaryButton: { value: '推送', action: () => { void this.execute(action); } }
+        secondaryButton: {
+          value: '推送',
+          action: () => { void this.execute(frozenContext, connection, frozenRootCwd, frozenActiveRepoKey); }
+        }
       });
       return;
     }
@@ -375,42 +393,81 @@ export struct GitPanel {
         action === 'commit_push' ? '提交并推送' : '提交、推送并创建 PR';
       AlertDialog.show({
         title: '确认目标仓库',
-        message: '将在仓库「' + repoLabel + '」（分支 ' + branchLabel + '）执行「' + actionLabel + '」。',
+        message: '将在仓库「' + frozenContext.repoLabel + '」（分支 ' + branchLabel + '）执行「' + actionLabel + '」。',
         primaryButton: { value: '取消', action: () => {} },
-        secondaryButton: { value: '确认' + actionLabel, action: () => { void this.execute(action); } }
+        secondaryButton: {
+          value: '确认' + actionLabel,
+          action: () => { void this.execute(frozenContext, connection, frozenRootCwd, frozenActiveRepoKey); }
+        }
       });
       return;
     }
-    await this.execute(action);
+    await this.execute(frozenContext, connection, frozenRootCwd, frozenActiveRepoKey);
   }
 
-  private async execute(action: string): Promise<void> {
-    const connection = this.connection;
-    const cwd = this.targetCwd();
-    if (!connection || !cwd) return;
-    const submittedKey = this.commitDraftKeyFor(cwd);
-    const submittedMessage = this.commitMessage;
+  private async execute(
+    target: FrozenGitActionContext | string,
+    expectedConnection?: T3Client,
+    expectedRootCwd?: string,
+    expectedActiveRepoKey?: string
+  ): Promise<void> {
+    if (this.busy) return;
+    const isFrozen = typeof target !== 'string';
+    const ctx: FrozenGitActionContext = isFrozen
+      ? target
+      : this.freezeActionContext(target, this.targetStatus());
+    const connection = isFrozen && expectedConnection !== undefined ? expectedConnection : this.connection;
+    if (!connection || !ctx.cwd) return;
+
+    if (isFrozen) {
+      const currentEnvId = this.connection ? this.connection.currentEnvironmentId() : '';
+      const currentActiveRepoKey = this.activeRepo ? this.activeRepo.key : '';
+      const connectionChanged = expectedConnection !== undefined
+        ? this.connection !== expectedConnection
+        : !this.connection;
+      const envChanged = currentEnvId !== ctx.environmentId;
+      const rootCwdChanged = expectedRootCwd !== undefined && this.cwd !== expectedRootCwd;
+      const targetCwdChanged = this.targetCwd() !== ctx.cwd;
+      const activeRepoChanged = expectedActiveRepoKey !== undefined && currentActiveRepoKey !== expectedActiveRepoKey;
+      if (connectionChanged || envChanged || rootCwdChanged || targetCwdChanged || activeRepoChanged) {
+        this.error = '当前环境或工作区已变化，已取消本次 Git 操作，请核对目标仓库后重试。';
+        this.notice = '';
+        return;
+      }
+    }
+
+    const submittedKey = gitCommitDraftKey(ctx.environmentId, ctx.cwd);
+    const submittedMessage = ctx.commitMessage;
     saveRetainedCommitMessage(submittedKey, submittedMessage);
-    this.busy = true; this.error = ''; this.notice = '正在执行 ' + action + '…';
+    this.busy = true; this.error = ''; this.notice = '正在执行 ' + ctx.action + '…';
     try {
-      const value = record(await connection.gitAction(cwd, action, submittedMessage, this.featureBranch,
-        [], (label: string) => { this.notice = label; }));
-      this.notice = this.result(value);
-      if (shouldClearCommitMessage(action, value)) {
+      const value = record(await connection.gitAction(ctx.cwd, ctx.action, submittedMessage, ctx.featureBranch,
+        [], (label: string) => { if (this.connection === connection) { this.notice = label; } },
+        ctx.expectedBranch));
+      if (this.connection === connection) {
+        this.notice = this.result(value);
+      }
+      if (shouldClearCommitMessage(ctx.action, value)) {
         if (submittedKey && retainedCommitMessages.get(submittedKey) === submittedMessage) {
           retainedCommitMessages.delete(submittedKey);
         }
-        if (this.commitDraftKeyFor(this.targetCwd()) === submittedKey && this.commitMessage === submittedMessage) {
+        if (this.connection === connection &&
+          this.commitDraftKeyFor(this.targetCwd()) === submittedKey &&
+          this.commitMessage === submittedMessage) {
           this.commitMessage = '';
         }
       }
       try {
-        const refreshed = await connection.refreshVcs(cwd);
-        this.applyRefreshedStatus(cwd, refreshed);
+        const refreshed = await connection.refreshVcs(ctx.cwd);
+        if (this.connection === connection) {
+          this.applyRefreshedStatus(ctx.cwd, refreshed);
+        }
       } catch (_) {}
     } catch (reason) {
-      this.error = 'Git 操作失败：' + (reason as Error).message + '。不会自动重试，请核对仓库状态。';
-      this.notice = '';
+      if (this.connection === connection) {
+        this.error = 'Git 操作失败：' + (reason as Error).message + '。不会自动重试，请核对仓库状态。';
+        this.notice = '';
+      }
     } finally { this.busy = false; }
   }
 
@@ -479,19 +536,28 @@ export struct GitPanel {
     } finally { if (showBusy) this.busy = false; }
   }
 
-  private confirmCheckout(ref: RefView): void {
+  private confirmCheckout(ref: RefView, expectedConnection?: T3Client, expectedCwd?: string): void {
+    if (this.busy) return;
+    const connection = expectedConnection !== undefined ? expectedConnection : this.connection;
+    const cwd = expectedCwd !== undefined ? expectedCwd : this.targetCwd();
+    if (!connection || !cwd) return;
+    if ((expectedConnection !== undefined && this.connection !== expectedConnection) ||
+      (expectedCwd !== undefined && this.targetCwd() !== expectedCwd)) {
+      this.error = '当前环境或工作区已变化，已取消切换分支，请核对目标仓库后重试。';
+      this.notice = '';
+      return;
+    }
     this.busy = true; this.error = ''; this.notice = '正在切换分支…';
-    const connection = this.connection;
-    const cwd = this.targetCwd();
-    if (!connection || !cwd) { this.busy = false; return; }
     void connection.checkoutRef(cwd, ref.name)
       .then(() => {
+        if (this.connection !== connection) return;
         this.notice = '已切换到 ' + ref.name;
         this.view = 'overview';
         void this.loadRefs();
         void this.refreshStatus();
       })
       .catch((reason: Error) => {
+        if (this.connection !== connection) return;
         this.error = '切换分支失败：' + reason.message + '。不会自动重试。';
         this.notice = '';
       })
@@ -879,12 +945,15 @@ export struct GitPanel {
             }.constraintSize({ minHeight: Sizes.formRowMin }).padding({ left: 14, right: 14 }).width('100%')
               .onClick(() => {
                 if (ref.current || this.busy) return;
+                const frozenConnection = this.connection;
+                const frozenCwd = this.targetCwd();
+                const frozenRepoLabel = this.targetName();
                 AlertDialog.show({
                   title: '切换分支？',
-                  message: (this.isMultiRepo() ? '仓库：' + this.targetName() + '\n' : '') +
+                  message: (this.isMultiRepo() ? '仓库：' + frozenRepoLabel + '\n' : '') +
                     ref.name + (ref.worktreePath ? '\n该分支已在其他工作树占用' : ''),
                   primaryButton: { value: '取消', action: () => {} },
-                  secondaryButton: { value: '切换', action: () => { this.confirmCheckout(ref); } }
+                  secondaryButton: { value: '切换', action: () => { this.confirmCheckout(ref, frozenConnection, frozenCwd); } }
                 });
               })
           }

@@ -1,5 +1,5 @@
 // Execute the actual NetworkKit adapter with a small fake kit; HAP build checks the SDK types.
-import { coreUrl, projectsUrl, composerUrl, r4Url, mentionsUrl, filesUrl, r5Url, floatingStatusUrl, markdownUrl, htmlRenderUrl, threadRepositoriesUrl, linkedThreadUrl, linkBatchUrl, serverClockUrl, agentFeedbackUrl, filePreviewUrl, mcpAppUrl, powerPolicyUrl, issuesUrl, voiceProtocolUrl } from './load-core.mjs';
+import { coreUrl, projectsUrl, composerUrl, r4Url, mentionsUrl, filesUrl, r5Url, floatingStatusUrl, markdownUrl, htmlRenderUrl, threadRepositoriesUrl, linkedThreadUrl, linkBatchUrl, serverClockUrl, agentFeedbackUrl, filePreviewUrl, mcpAppUrl, powerPolicyUrl, issuesUrl, voiceProtocolUrl, capabilitiesUrl, rpcPermissionsUrl } from './load-core.mjs';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -112,7 +112,16 @@ async function setup(options = {}) {
             if (options.waitAccess) await (typeof options.waitAccess === 'function' ? options.waitAccess() : options.waitAccess);
             value = state;
           } else if (url.endsWith('/api/auth/pairing-token')) {
-            value = {credential:'SYNTHETIC_PEER_CODE'};
+            if (options.pairingTokenResponse) {
+              value = typeof options.pairingTokenResponse === 'function'
+                ? options.pairingTokenResponse(args)
+                : options.pairingTokenResponse;
+            } else {
+              const reqBody = args.extraData ? JSON.parse(args.extraData) : {};
+              value = reqBody.purpose === 'peer-link'
+                ? { credential: 'SYNTHETIC_PEER_CODE', purpose: 'peer-link', access: reqBody.access, environmentId: options.environmentId ?? 'env', oneTime: true }
+                : { credential: 'SYNTHETIC_PEER_CODE' };
+            }
           } else if (url.endsWith('/api/auth/connect-devices/approve')) {
             value = { approved: true };
           } else if (url.endsWith('/api/auth/pairing-links/revoke') ||
@@ -279,7 +288,9 @@ async function setup(options = {}) {
     .replace("'../protocol/R4'", JSON.stringify(r4Url))
     .replace("'../protocol/Mentions'", JSON.stringify(mentionsUrl))
     .replace("'../protocol/Issues'", JSON.stringify(issuesUrl))
-    .replace("'../protocol/VoiceProtocol'", JSON.stringify(voiceProtocolUrl));
+    .replace("'../protocol/VoiceProtocol'", JSON.stringify(voiceProtocolUrl))
+    .replace("'../protocol/Capabilities'", JSON.stringify(capabilitiesUrl))
+    .replace("'../protocol/RpcPermissions'", JSON.stringify(rpcPermissionsUrl));
   const compiled = ts.transpileModule(sourceWithR4, { compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 } }).outputText;
   const { T3Client } = await import('data:text/javascript;base64,' + Buffer.from(compiled + '\n// instance ' + ++moduleId).toString('base64'));
   const client = new T3Client();
@@ -732,10 +743,10 @@ test('peer answer writes metadata before RPC and never persists the one-use code
  }finally{s.client.disconnect()}
 });
 test('pairing mint uses JSON at the chosen access and permission refresh cannot go backwards',async()=>{
- const options={peerLinks:true,sessionState:{authenticated:true,permissions:['access:write']}};const s=await setup(options);
+ const options={peerLinks:true,capabilities:{peerLinks:true,peerLinkPairingCodes:true},sessionState:{authenticated:true,permissions:['access:write']}};const s=await setup(options);
  try {
   await s.client.connect('https://test','synthetic');assert.equal(await s.client.mintPeerPairingCode('read-only'),'SYNTHETIC_PEER_CODE');
-  const request=s.requests.find(r=>r.url.endsWith('/api/auth/pairing-token'));assert.equal(request.args.header['Content-Type'],'application/json');assert.equal(request.args.maxRedirects,0);assert.deepEqual(JSON.parse(request.args.extraData).scopes,['orchestration:read']);
+  const request=s.requests.find(r=>r.url.endsWith('/api/auth/pairing-token'));assert.equal(request.args.header['Content-Type'],'application/json');assert.equal(request.args.maxRedirects,0);assert.deepEqual(JSON.parse(request.args.extraData),{label:'LessAgent link',access:'read-only',purpose:'peer-link'});
   let release,calls=0;const gate=new Promise(resolve=>release=resolve);options.waitAccess=()=>++calls===1?gate:undefined;
   const old=s.client.refreshPeerAccess();await new Promise(setImmediate);options.sessionState={authenticated:true,permissions:['access:read']};await s.client.refreshPeerAccess();release();await assert.rejects(old,/权限查询已更新/);
   assert.equal(s.client.canManagePeerAccess(),false);assert.equal(s.client.canListPeerLinks(),true);
@@ -752,12 +763,24 @@ test('older permission lookups cannot restore revoked access after a newer respo
   release();await rejected;assert.equal(s.client.canManagePeerAccess(),false);
  }finally{s.client.disconnect()}
 });
-test('automatic peer code creation sends only the selected access scopes as JSON and does not save its secret',async()=>{
- const s=await setup({peerLinks:true,sessionState:{authenticated:true,permissions:['access:write']}});try{
+test('automatic peer code creation binds purpose=peer-link when supported, rejects legacy/mismatch, and does not save its secret',async()=>{
+ const s=await setup({peerLinks:true,capabilities:{peerLinks:true,peerLinkPairingCodes:true},sessionState:{authenticated:true,permissions:['access:write']}});try{
   await s.client.connect('https://test','synthetic');assert.equal(await s.client.mintPeerPairingCode('read-only'),'SYNTHETIC_PEER_CODE');
   const request=s.requests.find(r=>r.url.endsWith('/api/auth/pairing-token'));assert.equal(request.args.header['Content-Type'],'application/json');assert.equal(request.args.maxRedirects,0);
-  assert.deepEqual(JSON.parse(request.args.extraData),{label:'LessAgent link',scopes:['orchestration:read']});assert.equal(s.client.recovery,undefined);
+  const body=JSON.parse(request.args.extraData);
+  assert.deepEqual(body,{label:'LessAgent link',access:'read-only',purpose:'peer-link'});
+  assert.equal(body.bindToSessionKey,undefined);
+  assert.equal(s.client.recovery,undefined);
  }finally{s.client.disconnect()}
+ const legacy=await setup({peerLinks:true,capabilities:{peerLinks:true},sessionState:{authenticated:true,permissions:['access:write']}});try{
+  await legacy.client.connect('https://test','synthetic');
+  assert.equal(legacy.client.canAutoMintPeerPairingCode(),false);
+  await assert.rejects(legacy.client.mintPeerPairingCode('read-only'),/专用链接配对码/);
+ }finally{legacy.client.disconnect()}
+ const badPurpose=await setup({peerLinks:true,capabilities:{peerLinks:true,peerLinkPairingCodes:true},sessionState:{authenticated:true,permissions:['access:write']},pairingTokenResponse:{credential:'BAD',purpose:'session',access:'read-only',environmentId:'env',oneTime:true}});try{
+  await badPurpose.client.connect('https://test','synthetic');
+  await assert.rejects(badPurpose.client.mintPeerPairingCode('read-only'));
+ }finally{badPurpose.client.disconnect()}
 });
 
 const taskProviders = [{instanceId:'codex',driver:'codex',installed:true,enabled:true,models:[{slug:'m',name:'Model',capabilities:null}],supportedRuntimeModes:['approval-required']}];
@@ -3076,6 +3099,7 @@ test('6A-1: downloadFullWorkspaceText and mcpAppAssetUrl require valid relativeU
 
 test('6A-1: createGuestShare continues reading result.url unchanged', async () => {
   const s = await setup({
+    sessionState: { authenticated: true, permissions: ['access:write', 'orchestration:read'] },
     onRequest: (frame, sock) => {
       if (frame.tag === 'guestShare.create') {
         sock.emit({

@@ -5,6 +5,7 @@ import { PROJECT_TRACKED_FOLDERS_MAX, ProjectTrackedFolder } from './Projects';
 
 export const TASK_FOLDER_DEFAULT_REPOSITORIES_MAX = 8;
 export const THREAD_REPOSITORY_SECTIONS_VISIBLE = 4;
+export const FOLDER_PATH_MAX_LENGTH = 4096;
 
 export interface WorkspaceFolder {
   name: string;
@@ -96,9 +97,11 @@ function optionalStr(value: Object | undefined): string {
 }
 
 function safeFolderPath(value: Object | undefined): string {
-  const s = optionalStr(value);
-  if (!s || s.length > 2048 || /[\u0000-\u001f\u007f]/.test(s)) return '';
-  return s;
+  if (typeof value !== 'string') return '';
+  if (value.trim().length === 0 || value.length > FOLDER_PATH_MAX_LENGTH || /[\u0000-\u001f\u007f]/.test(value)) {
+    return '';
+  }
+  return value;
 }
 
 function safeFolderName(value: Object | undefined, fallback: string): string {
@@ -160,7 +163,7 @@ export function parseWorkspaceScan(value: Object): WorkspaceScanResult {
   return {
     workspaceRoot,
     isGitRepository: row.isGitRepository === true,
-    codeWorkspaceFile: typeof row.codeWorkspaceFile === 'string' ? row.codeWorkspaceFile : '',
+    codeWorkspaceFile: safeFolderPath(row.codeWorkspaceFile),
     folders
   };
 }
@@ -240,9 +243,12 @@ function isAbsolutePath(path: string): boolean {
 }
 
 function pathSegments(path: string): { root: string; segments: string[] } | undefined {
+  if (path.startsWith('/')) {
+    const segments = path.split('/').filter((segment: string) => segment.length > 0);
+    return { root: '/', segments };
+  }
   const normalized = path.replace(/\\/g, '/');
   const segments = normalized.split('/').filter((segment: string) => segment.length > 0);
-  if (normalized.startsWith('/')) return { root: '/', segments };
   const drive = segments[0];
   if (drive === undefined || !/^[a-zA-Z]:$/.test(drive)) return undefined;
   return { root: drive.toLowerCase(), segments: segments.slice(1) };
@@ -278,7 +284,7 @@ export function repositoryFilePath(relativePath: string, filePath: string): stri
 }
 
 export function isRepositoryCheckpointScope(scope: Record<string, Object>): boolean {
-  return typeof scope.repositoryPath === 'string' && scope.repositoryPath.trim().length > 0;
+  return safeFolderPath(scope.repositoryPath).length > 0;
 }
 
 export function repositoryCheckpointScopeIds(scopes: Record<string, Object>[]): Set<string> {
@@ -292,7 +298,8 @@ export function repositoryCheckpointScopeIds(scopes: Record<string, Object>[]): 
 }
 
 function lastPathName(cwd: string): string {
-  const parts = cwd.replace(/\\/g, '/').split('/').filter((part: string) => part.length > 0);
+  const normalized = cwd.startsWith('/') ? cwd : cwd.replace(/\\/g, '/');
+  const parts = normalized.split('/').filter((part: string) => part.length > 0);
   return parts.length > 0 ? parts[parts.length - 1] : cwd;
 }
 
@@ -305,12 +312,12 @@ export function threadRepositoryScopes(scopes: Record<string, Object>[]): Thread
   for (const scope of scopes) {
     if (!isRepositoryCheckpointScope(scope)) continue;
     const scopeId = optionalStr(scope.id);
-    const repositoryPath = optionalStr(scope.repositoryPath);
-    const cwd = optionalStr(scope.cwd);
+    const repositoryPath = safeFolderPath(scope.repositoryPath);
+    const cwd = safeFolderPath(scope.cwd);
     if (!scopeId || !repositoryPath || !cwd) continue;
     const parentId = optionalStr(scope.parentScopeId);
     const parent = parentId ? scopes.find((candidate: Record<string, Object>) => candidate.id === parentId) : undefined;
-    const parentCwd = parent && typeof parent.cwd === 'string' ? parent.cwd : undefined;
+    const parentCwd = parent ? (safeFolderPath(parent.cwd) || undefined) : undefined;
     const relativePath = parentCwd !== undefined ? relativeFolderPath(parentCwd, cwd) : undefined;
     const label = optionalStr(scope.label);
     const entry: ThreadRepositoryScope = {

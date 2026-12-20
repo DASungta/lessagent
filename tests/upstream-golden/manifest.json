@@ -1,0 +1,67 @@
+{
+  "schemaVersion": 1,
+  "upstreamSha": "73cfeaa6d59afc7fd9d2eb82b65f8df523428893",
+  "generatedBy": "scripts/generate-upstream-golden.mjs",
+  "upstreamSources": [
+    "packages/contracts/src/auth.ts",
+    "packages/contracts/src/canonicalDigest.ts",
+    "packages/contracts/src/clientRpcPermissions.ts",
+    "packages/contracts/src/git.ts",
+    "packages/contracts/src/orchestrationV2.ts",
+    "packages/contracts/src/peerLink.ts",
+    "packages/contracts/src/rpc.ts",
+    "packages/contracts/src/scheduledTask.ts",
+    "packages/contracts/src/settings.ts",
+    "packages/contracts/src/settingsSecretValue.ts",
+    "packages/shared/src/agentAwareness.ts",
+    "packages/shared/src/changedFileKind.ts",
+    "packages/shared/src/orchestrationV2PendingBackgroundWork.ts"
+  ],
+  "upstreamSourceDigests": {
+    "packages/contracts/src/auth.ts": "b2ebe1f951c153440f3387ec35b85ab23d4b06427b058813912f16efd71989c8",
+    "packages/contracts/src/canonicalDigest.ts": "1142337a949905e65947046ccc281b83293d6f1b74de745de2b3285286d7c8c6",
+    "packages/contracts/src/clientRpcPermissions.ts": "c154cc52e9ce896f1e87d16ea58cfe3dcfdba978b89f8be46c00a9b590feac18",
+    "packages/contracts/src/git.ts": "f884ecf2f981bc280962ab6ffadee4de06b18118e50cf51956c0976055c55005",
+    "packages/contracts/src/orchestrationV2.ts": "ed64f23d87334adf240b1a40c00d0f16a37c197fa9ae4148e28e2295b0096aaf",
+    "packages/contracts/src/peerLink.ts": "cb554556f73cbe4a742ac9bd5fd607a6da3277df25d84e6e0e08e6346d36fffe",
+    "packages/contracts/src/rpc.ts": "2dc648378c117adea20dc910ccf0fadba7fd0566208a204da474c5706647d279",
+    "packages/contracts/src/scheduledTask.ts": "7968b84d88a5792f58da1eb9677ef4237bc87fafd031711faa37cf954dc7f4b6",
+    "packages/contracts/src/settings.ts": "2ea41691c97936acc90c11b3cf999678ff00a788fe5455e88b3586e288019247",
+    "packages/contracts/src/settingsSecretValue.ts": "49d52e8fcdee7250e38b2887d87f2fea4d713e5472b29c68b4437bf3b4e8d1fd",
+    "packages/shared/src/agentAwareness.ts": "60de0598b41bacd44cc6f29968eb8c3a82f941f3134810cf1c7f0c79a892a4a0",
+    "packages/shared/src/changedFileKind.ts": "0f644f27492de309500aee9fef6733be07fa9b4686ab7506b1d72f1e543fce27",
+    "packages/shared/src/orchestrationV2PendingBackgroundWork.ts": "b818a83e04fd3d04d81ab1f29d5db9529adb0c3191d03e76269e129b031dcd8c"
+  },
+  "suites": [
+    {
+      "id": "phase1",
+      "file": "phase1-vectors.json",
+      "description": "Phase 1 golden vectors for canonicalDigest, changedFileKind, scheduledTask, agentAwareness, and rpcPermissions",
+      "sha256": "9618075e440775cb17882b8156690d7239892f30578b7ee196894d0b86713099",
+      "vectorCount": 192,
+      "countsBySection": {
+        "canonicalDigest": 18,
+        "changedFileKind": 53,
+        "scheduledTask": 12,
+        "agentAwareness": 56,
+        "rpcPermissions": 53
+      },
+      "upstreamSources": [
+        "packages/contracts/src/auth.ts",
+        "packages/contracts/src/canonicalDigest.ts",
+        "packages/contracts/src/clientRpcPermissions.ts",
+        "packages/contracts/src/git.ts",
+        "packages/contracts/src/orchestrationV2.ts",
+        "packages/contracts/src/peerLink.ts",
+        "packages/contracts/src/rpc.ts",
+        "packages/contracts/src/scheduledTask.ts",
+        "packages/contracts/src/settings.ts",
+        "packages/contracts/src/settingsSecretValue.ts",
+        "packages/shared/src/agentAwareness.ts",
+        "packages/shared/src/changedFileKind.ts",
+        "packages/shared/src/orchestrationV2PendingBackgroundWork.ts"
+      ]
+    }
+  ],
+  "totalVectorCount": 192
+}

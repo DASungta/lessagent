@@ -1,5 +1,6 @@
 import { record } from './Wire';
 import { AgentFeedbackMode, parseAgentFeedbackMode } from './AgentFeedback';
+import { resolvePeerLinksAvailability } from './Capabilities';
 import { WorktreeSettingsConnection } from './WorktreeSettings';
 
 export type LabsSettingKey = 'linkedEnvironmentsEnabled' | 'fastWorktreeCheckout' | 'workflowsEnabled';
@@ -48,10 +49,15 @@ export function labsSettings(config: Object, expectedEnvironment: string): LabsS
   };
   const feedbackEligible = capabilities.agentFeedback === true;
   const feedbackMode = feedbackEligible ? parseAgentFeedbackMode(settings.agentFeedback) : undefined;
+  const peerAvailability = resolvePeerLinksAvailability(config);
+  const linkedField: LabsField = {
+    value: peerAvailability.supported && peerAvailability.supportsLegacyToggle ? peerAvailability.legacySetting : undefined,
+    locked: isLocked('linkedEnvironmentsEnabled') || peerAvailability.policyDisabled
+  };
   return {
     environmentId: expectedEnvironment,
     managedBy: typeof policy.organization === 'string' ? policy.organization : '组织',
-    linkedEnvironmentsEnabled: field('linkedEnvironmentsEnabled', capabilities.peerLinks === true),
+    linkedEnvironmentsEnabled: linkedField,
     fastWorktreeCheckout: field('fastWorktreeCheckout', capabilities.fastWorktreeCheckout === true),
     workflowsEnabled: field('workflowsEnabled', true),
     agentFeedback: {

@@ -1,0 +1,3344 @@
+{
+  "schemaVersion": 1,
+  "suiteId": "phase1",
+  "upstreamSha": "73cfeaa6d59afc7fd9d2eb82b65f8df523428893",
+  "generatedBy": "scripts/generate-upstream-golden.mjs",
+  "undefinedSentinel": "__GOLDEN_UNDEFINED__",
+  "upstreamSources": [
+    "packages/contracts/src/auth.ts",
+    "packages/contracts/src/canonicalDigest.ts",
+    "packages/contracts/src/clientRpcPermissions.ts",
+    "packages/contracts/src/git.ts",
+    "packages/contracts/src/orchestrationV2.ts",
+    "packages/contracts/src/peerLink.ts",
+    "packages/contracts/src/rpc.ts",
+    "packages/contracts/src/scheduledTask.ts",
+    "packages/contracts/src/settings.ts",
+    "packages/contracts/src/settingsSecretValue.ts",
+    "packages/shared/src/agentAwareness.ts",
+    "packages/shared/src/changedFileKind.ts",
+    "packages/shared/src/orchestrationV2PendingBackgroundWork.ts"
+  ],
+  "countsBySection": {
+    "canonicalDigest": 18,
+    "changedFileKind": 53,
+    "scheduledTask": 12,
+    "agentAwareness": 56,
+    "rpcPermissions": 53
+  },
+  "vectorCount": 192,
+  "sections": {
+    "canonicalDigest": [
+      {
+        "id": "upstream_pinned_unicode",
+        "description": "Upstream server.test.ts pinned Unicode vector (must equal 2c7090e5b78e7f0d)",
+        "input": {
+          "a": 1,
+          "b": {
+            "y": "é漢",
+            "x": "hi"
+          }
+        },
+        "expected": "2c7090e5b78e7f0d"
+      },
+      {
+        "id": "upstream_pinned_unicode_reordered_keys",
+        "description": "Key-order invariance on pinned Unicode vector",
+        "input": {
+          "b": {
+            "x": "hi",
+            "y": "é漢"
+          },
+          "a": 1
+        },
+        "expected": "2c7090e5b78e7f0d"
+      },
+      {
+        "id": "nested_key_order_a",
+        "description": "Nested object key order baseline",
+        "input": {
+          "a": 1,
+          "b": {
+            "y": true,
+            "x": "hi"
+          }
+        },
+        "expected": "965515b643440759"
+      },
+      {
+        "id": "nested_key_order_b",
+        "description": "Nested object with reversed keys (must match nested_key_order_a)",
+        "input": {
+          "b": {
+            "x": "hi",
+            "y": true
+          },
+          "a": 1
+        },
+        "expected": "965515b643440759"
+      },
+      {
+        "id": "deeply_nested_reordered_a",
+        "description": "Deeply nested objects inside arrays baseline",
+        "input": {
+          "z": [
+            {
+              "b": 2,
+              "a": 1
+            },
+            {
+              "d": null,
+              "c": false
+            }
+          ],
+          "a": {
+            "k2": "v2",
+            "k1": "v1"
+          }
+        },
+        "expected": "ef6abcc145a76895"
+      },
+      {
+        "id": "deeply_nested_reordered_b",
+        "description": "Deeply nested reordered keys (must match deeply_nested_reordered_a)",
+        "input": {
+          "a": {
+            "k1": "v1",
+            "k2": "v2"
+          },
+          "z": [
+            {
+              "a": 1,
+              "b": 2
+            },
+            {
+              "c": false,
+              "d": null
+            }
+          ]
+        },
+        "expected": "ef6abcc145a76895"
+      },
+      {
+        "id": "array_order_forward",
+        "description": "Array order sensitivity forward",
+        "input": [
+          1,
+          2,
+          3
+        ],
+        "expected": "6f1609e331590b8b"
+      },
+      {
+        "id": "array_order_reversed",
+        "description": "Array order sensitivity reversed (must differ from array_order_forward)",
+        "input": [
+          3,
+          2,
+          1
+        ],
+        "expected": "dc39f7b7c2ca330b"
+      },
+      {
+        "id": "primitive_null",
+        "description": "Primitive null",
+        "input": null,
+        "expected": "dcb35b6bb0f524e6"
+      },
+      {
+        "id": "primitive_undefined",
+        "description": "Top-level undefined serializes as null",
+        "usesUndefinedSentinel": true,
+        "input": "__GOLDEN_UNDEFINED__",
+        "expected": "dcb35b6bb0f524e6"
+      },
+      {
+        "id": "object_undefined_property_omitted",
+        "description": "Undefined object properties are omitted before canonicalization",
+        "usesUndefinedSentinel": true,
+        "input": {
+          "a": 1,
+          "b": "__GOLDEN_UNDEFINED__",
+          "c": null
+        },
+        "expected": "ae42661dc138ac87"
+      },
+      {
+        "id": "object_without_undefined_property",
+        "description": "Object without omitted property (must match object_undefined_property_omitted)",
+        "input": {
+          "a": 1,
+          "c": null
+        },
+        "expected": "ae42661dc138ac87"
+      },
+      {
+        "id": "array_undefined_element_as_null",
+        "description": "Undefined array elements canonicalize as null",
+        "usesUndefinedSentinel": true,
+        "input": [
+          1,
+          "__GOLDEN_UNDEFINED__",
+          2
+        ],
+        "expected": "d8d95741c4b25cfb"
+      },
+      {
+        "id": "array_null_element",
+        "description": "Array with explicit null element (must match array_undefined_element_as_null)",
+        "input": [
+          1,
+          null,
+          2
+        ],
+        "expected": "d8d95741c4b25cfb"
+      },
+      {
+        "id": "primitive_numbers_and_booleans",
+        "description": "Zero, negative integer, float, and booleans",
+        "input": {
+          "intZero": 0,
+          "negInt": -42,
+          "floatVal": 3.14159,
+          "boolTrue": true,
+          "boolFalse": false
+        },
+        "expected": "df6966d8912ad1b2"
+      },
+      {
+        "id": "empty_structures",
+        "description": "Empty array, empty object, empty string",
+        "input": {
+          "arr": [],
+          "obj": {},
+          "str": ""
+        },
+        "expected": "6dcf3ef7cfa733ba"
+      },
+      {
+        "id": "special_chars_and_escapes",
+        "description": "Quotes, backslashes, control chars, surrogate-pair emoji, CJK",
+        "input": {
+          "quote": "a\"b",
+          "slash": "a\\b",
+          "newline": "line1\nline2\t\r",
+          "ctrl": "\u0000\u001f",
+          "emoji": "🚀✨",
+          "cjk": "中文测试"
+        },
+        "expected": "34367307d63b489a"
+      },
+      {
+        "id": "unicode_code_unit_key_sorting",
+        "description": "UTF-16 code unit lexicographical key ordering (A < B < a < b < é < 汉)",
+        "input": {
+          "b": 1,
+          "a": 2,
+          "B": 3,
+          "A": 4,
+          "é": 5,
+          "汉": 6
+        },
+        "expected": "322e52c07dea9474"
+      }
+    ],
+    "changedFileKind": {
+      "classify": [
+        {
+          "path": "test.js",
+          "expectedKind": "tests",
+          "expectedIsTest": true
+        },
+        {
+          "path": "spec.ts",
+          "expectedKind": "tests",
+          "expectedIsTest": true
+        },
+        {
+          "path": "tests.py",
+          "expectedKind": "tests",
+          "expectedIsTest": true
+        },
+        {
+          "path": "src/a.cy.ts",
+          "expectedKind": "tests",
+          "expectedIsTest": true
+        },
+        {
+          "path": "src/a.test-d.ts",
+          "expectedKind": "tests",
+          "expectedIsTest": true
+        },
+        {
+          "path": "src/Latest.java",
+          "expectedKind": "code",
+          "expectedIsTest": false
+        },
+        {
+          "path": "src/FooTest.java",
+          "expectedKind": "tests",
+          "expectedIsTest": true
+        },
+        {
+          "path": "pnpm-lock.yaml",
+          "expectedKind": "generated",
+          "expectedIsTest": false
+        },
+        {
+          "path": "src/__mocks__/user.ts",
+          "expectedKind": "mocks",
+          "expectedIsTest": true
+        },
+        {
+          "path": "README.md",
+          "expectedKind": "docs",
+          "expectedIsTest": false
+        },
+        {
+          "path": "CMakeLists.txt",
+          "expectedKind": "code",
+          "expectedIsTest": false
+        },
+        {
+          "path": "src/index.ts",
+          "expectedKind": "code",
+          "expectedIsTest": false
+        },
+        {
+          "path": "src/foo_spec.rb",
+          "expectedKind": "tests",
+          "expectedIsTest": true
+        },
+        {
+          "path": "conftest.py",
+          "expectedKind": "tests",
+          "expectedIsTest": true
+        },
+        {
+          "path": "vitest.setup.ts",
+          "expectedKind": "tests",
+          "expectedIsTest": true
+        },
+        {
+          "path": "packages/parser/test.js",
+          "expectedKind": "tests",
+          "expectedIsTest": true
+        },
+        {
+          "path": "src/Spec.TSX",
+          "expectedKind": "tests",
+          "expectedIsTest": true
+        },
+        {
+          "path": "scripts/test.json",
+          "expectedKind": "code",
+          "expectedIsTest": false
+        },
+        {
+          "path": "src/a.spec-d.mts",
+          "expectedKind": "tests",
+          "expectedIsTest": true
+        },
+        {
+          "path": "src/FooTests.kt",
+          "expectedKind": "tests",
+          "expectedIsTest": true
+        },
+        {
+          "path": "src/BarSpec.scala",
+          "expectedKind": "tests",
+          "expectedIsTest": true
+        },
+        {
+          "path": "src/latest.ts",
+          "expectedKind": "code",
+          "expectedIsTest": false
+        },
+        {
+          "path": "polls/Tests.py",
+          "expectedKind": "tests",
+          "expectedIsTest": true
+        },
+        {
+          "path": "src/contest.py",
+          "expectedKind": "code",
+          "expectedIsTest": false
+        },
+        {
+          "path": "src/test_auth.py",
+          "expectedKind": "tests",
+          "expectedIsTest": true
+        },
+        {
+          "path": "src/foo_tests.go",
+          "expectedKind": "tests",
+          "expectedIsTest": true
+        },
+        {
+          "path": "src/agent.eval.ts",
+          "expectedKind": "tests",
+          "expectedIsTest": true
+        },
+        {
+          "path": "jest.setup.mjs",
+          "expectedKind": "tests",
+          "expectedIsTest": true
+        },
+        {
+          "path": "src/MockTransport.ts",
+          "expectedKind": "mocks",
+          "expectedIsTest": true
+        },
+        {
+          "path": "src/Mockup.ts",
+          "expectedKind": "code",
+          "expectedIsTest": false
+        },
+        {
+          "path": "src/user.fixture.json",
+          "expectedKind": "mocks",
+          "expectedIsTest": true
+        },
+        {
+          "path": "test/fixtures/pr.json",
+          "expectedKind": "mocks",
+          "expectedIsTest": true
+        },
+        {
+          "path": "__mocks__/Button.stories.tsx",
+          "expectedKind": "mocks",
+          "expectedIsTest": true
+        },
+        {
+          "path": "__fixtures__/README",
+          "expectedKind": "mocks",
+          "expectedIsTest": true
+        },
+        {
+          "path": "src/Button.snap",
+          "expectedKind": "mocks",
+          "expectedIsTest": true
+        },
+        {
+          "path": "App.xcworkspace/xcshareddata/swiftpm/Package.resolved",
+          "expectedKind": "generated",
+          "expectedIsTest": false
+        },
+        {
+          "path": "go.work.sum",
+          "expectedKind": "generated",
+          "expectedIsTest": false
+        },
+        {
+          "path": "MODULE.bazel.lock",
+          "expectedKind": "generated",
+          "expectedIsTest": false
+        },
+        {
+          "path": "api/v1/zz_generated.deepcopy.go",
+          "expectedKind": "generated",
+          "expectedIsTest": false
+        },
+        {
+          "path": "proto/user_pb2_grpc.pyi",
+          "expectedKind": "generated",
+          "expectedIsTest": false
+        },
+        {
+          "path": "gen/user_pb.d.ts",
+          "expectedKind": "generated",
+          "expectedIsTest": false
+        },
+        {
+          "path": "convex/_generated/api.d.ts",
+          "expectedKind": "generated",
+          "expectedIsTest": false
+        },
+        {
+          "path": "dist/app.min.js",
+          "expectedKind": "generated",
+          "expectedIsTest": false
+        },
+        {
+          "path": "dist/app.d.ts.map",
+          "expectedKind": "generated",
+          "expectedIsTest": false
+        },
+        {
+          "path": "README",
+          "expectedKind": "docs",
+          "expectedIsTest": false
+        },
+        {
+          "path": "packages/example/CHANGELOG",
+          "expectedKind": "docs",
+          "expectedIsTest": false
+        },
+        {
+          "path": "LICENCE",
+          "expectedKind": "docs",
+          "expectedIsTest": false
+        },
+        {
+          "path": "requirements.txt",
+          "expectedKind": "code",
+          "expectedIsTest": false
+        },
+        {
+          "path": "requirements/dev.txt",
+          "expectedKind": "code",
+          "expectedIsTest": false
+        },
+        {
+          "path": "llms.txt",
+          "expectedKind": "code",
+          "expectedIsTest": false
+        },
+        {
+          "path": "docs/guide.rst",
+          "expectedKind": "docs",
+          "expectedIsTest": false
+        },
+        {
+          "path": "src/License.ts",
+          "expectedKind": "code",
+          "expectedIsTest": false
+        }
+      ],
+      "summarize": [
+        {
+          "id": "mixed_pr_breakdown",
+          "files": [
+            {
+              "path": "src/index.ts",
+              "additions": 40,
+              "deletions": 10
+            },
+            {
+              "path": "test.js",
+              "additions": 25,
+              "deletions": 5
+            },
+            {
+              "path": "src/__mocks__/user.ts",
+              "additions": 12,
+              "deletions": 2
+            },
+            {
+              "path": "pnpm-lock.yaml",
+              "additions": 300,
+              "deletions": 150
+            },
+            {
+              "path": "README.md",
+              "additions": 8,
+              "deletions": 1
+            },
+            {
+              "path": "CMakeLists.txt",
+              "additions": 4,
+              "deletions": 0
+            }
+          ],
+          "expected": {
+            "code": {
+              "additions": 44,
+              "deletions": 10
+            },
+            "tests": {
+              "additions": 25,
+              "deletions": 5
+            },
+            "mocks": {
+              "additions": 12,
+              "deletions": 2
+            },
+            "generated": {
+              "additions": 300,
+              "deletions": 150
+            },
+            "docs": {
+              "additions": 8,
+              "deletions": 1
+            }
+          }
+        }
+      ]
+    },
+    "scheduledTask": {
+      "reportedScheduledRunStatus": [
+        {
+          "id": "succeeded_plain",
+          "input": {
+            "lastRunStatus": "succeeded"
+          },
+          "expected": "succeeded"
+        },
+        {
+          "id": "succeeded_both_false",
+          "input": {
+            "lastRunStatus": "succeeded",
+            "lastRunQueued": false,
+            "lastRunInProgress": false
+          },
+          "expected": "succeeded"
+        },
+        {
+          "id": "succeeded_queued_true",
+          "input": {
+            "lastRunStatus": "succeeded",
+            "lastRunQueued": true
+          },
+          "expected": "queued"
+        },
+        {
+          "id": "succeeded_in_progress_true",
+          "input": {
+            "lastRunStatus": "succeeded",
+            "lastRunInProgress": true
+          },
+          "expected": "running"
+        },
+        {
+          "id": "succeeded_queued_precedes_in_progress",
+          "input": {
+            "lastRunStatus": "succeeded",
+            "lastRunQueued": true,
+            "lastRunInProgress": true
+          },
+          "expected": "queued"
+        },
+        {
+          "id": "succeeded_queued_false_in_progress_true",
+          "input": {
+            "lastRunStatus": "succeeded",
+            "lastRunQueued": false,
+            "lastRunInProgress": true
+          },
+          "expected": "running"
+        },
+        {
+          "id": "failed_plain",
+          "input": {
+            "lastRunStatus": "failed"
+          },
+          "expected": "failed"
+        },
+        {
+          "id": "failed_ignores_queued_and_in_progress",
+          "input": {
+            "lastRunStatus": "failed",
+            "lastRunQueued": true,
+            "lastRunInProgress": true
+          },
+          "expected": "failed"
+        },
+        {
+          "id": "running_plain",
+          "input": {
+            "lastRunStatus": "running"
+          },
+          "expected": "running"
+        },
+        {
+          "id": "running_ignores_queued",
+          "input": {
+            "lastRunStatus": "running",
+            "lastRunQueued": true,
+            "lastRunInProgress": false
+          },
+          "expected": "running"
+        },
+        {
+          "id": "never_plain",
+          "input": {
+            "lastRunStatus": "never"
+          },
+          "expected": "never"
+        },
+        {
+          "id": "never_ignores_flags",
+          "input": {
+            "lastRunStatus": "never",
+            "lastRunQueued": true,
+            "lastRunInProgress": true
+          },
+          "expected": "never"
+        }
+      ]
+    },
+    "agentAwareness": {
+      "projectThreadAwarenessV2": [
+        {
+          "id": "r1_quiet_suppresses_completed",
+          "rule": "R1_quiet",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "completed",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": true,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [],
+              "pendingRuntimeRequest": null,
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": null
+        },
+        {
+          "id": "r1_quiet_false_reports_completed",
+          "rule": "R1_quiet",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "completed",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [],
+              "pendingRuntimeRequest": null,
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "completed",
+            "headline": "Agent finished",
+            "detail": "Review the completed task.",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:00:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          }
+        },
+        {
+          "id": "r1_quiet_preserves_user_input_request",
+          "rule": "R1_quiet",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "completed",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": true,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [],
+              "pendingRuntimeRequest": {
+                "id": "req-quiet-input",
+                "kind": "user_input",
+                "createdAt": "2026-06-01T12:01:00.000Z"
+              },
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:00:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          }
+        },
+        {
+          "id": "r1_quiet_preserves_approval_request",
+          "rule": "R1_quiet",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "completed",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": true,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [],
+              "pendingRuntimeRequest": {
+                "id": "req-quiet-cmd",
+                "kind": "command",
+                "createdAt": "2026-06-01T12:01:00.000Z"
+              },
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:00:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          }
+        },
+        {
+          "id": "r1_quiet_preserves_background_user_action",
+          "rule": "R1_quiet",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "completed",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": true,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [
+                {
+                  "taskId": "oauth-signin",
+                  "kind": "command",
+                  "awaited": true,
+                  "needsUserAction": true,
+                  "needsUserActionAt": "2026-06-01T12:02:00.000Z"
+                }
+              ],
+              "pendingRuntimeRequest": null,
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:00:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          },
+          "expectedBackgroundWaitId": "background:oauth-signin@2026-06-01T12:02:00.000Z"
+        },
+        {
+          "id": "r1_quiet_does_not_suppress_failed",
+          "rule": "R1_quiet",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "failed",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": true,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [],
+              "pendingRuntimeRequest": null,
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "failed",
+            "headline": "Agent failed",
+            "detail": "The agent run failed.",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:00:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          }
+        },
+        {
+          "id": "r2_delegated_suppresses_completed",
+          "rule": "R2_delegatedFrom",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "completed",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "delegatedFrom": {
+                "environmentId": "env-peer-1",
+                "threadId": "thread-peer-parent",
+                "title": "Peer Coordinator"
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [],
+              "pendingRuntimeRequest": null,
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": null
+        },
+        {
+          "id": "r2_delegated_suppresses_failed",
+          "rule": "R2_delegatedFrom",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "failed",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "delegatedFrom": {
+                "environmentId": "env-peer-1",
+                "threadId": "thread-peer-parent",
+                "title": "Peer Coordinator"
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [],
+              "pendingRuntimeRequest": null,
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": null
+        },
+        {
+          "id": "r2_delegated_null_still_reports_completed",
+          "rule": "R2_delegatedFrom",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "completed",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "delegatedFrom": null,
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [],
+              "pendingRuntimeRequest": null,
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "completed",
+            "headline": "Agent finished",
+            "detail": "Review the completed task.",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:00:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          }
+        },
+        {
+          "id": "r2_delegated_preserves_user_input",
+          "rule": "R2_delegatedFrom",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "completed",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "delegatedFrom": {
+                "environmentId": "env-peer-1",
+                "threadId": "thread-peer-parent",
+                "title": "Peer Coordinator"
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [],
+              "pendingRuntimeRequest": {
+                "id": "req-del-input",
+                "kind": "user_input",
+                "createdAt": "2026-06-01T12:02:00.000Z"
+              },
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:00:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          }
+        },
+        {
+          "id": "r2_delegated_preserves_approval",
+          "rule": "R2_delegatedFrom",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "running",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "delegatedFrom": {
+                "environmentId": "env-peer-1",
+                "threadId": "thread-peer-parent",
+                "title": "Peer Coordinator"
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [],
+              "pendingRuntimeRequest": {
+                "id": "req-del-cmd",
+                "kind": "command",
+                "createdAt": "2026-06-01T12:02:00.000Z"
+              },
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:00:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          }
+        },
+        {
+          "id": "r2_delegated_preserves_subagent_wait",
+          "rule": "R2_delegatedFrom",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "completed",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "delegatedFrom": {
+                "environmentId": "env-peer-1",
+                "threadId": "thread-peer-parent",
+                "title": "Peer Coordinator"
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [],
+              "pendingRuntimeRequest": null,
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            },
+            "pendingSubagentRequest": {
+              "requestId": "req-del-child",
+              "updatedAt": "2026-06-01T12:06:00.000Z",
+              "waitsForInput": true
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:06:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          }
+        },
+        {
+          "id": "r2_delegated_running_stays_visible",
+          "rule": "R2_delegatedFrom",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "running",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "delegatedFrom": {
+                "environmentId": "env-peer-1",
+                "threadId": "thread-peer-parent",
+                "title": "Peer Coordinator"
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [],
+              "pendingRuntimeRequest": null,
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "running",
+            "headline": "Agent is working",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:00:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          }
+        },
+        {
+          "id": "r5_own_user_input_beats_background_subagent_running",
+          "rule": "R5_priority",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "running",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [
+                {
+                  "taskId": "bg-login",
+                  "kind": "command",
+                  "awaited": true,
+                  "needsUserAction": true
+                }
+              ],
+              "pendingRuntimeRequest": {
+                "id": "req-own-input",
+                "kind": "user_input",
+                "createdAt": "2026-06-01T12:03:00.000Z"
+              },
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            },
+            "pendingSubagentRequest": {
+              "requestId": "req-sub-approval",
+              "updatedAt": "2026-06-01T12:05:00.000Z",
+              "waitsForInput": false
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:05:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          }
+        },
+        {
+          "id": "r5_own_approval_beats_background_and_subagent",
+          "rule": "R5_priority",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "running",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [
+                {
+                  "taskId": "bg-login",
+                  "kind": "command",
+                  "awaited": true,
+                  "needsUserAction": true
+                }
+              ],
+              "pendingRuntimeRequest": {
+                "id": "req-own-cmd",
+                "kind": "command",
+                "createdAt": "2026-06-01T12:03:00.000Z"
+              },
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            },
+            "pendingSubagentRequest": {
+              "requestId": "req-sub-input",
+              "updatedAt": "2026-06-01T12:05:00.000Z",
+              "waitsForInput": true
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:05:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          }
+        },
+        {
+          "id": "r5_own_background_wait_beats_subagent_approval",
+          "rule": "R5_priority",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "running",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [
+                {
+                  "taskId": "bg-sso",
+                  "kind": "command",
+                  "awaited": true,
+                  "needsUserAction": true,
+                  "needsUserActionAt": "2026-06-01T12:04:00.000Z"
+                }
+              ],
+              "pendingRuntimeRequest": null,
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            },
+            "pendingSubagentRequest": {
+              "requestId": "req-sub-approval",
+              "updatedAt": "2026-06-01T12:05:00.000Z",
+              "waitsForInput": false
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:05:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          },
+          "expectedBackgroundWaitId": "background:bg-sso@2026-06-01T12:04:00.000Z"
+        },
+        {
+          "id": "r5_auth_refresh_falls_through_to_own_background_wait",
+          "rule": "R5_priority",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "running",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [
+                {
+                  "taskId": "bg-signin",
+                  "kind": "command",
+                  "awaited": true,
+                  "needsUserAction": true
+                }
+              ],
+              "pendingRuntimeRequest": {
+                "id": "req-auth-refresh",
+                "kind": "auth_refresh",
+                "createdAt": "2026-06-01T12:03:00.000Z"
+              },
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:00:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          },
+          "expectedBackgroundWaitId": "background:bg-signin"
+        },
+        {
+          "id": "r5_auth_refresh_falls_through_to_running",
+          "rule": "R5_priority",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "running",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [],
+              "pendingRuntimeRequest": {
+                "id": "req-auth-refresh",
+                "kind": "auth_refresh",
+                "createdAt": "2026-06-01T12:03:00.000Z"
+              },
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "running",
+            "headline": "Agent is working",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:00:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          }
+        },
+        {
+          "id": "r5_subagent_approval_beats_parent_running",
+          "rule": "R5_priority",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "running",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [],
+              "pendingRuntimeRequest": null,
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            },
+            "pendingSubagentRequest": {
+              "requestId": "req-sub-cmd",
+              "updatedAt": "2026-06-01T12:08:00.000Z",
+              "waitsForInput": false
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "waiting_for_approval",
+            "headline": "Approval needed",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:08:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          }
+        },
+        {
+          "id": "r5_subagent_input_beats_parent_completed",
+          "rule": "R5_priority",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "completed",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [],
+              "pendingRuntimeRequest": null,
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            },
+            "pendingSubagentRequest": {
+              "requestId": "background:oauth@2026-06-01T12:09:00.000Z",
+              "updatedAt": "2026-06-01T12:09:00.000Z",
+              "waitsForInput": true
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:09:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          }
+        },
+        {
+          "id": "r5_completed_held_by_awaited_command",
+          "rule": "R5_priority",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "completed",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [
+                {
+                  "taskId": "test-suite",
+                  "kind": "command",
+                  "awaited": true
+                }
+              ],
+              "pendingRuntimeRequest": null,
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "running",
+            "headline": "Agent is working",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:00:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          }
+        },
+        {
+          "id": "r5_completed_not_held_by_unawaited_dev_server",
+          "rule": "R5_priority",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "completed",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [
+                {
+                  "taskId": "dev-server",
+                  "kind": "command"
+                }
+              ],
+              "pendingRuntimeRequest": null,
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "completed",
+            "headline": "Agent finished",
+            "detail": "Review the completed task.",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:00:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          }
+        },
+        {
+          "id": "r5_completed_held_by_monitor_on_background_wake",
+          "rule": "R5_priority",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "completed",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "latestRunBackgroundWake": true,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [
+                {
+                  "taskId": "watch-logs",
+                  "kind": "monitor"
+                }
+              ],
+              "pendingRuntimeRequest": null,
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "running",
+            "headline": "Agent is working",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:00:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          }
+        },
+        {
+          "id": "r5_settled_completed_suppressed",
+          "rule": "R5_priority",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "completed",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [],
+              "pendingRuntimeRequest": null,
+              "settledOverride": "settled",
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": null
+        },
+        {
+          "id": "r5_settled_background_user_action_stays_visible",
+          "rule": "R5_priority",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "completed",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [
+                {
+                  "taskId": "sign-in",
+                  "kind": "command",
+                  "awaited": true,
+                  "needsUserAction": true,
+                  "needsUserActionAt": "2026-06-01T12:03:00.000Z"
+                }
+              ],
+              "pendingRuntimeRequest": null,
+              "settledOverride": "settled",
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:00:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          },
+          "expectedBackgroundWaitId": "background:sign-in@2026-06-01T12:03:00.000Z"
+        },
+        {
+          "id": "r5_unlisted_subagent_returns_null",
+          "rule": "R5_priority",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "running",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "parent-1",
+                "parentThreadId": "parent-1",
+                "relationshipToParent": "subagent"
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [],
+              "pendingRuntimeRequest": null,
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": null
+        },
+        {
+          "id": "r5_unlisted_side_chat_returns_null",
+          "rule": "R5_priority",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "running",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "parent-1",
+                "parentThreadId": "parent-1",
+                "relationshipToParent": "fork",
+                "sideChat": true
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [],
+              "pendingRuntimeRequest": null,
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": null
+        },
+        {
+          "id": "r6_top_level_background_undated",
+          "rule": "R6_backgroundWaitKey",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "completed",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [
+                {
+                  "taskId": "device-login",
+                  "kind": "command",
+                  "awaited": true,
+                  "needsUserAction": true
+                }
+              ],
+              "pendingRuntimeRequest": null,
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:00:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          },
+          "expectedBackgroundWaitId": "background:device-login"
+        },
+        {
+          "id": "r6_top_level_background_latest_timestamp_wins",
+          "rule": "R6_backgroundWaitKey",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "completed",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [
+                {
+                  "taskId": "z-older",
+                  "kind": "command",
+                  "awaited": true,
+                  "needsUserAction": true,
+                  "needsUserActionAt": "2026-06-01T12:10:00.000Z"
+                },
+                {
+                  "taskId": "a-newer",
+                  "kind": "command",
+                  "awaited": true,
+                  "needsUserAction": true,
+                  "needsUserActionAt": "2026-06-01T12:20:00.000Z"
+                }
+              ],
+              "pendingRuntimeRequest": null,
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:00:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          },
+          "expectedBackgroundWaitId": "background:a-newer@2026-06-01T12:20:00.000Z"
+        },
+        {
+          "id": "r6_top_level_background_tiebreak_lexicographic_ab",
+          "rule": "R6_backgroundWaitKey",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "completed",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [
+                {
+                  "taskId": "task-a",
+                  "kind": "command",
+                  "awaited": true,
+                  "needsUserAction": true,
+                  "needsUserActionAt": "2026-06-01T12:30:00.000Z"
+                },
+                {
+                  "taskId": "task-b",
+                  "kind": "command",
+                  "awaited": true,
+                  "needsUserAction": true,
+                  "needsUserActionAt": "2026-06-01T12:30:00.000Z"
+                }
+              ],
+              "pendingRuntimeRequest": null,
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:00:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          },
+          "expectedBackgroundWaitId": "background:task-b@2026-06-01T12:30:00.000Z"
+        },
+        {
+          "id": "r6_top_level_background_tiebreak_lexicographic_ba",
+          "rule": "R6_backgroundWaitKey",
+          "input": {
+            "environmentId": "env-synth-1",
+            "project": {
+              "title": "SynthRepo"
+            },
+            "thread": {
+              "id": "thread-synth-1",
+              "title": "Synthetic Awareness Thread",
+              "status": "completed",
+              "activityRunStatus": null,
+              "lineage": {
+                "rootThreadId": "thread-synth-1",
+                "parentThreadId": null,
+                "relationshipToParent": null
+              },
+              "latestRunBackgroundWake": false,
+              "latestRunQuiet": false,
+              "latestRunStopRequested": false,
+              "modelSelection": {
+                "instanceId": "codex",
+                "model": "gpt-5.4"
+              },
+              "pendingBackgroundTasks": [
+                {
+                  "taskId": "task-b",
+                  "kind": "command",
+                  "awaited": true,
+                  "needsUserAction": true,
+                  "needsUserActionAt": "2026-06-01T12:30:00.000Z"
+                },
+                {
+                  "taskId": "task-a",
+                  "kind": "command",
+                  "awaited": true,
+                  "needsUserAction": true,
+                  "needsUserActionAt": "2026-06-01T12:30:00.000Z"
+                }
+              ],
+              "pendingRuntimeRequest": null,
+              "settledOverride": null,
+              "updatedAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": {
+            "environmentId": "env-synth-1",
+            "threadId": "thread-synth-1",
+            "projectTitle": "SynthRepo",
+            "threadTitle": "Synthetic Awareness Thread",
+            "phase": "waiting_for_input",
+            "headline": "Waiting for input",
+            "modelTitle": "gpt-5.4",
+            "updatedAt": "2026-06-01T12:00:00.000Z",
+            "deepLink": "/threads/env-synth-1/thread-synth-1"
+          },
+          "expectedBackgroundWaitId": "background:task-b@2026-06-01T12:30:00.000Z"
+        }
+      ],
+      "subagentUserWait": [
+        {
+          "id": "r3_subagent_user_only_input_survives_after_run_ends",
+          "rule": "R3_subagentUserWait",
+          "input": {
+            "activityRunStatus": null,
+            "creationSource": "mcp",
+            "lineage": {
+              "rootThreadId": "parent-synth-1",
+              "parentThreadId": "parent-synth-1",
+              "relationshipToParent": "subagent"
+            },
+            "pendingBackgroundTasks": [],
+            "pendingRuntimeRequest": {
+              "id": "req-link-card",
+              "kind": "user_input",
+              "createdAt": "2026-06-01T12:00:00.000Z",
+              "userOnly": true
+            }
+          },
+          "expected": {
+            "id": "req-link-card",
+            "waitsForInput": true
+          }
+        },
+        {
+          "id": "r3_subagent_non_user_only_input_ignored_even_while_running",
+          "rule": "R3_subagentUserWait",
+          "input": {
+            "activityRunStatus": "running",
+            "creationSource": "mcp",
+            "lineage": {
+              "rootThreadId": "parent-synth-1",
+              "parentThreadId": "parent-synth-1",
+              "relationshipToParent": "subagent"
+            },
+            "pendingBackgroundTasks": [],
+            "pendingRuntimeRequest": {
+              "id": "req-ordinary-question",
+              "kind": "user_input",
+              "createdAt": "2026-06-01T12:00:00.000Z",
+              "userOnly": false
+            }
+          },
+          "expected": null
+        },
+        {
+          "id": "r3_subagent_command_approval_while_running",
+          "rule": "R3_subagentUserWait",
+          "input": {
+            "activityRunStatus": "running",
+            "creationSource": "mcp",
+            "lineage": {
+              "rootThreadId": "parent-synth-1",
+              "parentThreadId": "parent-synth-1",
+              "relationshipToParent": "subagent"
+            },
+            "pendingBackgroundTasks": [],
+            "pendingRuntimeRequest": {
+              "id": "req-sub-cmd",
+              "kind": "command",
+              "createdAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": {
+            "id": "req-sub-cmd",
+            "waitsForInput": false
+          }
+        },
+        {
+          "id": "r3_subagent_command_approval_ignored_after_run_ends",
+          "rule": "R3_subagentUserWait",
+          "input": {
+            "activityRunStatus": null,
+            "creationSource": "mcp",
+            "lineage": {
+              "rootThreadId": "parent-synth-1",
+              "parentThreadId": "parent-synth-1",
+              "relationshipToParent": "subagent"
+            },
+            "pendingBackgroundTasks": [],
+            "pendingRuntimeRequest": {
+              "id": "req-sub-cmd-stale",
+              "kind": "command",
+              "createdAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": null
+        },
+        {
+          "id": "r3_subagent_auth_refresh_ignored",
+          "rule": "R3_subagentUserWait",
+          "input": {
+            "activityRunStatus": "running",
+            "creationSource": "mcp",
+            "lineage": {
+              "rootThreadId": "parent-synth-1",
+              "parentThreadId": "parent-synth-1",
+              "relationshipToParent": "subagent"
+            },
+            "pendingBackgroundTasks": [],
+            "pendingRuntimeRequest": {
+              "id": "req-sub-auth",
+              "kind": "auth_refresh",
+              "createdAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": null
+        },
+        {
+          "id": "r3_provider_native_subagent_excluded_even_with_user_only_and_bg",
+          "rule": "R3_subagentUserWait",
+          "input": {
+            "activityRunStatus": "running",
+            "creationSource": "provider",
+            "lineage": {
+              "rootThreadId": "parent-synth-1",
+              "parentThreadId": "parent-synth-1",
+              "relationshipToParent": "subagent"
+            },
+            "pendingBackgroundTasks": [
+              {
+                "taskId": "native-login",
+                "kind": "command",
+                "awaited": true,
+                "needsUserAction": true,
+                "needsUserActionAt": "2026-06-01T12:10:00.000Z"
+              }
+            ],
+            "pendingRuntimeRequest": {
+              "id": "req-provider-native",
+              "kind": "user_input",
+              "createdAt": "2026-06-01T12:00:00.000Z",
+              "userOnly": true
+            }
+          },
+          "expected": null
+        },
+        {
+          "id": "r3_root_thread_returns_null",
+          "rule": "R3_subagentUserWait",
+          "input": {
+            "activityRunStatus": "running",
+            "creationSource": "web",
+            "lineage": {
+              "rootThreadId": "root-1",
+              "parentThreadId": null,
+              "relationshipToParent": null
+            },
+            "pendingBackgroundTasks": [],
+            "pendingRuntimeRequest": {
+              "id": "req-root-cmd",
+              "kind": "command",
+              "createdAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": null
+        },
+        {
+          "id": "r4_side_chat_bubbles_background_needs_user_action",
+          "rule": "R4_sideChatNeedsUserAction",
+          "input": {
+            "activityRunStatus": null,
+            "creationSource": "web",
+            "lineage": {
+              "rootThreadId": "parent-synth-1",
+              "parentThreadId": "parent-synth-1",
+              "relationshipToParent": "fork",
+              "sideChat": true
+            },
+            "pendingBackgroundTasks": [
+              {
+                "taskId": "login",
+                "kind": "command",
+                "awaited": true,
+                "needsUserAction": true
+              }
+            ],
+            "pendingRuntimeRequest": null
+          },
+          "expected": {
+            "id": "background:login",
+            "waitsForInput": true
+          }
+        },
+        {
+          "id": "r4_side_chat_ignores_command_approval_request",
+          "rule": "R4_sideChatNeedsUserAction",
+          "input": {
+            "activityRunStatus": "running",
+            "creationSource": "web",
+            "lineage": {
+              "rootThreadId": "parent-synth-1",
+              "parentThreadId": "parent-synth-1",
+              "relationshipToParent": "fork",
+              "sideChat": true
+            },
+            "pendingBackgroundTasks": [],
+            "pendingRuntimeRequest": {
+              "id": "req-side-approval",
+              "kind": "command",
+              "createdAt": "2026-06-01T12:00:00.000Z",
+              "blocking": true
+            }
+          },
+          "expected": null
+        },
+        {
+          "id": "r4_side_chat_ignores_user_only_input_request",
+          "rule": "R4_sideChatNeedsUserAction",
+          "input": {
+            "activityRunStatus": "running",
+            "creationSource": "web",
+            "lineage": {
+              "rootThreadId": "parent-synth-1",
+              "parentThreadId": "parent-synth-1",
+              "relationshipToParent": "fork",
+              "sideChat": true
+            },
+            "pendingBackgroundTasks": [],
+            "pendingRuntimeRequest": {
+              "id": "req-side-input",
+              "kind": "user_input",
+              "createdAt": "2026-06-01T12:00:00.000Z",
+              "userOnly": true
+            }
+          },
+          "expected": null
+        },
+        {
+          "id": "r4_side_chat_ignores_awaited_without_needs_user_action",
+          "rule": "R4_sideChatNeedsUserAction",
+          "input": {
+            "activityRunStatus": null,
+            "creationSource": "web",
+            "lineage": {
+              "rootThreadId": "parent-synth-1",
+              "parentThreadId": "parent-synth-1",
+              "relationshipToParent": "fork",
+              "sideChat": true
+            },
+            "pendingBackgroundTasks": [
+              {
+                "taskId": "build-job",
+                "kind": "command",
+                "awaited": true
+              }
+            ],
+            "pendingRuntimeRequest": null
+          },
+          "expected": null
+        },
+        {
+          "id": "r4_side_chat_bubbles_dated_background_while_ignoring_runtime_request",
+          "rule": "R4_sideChatNeedsUserAction",
+          "input": {
+            "activityRunStatus": "running",
+            "creationSource": "web",
+            "lineage": {
+              "rootThreadId": "parent-synth-1",
+              "parentThreadId": "parent-synth-1",
+              "relationshipToParent": "fork",
+              "sideChat": true
+            },
+            "pendingBackgroundTasks": [
+              {
+                "taskId": "sso-flow",
+                "kind": "command",
+                "awaited": true,
+                "needsUserAction": true,
+                "needsUserActionAt": "2026-06-01T12:12:00.000Z"
+              }
+            ],
+            "pendingRuntimeRequest": {
+              "id": "req-side-ignored",
+              "kind": "command",
+              "createdAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": {
+            "id": "background:sso-flow@2026-06-01T12:12:00.000Z",
+            "waitsForInput": true
+          }
+        },
+        {
+          "id": "r6_subagent_background_undated_key",
+          "rule": "R6_backgroundWaitKey",
+          "input": {
+            "activityRunStatus": null,
+            "creationSource": "mcp",
+            "lineage": {
+              "rootThreadId": "parent-synth-1",
+              "parentThreadId": "parent-synth-1",
+              "relationshipToParent": "subagent"
+            },
+            "pendingBackgroundTasks": [
+              {
+                "taskId": "login",
+                "kind": "command",
+                "awaited": true,
+                "needsUserAction": true
+              }
+            ],
+            "pendingRuntimeRequest": null
+          },
+          "expected": {
+            "id": "background:login",
+            "waitsForInput": true
+          }
+        },
+        {
+          "id": "r6_subagent_background_dated_key",
+          "rule": "R6_backgroundWaitKey",
+          "input": {
+            "activityRunStatus": null,
+            "creationSource": "mcp",
+            "lineage": {
+              "rootThreadId": "parent-synth-1",
+              "parentThreadId": "parent-synth-1",
+              "relationshipToParent": "subagent"
+            },
+            "pendingBackgroundTasks": [
+              {
+                "taskId": "login",
+                "kind": "command",
+                "awaited": true,
+                "needsUserAction": true,
+                "needsUserActionAt": "2026-06-01T12:15:00.000Z"
+              }
+            ],
+            "pendingRuntimeRequest": null
+          },
+          "expected": {
+            "id": "background:login@2026-06-01T12:15:00.000Z",
+            "waitsForInput": true
+          }
+        },
+        {
+          "id": "r6_subagent_background_latest_timestamp_wins",
+          "rule": "R6_backgroundWaitKey",
+          "input": {
+            "activityRunStatus": null,
+            "creationSource": "mcp",
+            "lineage": {
+              "rootThreadId": "parent-synth-1",
+              "parentThreadId": "parent-synth-1",
+              "relationshipToParent": "subagent"
+            },
+            "pendingBackgroundTasks": [
+              {
+                "taskId": "z-earlier",
+                "kind": "command",
+                "awaited": true,
+                "needsUserAction": true,
+                "needsUserActionAt": "2026-06-01T12:10:00.000Z"
+              },
+              {
+                "taskId": "a-latest",
+                "kind": "command",
+                "awaited": true,
+                "needsUserAction": true,
+                "needsUserActionAt": "2026-06-01T12:20:00.000Z"
+              }
+            ],
+            "pendingRuntimeRequest": null
+          },
+          "expected": {
+            "id": "background:a-latest@2026-06-01T12:20:00.000Z",
+            "waitsForInput": true
+          }
+        },
+        {
+          "id": "r6_subagent_background_dated_beats_undated",
+          "rule": "R6_backgroundWaitKey",
+          "input": {
+            "activityRunStatus": null,
+            "creationSource": "mcp",
+            "lineage": {
+              "rootThreadId": "parent-synth-1",
+              "parentThreadId": "parent-synth-1",
+              "relationshipToParent": "subagent"
+            },
+            "pendingBackgroundTasks": [
+              {
+                "taskId": "z-undated",
+                "kind": "command",
+                "awaited": true,
+                "needsUserAction": true
+              },
+              {
+                "taskId": "a-dated",
+                "kind": "command",
+                "awaited": true,
+                "needsUserAction": true,
+                "needsUserActionAt": "2026-06-01T12:01:00.000Z"
+              }
+            ],
+            "pendingRuntimeRequest": null
+          },
+          "expected": {
+            "id": "background:a-dated@2026-06-01T12:01:00.000Z",
+            "waitsForInput": true
+          }
+        },
+        {
+          "id": "r6_subagent_background_same_timestamp_tiebreak_ab",
+          "rule": "R6_backgroundWaitKey",
+          "input": {
+            "activityRunStatus": null,
+            "creationSource": "mcp",
+            "lineage": {
+              "rootThreadId": "parent-synth-1",
+              "parentThreadId": "parent-synth-1",
+              "relationshipToParent": "subagent"
+            },
+            "pendingBackgroundTasks": [
+              {
+                "taskId": "task-a",
+                "kind": "command",
+                "awaited": true,
+                "needsUserAction": true,
+                "needsUserActionAt": "2026-06-01T12:30:00.000Z"
+              },
+              {
+                "taskId": "task-b",
+                "kind": "command",
+                "awaited": true,
+                "needsUserAction": true,
+                "needsUserActionAt": "2026-06-01T12:30:00.000Z"
+              }
+            ],
+            "pendingRuntimeRequest": null
+          },
+          "expected": {
+            "id": "background:task-b@2026-06-01T12:30:00.000Z",
+            "waitsForInput": true
+          }
+        },
+        {
+          "id": "r6_subagent_background_same_timestamp_tiebreak_ba",
+          "rule": "R6_backgroundWaitKey",
+          "input": {
+            "activityRunStatus": null,
+            "creationSource": "mcp",
+            "lineage": {
+              "rootThreadId": "parent-synth-1",
+              "parentThreadId": "parent-synth-1",
+              "relationshipToParent": "subagent"
+            },
+            "pendingBackgroundTasks": [
+              {
+                "taskId": "task-b",
+                "kind": "command",
+                "awaited": true,
+                "needsUserAction": true,
+                "needsUserActionAt": "2026-06-01T12:30:00.000Z"
+              },
+              {
+                "taskId": "task-a",
+                "kind": "command",
+                "awaited": true,
+                "needsUserAction": true,
+                "needsUserActionAt": "2026-06-01T12:30:00.000Z"
+              }
+            ],
+            "pendingRuntimeRequest": null
+          },
+          "expected": {
+            "id": "background:task-b@2026-06-01T12:30:00.000Z",
+            "waitsForInput": true
+          }
+        },
+        {
+          "id": "r6_subagent_background_undated_tiebreak_lexicographic",
+          "rule": "R6_backgroundWaitKey",
+          "input": {
+            "activityRunStatus": null,
+            "creationSource": "mcp",
+            "lineage": {
+              "rootThreadId": "parent-synth-1",
+              "parentThreadId": "parent-synth-1",
+              "relationshipToParent": "subagent"
+            },
+            "pendingBackgroundTasks": [
+              {
+                "taskId": "alpha",
+                "kind": "command",
+                "awaited": true,
+                "needsUserAction": true
+              },
+              {
+                "taskId": "beta",
+                "kind": "command",
+                "awaited": true,
+                "needsUserAction": true
+              }
+            ],
+            "pendingRuntimeRequest": null
+          },
+          "expected": {
+            "id": "background:beta",
+            "waitsForInput": true
+          }
+        },
+        {
+          "id": "r5_subagent_explicit_request_outranks_background_wait",
+          "rule": "R5_priority",
+          "input": {
+            "activityRunStatus": "running",
+            "creationSource": "mcp",
+            "lineage": {
+              "rootThreadId": "parent-synth-1",
+              "parentThreadId": "parent-synth-1",
+              "relationshipToParent": "subagent"
+            },
+            "pendingBackgroundTasks": [
+              {
+                "taskId": "bg-login",
+                "kind": "command",
+                "awaited": true,
+                "needsUserAction": true,
+                "needsUserActionAt": "2026-06-01T12:40:00.000Z"
+              }
+            ],
+            "pendingRuntimeRequest": {
+              "id": "req-explicit-cmd",
+              "kind": "command",
+              "createdAt": "2026-06-01T12:00:00.000Z"
+            }
+          },
+          "expected": {
+            "id": "req-explicit-cmd",
+            "waitsForInput": false
+          }
+        }
+      ],
+      "turnItemCanChangeUserWait": [
+        {
+          "type": "secret_request",
+          "expected": true
+        },
+        {
+          "type": "link_request",
+          "expected": true
+        },
+        {
+          "type": "user_message",
+          "expected": true
+        },
+        {
+          "type": "command_execution",
+          "expected": false
+        },
+        {
+          "type": "assistant_message",
+          "expected": false
+        }
+      ]
+    },
+    "rpcPermissions": {
+      "clientRpcRequiredScopes": [
+        {
+          "id": "guest_share_create",
+          "method": "guestShare.create",
+          "expectedScopes": [
+            "access:write",
+            "orchestration:read"
+          ]
+        },
+        {
+          "id": "server_check_secret_source",
+          "method": "server.checkSecretSource",
+          "expectedScopes": [
+            "settings:write",
+            "providers:manage"
+          ]
+        },
+        {
+          "id": "secrets_store_pasted",
+          "method": "secrets.storePasted",
+          "expectedScopes": [
+            "orchestration:operate"
+          ]
+        },
+        {
+          "id": "mcp_gateway_sign_in_start",
+          "method": "mcpGateway.signIn.start",
+          "expectedScopes": [
+            "providers:manage"
+          ]
+        },
+        {
+          "id": "mcp_gateway_sign_in_complete",
+          "method": "mcpGateway.signIn.complete",
+          "expectedScopes": [
+            "providers:manage"
+          ]
+        },
+        {
+          "id": "mcp_gateway_sign_out",
+          "method": "mcpGateway.signOut",
+          "expectedScopes": [
+            "providers:manage"
+          ]
+        },
+        {
+          "id": "thread_handoff_start",
+          "method": "threadHandoff.start",
+          "expectedScopes": [
+            "orchestration:operate"
+          ]
+        },
+        {
+          "id": "thread_handoff_cancel",
+          "method": "threadHandoff.cancel",
+          "expectedScopes": [
+            "orchestration:operate"
+          ]
+        },
+        {
+          "id": "thread_handoff_adopt",
+          "method": "threadHandoff.adopt",
+          "expectedScopes": [
+            "orchestration:operate"
+          ]
+        },
+        {
+          "id": "git_prepare_pr_thread_no_input",
+          "method": "git.preparePullRequestThread",
+          "expectedScopes": [
+            "source-control:write"
+          ]
+        },
+        {
+          "id": "git_prepare_pr_thread_local_with_thread",
+          "method": "git.preparePullRequestThread",
+          "input": {
+            "cwd": "/workspace/demo",
+            "reference": "#42",
+            "mode": "local",
+            "threadId": "thread-synth-1"
+          },
+          "expectedScopes": [
+            "source-control:write"
+          ]
+        },
+        {
+          "id": "git_prepare_pr_thread_worktree_without_thread",
+          "method": "git.preparePullRequestThread",
+          "input": {
+            "cwd": "/workspace/demo",
+            "reference": "#42",
+            "mode": "worktree"
+          },
+          "expectedScopes": [
+            "source-control:write"
+          ]
+        },
+        {
+          "id": "git_prepare_pr_thread_worktree_with_thread",
+          "method": "git.preparePullRequestThread",
+          "input": {
+            "cwd": "/workspace/demo",
+            "reference": "#42",
+            "mode": "worktree",
+            "threadId": "thread-synth-1"
+          },
+          "expectedScopes": [
+            "source-control:write",
+            "orchestration:operate"
+          ]
+        },
+        {
+          "id": "git_run_stacked_action_no_input",
+          "method": "git.runStackedAction",
+          "expectedScopes": [
+            "source-control:write"
+          ]
+        },
+        {
+          "id": "git_run_stacked_action_commit_with_thread",
+          "method": "git.runStackedAction",
+          "input": {
+            "actionId": "act-1",
+            "cwd": "/workspace/demo",
+            "action": "commit",
+            "threadId": "thread-synth-1"
+          },
+          "expectedScopes": [
+            "source-control:write"
+          ]
+        },
+        {
+          "id": "git_run_stacked_action_create_pr_without_thread",
+          "method": "git.runStackedAction",
+          "input": {
+            "actionId": "act-2",
+            "cwd": "/workspace/demo",
+            "action": "create_pr"
+          },
+          "expectedScopes": [
+            "source-control:write"
+          ]
+        },
+        {
+          "id": "git_run_stacked_action_create_pr_with_thread",
+          "method": "git.runStackedAction",
+          "input": {
+            "actionId": "act-3",
+            "cwd": "/workspace/demo",
+            "action": "create_pr",
+            "threadId": "thread-synth-1"
+          },
+          "expectedScopes": [
+            "source-control:write",
+            "orchestration:read"
+          ]
+        },
+        {
+          "id": "git_run_stacked_action_commit_push_pr_with_thread",
+          "method": "git.runStackedAction",
+          "input": {
+            "actionId": "act-4",
+            "cwd": "/workspace/demo",
+            "action": "commit_push_pr",
+            "threadId": "thread-synth-1"
+          },
+          "expectedScopes": [
+            "source-control:write",
+            "orchestration:read"
+          ]
+        },
+        {
+          "id": "peer_links_pair_link_no_input",
+          "method": "peerLinks.pairLink",
+          "expectedScopes": [
+            "access:write"
+          ]
+        },
+        {
+          "id": "peer_links_pair_link_read_only",
+          "method": "peerLinks.pairLink",
+          "input": {
+            "environmentId": "env-peer-1",
+            "access": "read-only"
+          },
+          "expectedScopes": [
+            "access:write",
+            "orchestration:read"
+          ]
+        },
+        {
+          "id": "peer_links_pair_link_approval_required",
+          "method": "peerLinks.pairLink",
+          "input": {
+            "environmentId": "env-peer-1",
+            "access": "approval-required"
+          },
+          "expectedScopes": [
+            "access:write",
+            "orchestration:read",
+            "orchestration:operate"
+          ]
+        },
+        {
+          "id": "peer_links_pair_link_auto",
+          "method": "peerLinks.pairLink",
+          "input": {
+            "environmentId": "env-peer-1",
+            "access": "auto"
+          },
+          "expectedScopes": [
+            "access:write",
+            "orchestration:read",
+            "orchestration:operate"
+          ]
+        },
+        {
+          "id": "peer_links_pair_link_full_access",
+          "method": "peerLinks.pairLink",
+          "input": {
+            "environmentId": "env-peer-1",
+            "access": "full-access"
+          },
+          "expectedScopes": [
+            "access:write",
+            "orchestration:read",
+            "orchestration:operate",
+            "settings:write",
+            "source-control:write"
+          ]
+        },
+        {
+          "id": "server_reclaim_database_space",
+          "method": "server.reclaimDatabaseSpace",
+          "expectedScopes": [
+            "environment:maintain"
+          ]
+        },
+        {
+          "id": "workflows_save_definition",
+          "method": "workflows.saveDefinition",
+          "expectedScopes": [
+            "terminal:operate"
+          ]
+        },
+        {
+          "id": "preview_close",
+          "method": "preview.close",
+          "expectedScopes": [
+            "preview:operate"
+          ]
+        },
+        {
+          "id": "server_refresh_providers",
+          "method": "server.refreshProviders",
+          "expectedScopes": [
+            "orchestration:read"
+          ]
+        },
+        {
+          "id": "orchestration_force_stop_thread",
+          "method": "orchestration.forceStopThread",
+          "expectedScopes": [
+            "orchestration:operate"
+          ]
+        },
+        {
+          "id": "unguarded_method_returns_empty",
+          "method": "synthetic.unguardedRead",
+          "expectedScopes": []
+        }
+      ],
+      "requiredScopesForServerSettingsPatch": [
+        {
+          "id": "empty_patch_defaults_to_settings_write",
+          "patch": {},
+          "expectedScopes": [
+            "settings:write"
+          ]
+        },
+        {
+          "id": "normal_setting_only",
+          "patch": {
+            "keepAwakeWhileAgentsWork": true
+          },
+          "expectedScopes": [
+            "settings:write"
+          ]
+        },
+        {
+          "id": "provider_instances_only",
+          "patch": {
+            "providerInstances": {
+              "codex_synth": {
+                "driver": "codex",
+                "enabled": true
+              }
+            }
+          },
+          "expectedScopes": [
+            "providers:manage"
+          ]
+        },
+        {
+          "id": "require_connect_device_approval_only",
+          "patch": {
+            "requireConnectDeviceApproval": true
+          },
+          "expectedScopes": [
+            "access:write"
+          ]
+        },
+        {
+          "id": "enable_preview_tunnel_only",
+          "patch": {
+            "enablePreviewTunnel": true
+          },
+          "expectedScopes": [
+            "access:write"
+          ]
+        },
+        {
+          "id": "access_plus_normal_setting",
+          "patch": {
+            "enablePreviewTunnel": false,
+            "keepAwakeWhileAgentsWork": false
+          },
+          "expectedScopes": [
+            "settings:write",
+            "access:write"
+          ]
+        },
+        {
+          "id": "mcp_servers_only",
+          "patch": {
+            "mcpServers": {
+              "docs_srv": {
+                "enabled": true,
+                "transport": {
+                  "type": "stdio",
+                  "command": "npx",
+                  "args": [
+                    "-y",
+                    "mcp-docs"
+                  ]
+                }
+              }
+            }
+          },
+          "expectedScopes": [
+            "providers:manage"
+          ]
+        },
+        {
+          "id": "remove_project_mcp_server",
+          "patch": {
+            "removeProjectMcpServer": {
+              "projectId": "proj-synth-1",
+              "name": "docs_srv"
+            }
+          },
+          "expectedScopes": [
+            "settings:write",
+            "providers:manage"
+          ]
+        },
+        {
+          "id": "project_settings_overrides_mcp_toggle_without_transport",
+          "patch": {
+            "projectSettingsOverrides": {
+              "proj-synth-1": {
+                "mcpServers": {
+                  "docs_srv": {
+                    "enabled": false
+                  }
+                }
+              }
+            }
+          },
+          "expectedScopes": [
+            "settings:write"
+          ]
+        },
+        {
+          "id": "project_settings_overrides_mcp_server_with_transport",
+          "patch": {
+            "projectSettingsOverrides": {
+              "proj-synth-1": {
+                "mcpServers": {
+                  "local_tool": {
+                    "enabled": true,
+                    "transport": {
+                      "type": "stdio",
+                      "command": "node",
+                      "args": [
+                        "tool.mjs"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "expectedScopes": [
+            "settings:write",
+            "providers:manage"
+          ]
+        },
+        {
+          "id": "normal_setting_carrying_secret_reference",
+          "patch": {
+            "cloudSpeechCredentials": {
+              "openai": {
+                "provider": "vault_synth",
+                "reference": "vault://speech/openai-key"
+              }
+            }
+          },
+          "expectedScopes": [
+            "settings:write",
+            "providers:manage"
+          ]
+        },
+        {
+          "id": "default_project_scripts",
+          "patch": {
+            "defaultProjectScripts": [
+              {
+                "id": "script-setup",
+                "name": "Setup",
+                "command": "pnpm install",
+                "icon": "play",
+                "runOnWorktreeCreate": true
+              }
+            ]
+          },
+          "expectedScopes": [
+            "settings:write",
+            "orchestration:operate"
+          ]
+        },
+        {
+          "id": "project_script_overrides_clear_null",
+          "patch": {
+            "projectScriptOverrides": {
+              "proj-synth-1": null
+            }
+          },
+          "expectedScopes": [
+            "settings:write"
+          ]
+        },
+        {
+          "id": "project_script_overrides_set_scripts",
+          "patch": {
+            "projectScriptOverrides": {
+              "proj-synth-1": []
+            }
+          },
+          "expectedScopes": [
+            "settings:write",
+            "orchestration:operate"
+          ]
+        },
+        {
+          "id": "project_settings_overrides_with_default_project_scripts",
+          "patch": {
+            "projectSettingsOverrides": {
+              "proj-synth-1": {
+                "defaultProjectScripts": []
+              }
+            }
+          },
+          "expectedScopes": [
+            "settings:write",
+            "orchestration:operate"
+          ]
+        },
+        {
+          "id": "secret_providers_upsert_without_delete",
+          "patch": {
+            "secretProviders": {
+              "vault_synth": {
+                "driver": "1password",
+                "label": "Synthetic Vault"
+              }
+            }
+          },
+          "expectedScopes": [
+            "providers:manage"
+          ]
+        },
+        {
+          "id": "secret_providers_delete_null_requires_settings_and_providers",
+          "patch": {
+            "secretProviders": {
+              "x": null
+            }
+          },
+          "expectedScopes": [
+            "settings:write",
+            "providers:manage"
+          ]
+        },
+        {
+          "id": "combined_all_four_scopes",
+          "patch": {
+            "enablePreviewTunnel": true,
+            "mcpServers": {
+              "docs_srv": null
+            },
+            "defaultProjectScripts": []
+          },
+          "expectedScopes": [
+            "settings:write",
+            "providers:manage",
+            "access:write",
+            "orchestration:operate"
+          ]
+        }
+      ],
+      "requiredScopesForProjectMutation": [
+        {
+          "id": "project_delete",
+          "mutation": {
+            "type": "project.delete",
+            "commandId": "cmd-synth-1",
+            "projectId": "proj-synth-1"
+          },
+          "expectedScopes": [
+            "orchestration:operate"
+          ]
+        },
+        {
+          "id": "project_update_without_scripts",
+          "mutation": {
+            "type": "project.update",
+            "commandId": "cmd-synth-2",
+            "projectId": "proj-synth-1",
+            "title": "Renamed Synthetic Project"
+          },
+          "expectedScopes": [
+            "orchestration:operate"
+          ]
+        },
+        {
+          "id": "project_update_with_empty_scripts",
+          "mutation": {
+            "type": "project.update",
+            "commandId": "cmd-synth-3",
+            "projectId": "proj-synth-1",
+            "scripts": []
+          },
+          "expectedScopes": [
+            "orchestration:operate",
+            "settings:write"
+          ]
+        },
+        {
+          "id": "project_update_with_scripts",
+          "mutation": {
+            "type": "project.update",
+            "commandId": "cmd-synth-4",
+            "projectId": "proj-synth-1",
+            "scripts": [
+              {
+                "id": "script-test",
+                "name": "Test",
+                "command": "pnpm test",
+                "icon": "play",
+                "runOnWorktreeCreate": false
+              }
+            ]
+          },
+          "expectedScopes": [
+            "orchestration:operate",
+            "settings:write"
+          ]
+        },
+        {
+          "id": "project_create_without_scripts",
+          "mutation": {
+            "type": "project.create",
+            "commandId": "cmd-synth-5",
+            "projectId": "proj-synth-2",
+            "title": "New Synthetic Project",
+            "workspaceRoot": "/workspace/synth-project"
+          },
+          "expectedScopes": [
+            "orchestration:operate"
+          ]
+        },
+        {
+          "id": "project_create_with_scripts",
+          "mutation": {
+            "type": "project.create",
+            "commandId": "cmd-synth-6",
+            "projectId": "proj-synth-3",
+            "title": "Scripted Synthetic Project",
+            "workspaceRoot": "/workspace/synth-scripted",
+            "scripts": [
+              {
+                "id": "script-bootstrap",
+                "name": "Bootstrap",
+                "command": "pnpm install",
+                "icon": "play",
+                "runOnWorktreeCreate": true
+              }
+            ]
+          },
+          "expectedScopes": [
+            "orchestration:operate",
+            "settings:write"
+          ]
+        }
+      ]
+    }
+  }
+}

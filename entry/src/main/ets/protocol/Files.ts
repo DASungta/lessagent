@@ -51,13 +51,36 @@ export function matchesContentSearchLine(line: string, excerpt: string, query: s
 }
 
 const MAX_DISPLAY_LINE = 4000;
+export const FILE_PATH_MAX_LENGTH = 4096;
+const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 
-export function workspaceEntries(value: Object): WorkspaceEntry[] {
+function isWindowsPlatform(platform: string): boolean {
+  return platform.toLowerCase().startsWith('win');
+}
+
+function normalizePlatformPath(path: string, platform: string = ''): string {
+  if (isWindowsPlatform(platform)) {
+    return path.replace(/\\/g, '/');
+  }
+  // When platform is unspecified, normalize obvious Windows drive/UNC paths while preserving
+  // legal POSIX filename backslashes.
+  if (!platform && (/^[A-Za-z]:\\/.test(path) || path.startsWith('\\\\'))) {
+    return path.replace(/\\/g, '/');
+  }
+  return path;
+}
+
+export function workspaceEntries(value: Object, platform: string = ''): WorkspaceEntry[] {
   return compactArray(objects(record(value).entries), (entry: Object): WorkspaceEntry => {
     const row = record(entry);
-    const path = text(row.path).replace(/\\/g, '/').replace(/^\.\//, '');
+    const rawPath = text(row.path);
+    if (!rawPath || CONTROL_CHARS.test(rawPath)) {
+      throw new Error('工作区条目路径无效');
+    }
+    const path = normalizePlatformPath(rawPath, platform).replace(/^\.\//, '');
     const kind = text(row.kind);
-    if (!path || path.length > 2048 || path.startsWith('/') ||
+    if (!path || path.length > FILE_PATH_MAX_LENGTH || path.startsWith('/') ||
+      isAbsoluteFilePath(path) ||
       path.split('/').some((part: string) => part === '..' || part === '.')) {
       throw new Error('工作区条目路径无效');
     }
@@ -80,12 +103,14 @@ export function directEntries(entries: WorkspaceEntry[], directoryPath: string):
   }));
 }
 
-export function workspaceFile(value: Object): WorkspaceFile {
+export function workspaceFile(value: Object, platform: string = ''): WorkspaceFile {
   const row = record(value);
-  const relativePath = text(row.relativePath).replace(/\\/g, '/');
+  const rawRelativePath = text(row.relativePath);
+  const relativePath = normalizePlatformPath(rawRelativePath, platform);
   const contents = text(row.contents);
   const byteLength = row.byteLength;
-  if (!relativePath || typeof byteLength !== 'number' || !Number.isSafeInteger(byteLength) || byteLength < 0) {
+  if (!relativePath || relativePath.length > FILE_PATH_MAX_LENGTH || CONTROL_CHARS.test(relativePath) ||
+    typeof byteLength !== 'number' || !Number.isSafeInteger(byteLength) || byteLength < 0) {
     throw new Error('文件读取结果无效');
   }
   return { relativePath, contents, byteLength, truncated: row.truncated === true, exists: row.exists !== false };
@@ -106,26 +131,47 @@ export function contentMatches(value: Object): ContentMatch[] {
 
 export function contentSearchInput(cwd: string, query: string, regex: boolean = false): Object {
   const value = query.slice(0, 256);
-  if (!cwd.trim() || !value) throw new Error('请输入搜索内容');
+  if (!cwd || !cwd.trim() || cwd.length > FILE_PATH_MAX_LENGTH || CONTROL_CHARS.test(cwd) || !value) {
+    throw new Error('请输入搜索内容');
+  }
   return { cwd, query: value, limit: 100, caseSensitive: false, wholeWord: false, useRegex: regex };
 }
 
 export function readFileInput(cwd: string, relativePath: string): Object {
-  if (!cwd.trim() || relativePath.length === 0 || /[\x00-\x1f]/.test(relativePath)) {
+  if (!cwd || !cwd.trim() || cwd.length > FILE_PATH_MAX_LENGTH || CONTROL_CHARS.test(cwd) ||
+    relativePath.length === 0 || relativePath.length > FILE_PATH_MAX_LENGTH || CONTROL_CHARS.test(relativePath)) {
     throw new Error('文件路径无效');
   }
   return { cwd, relativePath };
 }
 
+export function writeFileInput(cwd: string, relativePath: string, contents: string, platform: string = ''): Object {
+  if (!cwd || !cwd.trim() || cwd.length > FILE_PATH_MAX_LENGTH || CONTROL_CHARS.test(cwd) ||
+    relativePath.length === 0 || relativePath.length > FILE_PATH_MAX_LENGTH || CONTROL_CHARS.test(relativePath)) {
+    throw new Error('文件路径无效');
+  }
+  const normalized = normalizePlatformPath(relativePath, platform);
+  if (normalized.startsWith('/') || isAbsoluteFilePath(normalized) || isHomeFilePath(normalized) ||
+    normalized.split('/').some((part: string) => part === '..' || part === '.')) {
+    throw new Error('文件路径无效');
+  }
+  return { cwd, relativePath, contents };
+}
+
 export function fileMetadataInput(path: string): Object {
-  if (path.length === 0 || path.length > 1024 || /[\x00-\x1f]/.test(path)) {
+  if (!path || !path.trim() || path.length > FILE_PATH_MAX_LENGTH || CONTROL_CHARS.test(path)) {
     throw new Error('文件路径无效');
   }
   return { paths: [path] };
 }
 
 export function listEntriesInput(cwd: string, directoryPath: string): Object {
-  if (!cwd.trim()) throw new Error('缺少工作目录');
+  if (!cwd || !cwd.trim() || cwd.length > FILE_PATH_MAX_LENGTH || CONTROL_CHARS.test(cwd)) {
+    throw new Error('缺少工作目录');
+  }
+  if (directoryPath.length > FILE_PATH_MAX_LENGTH || CONTROL_CHARS.test(directoryPath)) {
+    throw new Error('文件路径无效');
+  }
   return directoryPath ? { cwd, directoryPath } : { cwd };
 }
 
@@ -196,12 +242,22 @@ export function joinPath(cwd: string, path: string): string {
   return cwd.replace(/\/+$/, '') + '/' + clean;
 }
 
-export function workspaceAssetResource(threadId: string, cwd: string, path: string, download: boolean = false): Object {
-  const relative = path.replace(/\\/g, '/');
-  if (!cwd.trim() || relative.length === 0 || relative.startsWith('/') || /^[a-z]+:/i.test(relative) ||
-    /[\x00-\x1f]/.test(relative) || relative.split('/').some((part: string) => part === '..' || part === '.')) throw new Error('工作区路径无效');
+export function workspaceAssetResource(
+  threadId: string,
+  cwd: string,
+  path: string,
+  download: boolean = false,
+  platform: string = ''
+): Object {
+  const relative = normalizePlatformPath(path, platform);
+  if (!cwd || !cwd.trim() || cwd.length > FILE_PATH_MAX_LENGTH || CONTROL_CHARS.test(cwd) ||
+    relative.length === 0 || relative.length > FILE_PATH_MAX_LENGTH || relative.startsWith('/') ||
+    /^[a-z]+:/i.test(relative) || CONTROL_CHARS.test(relative) ||
+    relative.split('/').some((part: string) => part === '..' || part === '.')) {
+    throw new Error('工作区路径无效');
+  }
   const absolute = joinPath(cwd, relative);
-  if (absolute.length > 1024) throw new Error('文件路径过长');
+  if (absolute.length > FILE_PATH_MAX_LENGTH) throw new Error('文件路径过长');
   if (threadId.trim()) {
     if (download) return { _tag: 'media-file', threadId, path: absolute, disposition: 'attachment', hostOnly: true };
     if (isVideo(relative) || isAudio(relative)) return { _tag: 'media-file', threadId, path: absolute, hostOnly: true };
@@ -214,9 +270,15 @@ export function workspaceAssetResource(threadId: string, cwd: string, path: stri
  * Builds an upstream `assets.createUrl` resource payload for either a workspace-relative path
  * or an explicit host absolute/`~/` path (such as an HTML report written outside the repo).
  */
-export function hostOrWorkspaceAssetResource(threadId: string, cwd: string, path: string, download: boolean = false): Object {
+export function hostOrWorkspaceAssetResource(
+  threadId: string,
+  cwd: string,
+  path: string,
+  download: boolean = false,
+  platform: string = ''
+): Object {
   const literal = path || '';
-  if (literal.length === 0 || literal.length > 1024 || /[\x00-\x1f]/.test(literal)) {
+  if (literal.length === 0 || literal.length > FILE_PATH_MAX_LENGTH || CONTROL_CHARS.test(literal)) {
     throw new Error('文件路径无效');
   }
   if (literal.startsWith('//') || literal.startsWith('\\\\')) {
@@ -227,12 +289,12 @@ export function hostOrWorkspaceAssetResource(threadId: string, cwd: string, path
       if (download) return { _tag: 'media-file', threadId: threadId.trim(), path: literal, disposition: 'attachment' };
       return { _tag: 'media-file', threadId: threadId.trim(), path: literal };
     }
-    if (cwd.trim()) {
+    if (cwd && cwd.trim() && cwd.length <= FILE_PATH_MAX_LENGTH && !CONTROL_CHARS.test(cwd)) {
       return { _tag: 'draft-workspace-file', cwd, path: literal };
     }
     throw new Error('缺少会话或工作目录');
   }
-  return workspaceAssetResource(threadId, cwd, literal, download);
+  return workspaceAssetResource(threadId, cwd, literal, download, platform);
 }
 
 export function pathAncestors(path: string): string[] {
@@ -255,20 +317,30 @@ export function fileIcon(kind: string, path: string): string {
  * Builds an upstream `assets.createUrl` resource payload to download a text file in full
  * past the 1 MB RPC preview limit (matches `useFullFileText.ts`).
  */
-export function fullFileTextAssetResource(threadId: string, cwd: string, path: string): Object {
+export function fullFileTextAssetResource(
+  threadId: string,
+  cwd: string,
+  path: string,
+  platform: string = ''
+): Object {
   const literal = path || '';
-  if (literal.length === 0 || literal.length > 1024 || /[\x00-\x1f]/.test(literal)) {
+  if (literal.length === 0 || literal.length > FILE_PATH_MAX_LENGTH || CONTROL_CHARS.test(literal)) {
     throw new Error('文件路径无效');
+  }
+  if (literal.startsWith('//') || literal.startsWith('\\\\')) {
+    throw new Error('不支持网络路径');
   }
   if (isAbsoluteFilePath(literal) || isHomeFilePath(literal)) {
     if (!threadId.trim()) throw new Error('缺少会话标识');
     return { _tag: 'media-file', threadId: threadId.trim(), path: literal, disposition: 'attachment' };
   }
-  const relative = literal.replace(/\\/g, '/');
-  if (!cwd.trim() || relative.split('/').some((part: string) => part === '..' || part === '.')) {
+  const relative = normalizePlatformPath(literal, platform);
+  if (!cwd || !cwd.trim() || cwd.length > FILE_PATH_MAX_LENGTH || CONTROL_CHARS.test(cwd) ||
+    relative.startsWith('/') || relative.split('/').some((part: string) => part === '..' || part === '.')) {
     throw new Error('工作区路径无效');
   }
   const absolute = joinPath(cwd, relative);
+  if (absolute.length > FILE_PATH_MAX_LENGTH) throw new Error('文件路径过长');
   if (threadId.trim()) {
     return { _tag: 'media-file', threadId: threadId.trim(), path: absolute, disposition: 'attachment' };
   }

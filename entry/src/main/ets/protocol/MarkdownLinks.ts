@@ -33,6 +33,7 @@ const V1_PREFIX = 't3-thread://v1/';
 const V2_PREFIX = 't3-thread://v2/';
 const HOSTED_PREFIX = 'https://app.t3.codes/threads/';
 const HOSTED_PATH = /^([A-Za-z0-9_%-]+)\/([A-Za-z0-9_%-]+)$/;
+const THREAD_ID_MAX_LENGTH = 2048;
 const POSIX_FILE_ROOTS: string[] = [
   '/Users/', '/home/', '/tmp/', '/var/', '/etc/', '/opt/', '/mnt/', '/Volumes/',
   '/private/', '/root/', '/usr/', '/bin/', '/sbin/', '/lib/', '/lib64/', '/srv/',
@@ -100,12 +101,12 @@ export function parseThreadLinkHref(rawHref: string): ThreadLinkTarget | undefin
     if (!match) return undefined;
     const environmentId = safeDecode(match[1]).trim();
     const threadId = safeDecode(match[2]).trim();
-    if (!environmentId || !threadId || environmentId.length > 256 || threadId.length > 512) return undefined;
+    if (!environmentId || !threadId || environmentId.length > 256 || threadId.length > THREAD_ID_MAX_LENGTH) return undefined;
     return { environmentId, threadId, decodedThreadId: threadId };
   }
   if (href.startsWith(V1_PREFIX)) {
     const threadId = href.slice(V1_PREFIX.length).trim();
-    if (!threadId || threadId.length > 512) return undefined;
+    if (!threadId || threadId.length > THREAD_ID_MAX_LENGTH) return undefined;
     const decoded = safeDecode(threadId).trim();
     return { environmentId: '', threadId, decodedThreadId: decoded || threadId };
   }
@@ -115,7 +116,7 @@ export function parseThreadLinkHref(rawHref: string): ThreadLinkTarget | undefin
     if (slash <= 0 || slash === rest.length - 1) return undefined;
     const environmentId = rest.slice(0, slash).trim();
     const threadId = rest.slice(slash + 1).trim();
-    if (!environmentId || !threadId || environmentId.length > 256 || threadId.length > 512) return undefined;
+    if (!environmentId || !threadId || environmentId.length > 256 || threadId.length > THREAD_ID_MAX_LENGTH) return undefined;
     const decoded = safeDecode(threadId).trim();
     return { environmentId, threadId, decodedThreadId: decoded || threadId };
   }

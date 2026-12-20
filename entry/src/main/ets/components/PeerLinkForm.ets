@@ -46,7 +46,7 @@ export struct PeerLinkForm {
     if (!connection?.ready || this.needsAddress() || this.failedMint.includes(target.localId)) return;
     try {
       await connection.refreshPeerAccess();
-      if (generation === this.permissionGeneration) this.canMint = connection.canManagePeerAccess();
+      if (generation === this.permissionGeneration) this.canMint = connection.canAutoMintPeerPairingCode();
     } catch (_) {}
   }
   private async submit(): Promise<void> {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import {
   compile, data, coreUrl, projectsUrl, composerUrl, r4Url, r5Url,
-  threadItemsUrl, filesUrl, floatingStatusUrl, agentFeedbackUrl
+  threadItemsUrl, filesUrl, floatingStatusUrl, agentFeedbackUrl, capabilitiesUrl
 } from './load-core.mjs';
 import { ThreadState, validateDescriptor } from '../entry/src/main/ets/protocol/Wire.ts';
 
@@ -40,7 +40,8 @@ const worktreeSettings = await import(worktreeSettingsUrl);
 const sourceControlSettings = await loadProtocol('SourceControlSettings.ts', { "'./WorktreeSettings'": worktreeSettingsUrl });
 const labsSettings = await loadProtocol('LabsSettings.ts', {
   "'./WorktreeSettings'": worktreeSettingsUrl,
-  "'./AgentFeedback'": agentFeedbackUrl
+  "'./AgentFeedback'": agentFeedbackUrl,
+  "'./Capabilities'": capabilitiesUrl
 });
 const projectWorktreeSettings = await loadProtocol('ProjectWorktreeSettings.ts', { "'./WorktreeSettings'": worktreeSettingsUrl });
 const worktreeStorage = await loadProtocol('WorktreeStorage.ts', { "'./WorktreeSettings'": worktreeSettingsUrl });

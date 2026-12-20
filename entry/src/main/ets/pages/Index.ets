@@ -246,7 +246,7 @@ import {
 } from '../protocol/SideThread';
 import { SideThreadPanel } from '../components/SideThreadPanel';
 import { LinkSeveralEnvironmentsPanel } from '../components/LinkSeveralEnvironmentsPanel';
-import { WorkspaceActions, WorkspaceUndo } from '../services/Workspace';
+import { FrozenProjectDeleteTarget, ProjectDeleteOutcome, WorkspaceActions, WorkspaceUndo } from '../services/Workspace';
 import {
   localModelFavorites,
   rememberThreadProject,
@@ -3205,36 +3205,111 @@ struct Index {
     const patch: ProjectUpdatePatch = { archived };
     void this.updateGroup(group, patch);
   }
+  private freezeProjectDeleteTarget(project: ScopedProject): FrozenProjectDeleteTarget {
+    const owner = environments.clients.get(project.localId);
+    const activeThreads = owner
+      ? owner.shell.threads.filter((item: ThreadView) => item.projectId === project.id)
+      : [];
+    const archivedThreads = owner
+      ? owner.shell.archived.filter((item: ThreadView) => item.projectId === project.id)
+      : [];
+    const activeCount = activeThreads.filter((item: ThreadView) => isListedThread(item)).length;
+    const archivedCount = archivedThreads.filter((item: ThreadView) => isListedThread(item)).length;
+    const expectedThreadIds = activeThreads.map((item: ThreadView) => item.id);
+    const snapshotSequence = owner && owner.shell.cursor >= 0 ? owner.shell.cursor : -1;
+    const machineLabel = project.environmentLabel || project.environmentId || project.localId;
+    return {
+      project,
+      expectedThreadIds,
+      snapshotSequence,
+      activeCount,
+      archivedCount,
+      machineLabel
+    };
+  }
+  private formatProjectDeleteConfirmMessage(targets: FrozenProjectDeleteTarget[], wholeProject: boolean): string {
+    let totalActive = 0;
+    let totalArchived = 0;
+    const machines: string[] = [];
+    for (const target of targets) {
+      totalActive += target.activeCount;
+      totalArchived += target.archivedCount;
+      if (target.machineLabel && !machines.includes(target.machineLabel)) {
+        machines.push(target.machineLabel);
+      }
+    }
+    const lines: string[] = [];
+    lines.push(wholeProject && targets.length > 1
+      ? '将移除 ' + targets.length + ' 个 checkout 记录。'
+      : '将移除此项目记录，不删除磁盘文件。');
+    lines.push('涉及会话：' + totalActive + ' 个有效会话，' + totalArchived + ' 个已归档会话。');
+    if (machines.length > 0) {
+      lines.push('涉及机器：' + machines.join('、'));
+    }
+    lines.push('确认期间如产生新会话，服务端将拒绝删除并提示重新确认。');
+    return lines.join('\n');
+  }
   private confirmRemoveCheckout(project: ScopedProject): void {
+    const frozen = this.freezeProjectDeleteTarget(project);
     AlertDialog.show({
-      title: '移除 checkout？', message: '删除此机器上的项目记录和会话，不删除磁盘文件。',
+      title: '移除 checkout？',
+      message: this.formatProjectDeleteConfirmMessage([frozen], false),
       primaryButton: { value: '取消', action: () => {} },
-      secondaryButton: { value: '移除', action: () => { void this.removeCheckout(project); } }
+      secondaryButton: { value: '移除', action: () => { void this.removeCheckout(frozen); } }
     });
   }
-  private async removeCheckout(project: ScopedProject): Promise<void> {
-    this.busy = true;
-    try { await this.workspace().deleteProject(project); this.status = 'checkout 已移除'; }
-    catch (error) { this.status = (error as Error).message; }
-    finally { this.busy = false; this.rebuildWorkspace(); }
-  }
-  private confirmRemoveProject(group: ProjectGroup): void {
-    AlertDialog.show({
-      title: group.projects.length > 1 ? '删除所有 checkout？' : '删除项目？',
-      message: '将删除项目记录和会话；磁盘文件保留。',
-      primaryButton: { value: '取消', action: () => {} },
-      secondaryButton: { value: '删除', action: () => { void this.removeProject(group); } }
-    });
-  }
-  private async removeProject(group: ProjectGroup): Promise<void> {
+  private async removeCheckout(target: FrozenProjectDeleteTarget): Promise<void> {
     if (this.busy) return;
     this.busy = true;
     try {
-      for (const project of group.projects) await this.workspace().deleteProject(project);
-      this.status = '项目已删除';
-      this.overviewGroupKey = this.projectGroups.find((item: ProjectGroup) => item.key !== group.key)?.key || '';
-    } catch (error) { this.status = (error as Error).message; }
-    finally { this.busy = false; this.rebuildWorkspace(); }
+      const outcomes = await this.workspace().deleteProjectsBatch([target]);
+      const outcome = outcomes[0];
+      if (outcome && outcome.ok) {
+        this.status = 'checkout 已移除';
+      } else {
+        this.status = '移除失败（' + target.machineLabel + '）：' + (outcome ? outcome.error : '未知错误');
+      }
+    } catch (error) {
+      this.status = (error as Error).message;
+    } finally {
+      this.busy = false;
+      this.rebuildWorkspace();
+    }
+  }
+  private confirmRemoveProject(group: ProjectGroup): void {
+    const targets = group.projects.map((project: ScopedProject) => this.freezeProjectDeleteTarget(project));
+    AlertDialog.show({
+      title: targets.length > 1 ? '删除所有 checkout？' : '删除项目？',
+      message: this.formatProjectDeleteConfirmMessage(targets, true),
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: { value: '删除', action: () => { void this.removeProject(group.key, targets); } }
+    });
+  }
+  private async removeProject(groupKey: string, targets: FrozenProjectDeleteTarget[]): Promise<void> {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      const outcomes = await this.workspace().deleteProjectsBatch(targets);
+      const succeeded = outcomes.filter((item: ProjectDeleteOutcome) => item.ok);
+      const failed = outcomes.filter((item: ProjectDeleteOutcome) => !item.ok);
+      if (failed.length === 0) {
+        this.status = targets.length > 1
+          ? '已删除全部 ' + succeeded.length + ' 个 checkout'
+          : '项目已删除';
+        this.overviewGroupKey = this.projectGroups.find((item: ProjectGroup) => item.key !== groupKey)?.key || '';
+      } else if (succeeded.length === 0) {
+        this.status = '删除失败：' + failed.map((item: ProjectDeleteOutcome) =>
+          item.machineLabel + '（' + item.error + '）').join('；');
+      } else {
+        this.status = '已删除 ' + succeeded.length + '/' + outcomes.length + ' 个 checkout；失败：' +
+          failed.map((item: ProjectDeleteOutcome) => item.machineLabel + '（' + item.error + '）').join('；');
+      }
+    } catch (error) {
+      this.status = (error as Error).message;
+    } finally {
+      this.busy = false;
+      this.rebuildWorkspace();
+    }
   }
   private chooseGrouping(mode: string): void {
     workspacePrefs.projectGroupingMode = mode;
@@ -6704,6 +6779,32 @@ struct Index {
   private currentWorkspace(): string {
     return this.draftMode ? this.draftCwd() : client.threadCwd();
   }
+  private async openLocalPreviewUrl(targetUrl: string): Promise<void> {
+    if (this.busy || this.draftMode || !this.ready || !targetUrl.trim()) return;
+    if (!client.previewTunnelEnabled()) {
+      this.status = '此环境已禁用本地预览隧道';
+      return;
+    }
+    this.busy = true;
+    this.previewConnection = client;
+    this.previewThreadId = this.threadId;
+    this.previewGeneration = client.generationValue();
+    this.previewKey = this.selectedLocalId + ':' + this.threadId;
+    try {
+      const tabId = await this.createPreviewTab(targetUrl.trim());
+      if (!this.previewCurrent()) throw new Error('预览环境已变化');
+      this.previewTabs.set(this.previewKey, tabId);
+      this.previewAddress = targetUrl.trim();
+      this.previewAutoConnect = true;
+      this.panelOpen = false;
+      this.fullscreenMcpApp = undefined;
+      this.page = 'preview';
+    } catch (error) {
+      this.status = (error as Error).message;
+    } finally {
+      this.busy = false;
+    }
+  }
   private async openPreview(): Promise<void> {
     if (this.busy || this.draftMode || !this.ready) return;
     this.busy = true;
@@ -9967,11 +10068,18 @@ struct Index {
           environmentId: this.draftEnvironment(),
           threadId: this.threadId,
           awaitingUser: this.actions.length > 0,
+          enablePreviewTunnel: client.previewTunnelEnabled(),
           fullscreen: true,
           onExitFullscreen: () => {
             this.panelOpen = false;
             this.fullscreenMcpApp = undefined;
           },
+          onOpenThread: (envId: string, tid: string) => {
+            this.panelOpen = false;
+            this.fullscreenMcpApp = undefined;
+            void this.openThreadLink({ environmentId: envId, threadId: tid, decodedThreadId: tid });
+          },
+          onOpenLocalPreview: (url: string) => { void this.openLocalPreviewUrl(url); },
           onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); },
           onSendMessage: (body: string, pinnedThreadId?: string) => this.sendMcpAppMessage(body, pinnedThreadId)
         }).layoutWeight(1)
@@ -10871,6 +10979,7 @@ struct Index {
             environmentId: this.draftEnvironment(),
             threadId: this.threadId,
             awaitingUser: this.actions.length > 0,
+            enablePreviewTunnel: client.previewTunnelEnabled(),
             presentedFullscreen: this.panelOpen && this.panel === 'mcp-app' && this.fullscreenMcpApp?.id === entry.id,
             fullscreen: false,
             onExpand: (target: McpAppEntry) => {
@@ -10878,6 +10987,10 @@ struct Index {
               this.panel = 'mcp-app';
               this.panelOpen = true;
             },
+            onOpenThread: (envId: string, tid: string) => {
+              void this.openThreadLink({ environmentId: envId, threadId: tid, decodedThreadId: tid });
+            },
+            onOpenLocalPreview: (url: string) => { void this.openLocalPreviewUrl(url); },
             onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); },
             onSendMessage: (body: string, pinnedThreadId?: string) => this.sendMcpAppMessage(body, pinnedThreadId)
           })
@@ -10914,7 +11027,7 @@ struct Index {
               Text(plan.markdown).fontSize(FontSize.callout).lineHeight(LineHeight.callout).width('100%').copyOption(CopyOptions.InApp)
               Row({ space: Space.xs }) {
                 AppButton({ label: '复制计划', kind: 'secondary', compact: true, onTap: () => { void this.copy(plan.markdown); } })
-                AppButton({ label: '保存 plan.md', kind: 'secondary', compact: true, disabled: this.busy || !client.canWriteSourceControl(),
+                AppButton({ label: '保存 plan.md', kind: 'secondary', compact: true, disabled: this.busy || !client.canWriteFiles(),
                   onTap: () => {
                     const project = this.scopedProjects.find((item: ScopedProject) =>
                       item.localId === this.selectedLocalId && item.id === this.projectId) ||

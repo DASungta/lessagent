@@ -4,18 +4,23 @@ import { util } from '@kit.ArkTS';
 import { FontSize, LineHeight, Radius, Sizes, Space, Weight } from '../common/Theme';
 import { approvalTextParts, ApprovalTextPart, ApprovalTextScan } from '../protocol/Core';
 import { harmonyHtmlRenderTheme } from '../protocol/HtmlRender';
+import { parseThreadLinkHref, ThreadLinkTarget } from '../protocol/MarkdownLinks';
 import {
   buildMcpAppHostContext,
   buildMcpAppReceiveScript,
   clampMcpAppInlineHeight,
   HOST_ALLOWED_MCP_PERMISSIONS,
+  isLoopbackPreviewUrl,
   MCP_APP_INLINE_MAX_HEIGHT,
   MCP_APP_MAX_PENDING_REQUESTS,
   MCP_APP_PROTOCOL_VERSION,
   McpAppActionPin,
   McpAppCallToolResult,
+  McpAppDocumentAsset,
   McpAppEntry,
+  McpAppOpenLinkDecision,
   McpAppReference,
+  McpAppThreadLinkInput,
   mcpAppAllowAttribute,
   mcpAppJsonRpcErrorObject,
   mcpAppJsonRpcNotificationObject,
@@ -26,9 +31,11 @@ import {
   mcpAppStyleVariables,
   normalizeMcpAppToolResult,
   parseMcpAppRelayEnvelope,
+  resolveMcpAppOpenLinkTarget,
   validateMcpAppLinkUrl,
   validateMcpAppMessageText,
-  validateMcpAppModelContextParams
+  validateMcpAppModelContextParams,
+  verifyMcpAppDocumentProof
 } from '../protocol/McpApp';
 import { optionalRecord } from '../protocol/Wire';
 import { currentAppearance } from '../services/Appearance';
@@ -63,7 +70,8 @@ function safeMcpErrorMessage(reason: Object | undefined, fallback: string): stri
   const raw = reason instanceof Error ? (reason.message || '').trim() : '';
   if (!raw || raw.length > 160) return fallback;
   const lower = raw.toLowerCase();
-  if (lower.includes('://') || lower.includes('token') || lower.includes('secret') || lower.includes('ticket')) {
+  if (lower.includes('://') || lower.includes('token') || lower.includes('secret') ||
+    lower.includes('ticket') || lower.includes('proof')) {
     return fallback;
   }
   return raw;
@@ -265,6 +273,7 @@ export struct McpAppView {
   @Prop @Watch('onThemeChanged') dark: boolean | undefined = undefined;
   @Prop fullscreen: boolean = false;
   @Prop awaitingUser: boolean = false;
+  @Prop enablePreviewTunnel: boolean = true;
   @Prop @Watch('onPresentedFullscreenChanged') presentedFullscreen: boolean = false;
   @StorageProp('t3SystemColorMode') @Watch('onThemeChanged') systemColorMode: number = -1;
   @StorageProp('t3AppearanceMode') @Watch('onThemeChanged') appearanceMode: string = '';
@@ -272,6 +281,8 @@ export struct McpAppView {
   onExitFullscreen: () => void = () => {};
   onToggleFullscreen: ((entry: McpAppEntry, fullscreen: boolean) => void) | undefined = undefined;
   onOpenExternalLink: (url: string) => void = () => {};
+  onOpenThread: ((environmentId: string, threadId: string) => void) | undefined = undefined;
+  onOpenLocalPreview: ((url: string) => void) | undefined = undefined;
   onSendMessage: (body: string, threadId?: string) => Promise<void> = async () => {};
   onStatus: (message: string) => void = () => {};
 
@@ -286,6 +297,8 @@ export struct McpAppView {
   private bridgeProxy: McpAppBridgeProxy = new McpAppBridgeProxy(0, () => {});
   private relaySecret: string = '';
   private relayHtmlBase64: string = '';
+  private expectedProof: string = '';
+  private currentDocumentId: string = '';
   private toolDefinition: Object | undefined = undefined;
   private controllerAttached: boolean = false;
   private linked: boolean = false;
@@ -363,6 +376,8 @@ export struct McpAppView {
     this.clearTimers();
     this.relaySecret = '';
     this.relayHtmlBase64 = '';
+    this.expectedProof = '';
+    this.currentDocumentId = '';
     this.generation += 1;
     this.controllerAttached = false;
     this.linked = false;
@@ -503,11 +518,21 @@ export struct McpAppView {
     this.navigatedAway = false;
     this.toolDefinition = undefined;
     try {
-      const signedUrl = await conn.mcpAppAssetUrl(this.entry.app);
+      const documentId = util.generateRandomUUID(true);
+      const docAsset: McpAppDocumentAsset = await conn.mcpAppAssetDocument(this.entry.app, documentId);
       if (!this.alive || gen !== this.generation) return;
+      const signedUrl = docAsset.url;
       if (!validateMcpAppLinkUrl(signedUrl)) {
+        this.invalidateHost();
         this.loading = false;
         this.error = 'MCP App 资源地址无效';
+        return;
+      }
+      const documentProof = typeof docAsset.documentProof === 'string' ? docAsset.documentProof : '';
+      if (!documentProof.trim()) {
+        this.invalidateHost();
+        this.loading = false;
+        this.bridgeMissing = true;
         return;
       }
       try {
@@ -521,6 +546,8 @@ export struct McpAppView {
       const html = mcpAppRelayDocument(signedUrl, allow, secret);
       const htmlBase64 = encodeRelayHtmlBase64(html);
 
+      this.expectedProof = documentProof;
+      this.currentDocumentId = documentId;
       this.relaySecret = secret;
       this.relayHtmlBase64 = htmlBase64;
       this.controllerAttached = false;
@@ -541,7 +568,7 @@ export struct McpAppView {
 
   private dispatchHostDocument(mountedKey: string): void {
     if (mountedKey !== this.webKey || !this.alive || !this.controllerAttached ||
-      this.hostDocumentDispatched || !this.relayHtmlBase64 || !this.relaySecret) {
+      this.hostDocumentDispatched || !this.relayHtmlBase64 || !this.relaySecret || !this.expectedProof) {
       return;
     }
     this.hostDocumentDispatched = true;
@@ -651,9 +678,18 @@ export struct McpAppView {
 
     if (parsed.kind === 'control') {
       if (parsed.control === 'linked') {
+        if (this.linked || !verifyMcpAppDocumentProof(parsed.receivedProof, this.expectedProof)) {
+          this.generation += 1;
+          this.invalidateHost();
+          this.loading = false;
+          this.bridgeMissing = true;
+          this.onStatus('文档身份证明校验失败，已关闭交互桥接');
+          return;
+        }
         this.clearTimers();
         this.allowInitialHostDocument = false;
         this.hostDocumentLoaded = true;
+        this.expectedProof = '';
         this.linked = true;
         this.loading = false;
         this.clearHostHistory();
@@ -661,7 +697,7 @@ export struct McpAppView {
         this.allowInitialHostDocument = false;
         this.hostDocumentLoaded = true;
         this.loading = false;
-        if (!parsed.linked && !this.linked) {
+        if (!this.linked) {
           this.startFrameLoadedGraceTimer(boundGeneration);
         }
       } else if (parsed.control === 'unlinked') {
@@ -779,25 +815,49 @@ export struct McpAppView {
         );
         return;
       }
-      const url = validateMcpAppLinkUrl(params.url);
-      if (!url) {
-        this.postToPage(
-          mcpAppJsonRpcErrorObject(id, -32602, '仅支持打开有效的 http(s) 链接'),
-          boundGeneration
-        );
+      const rawUrl = typeof params.url === 'string' ? params.url.trim() : '';
+      const preParsedThread: ThreadLinkTarget | undefined = parseThreadLinkHref(rawUrl);
+      const preThreadInput: McpAppThreadLinkInput | undefined = preParsedThread !== undefined
+        ? {
+            environmentId: preParsedThread.environmentId,
+            threadId: preParsedThread.threadId,
+            decodedThreadId: preParsedThread.decodedThreadId
+          }
+        : undefined;
+      const preDecision: McpAppOpenLinkDecision = resolveMcpAppOpenLinkTarget(
+        rawUrl,
+        this.environmentId,
+        this.enablePreviewTunnel,
+        preThreadInput
+      );
+      if (preDecision.kind === 'blocked') {
+        if (isLoopbackPreviewUrl(rawUrl)) {
+          this.postToPage(
+            mcpAppJsonRpcErrorObject(id, -32000, '当前环境未启用本地预览隧道，无法打开本地地址'),
+            boundGeneration
+          );
+        } else {
+          this.postToPage(
+            mcpAppJsonRpcErrorObject(id, -32602, '仅支持打开有效的 http(s) 或当前环境线程链接'),
+            boundGeneration
+          );
+        }
         return;
       }
       if (this.pendingRequests >= MCP_APP_MAX_PENDING_REQUESTS) {
         this.postToPage(mcpAppJsonRpcErrorObject(id, -32000, '请求过于频繁，请稍后重试'), boundGeneration);
         return;
       }
+      const confirmTitle = preDecision.kind === 'thread'
+        ? '确认打开线程链接？'
+        : (preDecision.kind === 'loopback_preview' ? '确认打开本地预览链接？' : '确认打开外部链接？');
       const pin: McpAppActionPin = this.currentPin();
       this.pendingRequests += 1;
       try {
         const approved = await this.confirmAction(
-          '确认打开外部链接？',
+          confirmTitle,
           '来源：' + this.entry.app.server,
-          url,
+          preDecision.url,
           '打开'
         );
         if (!this.alive || !mcpAppPinMatches(pin, this.currentPin())) {
@@ -808,7 +868,43 @@ export struct McpAppView {
           this.postToPage(mcpAppJsonRpcErrorObject(id, -32000, '用户取消了打开链接'), boundGeneration);
           return;
         }
-        this.onOpenExternalLink(url);
+        const parsedThread: ThreadLinkTarget | undefined = parseThreadLinkHref(rawUrl);
+        const threadInput: McpAppThreadLinkInput | undefined = parsedThread !== undefined
+          ? {
+              environmentId: parsedThread.environmentId,
+              threadId: parsedThread.threadId,
+              decodedThreadId: parsedThread.decodedThreadId
+            }
+          : undefined;
+        const target: McpAppOpenLinkDecision = resolveMcpAppOpenLinkTarget(
+          rawUrl,
+          this.environmentId,
+          this.enablePreviewTunnel,
+          threadInput
+        );
+        if (target.kind === 'blocked') {
+          this.postToPage(mcpAppJsonRpcErrorObject(id, -32000, '该链接不允许打开'), boundGeneration);
+          return;
+        }
+        if (target.kind === 'thread') {
+          if (this.onOpenThread && target.threadId) {
+            this.onOpenThread(target.environmentId || this.environmentId, target.threadId);
+            this.postToPage(mcpAppJsonRpcResultObject(id, {} as Record<string, Object>), boundGeneration);
+          } else {
+            this.postToPage(mcpAppJsonRpcErrorObject(id, -32000, '当前视图暂不支持打开线程链接'), boundGeneration);
+          }
+          return;
+        }
+        if (target.kind === 'loopback_preview') {
+          if (this.onOpenLocalPreview) {
+            this.onOpenLocalPreview(target.url);
+            this.postToPage(mcpAppJsonRpcResultObject(id, {} as Record<string, Object>), boundGeneration);
+          } else {
+            this.postToPage(mcpAppJsonRpcErrorObject(id, -32000, '当前视图暂不支持打开本地预览'), boundGeneration);
+          }
+          return;
+        }
+        this.onOpenExternalLink(target.url);
         this.postToPage(mcpAppJsonRpcResultObject(id, {} as Record<string, Object>), boundGeneration);
       } finally {
         if (boundGeneration === this.generation && this.pendingRequests > 0) {
@@ -1115,7 +1211,7 @@ export struct McpAppView {
         }.width('100%').padding(Space.md).alignItems(HorizontalAlign.Start)
       } else if (this.bridgeMissing) {
         Column({ space: Space.xs }) {
-          Text('此交互应用需要受保护的文档桥接握手，当前服务端版本过旧或环境受限，无法加载。请升级服务端后重试。')
+          Text('此交互应用需要受保护的文档身份证明与桥接握手，当前服务端版本不支持受保护交互或校验未通过。请升级服务端后重试。')
             .fontSize(FontSize.callout)
             .fontColor($r('app.color.danger'))
             .width('100%')
@@ -1171,7 +1267,8 @@ export struct McpAppView {
                 event.handler.setWebController(null);
               })
               .onControllerAttached(() => {
-                if (mountedKey !== this.webKey || !this.alive || !this.relayHtmlBase64 || !this.relaySecret) return;
+                if (mountedKey !== this.webKey || !this.alive || !this.relayHtmlBase64 ||
+                  !this.relaySecret || !this.expectedProof) return;
                 this.controllerAttached = true;
                 this.startHandshakeTimer(this.generation);
               })

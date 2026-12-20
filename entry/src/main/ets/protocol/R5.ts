@@ -313,44 +313,61 @@ export function diffStats(files: DiffFile[]): { additions: number; deletions: nu
 export type ChangedFileKind = 'code' | 'tests' | 'mocks' | 'generated' | 'docs';
 
 const CHANGED_GENERATED_FILES: Set<string> = new Set([
-  'bun.lock', 'bun.lockb', 'cargo.lock', 'composer.lock', 'deno.lock', 'flake.lock',
-  'gemfile.lock', 'go.sum', 'gradle.lockfile', 'mix.lock', 'npm-shrinkwrap.json',
-  'package-lock.json', 'packages.lock.json', 'pipfile.lock', 'pnpm-lock.yaml',
+  '.terraform.lock.hcl', 'bun.lock', 'bun.lockb', 'cargo.lock', 'composer.lock', 'deno.lock',
+  'flake.lock', 'gemfile.lock', 'go.sum', 'go.work.sum', 'gradle.lockfile', 'mix.lock',
+  'module.bazel.lock', 'npm-shrinkwrap.json', 'package-lock.json', 'package.resolved',
+  'packages.lock.json', 'pdm.lock', 'pipfile.lock', 'pixi.lock', 'pnpm-lock.yaml',
   'podfile.lock', 'poetry.lock', 'pubspec.lock', 'uv.lock', 'yarn.lock'
 ]);
 const CHANGED_GENERATED_NAME =
-  /(\.generated\.|\.gen\.|\.g\.dart$|\.pb\.go$|_pb2(_grpc)?\.py$|\.pb\.(cc|h)$|\.min\.(js|css)$|\.(js|css)\.map$)/;
+  /(^zz_generated\.|\.generated\.|\.gen\.|\.(g|freezed)\.dart$|\.designer\.cs$|\.g(\.i)?\.cs$|\.pb\.(gw\.)?go$|\.(pb|grpc)\.swift$|\.pb(grpc|enum|json|server)?\.dart$|_pb2(_grpc)?\.pyi?$|_pb\.(js|ts|d\.ts)$|\.pb\.(cc|h)$|\.min\.(js|css)$|\.([cm]?js|jsx|d\.[cm]?ts|css)\.map$)/i;
 const CHANGED_GENERATED_DIRS: Set<string> = new Set(['__generated__', '_generated', 'generated']);
 
-const CHANGED_MOCK_NAME =
-  /(\.snap$|\.(mocks?|fixtures?|stubs?|fakes?)\.[^.]+$|^(mocks?|fixtures?|stubs?|fakes?)([-_.A-Z]|$))/;
+const CHANGED_MOCK_NAME = /(\.snap$|\.(mocks?|fixtures?|stubs?|fakes?)\.[^.]+$)/i;
+// Case-sensitive after the prefix: `MockClock.ts` is a mock, `Mockup.ts` is not.
+const CHANGED_MOCK_PREFIX = /^([Mm]ocks?|[Ff]ixtures?|[Ss]tubs?|[Ff]akes?)([-_.A-Z]|$)/;
 const CHANGED_MOCK_DIRS: Set<string> = new Set([
   '__fixtures__', '__mocks__', '__snapshots__', 'fakes', 'fixture',
   'fixtures', 'mock', 'mocks', 'stubs', 'testdata'
 ]);
 
 const CHANGED_TEST_NAME =
-  /(\.(test|spec|e2e|eval|stories)\.[^.]+$|_(test|spec)\.[^.]+$|^test_.+\.py$|^conftest\.py$|^(vitest|jest)\.setup\.[^.]+$)/i;
+  /(\.(test|spec|e2e|eval|stories)\.[^.]+$|\.(test|spec)-d\.[cm]?[jt]sx?$|\.cy\.[cm]?[jt]sx?$|_(tests?|spec)\.[^.]+$|^test_.+\.py$|^tests\.py$|^conftest\.py$|^(vitest|jest)\.setup\.[^.]+$)/i;
 // Case-sensitive: `FooTest.java` is a test class, `Latest.java` is not.
 const CHANGED_CLASS_TEST_NAME = /(Tests?|Spec)\.(java|kt|kts|scala|groovy|cs|php|swift|m)$/;
+const CHANGED_STANDALONE_JS_TEST = /^(test|spec)\.([cm]?[jt]s|[jt]sx)$/i;
 const CHANGED_TEST_DIRS: Set<string> = new Set([
   '__tests__', '__test__', 'cypress', 'e2e', 'evals', 'spec', 'specs', 'test', 'tests'
 ]);
 
-const CHANGED_DOCS_NAME = /\.(md|mdx|markdown|rst|adoc|txt)$/i;
-const CHANGED_NOT_DOCS_NAME = /^(requirements.*|constraints.*|CMakeLists|robots|llms)\.txt$/i;
+const CHANGED_DOCS_NAME =
+  /^(?:readme|changelog|contributing|authors|contributors|license|licence|copying|notice)$|\.(md|mdx|markdown|rst|adoc|txt)$/i;
+// Plain-text files that tools read as config or input, not prose.
+const CHANGED_NOT_DOCS_NAME =
+  /^(requirements.*|(dev|test)-requirements|constraints.*|CMakeLists|robots|llms)\.txt$/i;
+const CHANGED_REQUIREMENTS_PATH = /(^|\/)requirements\/[^/]+\.txt$/i;
 
+// Paths come from Git, where `/` is the only separator and `\` is a legal filename character.
 export function classifyChangedFile(path: string): ChangedFileKind {
-  const segments = path.replace(/\\/g, '/').split('/');
+  const segments = path.split('/');
   const name = segments.pop() ?? '';
   const dirs = segments.map((segment: string) => segment.toLowerCase());
   const inDir = (set: Set<string>): boolean => dirs.some((dir: string) => set.has(dir));
   if (CHANGED_GENERATED_FILES.has(name.toLowerCase()) || CHANGED_GENERATED_NAME.test(name) || inDir(CHANGED_GENERATED_DIRS)) {
     return 'generated';
   }
-  if (CHANGED_MOCK_NAME.test(name) || inDir(CHANGED_MOCK_DIRS)) return 'mocks';
-  if (CHANGED_TEST_NAME.test(name) || CHANGED_CLASS_TEST_NAME.test(name) || inDir(CHANGED_TEST_DIRS)) return 'tests';
-  if (CHANGED_DOCS_NAME.test(name) && !CHANGED_NOT_DOCS_NAME.test(name)) return 'docs';
+  if (CHANGED_MOCK_NAME.test(name) || CHANGED_MOCK_PREFIX.test(name) || inDir(CHANGED_MOCK_DIRS)) return 'mocks';
+  if (
+    CHANGED_TEST_NAME.test(name) ||
+    CHANGED_CLASS_TEST_NAME.test(name) ||
+    CHANGED_STANDALONE_JS_TEST.test(name) ||
+    inDir(CHANGED_TEST_DIRS)
+  ) {
+    return 'tests';
+  }
+  if (CHANGED_DOCS_NAME.test(name) && !CHANGED_NOT_DOCS_NAME.test(name) && !CHANGED_REQUIREMENTS_PATH.test(path)) {
+    return 'docs';
+  }
   return 'code';
 }
 
@@ -648,11 +665,46 @@ export function orderParsedDiffFilesForReview(files: DiffFile[]): DiffFile[] {
     .map((entry: ParsedOrderableDiffFile) => entry.file);
 }
 
+export const GIT_PATH_MAX_LENGTH = 4096;
+export const GIT_REF_MAX_LENGTH = 4096;
+const GIT_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+const SOURCE_CONTROL_PROVIDER_PATTERN = /^[a-z][a-z0-9-]*$/;
+
+function isAsciiWhitespace(code: number): boolean {
+  return code === 0x20 || (code >= 0x09 && code <= 0x0d);
+}
+
+// Git forbids ASCII space and control characters in ref names but allows Unicode whitespace such
+// as U+00A0 and U+3000, which `String.prototype.trim` would strip from a name's edges.
+export function trimAsciiWhitespace(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && isAsciiWhitespace(value.charCodeAt(start))) start += 1;
+  while (end > start && isAsciiWhitespace(value.charCodeAt(end - 1))) end -= 1;
+  return end - start === value.length ? value : value.slice(start, end);
+}
+
+function normalizeGitRefName(value: string): string {
+  if (GIT_CONTROL_CHARS.test(value)) return '';
+  const normalized = trimAsciiWhitespace(value);
+  if (!normalized || normalized.length > GIT_REF_MAX_LENGTH) return '';
+  return normalized;
+}
+
+function isValidGitCwd(cwd: string): boolean {
+  return typeof cwd === 'string' && cwd.trim().length > 0 && cwd.length <= GIT_PATH_MAX_LENGTH &&
+    !GIT_CONTROL_CHARS.test(cwd);
+}
+
 export function reviewPreviewInput(cwd: string, baseRef: string = '', sourceKind: string = '',
   trackedOnly: boolean = false, ignoreWhitespace: boolean = false): Object {
-  if (!cwd.trim()) throw new Error('缺少工作目录');
+  if (!isValidGitCwd(cwd)) throw new Error('缺少工作目录');
   const input: Record<string, Object> = { cwd };
-  if (baseRef) input.baseRef = baseRef;
+  if (baseRef) {
+    const normalizedBaseRef = normalizeGitRefName(baseRef);
+    if (!normalizedBaseRef) throw new Error('分支无效');
+    input.baseRef = normalizedBaseRef;
+  }
   if (sourceKind) input.sourceKind = sourceKind;
   if (trackedOnly) input.trackedOnly = true;
   if (ignoreWhitespace) input.ignoreWhitespace = true;
@@ -831,19 +883,109 @@ export function applyVcsStatus(current: VcsView, value: Object): VcsView {
   return mergeVcs(current, event);
 }
 
+export interface FrozenGitActionContext {
+  environmentId: string;
+  cwd: string;
+  repoLabel: string;
+  action: string;
+  commitMessage: string;
+  featureBranch: boolean;
+  expectedBranch: string;
+}
+
+export interface PublishHostLookupResult {
+  supported: boolean;
+  host: string | null;
+}
+
+export function publishHostInput(cwd: string, provider: string): Object {
+  if (!isValidGitCwd(cwd)) throw new Error('缺少工作目录');
+  const normalizedProvider = provider.trim();
+  if (!normalizedProvider || normalizedProvider.length > 64 || !SOURCE_CONTROL_PROVIDER_PATTERN.test(normalizedProvider)) {
+    throw new Error('代码托管来源无效');
+  }
+  return { cwd, provider: normalizedProvider };
+}
+
+export function parsePublishHostResult(value: Object | undefined): PublishHostLookupResult {
+  if (value === undefined || value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return { supported: false, host: null };
+  }
+  const row = value as Record<string, Object>;
+  if (row.supported === false) {
+    return { supported: false, host: null };
+  }
+  const rawHost: Object | undefined | null = row.host;
+  if (rawHost === undefined) {
+    return { supported: false, host: null };
+  }
+  if (rawHost === null) {
+    return { supported: true, host: null };
+  }
+  if (typeof rawHost !== 'string' || GIT_CONTROL_CHARS.test(rawHost)) {
+    return { supported: false, host: null };
+  }
+  const trimmed = rawHost.trim();
+  if (!trimmed || trimmed.length > 256 || /\s/.test(trimmed)) {
+    return { supported: false, host: null };
+  }
+  return { supported: true, host: trimmed };
+}
+
+export function publishRepositoryInput(
+  cwd: string,
+  provider: string,
+  repository: string,
+  visibility: string = 'private',
+  expectedHost?: string
+): Record<string, Object> {
+  if (!isValidGitCwd(cwd)) throw new Error('缺少工作目录');
+  const normalizedProvider = provider.trim();
+  if (!normalizedProvider || normalizedProvider.length > 64 || !SOURCE_CONTROL_PROVIDER_PATTERN.test(normalizedProvider)) {
+    throw new Error('代码托管来源无效');
+  }
+  if (GIT_CONTROL_CHARS.test(repository)) throw new Error('仓库名称无效');
+  const normalizedRepo = repository.trim();
+  if (!normalizedRepo || normalizedRepo.length > 512) throw new Error('仓库名称无效');
+  if (visibility !== 'private' && visibility !== 'public') throw new Error('仓库可见性无效');
+  const payload: Record<string, Object> = {
+    cwd,
+    provider: normalizedProvider,
+    repository: normalizedRepo,
+    visibility
+  };
+  if (expectedHost !== undefined) {
+    if (GIT_CONTROL_CHARS.test(expectedHost)) throw new Error('发布主机无效');
+    const normalizedHost = expectedHost.trim();
+    if (normalizedHost) {
+      if (normalizedHost.length > 256 || /\s/.test(normalizedHost)) throw new Error('发布主机无效');
+      payload.expectedHost = normalizedHost;
+    }
+  }
+  return payload;
+}
+
 export function gitActionInput(actionId: string, cwd: string, action: string, commitMessage: string = '',
   featureBranch: boolean = false, filePaths: string[] = [], threadId: string = '',
-  projectId: string = ''): Object {
+  projectId: string = '', expectedBranch: string = ''): Object {
   if (!/^[a-z0-9_-]{8,128}$/i.test(actionId)) throw new Error('操作标识无效');
-  if (!cwd.trim()) throw new Error('缺少工作目录');
+  if (!isValidGitCwd(cwd)) throw new Error('缺少工作目录');
   if (!['commit', 'push', 'create_pr', 'commit_push', 'commit_push_pr'].includes(action)) throw new Error('Git 操作无效');
   if ((action === 'commit' || action === 'commit_push' || action === 'commit_push_pr') && !commitMessage.trim()) {
     throw new Error('请输入提交信息');
   }
   if (commitMessage.length > 10000) throw new Error('提交信息过长');
+  if (expectedBranch.length > 0 && GIT_CONTROL_CHARS.test(expectedBranch)) {
+    throw new Error('分支无效');
+  }
+  const normalizedExpectedBranch = expectedBranch.length > 0 ? trimAsciiWhitespace(expectedBranch) : '';
+  if (normalizedExpectedBranch.length > GIT_REF_MAX_LENGTH) {
+    throw new Error('分支无效');
+  }
   const input: Record<string, Object> = { actionId, cwd, action };
   if (commitMessage.trim()) input.commitMessage = commitMessage.trim();
   if (featureBranch) input.featureBranch = true;
+  if (normalizedExpectedBranch) input.expectedBranch = normalizedExpectedBranch;
   if (filePaths.length) input.filePaths = filePaths;
   if (threadId) input.threadId = threadId;
   if (projectId) input.projectId = projectId;
@@ -866,19 +1008,29 @@ export function shouldClearCommitMessage(action: string, result: Object | undefi
 }
 
 export function gitCommitDraftKey(environmentId: string, cwd: string): string {
-  const trimmedCwd = cwd.trim();
-  if (!trimmedCwd) return '';
-  return environmentId.trim() + '\u0000' + trimmedCwd;
+  if (!cwd || !cwd.trim()) return '';
+  return environmentId.trim() + '\u0000' + cwd;
 }
 
 export function pullInput(cwd: string): Object {
-  if (!cwd.trim()) throw new Error('缺少工作目录');
+  if (!isValidGitCwd(cwd)) throw new Error('缺少工作目录');
   return { cwd };
 }
 
+export function createRefInput(cwd: string, refName: string, switchRef: boolean = false): Object {
+  if (!isValidGitCwd(cwd)) throw new Error('分支无效');
+  const normalizedRef = normalizeGitRefName(refName);
+  if (!normalizedRef) throw new Error('分支无效');
+  const payload: Record<string, Object> = { cwd, refName: normalizedRef };
+  if (switchRef) payload.switchRef = true;
+  return payload;
+}
+
 export function switchRefInput(cwd: string, refName: string): Object {
-  if (!cwd.trim() || !refName.trim()) throw new Error('分支无效');
-  return { cwd, refName };
+  if (!isValidGitCwd(cwd)) throw new Error('分支无效');
+  const normalizedRef = normalizeGitRefName(refName);
+  if (!normalizedRef) throw new Error('分支无效');
+  return { cwd, refName: normalizedRef };
 }
 
 export interface RefView { name: string; isRemote: boolean; current: boolean; isDefault: boolean; worktreePath: string; }
@@ -922,9 +1074,14 @@ export function listRefs(
   cursor?: number,
   limit: number = 100
 ): Object {
-  const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+  if (!isValidGitCwd(cwd)) throw new Error('缺少工作目录');
+  const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
   const payload: Record<string, Object> = { cwd, refKind, limit: safeLimit };
-  if (query.trim()) payload.query = query.trim().slice(0, 256);
+  if (query.length > 0) {
+    if (GIT_CONTROL_CHARS.test(query)) throw new Error('分支查询无效');
+    const normalizedQuery = trimAsciiWhitespace(query);
+    if (normalizedQuery) payload.query = normalizedQuery.slice(0, GIT_REF_MAX_LENGTH);
+  }
   if (cursor !== undefined && Number.isSafeInteger(cursor) && cursor >= 0) {
     payload.cursor = cursor;
   }
@@ -932,7 +1089,7 @@ export function listRefs(
 }
 
 export function vcsWatchInput(cwd: string): Object {
-  if (!cwd.trim()) throw new Error('缺少工作目录');
+  if (!isValidGitCwd(cwd)) throw new Error('缺少工作目录');
   return { cwd, includeRemote: true };
 }
 

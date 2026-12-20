@@ -1,0 +1,2226 @@
+#!/usr/bin/env node
+/**
+ * Cross-Repo Golden Fixture Generator (G06 / L-02).
+ *
+ * Strictly executes upstream t3code TypeScript implementations loaded in-memory
+ * from `git -C <upstream> show <UPSTREAM_TARGET_SHA>:<path>` via Node 22
+ * `module.registerHooks` + `module.stripTypeScriptTypes`.
+ *
+ * Never reads upstream working-tree source files (which may be checked out at a
+ * different commit) and never falls back to disk if SHA verification fails.
+ *
+ * Usage:
+ *   node scripts/generate-upstream-golden.mjs [--upstream <path>] [--check]
+ */
+
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { registerHooks, stripTypeScriptTypes } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+export const UPSTREAM_TARGET_SHA = '73cfeaa6d59afc7fd9d2eb82b65f8df523428893';
+export const DEFAULT_UPSTREAM_REPO = '/Users/zhangyc/WorkStation/Projects/IdeaProjects/t3code';
+export const GENERATOR_ID = 'scripts/generate-upstream-golden.mjs';
+export const UNDEFINED_SENTINEL = '__GOLDEN_UNDEFINED__';
+
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
+const OUTPUT_DIR = path.join(REPO_ROOT, 'tests', 'upstream-golden');
+const UPSTREAM_SCHEME_PREFIX = `upstream-git://${UPSTREAM_TARGET_SHA}/`;
+
+function sha256Hex(content) {
+  return createHash('sha256').update(content).digest('hex');
+}
+
+function formatJson(value) {
+  return `${JSON.stringify(value, null, 2)}\n`;
+}
+
+function materializeUndefined(value) {
+  if (value === UNDEFINED_SENTINEL) return undefined;
+  if (Array.isArray(value)) return value.map(materializeUndefined);
+  if (value !== null && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = materializeUndefined(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function parseCliArgs(argv) {
+  let upstreamRepo = process.env.T3_UPSTREAM_REPO || DEFAULT_UPSTREAM_REPO;
+  let check = false;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--check') {
+      check = true;
+    } else if (arg === '--upstream') {
+      const next = argv[i + 1];
+      if (!next || next.startsWith('-')) {
+        throw new Error('Missing value for --upstream <path>');
+      }
+      upstreamRepo = next;
+      i += 1;
+    } else if (arg.startsWith('--upstream=')) {
+      upstreamRepo = arg.slice('--upstream='.length);
+      if (!upstreamRepo) {
+        throw new Error('Empty value for --upstream=<path>');
+      }
+    } else if (arg === '--help' || arg === '-h') {
+      console.log(
+        [
+          'Usage: node scripts/generate-upstream-golden.mjs [options]',
+          '',
+          'Options:',
+          '  --upstream <path>  Path to upstream t3code git repository',
+          `                     (env: T3_UPSTREAM_REPO, default: ${DEFAULT_UPSTREAM_REPO})`,
+          '  --check            Regenerate in memory and exit non-zero if on-disk fixtures differ',
+          '  -h, --help         Show this help message',
+        ].join('\n'),
+      );
+      process.exit(0);
+    } else {
+      throw new Error(`Unknown CLI argument: ${arg}`);
+    }
+  }
+
+  return { upstreamRepo, check };
+}
+
+/**
+ * L-02 mandatory startup gate: verify exact target commit exists in upstream repo.
+ * Never falls back to working-tree files.
+ */
+function verifyUpstreamCommit(upstreamRepo) {
+  let resolvedSha = '';
+  try {
+    resolvedSha = execFileSync(
+      'git',
+      ['-C', upstreamRepo, 'rev-parse', '--verify', `${UPSTREAM_TARGET_SHA}^{commit}`],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    ).trim();
+  } catch (error) {
+    const stderr = error?.stderr ? String(error.stderr).trim() : '';
+    throw new Error(
+      `[L-02] Upstream commit verification failed for ${UPSTREAM_TARGET_SHA} in "${upstreamRepo}"` +
+        (stderr ? `: ${stderr}` : `: ${error.message}`),
+    );
+  }
+
+  if (resolvedSha !== UPSTREAM_TARGET_SHA) {
+    throw new Error(
+      `[L-02] Upstream commit SHA mismatch: expected "${UPSTREAM_TARGET_SHA}", got "${resolvedSha}"`,
+    );
+  }
+}
+
+/**
+ * Registers Node 22 module hooks that serve every upstream workspace file strictly
+ * from `git -C <upstreamRepo> show <UPSTREAM_TARGET_SHA>:<path>` and block any
+ * disk read from the upstream working tree outside third-party `node_modules/`.
+ */
+function installUpstreamGitLoader(upstreamRepo) {
+  const gitBlobCache = new Map();
+  const gitBlobHashes = new Map();
+
+  function gitShow(relPath) {
+    const normalized = path.posix.normalize(relPath).replace(/^\/+/, '');
+    if (normalized.startsWith('..')) {
+      throw new Error(`[L-02] Refusing path traversal in upstream git show: ${relPath}`);
+    }
+    if (!gitBlobCache.has(normalized)) {
+      const source = execFileSync(
+        'git',
+        ['-C', upstreamRepo, 'show', `${UPSTREAM_TARGET_SHA}:${normalized}`],
+        { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      gitBlobCache.set(normalized, source);
+      gitBlobHashes.set(normalized, sha256Hex(source));
+    }
+    return gitBlobCache.get(normalized);
+  }
+
+  const contractsPkg = JSON.parse(gitShow('packages/contracts/package.json'));
+  const sharedPkg = JSON.parse(gitShow('packages/shared/package.json'));
+
+  function resolveWorkspaceExport(pkgDir, pkgJson, subpath) {
+    const entry = pkgJson.exports?.[subpath];
+    const target =
+      typeof entry === 'string'
+        ? entry
+        : entry?.import ?? entry?.default ?? entry?.types;
+    if (!target) {
+      throw new Error(`Unmapped workspace export "${subpath}" in ${pkgDir}/package.json`);
+    }
+    return path.posix.normalize(path.posix.join(pkgDir, target));
+  }
+
+  const resolvedUpstreamRoot = path.resolve(upstreamRepo);
+  const realUpstreamRoot = existsSync(resolvedUpstreamRoot)
+    ? realpathSync(resolvedUpstreamRoot)
+    : resolvedUpstreamRoot;
+
+  const upstreamRoots = Array.from(new Set([resolvedUpstreamRoot, realUpstreamRoot])).map(
+    (root) => (root.endsWith(path.sep) ? root : root + path.sep),
+  );
+
+  const allowedNodeModuleRoots = Array.from(
+    new Set(
+      upstreamRoots.flatMap((root) => [
+        path.join(root, 'node_modules') + path.sep,
+        path.join(root, 'packages', 'contracts', 'node_modules') + path.sep,
+        path.join(root, 'packages', 'shared', 'node_modules') + path.sep,
+      ]),
+    ),
+  );
+
+  function assertAllowedDiskUrl(url) {
+    if (!url || !url.startsWith('file://')) return;
+    const diskPath = fileURLToPath(url);
+    const candidates = [path.resolve(diskPath)];
+    if (existsSync(diskPath)) {
+      try {
+        candidates.push(realpathSync(diskPath));
+      } catch {
+        // Keep resolved path check if realpath fails.
+      }
+    }
+    for (const candidate of candidates) {
+      const insideUpstream = upstreamRoots.some((root) => candidate.startsWith(root));
+      if (!insideUpstream) continue;
+      const insideNodeModules = allowedNodeModuleRoots.some((nm) => candidate.startsWith(nm));
+      if (!insideNodeModules) {
+        throw new Error(
+          `[L-02] Blocked direct disk access to upstream working tree: ${candidate} (from ${url})`,
+        );
+      }
+    }
+  }
+
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier.startsWith(UPSTREAM_SCHEME_PREFIX)) {
+        return { url: specifier, shortCircuit: true };
+      }
+
+      if (specifier === '@t3tools/contracts' || specifier.startsWith('@t3tools/contracts/')) {
+        const sub =
+          specifier === '@t3tools/contracts'
+            ? '.'
+            : './' + specifier.slice('@t3tools/contracts/'.length);
+        const rel = resolveWorkspaceExport('packages/contracts', contractsPkg, sub);
+        return { url: UPSTREAM_SCHEME_PREFIX + rel, shortCircuit: true };
+      }
+
+      if (specifier === '@t3tools/shared' || specifier.startsWith('@t3tools/shared/')) {
+        const sub =
+          specifier === '@t3tools/shared'
+            ? '.'
+            : './' + specifier.slice('@t3tools/shared/'.length);
+        const rel = resolveWorkspaceExport('packages/shared', sharedPkg, sub);
+        return { url: UPSTREAM_SCHEME_PREFIX + rel, shortCircuit: true };
+      }
+
+      if (context.parentURL?.startsWith(UPSTREAM_SCHEME_PREFIX)) {
+        const parentRel = context.parentURL.slice(UPSTREAM_SCHEME_PREFIX.length);
+        if (specifier.startsWith('./') || specifier.startsWith('../')) {
+          const rel = path.posix.normalize(path.posix.join(path.posix.dirname(parentRel), specifier));
+          return { url: UPSTREAM_SCHEME_PREFIX + rel, shortCircuit: true };
+        }
+
+        // Bare third-party specifier (e.g. `effect/Schema`, `effect/DateTime`):
+        // resolve from the corresponding upstream package's third-party `node_modules/`.
+        const pkgAnchorDir = parentRel.startsWith('packages/shared/')
+          ? path.resolve(upstreamRepo, 'packages', 'shared', 'node_modules', '__anchor__.mjs')
+          : path.resolve(upstreamRepo, 'packages', 'contracts', 'node_modules', '__anchor__.mjs');
+        const resolved = nextResolve(specifier, {
+          ...context,
+          parentURL: pathToFileURL(pkgAnchorDir).href,
+        });
+        assertAllowedDiskUrl(resolved.url);
+        return resolved;
+      }
+
+      const resolved = nextResolve(specifier, context);
+      assertAllowedDiskUrl(resolved.url);
+      return resolved;
+    },
+
+    load(url, context, nextLoad) {
+      if (url.startsWith(UPSTREAM_SCHEME_PREFIX)) {
+        const relPath = url.slice(UPSTREAM_SCHEME_PREFIX.length);
+        const raw = gitShow(relPath);
+        if (relPath.endsWith('.json')) {
+          return { format: 'json', source: raw, shortCircuit: true };
+        }
+        const source =
+          relPath.endsWith('.ts') || relPath.endsWith('.mts')
+            ? stripTypeScriptTypes(raw, { mode: 'transform', sourceUrl: url })
+            : raw;
+        return { format: 'module', source, shortCircuit: true };
+      }
+
+      assertAllowedDiskUrl(url);
+      return nextLoad(url, context);
+    },
+  });
+
+  async function importUpstream(relPath) {
+    const normalized = path.posix.normalize(relPath).replace(/^\/+/, '');
+    return import(UPSTREAM_SCHEME_PREFIX + normalized);
+  }
+
+  return {
+    gitShow,
+    gitBlobHashes,
+    importUpstream,
+  };
+}
+
+function countSectionVectors(section) {
+  if (Array.isArray(section)) return section.length;
+  if (section !== null && typeof section === 'object') {
+    let total = 0;
+    for (const value of Object.values(section)) {
+      if (Array.isArray(value)) total += value.length;
+    }
+    return total;
+  }
+  return 0;
+}
+
+/**
+ * Generates Phase 1 Golden Vectors from real upstream 73cfeaa6d59 modules.
+ */
+async function generatePhase1Vectors(ctx) {
+  const [
+    canonicalDigestMod,
+    changedFileKindMod,
+    scheduledTaskMod,
+    agentAwarenessMod,
+    clientRpcPermissionsMod,
+    settingsMod,
+    rpcMod,
+    orchestrationV2Mod,
+    dateTimeHelperMod,
+  ] = await Promise.all([
+    ctx.importUpstream('packages/contracts/src/canonicalDigest.ts'),
+    ctx.importUpstream('packages/shared/src/changedFileKind.ts'),
+    ctx.importUpstream('packages/contracts/src/scheduledTask.ts'),
+    ctx.importUpstream('packages/shared/src/agentAwareness.ts'),
+    ctx.importUpstream('packages/contracts/src/clientRpcPermissions.ts'),
+    ctx.importUpstream('packages/contracts/src/settings.ts'),
+    ctx.importUpstream('packages/contracts/src/rpc.ts'),
+    ctx.importUpstream('packages/contracts/src/orchestrationV2.ts'),
+    // Import Effect DateTime through upstream contracts' own dependency tree.
+    import(
+      pathToFileURL(
+        path.resolve(
+          ctx.upstreamRepo,
+          'packages',
+          'contracts',
+          'node_modules',
+          'effect',
+          'dist',
+          'DateTime.js',
+        ),
+      ).href
+    ),
+  ]);
+
+  const { canonicalJsonDigest } = canonicalDigestMod;
+  const { classifyChangedFile, isTestChangedFile, summarizeChangedFiles } = changedFileKindMod;
+  const { reportedScheduledRunStatus } = scheduledTaskMod;
+  const { projectThreadAwarenessV2, subagentUserWait, turnItemCanChangeUserWait } =
+    agentAwarenessMod;
+  const { clientRpcRequiredScopes } = clientRpcPermissionsMod;
+  const { requiredScopesForServerSettingsPatch, requiredScopesForProjectMutation } = settingsMod;
+  const { WS_METHODS } = rpcMod;
+  const { ORCHESTRATION_V2_WS_METHODS } = orchestrationV2Mod;
+  const DateTime = dateTimeHelperMod;
+
+  // -------------------------------------------------------------------------
+  // 1. canonicalDigest (packages/contracts/src/canonicalDigest.ts)
+  // -------------------------------------------------------------------------
+  const canonicalDigestCases = [
+    {
+      id: 'upstream_pinned_unicode',
+      description: 'Upstream server.test.ts pinned Unicode vector (must equal 2c7090e5b78e7f0d)',
+      input: { a: 1, b: { y: 'é漢', x: 'hi' } },
+    },
+    {
+      id: 'upstream_pinned_unicode_reordered_keys',
+      description: 'Key-order invariance on pinned Unicode vector',
+      input: { b: { x: 'hi', y: 'é漢' }, a: 1 },
+    },
+    {
+      id: 'nested_key_order_a',
+      description: 'Nested object key order baseline',
+      input: { a: 1, b: { y: true, x: 'hi' } },
+    },
+    {
+      id: 'nested_key_order_b',
+      description: 'Nested object with reversed keys (must match nested_key_order_a)',
+      input: { b: { x: 'hi', y: true }, a: 1 },
+    },
+    {
+      id: 'deeply_nested_reordered_a',
+      description: 'Deeply nested objects inside arrays baseline',
+      input: {
+        z: [
+          { b: 2, a: 1 },
+          { d: null, c: false },
+        ],
+        a: { k2: 'v2', k1: 'v1' },
+      },
+    },
+    {
+      id: 'deeply_nested_reordered_b',
+      description: 'Deeply nested reordered keys (must match deeply_nested_reordered_a)',
+      input: {
+        a: { k1: 'v1', k2: 'v2' },
+        z: [
+          { a: 1, b: 2 },
+          { c: false, d: null },
+        ],
+      },
+    },
+    {
+      id: 'array_order_forward',
+      description: 'Array order sensitivity forward',
+      input: [1, 2, 3],
+    },
+    {
+      id: 'array_order_reversed',
+      description: 'Array order sensitivity reversed (must differ from array_order_forward)',
+      input: [3, 2, 1],
+    },
+    {
+      id: 'primitive_null',
+      description: 'Primitive null',
+      input: null,
+    },
+    {
+      id: 'primitive_undefined',
+      description: 'Top-level undefined serializes as null',
+      usesUndefinedSentinel: true,
+      input: UNDEFINED_SENTINEL,
+    },
+    {
+      id: 'object_undefined_property_omitted',
+      description: 'Undefined object properties are omitted before canonicalization',
+      usesUndefinedSentinel: true,
+      input: { a: 1, b: UNDEFINED_SENTINEL, c: null },
+    },
+    {
+      id: 'object_without_undefined_property',
+      description: 'Object without omitted property (must match object_undefined_property_omitted)',
+      input: { a: 1, c: null },
+    },
+    {
+      id: 'array_undefined_element_as_null',
+      description: 'Undefined array elements canonicalize as null',
+      usesUndefinedSentinel: true,
+      input: [1, UNDEFINED_SENTINEL, 2],
+    },
+    {
+      id: 'array_null_element',
+      description: 'Array with explicit null element (must match array_undefined_element_as_null)',
+      input: [1, null, 2],
+    },
+    {
+      id: 'primitive_numbers_and_booleans',
+      description: 'Zero, negative integer, float, and booleans',
+      input: {
+        intZero: 0,
+        negInt: -42,
+        floatVal: 3.14159,
+        boolTrue: true,
+        boolFalse: false,
+      },
+    },
+    {
+      id: 'empty_structures',
+      description: 'Empty array, empty object, empty string',
+      input: { arr: [], obj: {}, str: '' },
+    },
+    {
+      id: 'special_chars_and_escapes',
+      description: 'Quotes, backslashes, control chars, surrogate-pair emoji, CJK',
+      input: {
+        quote: 'a"b',
+        slash: 'a\\b',
+        newline: 'line1\nline2\t\r',
+        ctrl: '\u0000\u001f',
+        emoji: '🚀✨',
+        cjk: '中文测试',
+      },
+    },
+    {
+      id: 'unicode_code_unit_key_sorting',
+      description: 'UTF-16 code unit lexicographical key ordering (A < B < a < b < é < 汉)',
+      input: { b: 1, a: 2, B: 3, A: 4, é: 5, 汉: 6 },
+    },
+  ];
+
+  const canonicalDigest = canonicalDigestCases.map((entry) => {
+    const runtimeInput = entry.usesUndefinedSentinel
+      ? materializeUndefined(entry.input)
+      : entry.input;
+    const expected = canonicalJsonDigest(runtimeInput);
+    return {
+      id: entry.id,
+      description: entry.description,
+      ...(entry.usesUndefinedSentinel ? { usesUndefinedSentinel: true } : {}),
+      input: entry.input,
+      expected,
+    };
+  });
+
+  const pinnedVector = canonicalDigest.find((v) => v.id === 'upstream_pinned_unicode');
+  if (pinnedVector?.expected !== '2c7090e5b78e7f0d') {
+    throw new Error(
+      `Upstream pinned Unicode canonicalDigest mismatch: expected "2c7090e5b78e7f0d", got "${pinnedVector?.expected}"`,
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // 2. changedFileKind (packages/shared/src/changedFileKind.ts)
+  // -------------------------------------------------------------------------
+  const changedFilePaths = [
+    // Required prompt paths
+    'test.js',
+    'spec.ts',
+    'tests.py',
+    'src/a.cy.ts',
+    'src/a.test-d.ts',
+    'src/Latest.java',
+    'src/FooTest.java',
+    'pnpm-lock.yaml',
+    'src/__mocks__/user.ts',
+    'README.md',
+    'CMakeLists.txt',
+    'src/index.ts',
+    'src/foo_spec.rb',
+    'conftest.py',
+    'vitest.setup.ts',
+    // Standalone JS/TS test edge cases
+    'packages/parser/test.js',
+    'src/Spec.TSX',
+    'scripts/test.json',
+    // Type-test, eval, setup, language class test patterns
+    'src/a.spec-d.mts',
+    'src/FooTests.kt',
+    'src/BarSpec.scala',
+    'src/latest.ts',
+    'polls/Tests.py',
+    'src/contest.py',
+    'src/test_auth.py',
+    'src/foo_tests.go',
+    'src/agent.eval.ts',
+    'jest.setup.mjs',
+    // Mocks, fixtures, snapshots & precedence over tests/docs
+    'src/MockTransport.ts',
+    'src/Mockup.ts',
+    'src/user.fixture.json',
+    'test/fixtures/pr.json',
+    '__mocks__/Button.stories.tsx',
+    '__fixtures__/README',
+    'src/Button.snap',
+    // Generated lockfiles, protobuf, codegen, sourcemaps
+    'App.xcworkspace/xcshareddata/swiftpm/Package.resolved',
+    'go.work.sum',
+    'MODULE.bazel.lock',
+    'api/v1/zz_generated.deepcopy.go',
+    'proto/user_pb2_grpc.pyi',
+    'gen/user_pb.d.ts',
+    'convex/_generated/api.d.ts',
+    'dist/app.min.js',
+    'dist/app.d.ts.map',
+    // Docs & NOT_DOCS / REQUIREMENTS_PATH exclusions
+    'README',
+    'packages/example/CHANGELOG',
+    'LICENCE',
+    'requirements.txt',
+    'requirements/dev.txt',
+    'llms.txt',
+    'docs/guide.rst',
+    'src/License.ts',
+  ];
+
+  const changedFileClassify = changedFilePaths.map((filePath) => ({
+    path: filePath,
+    expectedKind: classifyChangedFile(filePath),
+    expectedIsTest: isTestChangedFile(filePath),
+  }));
+
+  const summarySampleFiles = [
+    { path: 'src/index.ts', additions: 40, deletions: 10 },
+    { path: 'test.js', additions: 25, deletions: 5 },
+    { path: 'src/__mocks__/user.ts', additions: 12, deletions: 2 },
+    { path: 'pnpm-lock.yaml', additions: 300, deletions: 150 },
+    { path: 'README.md', additions: 8, deletions: 1 },
+    { path: 'CMakeLists.txt', additions: 4, deletions: 0 },
+  ];
+
+  const changedFileKind = {
+    classify: changedFileClassify,
+    summarize: [
+      {
+        id: 'mixed_pr_breakdown',
+        files: summarySampleFiles,
+        expected: summarizeChangedFiles(summarySampleFiles),
+      },
+    ],
+  };
+
+  // -------------------------------------------------------------------------
+  // 3. scheduledTask (packages/contracts/src/scheduledTask.ts)
+  // -------------------------------------------------------------------------
+  const scheduledRunStatusCases = [
+    { id: 'succeeded_plain', input: { lastRunStatus: 'succeeded' } },
+    {
+      id: 'succeeded_both_false',
+      input: { lastRunStatus: 'succeeded', lastRunQueued: false, lastRunInProgress: false },
+    },
+    {
+      id: 'succeeded_queued_true',
+      input: { lastRunStatus: 'succeeded', lastRunQueued: true },
+    },
+    {
+      id: 'succeeded_in_progress_true',
+      input: { lastRunStatus: 'succeeded', lastRunInProgress: true },
+    },
+    {
+      id: 'succeeded_queued_precedes_in_progress',
+      input: { lastRunStatus: 'succeeded', lastRunQueued: true, lastRunInProgress: true },
+    },
+    {
+      id: 'succeeded_queued_false_in_progress_true',
+      input: { lastRunStatus: 'succeeded', lastRunQueued: false, lastRunInProgress: true },
+    },
+    { id: 'failed_plain', input: { lastRunStatus: 'failed' } },
+    {
+      id: 'failed_ignores_queued_and_in_progress',
+      input: { lastRunStatus: 'failed', lastRunQueued: true, lastRunInProgress: true },
+    },
+    { id: 'running_plain', input: { lastRunStatus: 'running' } },
+    {
+      id: 'running_ignores_queued',
+      input: { lastRunStatus: 'running', lastRunQueued: true, lastRunInProgress: false },
+    },
+    { id: 'never_plain', input: { lastRunStatus: 'never' } },
+    {
+      id: 'never_ignores_flags',
+      input: { lastRunStatus: 'never', lastRunQueued: true, lastRunInProgress: true },
+    },
+  ];
+
+  const scheduledTask = {
+    reportedScheduledRunStatus: scheduledRunStatusCases.map((entry) => ({
+      id: entry.id,
+      input: entry.input,
+      expected: reportedScheduledRunStatus(entry.input),
+    })),
+  };
+
+  // -------------------------------------------------------------------------
+  // 4. agentAwareness (packages/shared/src/agentAwareness.ts)
+  // -------------------------------------------------------------------------
+  const BASE_TIME = '2026-06-01T12:00:00.000Z';
+  const DELEGATED_FROM_SAMPLE = {
+    environmentId: 'env-peer-1',
+    threadId: 'thread-peer-parent',
+    title: 'Peer Coordinator',
+  };
+
+  function makeWireThread(overrides = {}) {
+    return {
+      id: 'thread-synth-1',
+      title: 'Synthetic Awareness Thread',
+      status: 'completed',
+      activityRunStatus: null,
+      lineage: {
+        rootThreadId: 'thread-synth-1',
+        parentThreadId: null,
+        relationshipToParent: null,
+      },
+      delegatedFrom: undefined,
+      latestRunBackgroundWake: false,
+      latestRunQuiet: false,
+      latestRunStopRequested: false,
+      modelSelection: { instanceId: 'codex', model: 'gpt-5.4' },
+      pendingBackgroundTasks: [],
+      pendingRuntimeRequest: null,
+      settledOverride: null,
+      updatedAt: BASE_TIME,
+      ...overrides,
+    };
+  }
+
+  function toRuntimeProjectInput(wireInput) {
+    const thread = wireInput.thread;
+    const runtimeThread = {
+      ...thread,
+      updatedAt: DateTime.makeUnsafe(thread.updatedAt),
+      pendingRuntimeRequest:
+        thread.pendingRuntimeRequest === null
+          ? null
+          : {
+              ...thread.pendingRuntimeRequest,
+              createdAt: DateTime.makeUnsafe(thread.pendingRuntimeRequest.createdAt),
+            },
+    };
+    if (runtimeThread.delegatedFrom === undefined) {
+      delete runtimeThread.delegatedFrom;
+    }
+    const sub = wireInput.pendingSubagentRequest ?? null;
+    const runtimeSub =
+      sub === null
+        ? null
+        : {
+            requestId: sub.requestId,
+            updatedAt: DateTime.makeUnsafe(sub.updatedAt),
+            ...(sub.waitsForInput === undefined ? {} : { waitsForInput: sub.waitsForInput }),
+          };
+    return {
+      environmentId: wireInput.environmentId,
+      project: wireInput.project,
+      thread: runtimeThread,
+      pendingSubagentRequest: runtimeSub,
+    };
+  }
+
+  function stripUndefinedFields(obj) {
+    if (obj === null || typeof obj !== 'object') return obj;
+    if (Array.isArray(obj)) return obj.map(stripUndefinedFields);
+    const out = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (v !== undefined) out[k] = stripUndefinedFields(v);
+    }
+    return out;
+  }
+
+  // Helper to derive expected background wait key directly from upstream subagentUserWait
+  // using its side-chat background-only selection path (zero hand-coded expectation logic).
+  function upstreamBackgroundWaitId(pendingBackgroundTasks) {
+    const result = subagentUserWait({
+      activityRunStatus: null,
+      creationSource: 'web',
+      lineage: {
+        rootThreadId: 'parent-synth',
+        parentThreadId: 'parent-synth',
+        relationshipToParent: 'fork',
+        sideChat: true,
+      },
+      pendingBackgroundTasks,
+      pendingRuntimeRequest: null,
+    });
+    return result ? result.id : null;
+  }
+
+  const projectAwarenessCases = [
+    // Rule 1: latestRunQuiet === true suppresses completed without swallowing user requests
+    {
+      id: 'r1_quiet_suppresses_completed',
+      rule: 'R1_quiet',
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({ status: 'completed', latestRunQuiet: true }),
+      },
+    },
+    {
+      id: 'r1_quiet_false_reports_completed',
+      rule: 'R1_quiet',
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({ status: 'completed', latestRunQuiet: false }),
+      },
+    },
+    {
+      id: 'r1_quiet_preserves_user_input_request',
+      rule: 'R1_quiet',
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'completed',
+          latestRunQuiet: true,
+          pendingRuntimeRequest: {
+            id: 'req-quiet-input',
+            kind: 'user_input',
+            createdAt: '2026-06-01T12:01:00.000Z',
+          },
+        }),
+      },
+    },
+    {
+      id: 'r1_quiet_preserves_approval_request',
+      rule: 'R1_quiet',
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'completed',
+          latestRunQuiet: true,
+          pendingRuntimeRequest: {
+            id: 'req-quiet-cmd',
+            kind: 'command',
+            createdAt: '2026-06-01T12:01:00.000Z',
+          },
+        }),
+      },
+    },
+    {
+      id: 'r1_quiet_preserves_background_user_action',
+      rule: 'R1_quiet',
+      includeBackgroundWaitKey: true,
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'completed',
+          latestRunQuiet: true,
+          pendingBackgroundTasks: [
+            {
+              taskId: 'oauth-signin',
+              kind: 'command',
+              awaited: true,
+              needsUserAction: true,
+              needsUserActionAt: '2026-06-01T12:02:00.000Z',
+            },
+          ],
+        }),
+      },
+    },
+    {
+      id: 'r1_quiet_does_not_suppress_failed',
+      rule: 'R1_quiet',
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({ status: 'failed', latestRunQuiet: true }),
+      },
+    },
+
+    // Rule 2: delegatedFrom != null suppresses completed & failed without swallowing user requests
+    {
+      id: 'r2_delegated_suppresses_completed',
+      rule: 'R2_delegatedFrom',
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'completed',
+          delegatedFrom: DELEGATED_FROM_SAMPLE,
+        }),
+      },
+    },
+    {
+      id: 'r2_delegated_suppresses_failed',
+      rule: 'R2_delegatedFrom',
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'failed',
+          delegatedFrom: DELEGATED_FROM_SAMPLE,
+        }),
+      },
+    },
+    {
+      id: 'r2_delegated_null_still_reports_completed',
+      rule: 'R2_delegatedFrom',
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'completed',
+          delegatedFrom: null,
+        }),
+      },
+    },
+    {
+      id: 'r2_delegated_preserves_user_input',
+      rule: 'R2_delegatedFrom',
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'completed',
+          delegatedFrom: DELEGATED_FROM_SAMPLE,
+          pendingRuntimeRequest: {
+            id: 'req-del-input',
+            kind: 'user_input',
+            createdAt: '2026-06-01T12:02:00.000Z',
+          },
+        }),
+      },
+    },
+    {
+      id: 'r2_delegated_preserves_approval',
+      rule: 'R2_delegatedFrom',
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'running',
+          delegatedFrom: DELEGATED_FROM_SAMPLE,
+          pendingRuntimeRequest: {
+            id: 'req-del-cmd',
+            kind: 'command',
+            createdAt: '2026-06-01T12:02:00.000Z',
+          },
+        }),
+      },
+    },
+    {
+      id: 'r2_delegated_preserves_subagent_wait',
+      rule: 'R2_delegatedFrom',
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'completed',
+          delegatedFrom: DELEGATED_FROM_SAMPLE,
+        }),
+        pendingSubagentRequest: {
+          requestId: 'req-del-child',
+          updatedAt: '2026-06-01T12:06:00.000Z',
+          waitsForInput: true,
+        },
+      },
+    },
+    {
+      id: 'r2_delegated_running_stays_visible',
+      rule: 'R2_delegatedFrom',
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'running',
+          delegatedFrom: DELEGATED_FROM_SAMPLE,
+        }),
+      },
+    },
+
+    // Rule 5: State priority (own explicit request > own background wait > child wait > run status)
+    {
+      id: 'r5_own_user_input_beats_background_subagent_running',
+      rule: 'R5_priority',
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'running',
+          pendingRuntimeRequest: {
+            id: 'req-own-input',
+            kind: 'user_input',
+            createdAt: '2026-06-01T12:03:00.000Z',
+          },
+          pendingBackgroundTasks: [
+            { taskId: 'bg-login', kind: 'command', awaited: true, needsUserAction: true },
+          ],
+        }),
+        pendingSubagentRequest: {
+          requestId: 'req-sub-approval',
+          updatedAt: '2026-06-01T12:05:00.000Z',
+          waitsForInput: false,
+        },
+      },
+    },
+    {
+      id: 'r5_own_approval_beats_background_and_subagent',
+      rule: 'R5_priority',
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'running',
+          pendingRuntimeRequest: {
+            id: 'req-own-cmd',
+            kind: 'command',
+            createdAt: '2026-06-01T12:03:00.000Z',
+          },
+          pendingBackgroundTasks: [
+            { taskId: 'bg-login', kind: 'command', awaited: true, needsUserAction: true },
+          ],
+        }),
+        pendingSubagentRequest: {
+          requestId: 'req-sub-input',
+          updatedAt: '2026-06-01T12:05:00.000Z',
+          waitsForInput: true,
+        },
+      },
+    },
+    {
+      id: 'r5_own_background_wait_beats_subagent_approval',
+      rule: 'R5_priority',
+      includeBackgroundWaitKey: true,
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'running',
+          pendingBackgroundTasks: [
+            {
+              taskId: 'bg-sso',
+              kind: 'command',
+              awaited: true,
+              needsUserAction: true,
+              needsUserActionAt: '2026-06-01T12:04:00.000Z',
+            },
+          ],
+        }),
+        pendingSubagentRequest: {
+          requestId: 'req-sub-approval',
+          updatedAt: '2026-06-01T12:05:00.000Z',
+          waitsForInput: false,
+        },
+      },
+    },
+    {
+      id: 'r5_auth_refresh_falls_through_to_own_background_wait',
+      rule: 'R5_priority',
+      includeBackgroundWaitKey: true,
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'running',
+          pendingRuntimeRequest: {
+            id: 'req-auth-refresh',
+            kind: 'auth_refresh',
+            createdAt: '2026-06-01T12:03:00.000Z',
+          },
+          pendingBackgroundTasks: [
+            { taskId: 'bg-signin', kind: 'command', awaited: true, needsUserAction: true },
+          ],
+        }),
+      },
+    },
+    {
+      id: 'r5_auth_refresh_falls_through_to_running',
+      rule: 'R5_priority',
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'running',
+          pendingRuntimeRequest: {
+            id: 'req-auth-refresh',
+            kind: 'auth_refresh',
+            createdAt: '2026-06-01T12:03:00.000Z',
+          },
+        }),
+      },
+    },
+    {
+      id: 'r5_subagent_approval_beats_parent_running',
+      rule: 'R5_priority',
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({ status: 'running' }),
+        pendingSubagentRequest: {
+          requestId: 'req-sub-cmd',
+          updatedAt: '2026-06-01T12:08:00.000Z',
+          waitsForInput: false,
+        },
+      },
+    },
+    {
+      id: 'r5_subagent_input_beats_parent_completed',
+      rule: 'R5_priority',
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({ status: 'completed' }),
+        pendingSubagentRequest: {
+          requestId: 'background:oauth@2026-06-01T12:09:00.000Z',
+          updatedAt: '2026-06-01T12:09:00.000Z',
+          waitsForInput: true,
+        },
+      },
+    },
+    {
+      id: 'r5_completed_held_by_awaited_command',
+      rule: 'R5_priority',
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'completed',
+          pendingBackgroundTasks: [{ taskId: 'test-suite', kind: 'command', awaited: true }],
+        }),
+      },
+    },
+    {
+      id: 'r5_completed_not_held_by_unawaited_dev_server',
+      rule: 'R5_priority',
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'completed',
+          pendingBackgroundTasks: [{ taskId: 'dev-server', kind: 'command' }],
+        }),
+      },
+    },
+    {
+      id: 'r5_completed_held_by_monitor_on_background_wake',
+      rule: 'R5_priority',
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'completed',
+          latestRunBackgroundWake: true,
+          pendingBackgroundTasks: [{ taskId: 'watch-logs', kind: 'monitor' }],
+        }),
+      },
+    },
+    {
+      id: 'r5_settled_completed_suppressed',
+      rule: 'R5_priority',
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({ status: 'completed', settledOverride: 'settled' }),
+      },
+    },
+    {
+      id: 'r5_settled_background_user_action_stays_visible',
+      rule: 'R5_priority',
+      includeBackgroundWaitKey: true,
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'completed',
+          settledOverride: 'settled',
+          pendingBackgroundTasks: [
+            {
+              taskId: 'sign-in',
+              kind: 'command',
+              awaited: true,
+              needsUserAction: true,
+              needsUserActionAt: '2026-06-01T12:03:00.000Z',
+            },
+          ],
+        }),
+      },
+    },
+    {
+      id: 'r5_unlisted_subagent_returns_null',
+      rule: 'R5_priority',
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'running',
+          lineage: {
+            rootThreadId: 'parent-1',
+            parentThreadId: 'parent-1',
+            relationshipToParent: 'subagent',
+          },
+        }),
+      },
+    },
+    {
+      id: 'r5_unlisted_side_chat_returns_null',
+      rule: 'R5_priority',
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'running',
+          lineage: {
+            rootThreadId: 'parent-1',
+            parentThreadId: 'parent-1',
+            relationshipToParent: 'fork',
+            sideChat: true,
+          },
+        }),
+      },
+    },
+
+    // Rule 6: Top-level background wait dedupe key selection (latest timestamp + taskId tie-break + undated)
+    {
+      id: 'r6_top_level_background_undated',
+      rule: 'R6_backgroundWaitKey',
+      includeBackgroundWaitKey: true,
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'completed',
+          pendingBackgroundTasks: [
+            { taskId: 'device-login', kind: 'command', awaited: true, needsUserAction: true },
+          ],
+        }),
+      },
+    },
+    {
+      id: 'r6_top_level_background_latest_timestamp_wins',
+      rule: 'R6_backgroundWaitKey',
+      includeBackgroundWaitKey: true,
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'completed',
+          pendingBackgroundTasks: [
+            {
+              taskId: 'z-older',
+              kind: 'command',
+              awaited: true,
+              needsUserAction: true,
+              needsUserActionAt: '2026-06-01T12:10:00.000Z',
+            },
+            {
+              taskId: 'a-newer',
+              kind: 'command',
+              awaited: true,
+              needsUserAction: true,
+              needsUserActionAt: '2026-06-01T12:20:00.000Z',
+            },
+          ],
+        }),
+      },
+    },
+    {
+      id: 'r6_top_level_background_tiebreak_lexicographic_ab',
+      rule: 'R6_backgroundWaitKey',
+      includeBackgroundWaitKey: true,
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'completed',
+          pendingBackgroundTasks: [
+            {
+              taskId: 'task-a',
+              kind: 'command',
+              awaited: true,
+              needsUserAction: true,
+              needsUserActionAt: '2026-06-01T12:30:00.000Z',
+            },
+            {
+              taskId: 'task-b',
+              kind: 'command',
+              awaited: true,
+              needsUserAction: true,
+              needsUserActionAt: '2026-06-01T12:30:00.000Z',
+            },
+          ],
+        }),
+      },
+    },
+    {
+      id: 'r6_top_level_background_tiebreak_lexicographic_ba',
+      rule: 'R6_backgroundWaitKey',
+      includeBackgroundWaitKey: true,
+      input: {
+        environmentId: 'env-synth-1',
+        project: { title: 'SynthRepo' },
+        thread: makeWireThread({
+          status: 'completed',
+          pendingBackgroundTasks: [
+            {
+              taskId: 'task-b',
+              kind: 'command',
+              awaited: true,
+              needsUserAction: true,
+              needsUserActionAt: '2026-06-01T12:30:00.000Z',
+            },
+            {
+              taskId: 'task-a',
+              kind: 'command',
+              awaited: true,
+              needsUserAction: true,
+              needsUserActionAt: '2026-06-01T12:30:00.000Z',
+            },
+          ],
+        }),
+      },
+    },
+  ];
+
+  const projectThreadAwarenessV2Vectors = projectAwarenessCases.map((entry) => {
+    const expected = projectThreadAwarenessV2(toRuntimeProjectInput(entry.input));
+    const expectedBackgroundWaitId = entry.includeBackgroundWaitKey
+      ? upstreamBackgroundWaitId(entry.input.thread.pendingBackgroundTasks)
+      : undefined;
+    return stripUndefinedFields({
+      id: entry.id,
+      rule: entry.rule,
+      input: stripUndefinedFields(entry.input),
+      expected,
+      expectedBackgroundWaitId,
+    });
+  });
+
+  function makeChildWaitInput(overrides = {}) {
+    return {
+      activityRunStatus: null,
+      creationSource: 'mcp',
+      lineage: {
+        rootThreadId: 'parent-synth-1',
+        parentThreadId: 'parent-synth-1',
+        relationshipToParent: 'subagent',
+      },
+      pendingBackgroundTasks: [],
+      pendingRuntimeRequest: null,
+      ...overrides,
+    };
+  }
+
+  function toRuntimeChildWaitInput(wireChild) {
+    return {
+      ...wireChild,
+      pendingRuntimeRequest:
+        wireChild.pendingRuntimeRequest === null
+          ? null
+          : {
+              ...wireChild.pendingRuntimeRequest,
+              createdAt: DateTime.makeUnsafe(wireChild.pendingRuntimeRequest.createdAt),
+            },
+    };
+  }
+
+  const subagentUserWaitCases = [
+    // Rule 3: subagentAwaitsUser (user_input + userOnly survives across runs; excludes provider-native)
+    {
+      id: 'r3_subagent_user_only_input_survives_after_run_ends',
+      rule: 'R3_subagentUserWait',
+      input: makeChildWaitInput({
+        activityRunStatus: null,
+        creationSource: 'mcp',
+        pendingRuntimeRequest: {
+          id: 'req-link-card',
+          kind: 'user_input',
+          createdAt: BASE_TIME,
+          userOnly: true,
+        },
+      }),
+    },
+    {
+      id: 'r3_subagent_non_user_only_input_ignored_even_while_running',
+      rule: 'R3_subagentUserWait',
+      input: makeChildWaitInput({
+        activityRunStatus: 'running',
+        creationSource: 'mcp',
+        pendingRuntimeRequest: {
+          id: 'req-ordinary-question',
+          kind: 'user_input',
+          createdAt: BASE_TIME,
+          userOnly: false,
+        },
+      }),
+    },
+    {
+      id: 'r3_subagent_command_approval_while_running',
+      rule: 'R3_subagentUserWait',
+      input: makeChildWaitInput({
+        activityRunStatus: 'running',
+        creationSource: 'mcp',
+        pendingRuntimeRequest: {
+          id: 'req-sub-cmd',
+          kind: 'command',
+          createdAt: BASE_TIME,
+        },
+      }),
+    },
+    {
+      id: 'r3_subagent_command_approval_ignored_after_run_ends',
+      rule: 'R3_subagentUserWait',
+      input: makeChildWaitInput({
+        activityRunStatus: null,
+        creationSource: 'mcp',
+        pendingRuntimeRequest: {
+          id: 'req-sub-cmd-stale',
+          kind: 'command',
+          createdAt: BASE_TIME,
+        },
+      }),
+    },
+    {
+      id: 'r3_subagent_auth_refresh_ignored',
+      rule: 'R3_subagentUserWait',
+      input: makeChildWaitInput({
+        activityRunStatus: 'running',
+        creationSource: 'mcp',
+        pendingRuntimeRequest: {
+          id: 'req-sub-auth',
+          kind: 'auth_refresh',
+          createdAt: BASE_TIME,
+        },
+      }),
+    },
+    {
+      id: 'r3_provider_native_subagent_excluded_even_with_user_only_and_bg',
+      rule: 'R3_subagentUserWait',
+      input: makeChildWaitInput({
+        activityRunStatus: 'running',
+        creationSource: 'provider',
+        pendingRuntimeRequest: {
+          id: 'req-provider-native',
+          kind: 'user_input',
+          createdAt: BASE_TIME,
+          userOnly: true,
+        },
+        pendingBackgroundTasks: [
+          {
+            taskId: 'native-login',
+            kind: 'command',
+            awaited: true,
+            needsUserAction: true,
+            needsUserActionAt: '2026-06-01T12:10:00.000Z',
+          },
+        ],
+      }),
+    },
+    {
+      id: 'r3_root_thread_returns_null',
+      rule: 'R3_subagentUserWait',
+      input: makeChildWaitInput({
+        activityRunStatus: 'running',
+        creationSource: 'web',
+        lineage: {
+          rootThreadId: 'root-1',
+          parentThreadId: null,
+          relationshipToParent: null,
+        },
+        pendingRuntimeRequest: {
+          id: 'req-root-cmd',
+          kind: 'command',
+          createdAt: BASE_TIME,
+        },
+      }),
+    },
+
+    // Rule 4: sideChatAwaitsUser bubbles ONLY needsUserAction background tasks, NEVER pendingRuntimeRequest
+    {
+      id: 'r4_side_chat_bubbles_background_needs_user_action',
+      rule: 'R4_sideChatNeedsUserAction',
+      input: makeChildWaitInput({
+        activityRunStatus: null,
+        creationSource: 'web',
+        lineage: {
+          rootThreadId: 'parent-synth-1',
+          parentThreadId: 'parent-synth-1',
+          relationshipToParent: 'fork',
+          sideChat: true,
+        },
+        pendingBackgroundTasks: [
+          { taskId: 'login', kind: 'command', awaited: true, needsUserAction: true },
+        ],
+      }),
+    },
+    {
+      id: 'r4_side_chat_ignores_command_approval_request',
+      rule: 'R4_sideChatNeedsUserAction',
+      input: makeChildWaitInput({
+        activityRunStatus: 'running',
+        creationSource: 'web',
+        lineage: {
+          rootThreadId: 'parent-synth-1',
+          parentThreadId: 'parent-synth-1',
+          relationshipToParent: 'fork',
+          sideChat: true,
+        },
+        pendingRuntimeRequest: {
+          id: 'req-side-approval',
+          kind: 'command',
+          createdAt: BASE_TIME,
+          blocking: true,
+        },
+      }),
+    },
+    {
+      id: 'r4_side_chat_ignores_user_only_input_request',
+      rule: 'R4_sideChatNeedsUserAction',
+      input: makeChildWaitInput({
+        activityRunStatus: 'running',
+        creationSource: 'web',
+        lineage: {
+          rootThreadId: 'parent-synth-1',
+          parentThreadId: 'parent-synth-1',
+          relationshipToParent: 'fork',
+          sideChat: true,
+        },
+        pendingRuntimeRequest: {
+          id: 'req-side-input',
+          kind: 'user_input',
+          createdAt: BASE_TIME,
+          userOnly: true,
+        },
+      }),
+    },
+    {
+      id: 'r4_side_chat_ignores_awaited_without_needs_user_action',
+      rule: 'R4_sideChatNeedsUserAction',
+      input: makeChildWaitInput({
+        activityRunStatus: null,
+        creationSource: 'web',
+        lineage: {
+          rootThreadId: 'parent-synth-1',
+          parentThreadId: 'parent-synth-1',
+          relationshipToParent: 'fork',
+          sideChat: true,
+        },
+        pendingBackgroundTasks: [{ taskId: 'build-job', kind: 'command', awaited: true }],
+      }),
+    },
+    {
+      id: 'r4_side_chat_bubbles_dated_background_while_ignoring_runtime_request',
+      rule: 'R4_sideChatNeedsUserAction',
+      input: makeChildWaitInput({
+        activityRunStatus: 'running',
+        creationSource: 'web',
+        lineage: {
+          rootThreadId: 'parent-synth-1',
+          parentThreadId: 'parent-synth-1',
+          relationshipToParent: 'fork',
+          sideChat: true,
+        },
+        pendingRuntimeRequest: {
+          id: 'req-side-ignored',
+          kind: 'command',
+          createdAt: BASE_TIME,
+        },
+        pendingBackgroundTasks: [
+          {
+            taskId: 'sso-flow',
+            kind: 'command',
+            awaited: true,
+            needsUserAction: true,
+            needsUserActionAt: '2026-06-01T12:12:00.000Z',
+          },
+        ],
+      }),
+    },
+
+    // Rule 6: Subagent background wait key format & tie-breaking
+    {
+      id: 'r6_subagent_background_undated_key',
+      rule: 'R6_backgroundWaitKey',
+      input: makeChildWaitInput({
+        activityRunStatus: null,
+        pendingBackgroundTasks: [
+          { taskId: 'login', kind: 'command', awaited: true, needsUserAction: true },
+        ],
+      }),
+    },
+    {
+      id: 'r6_subagent_background_dated_key',
+      rule: 'R6_backgroundWaitKey',
+      input: makeChildWaitInput({
+        activityRunStatus: null,
+        pendingBackgroundTasks: [
+          {
+            taskId: 'login',
+            kind: 'command',
+            awaited: true,
+            needsUserAction: true,
+            needsUserActionAt: '2026-06-01T12:15:00.000Z',
+          },
+        ],
+      }),
+    },
+    {
+      id: 'r6_subagent_background_latest_timestamp_wins',
+      rule: 'R6_backgroundWaitKey',
+      input: makeChildWaitInput({
+        activityRunStatus: null,
+        pendingBackgroundTasks: [
+          {
+            taskId: 'z-earlier',
+            kind: 'command',
+            awaited: true,
+            needsUserAction: true,
+            needsUserActionAt: '2026-06-01T12:10:00.000Z',
+          },
+          {
+            taskId: 'a-latest',
+            kind: 'command',
+            awaited: true,
+            needsUserAction: true,
+            needsUserActionAt: '2026-06-01T12:20:00.000Z',
+          },
+        ],
+      }),
+    },
+    {
+      id: 'r6_subagent_background_dated_beats_undated',
+      rule: 'R6_backgroundWaitKey',
+      input: makeChildWaitInput({
+        activityRunStatus: null,
+        pendingBackgroundTasks: [
+          { taskId: 'z-undated', kind: 'command', awaited: true, needsUserAction: true },
+          {
+            taskId: 'a-dated',
+            kind: 'command',
+            awaited: true,
+            needsUserAction: true,
+            needsUserActionAt: '2026-06-01T12:01:00.000Z',
+          },
+        ],
+      }),
+    },
+    {
+      id: 'r6_subagent_background_same_timestamp_tiebreak_ab',
+      rule: 'R6_backgroundWaitKey',
+      input: makeChildWaitInput({
+        activityRunStatus: null,
+        pendingBackgroundTasks: [
+          {
+            taskId: 'task-a',
+            kind: 'command',
+            awaited: true,
+            needsUserAction: true,
+            needsUserActionAt: '2026-06-01T12:30:00.000Z',
+          },
+          {
+            taskId: 'task-b',
+            kind: 'command',
+            awaited: true,
+            needsUserAction: true,
+            needsUserActionAt: '2026-06-01T12:30:00.000Z',
+          },
+        ],
+      }),
+    },
+    {
+      id: 'r6_subagent_background_same_timestamp_tiebreak_ba',
+      rule: 'R6_backgroundWaitKey',
+      input: makeChildWaitInput({
+        activityRunStatus: null,
+        pendingBackgroundTasks: [
+          {
+            taskId: 'task-b',
+            kind: 'command',
+            awaited: true,
+            needsUserAction: true,
+            needsUserActionAt: '2026-06-01T12:30:00.000Z',
+          },
+          {
+            taskId: 'task-a',
+            kind: 'command',
+            awaited: true,
+            needsUserAction: true,
+            needsUserActionAt: '2026-06-01T12:30:00.000Z',
+          },
+        ],
+      }),
+    },
+    {
+      id: 'r6_subagent_background_undated_tiebreak_lexicographic',
+      rule: 'R6_backgroundWaitKey',
+      input: makeChildWaitInput({
+        activityRunStatus: null,
+        pendingBackgroundTasks: [
+          { taskId: 'alpha', kind: 'command', awaited: true, needsUserAction: true },
+          { taskId: 'beta', kind: 'command', awaited: true, needsUserAction: true },
+        ],
+      }),
+    },
+    {
+      id: 'r5_subagent_explicit_request_outranks_background_wait',
+      rule: 'R5_priority',
+      input: makeChildWaitInput({
+        activityRunStatus: 'running',
+        pendingRuntimeRequest: {
+          id: 'req-explicit-cmd',
+          kind: 'command',
+          createdAt: BASE_TIME,
+        },
+        pendingBackgroundTasks: [
+          {
+            taskId: 'bg-login',
+            kind: 'command',
+            awaited: true,
+            needsUserAction: true,
+            needsUserActionAt: '2026-06-01T12:40:00.000Z',
+          },
+        ],
+      }),
+    },
+  ];
+
+  const subagentUserWaitVectors = subagentUserWaitCases.map((entry) => ({
+    id: entry.id,
+    rule: entry.rule,
+    input: entry.input,
+    expected: subagentUserWait(toRuntimeChildWaitInput(entry.input)),
+  }));
+
+  const turnItemTypes = [
+    'secret_request',
+    'link_request',
+    'user_message',
+    'command_execution',
+    'assistant_message',
+  ];
+
+  const agentAwareness = {
+    projectThreadAwarenessV2: projectThreadAwarenessV2Vectors,
+    subagentUserWait: subagentUserWaitVectors,
+    turnItemCanChangeUserWait: turnItemTypes.map((type) => ({
+      type,
+      expected: turnItemCanChangeUserWait({ type }),
+    })),
+  };
+
+  // -------------------------------------------------------------------------
+  // 5. rpcPermissions (clientRpcPermissions.ts & settings.ts)
+  // -------------------------------------------------------------------------
+  const clientRpcCases = [
+    { id: 'guest_share_create', method: WS_METHODS.guestShareCreate },
+    { id: 'server_check_secret_source', method: WS_METHODS.serverCheckSecretSource },
+    { id: 'secrets_store_pasted', method: WS_METHODS.secretsStorePasted },
+    { id: 'mcp_gateway_sign_in_start', method: WS_METHODS.mcpGatewaySignInStart },
+    { id: 'mcp_gateway_sign_in_complete', method: WS_METHODS.mcpGatewaySignInComplete },
+    { id: 'mcp_gateway_sign_out', method: WS_METHODS.mcpGatewaySignOut },
+    { id: 'thread_handoff_start', method: WS_METHODS.threadHandoffStart },
+    { id: 'thread_handoff_cancel', method: WS_METHODS.threadHandoffCancel },
+    { id: 'thread_handoff_adopt', method: WS_METHODS.threadHandoffAdopt },
+    {
+      id: 'git_prepare_pr_thread_no_input',
+      method: WS_METHODS.gitPreparePullRequestThread,
+    },
+    {
+      id: 'git_prepare_pr_thread_local_with_thread',
+      method: WS_METHODS.gitPreparePullRequestThread,
+      input: {
+        cwd: '/workspace/demo',
+        reference: '#42',
+        mode: 'local',
+        threadId: 'thread-synth-1',
+      },
+    },
+    {
+      id: 'git_prepare_pr_thread_worktree_without_thread',
+      method: WS_METHODS.gitPreparePullRequestThread,
+      input: {
+        cwd: '/workspace/demo',
+        reference: '#42',
+        mode: 'worktree',
+      },
+    },
+    {
+      id: 'git_prepare_pr_thread_worktree_with_thread',
+      method: WS_METHODS.gitPreparePullRequestThread,
+      input: {
+        cwd: '/workspace/demo',
+        reference: '#42',
+        mode: 'worktree',
+        threadId: 'thread-synth-1',
+      },
+    },
+    {
+      id: 'git_run_stacked_action_no_input',
+      method: WS_METHODS.gitRunStackedAction,
+    },
+    {
+      id: 'git_run_stacked_action_commit_with_thread',
+      method: WS_METHODS.gitRunStackedAction,
+      input: {
+        actionId: 'act-1',
+        cwd: '/workspace/demo',
+        action: 'commit',
+        threadId: 'thread-synth-1',
+      },
+    },
+    {
+      id: 'git_run_stacked_action_create_pr_without_thread',
+      method: WS_METHODS.gitRunStackedAction,
+      input: {
+        actionId: 'act-2',
+        cwd: '/workspace/demo',
+        action: 'create_pr',
+      },
+    },
+    {
+      id: 'git_run_stacked_action_create_pr_with_thread',
+      method: WS_METHODS.gitRunStackedAction,
+      input: {
+        actionId: 'act-3',
+        cwd: '/workspace/demo',
+        action: 'create_pr',
+        threadId: 'thread-synth-1',
+      },
+    },
+    {
+      id: 'git_run_stacked_action_commit_push_pr_with_thread',
+      method: WS_METHODS.gitRunStackedAction,
+      input: {
+        actionId: 'act-4',
+        cwd: '/workspace/demo',
+        action: 'commit_push_pr',
+        threadId: 'thread-synth-1',
+      },
+    },
+    {
+      id: 'peer_links_pair_link_no_input',
+      method: WS_METHODS.peerLinksPairLink,
+    },
+    {
+      id: 'peer_links_pair_link_read_only',
+      method: WS_METHODS.peerLinksPairLink,
+      input: { environmentId: 'env-peer-1', access: 'read-only' },
+    },
+    {
+      id: 'peer_links_pair_link_approval_required',
+      method: WS_METHODS.peerLinksPairLink,
+      input: { environmentId: 'env-peer-1', access: 'approval-required' },
+    },
+    {
+      id: 'peer_links_pair_link_auto',
+      method: WS_METHODS.peerLinksPairLink,
+      input: { environmentId: 'env-peer-1', access: 'auto' },
+    },
+    {
+      id: 'peer_links_pair_link_full_access',
+      method: WS_METHODS.peerLinksPairLink,
+      input: { environmentId: 'env-peer-1', access: 'full-access' },
+    },
+    { id: 'server_reclaim_database_space', method: WS_METHODS.serverReclaimDatabaseSpace },
+    { id: 'workflows_save_definition', method: WS_METHODS.workflowsSaveDefinition },
+    { id: 'preview_close', method: WS_METHODS.previewClose },
+    { id: 'server_refresh_providers', method: WS_METHODS.serverRefreshProviders },
+    {
+      id: 'orchestration_force_stop_thread',
+      method: ORCHESTRATION_V2_WS_METHODS.forceStopThread,
+    },
+    { id: 'unguarded_method_returns_empty', method: 'synthetic.unguardedRead' },
+  ];
+
+  const clientRpcVectors = clientRpcCases.map((entry) => ({
+    id: entry.id,
+    method: entry.method,
+    ...(entry.input === undefined ? {} : { input: entry.input }),
+    expectedScopes: [...clientRpcRequiredScopes(entry.method, entry.input)],
+  }));
+
+  const settingsPatchCases = [
+    {
+      id: 'empty_patch_defaults_to_settings_write',
+      patch: {},
+    },
+    {
+      id: 'normal_setting_only',
+      patch: { keepAwakeWhileAgentsWork: true },
+    },
+    {
+      id: 'provider_instances_only',
+      patch: {
+        providerInstances: {
+          codex_synth: { driver: 'codex', enabled: true },
+        },
+      },
+    },
+    {
+      id: 'require_connect_device_approval_only',
+      patch: { requireConnectDeviceApproval: true },
+    },
+    {
+      id: 'enable_preview_tunnel_only',
+      patch: { enablePreviewTunnel: true },
+    },
+    {
+      id: 'access_plus_normal_setting',
+      patch: { enablePreviewTunnel: false, keepAwakeWhileAgentsWork: false },
+    },
+    {
+      id: 'mcp_servers_only',
+      patch: {
+        mcpServers: {
+          docs_srv: {
+            enabled: true,
+            transport: { type: 'stdio', command: 'npx', args: ['-y', 'mcp-docs'] },
+          },
+        },
+      },
+    },
+    {
+      id: 'remove_project_mcp_server',
+      patch: {
+        removeProjectMcpServer: { projectId: 'proj-synth-1', name: 'docs_srv' },
+      },
+    },
+    {
+      id: 'project_settings_overrides_mcp_toggle_without_transport',
+      patch: {
+        projectSettingsOverrides: {
+          'proj-synth-1': {
+            mcpServers: {
+              docs_srv: { enabled: false },
+            },
+          },
+        },
+      },
+    },
+    {
+      id: 'project_settings_overrides_mcp_server_with_transport',
+      patch: {
+        projectSettingsOverrides: {
+          'proj-synth-1': {
+            mcpServers: {
+              local_tool: {
+                enabled: true,
+                transport: { type: 'stdio', command: 'node', args: ['tool.mjs'] },
+              },
+            },
+          },
+        },
+      },
+    },
+    {
+      id: 'normal_setting_carrying_secret_reference',
+      patch: {
+        cloudSpeechCredentials: {
+          openai: { provider: 'vault_synth', reference: 'vault://speech/openai-key' },
+        },
+      },
+    },
+    {
+      id: 'default_project_scripts',
+      patch: {
+        defaultProjectScripts: [
+          {
+            id: 'script-setup',
+            name: 'Setup',
+            command: 'pnpm install',
+            icon: 'play',
+            runOnWorktreeCreate: true,
+          },
+        ],
+      },
+    },
+    {
+      id: 'project_script_overrides_clear_null',
+      patch: {
+        projectScriptOverrides: {
+          'proj-synth-1': null,
+        },
+      },
+    },
+    {
+      id: 'project_script_overrides_set_scripts',
+      patch: {
+        projectScriptOverrides: {
+          'proj-synth-1': [],
+        },
+      },
+    },
+    {
+      id: 'project_settings_overrides_with_default_project_scripts',
+      patch: {
+        projectSettingsOverrides: {
+          'proj-synth-1': {
+            defaultProjectScripts: [],
+          },
+        },
+      },
+    },
+    {
+      id: 'secret_providers_upsert_without_delete',
+      patch: {
+        secretProviders: {
+          vault_synth: { driver: '1password', label: 'Synthetic Vault' },
+        },
+      },
+    },
+    {
+      id: 'secret_providers_delete_null_requires_settings_and_providers',
+      patch: {
+        secretProviders: {
+          x: null,
+        },
+      },
+    },
+    {
+      id: 'combined_all_four_scopes',
+      patch: {
+        enablePreviewTunnel: true,
+        mcpServers: { docs_srv: null },
+        defaultProjectScripts: [],
+      },
+    },
+  ];
+
+  const settingsPatchVectors = settingsPatchCases.map((entry) => ({
+    id: entry.id,
+    patch: entry.patch,
+    expectedScopes: [...requiredScopesForServerSettingsPatch(entry.patch)],
+  }));
+
+  const projectMutationCases = [
+    {
+      id: 'project_delete',
+      mutation: {
+        type: 'project.delete',
+        commandId: 'cmd-synth-1',
+        projectId: 'proj-synth-1',
+      },
+    },
+    {
+      id: 'project_update_without_scripts',
+      mutation: {
+        type: 'project.update',
+        commandId: 'cmd-synth-2',
+        projectId: 'proj-synth-1',
+        title: 'Renamed Synthetic Project',
+      },
+    },
+    {
+      id: 'project_update_with_empty_scripts',
+      mutation: {
+        type: 'project.update',
+        commandId: 'cmd-synth-3',
+        projectId: 'proj-synth-1',
+        scripts: [],
+      },
+    },
+    {
+      id: 'project_update_with_scripts',
+      mutation: {
+        type: 'project.update',
+        commandId: 'cmd-synth-4',
+        projectId: 'proj-synth-1',
+        scripts: [
+          {
+            id: 'script-test',
+            name: 'Test',
+            command: 'pnpm test',
+            icon: 'play',
+            runOnWorktreeCreate: false,
+          },
+        ],
+      },
+    },
+    {
+      id: 'project_create_without_scripts',
+      mutation: {
+        type: 'project.create',
+        commandId: 'cmd-synth-5',
+        projectId: 'proj-synth-2',
+        title: 'New Synthetic Project',
+        workspaceRoot: '/workspace/synth-project',
+      },
+    },
+    {
+      id: 'project_create_with_scripts',
+      mutation: {
+        type: 'project.create',
+        commandId: 'cmd-synth-6',
+        projectId: 'proj-synth-3',
+        title: 'Scripted Synthetic Project',
+        workspaceRoot: '/workspace/synth-scripted',
+        scripts: [
+          {
+            id: 'script-bootstrap',
+            name: 'Bootstrap',
+            command: 'pnpm install',
+            icon: 'play',
+            runOnWorktreeCreate: true,
+          },
+        ],
+      },
+    },
+  ];
+
+  const projectMutationVectors = projectMutationCases.map((entry) => ({
+    id: entry.id,
+    mutation: entry.mutation,
+    expectedScopes: [...requiredScopesForProjectMutation(entry.mutation)],
+  }));
+
+  const rpcPermissions = {
+    clientRpcRequiredScopes: clientRpcVectors,
+    requiredScopesForServerSettingsPatch: settingsPatchVectors,
+    requiredScopesForProjectMutation: projectMutationVectors,
+  };
+
+  return {
+    canonicalDigest,
+    changedFileKind,
+    scheduledTask,
+    agentAwareness,
+    rpcPermissions,
+  };
+}
+
+/**
+ * Extensible suite registry.
+ * Phase 2 can append `shell-wire`, `server-config`, and `thread-delta` suites here
+ * without changing manifest generation, L-02 verification, or `--check` drift checks.
+ */
+const SUITE_REGISTRY = [
+  {
+    id: 'phase1',
+    file: 'phase1-vectors.json',
+    description:
+      'Phase 1 golden vectors for canonicalDigest, changedFileKind, scheduledTask, agentAwareness, and rpcPermissions',
+    upstreamSources: [
+      'packages/contracts/src/auth.ts',
+      'packages/contracts/src/canonicalDigest.ts',
+      'packages/contracts/src/clientRpcPermissions.ts',
+      'packages/contracts/src/git.ts',
+      'packages/contracts/src/orchestrationV2.ts',
+      'packages/contracts/src/peerLink.ts',
+      'packages/contracts/src/rpc.ts',
+      'packages/contracts/src/scheduledTask.ts',
+      'packages/contracts/src/settings.ts',
+      'packages/contracts/src/settingsSecretValue.ts',
+      'packages/shared/src/agentAwareness.ts',
+      'packages/shared/src/changedFileKind.ts',
+      'packages/shared/src/orchestrationV2PendingBackgroundWork.ts',
+    ],
+    generate: generatePhase1Vectors,
+  },
+];
+
+async function main() {
+  const { upstreamRepo, check } = parseCliArgs(process.argv.slice(2));
+  verifyUpstreamCommit(upstreamRepo);
+
+  const loader = installUpstreamGitLoader(upstreamRepo);
+  const ctx = {
+    upstreamRepo,
+    upstreamSha: UPSTREAM_TARGET_SHA,
+    importUpstream: loader.importUpstream,
+    gitShow: loader.gitShow,
+  };
+
+  const generatedFiles = new Map();
+  const manifestSuites = [];
+  const allUpstreamSources = new Set();
+  let totalVectorCount = 0;
+
+  for (const suite of SUITE_REGISTRY) {
+    const sections = await suite.generate(ctx);
+    const countsBySection = {};
+    let vectorCount = 0;
+    for (const [sectionName, sectionValue] of Object.entries(sections)) {
+      const count = countSectionVectors(sectionValue);
+      countsBySection[sectionName] = count;
+      vectorCount += count;
+    }
+
+    const sortedSources = [...suite.upstreamSources].sort();
+    for (const src of sortedSources) {
+      allUpstreamSources.add(src);
+      // Ensure every declared source has its exact git blob hash recorded.
+      loader.gitShow(src);
+    }
+
+    const suitePayload = {
+      schemaVersion: 1,
+      suiteId: suite.id,
+      upstreamSha: UPSTREAM_TARGET_SHA,
+      generatedBy: GENERATOR_ID,
+      undefinedSentinel: UNDEFINED_SENTINEL,
+      upstreamSources: sortedSources,
+      countsBySection,
+      vectorCount,
+      sections,
+    };
+
+    const serialized = formatJson(suitePayload);
+    const digest = sha256Hex(serialized);
+    generatedFiles.set(suite.file, serialized);
+
+    manifestSuites.push({
+      id: suite.id,
+      file: suite.file,
+      description: suite.description,
+      sha256: digest,
+      vectorCount,
+      countsBySection,
+      upstreamSources: sortedSources,
+    });
+    totalVectorCount += vectorCount;
+  }
+
+  const sortedAllSources = [...allUpstreamSources].sort();
+  const upstreamSourceDigests = {};
+  for (const src of sortedAllSources) {
+    upstreamSourceDigests[src] = loader.gitBlobHashes.get(src);
+  }
+
+  const manifest = {
+    schemaVersion: 1,
+    upstreamSha: UPSTREAM_TARGET_SHA,
+    generatedBy: GENERATOR_ID,
+    upstreamSources: sortedAllSources,
+    upstreamSourceDigests,
+    suites: manifestSuites,
+    totalVectorCount,
+  };
+
+  generatedFiles.set('manifest.json', formatJson(manifest));
+
+  if (check) {
+    const drifts = [];
+    for (const [fileName, expectedContent] of generatedFiles.entries()) {
+      const fullPath = path.join(OUTPUT_DIR, fileName);
+      if (!existsSync(fullPath)) {
+        drifts.push(`Missing golden file: tests/upstream-golden/${fileName}`);
+        continue;
+      }
+      const actualContent = readFileSync(fullPath, 'utf8');
+      if (actualContent !== expectedContent) {
+        drifts.push(
+          `Drift detected in tests/upstream-golden/${fileName} ` +
+            `(on-disk sha256=${sha256Hex(actualContent).slice(0, 12)}, ` +
+            `expected sha256=${sha256Hex(expectedContent).slice(0, 12)})`,
+        );
+      }
+    }
+
+    if (drifts.length > 0) {
+      for (const message of drifts) {
+        console.error(`[check] ${message}`);
+      }
+      process.exit(1);
+    }
+
+    console.log(
+      `[check] OK: ${generatedFiles.size} files match upstream ${UPSTREAM_TARGET_SHA.slice(0, 12)} ` +
+        `(${totalVectorCount} vectors across ${manifestSuites.length} suite(s))`,
+    );
+    return;
+  }
+
+  mkdirSync(OUTPUT_DIR, { recursive: true });
+  for (const [fileName, content] of generatedFiles.entries()) {
+    const fullPath = path.join(OUTPUT_DIR, fileName);
+    writeFileSync(fullPath, content, 'utf8');
+  }
+
+  console.log(
+    `Generated ${generatedFiles.size} golden fixture files from upstream ${UPSTREAM_TARGET_SHA} ` +
+      `(${loader.gitBlobHashes.size} upstream blobs loaded via git show):`,
+  );
+  for (const suite of manifestSuites) {
+    console.log(
+      `  - tests/upstream-golden/${suite.file}: ${suite.vectorCount} vectors ` +
+        `(sha256=${suite.sha256.slice(0, 16)}...)`,
+    );
+    for (const [section, count] of Object.entries(suite.countsBySection)) {
+      console.log(`      * ${section}: ${count}`);
+    }
+  }
+}
+
+await main();

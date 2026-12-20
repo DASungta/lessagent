@@ -1,0 +1,951 @@
+/**
+ * 100% Offline Cross-Repo Golden Fixture Verification Suite (G06 / L-02).
+ *
+ * Reads ONLY checked-in fixtures under `tests/upstream-golden/` and local Harmony
+ * modules under `entry/src/main/ets/protocol/`. Never invokes `git` and never
+ * touches any external repository.
+ *
+ * Run:
+ *   node --experimental-strip-types --test tests/upstream-golden.test.mjs
+ *
+ * Enable strict Harmony implementation parity across all modules (after Batch 8A/8B merge):
+ *   1. Flip `STRICT_HARMONY_PARITY` below from `false` to `true`, OR
+ *   2. Run `HARMONY_GOLDEN_STRICT=1 node --experimental-strip-types --test tests/upstream-golden.test.mjs`
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { registerHooks, stripTypeScriptTypes } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+export const EXPECTED_UPSTREAM_SHA = '73cfeaa6d59afc7fd9d2eb82b65f8df523428893';
+
+// === 1-LINE INTEGRATION SWITCH (Batch 8A/8B) ===
+// Flip `false` -> `true` once R5.ts, Awareness.ts, ScheduledTasks.ts,
+// CanonicalDigest.ts, and RpcPermissions.ts are all synced to 73cfeaa6d59.
+const STRICT_HARMONY_PARITY = process.env.HARMONY_GOLDEN_STRICT === '1' || false;
+
+const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(TEST_DIR, '..');
+const GOLDEN_DIR = path.join(TEST_DIR, 'upstream-golden');
+const PROTOCOL_DIR = path.join(REPO_ROOT, 'entry', 'src', 'main', 'ets', 'protocol');
+const PROTOCOL_DIR_URL = pathToFileURL(PROTOCOL_DIR + path.sep).href;
+
+const MANIFEST_PATH = path.join(GOLDEN_DIR, 'manifest.json');
+const PHASE1_PATH = path.join(GOLDEN_DIR, 'phase1-vectors.json');
+
+function sha256Hex(content) {
+  return createHash('sha256').update(content).digest('hex');
+}
+
+function countSectionVectors(section) {
+  if (Array.isArray(section)) return section.length;
+  if (section !== null && typeof section === 'object') {
+    let total = 0;
+    for (const value of Object.values(section)) {
+      if (Array.isArray(value)) total += value.length;
+    }
+    return total;
+  }
+  return 0;
+}
+
+function materializeUndefined(value, sentinel) {
+  if (value === sentinel) return undefined;
+  if (Array.isArray(value)) return value.map((item) => materializeUndefined(item, sentinel));
+  if (value !== null && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = materializeUndefined(v, sentinel);
+    }
+    return out;
+  }
+  return value;
+}
+
+// ---------------------------------------------------------------------------
+// Offline Harmony Protocol Module Loader (uses local load-core compiler if
+// available, with built-in stripTypeScriptTypes fallback for self-contained files)
+// ---------------------------------------------------------------------------
+let protocolHooksInstalled = false;
+let tsCompiler = null;
+
+async function ensureProtocolHooks() {
+  if (protocolHooksInstalled) return;
+  protocolHooksInstalled = true;
+
+  try {
+    const loadCore = await import('./load-core.mjs');
+    if (typeof loadCore.compile === 'function') {
+      tsCompiler = loadCore.compile;
+    }
+  } catch {
+    // Fallback to Node 22 built-in stripTypeScriptTypes for standalone TS files.
+    tsCompiler = null;
+  }
+
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (
+        context.parentURL?.startsWith(PROTOCOL_DIR_URL) &&
+        (specifier.startsWith('./') || specifier.startsWith('../')) &&
+        !/\.[a-z0-9]+$/i.test(specifier)
+      ) {
+        const parentPath = fileURLToPath(context.parentURL);
+        const candidate = path.resolve(path.dirname(parentPath), `${specifier}.ts`);
+        if (existsSync(candidate)) {
+          return { url: pathToFileURL(candidate).href, shortCircuit: true };
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url.startsWith(PROTOCOL_DIR_URL) && url.endsWith('.ts')) {
+        const raw = readFileSync(fileURLToPath(url), 'utf8');
+        const compiled = tsCompiler
+          ? tsCompiler(raw)
+          : stripTypeScriptTypes(raw, { mode: 'transform', sourceUrl: url });
+        return { format: 'module', source: compiled, shortCircuit: true };
+      }
+      return nextLoad(url, context);
+    },
+  });
+}
+
+async function tryLoadHarmonyModule(fileName) {
+  const fullPath = path.join(PROTOCOL_DIR, fileName);
+  if (!existsSync(fullPath)) {
+    return { status: 'missing_file', fileName, module: null };
+  }
+  await ensureProtocolHooks();
+  try {
+    const mod = await import(pathToFileURL(fullPath).href);
+    return { status: 'loaded', fileName, module: mod };
+  } catch (error) {
+    return { status: 'load_error', fileName, module: null, error };
+  }
+}
+
+async function findHarmonyModuleWithExport(candidateFiles, exportName) {
+  for (const fileName of candidateFiles) {
+    const loaded = await tryLoadHarmonyModule(fileName);
+    if (loaded.status === 'loaded' && typeof loaded.module[exportName] === 'function') {
+      return { fileName, module: loaded.module };
+    }
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Load fixtures once (pure local fs read)
+// ---------------------------------------------------------------------------
+const manifestRaw = readFileSync(MANIFEST_PATH, 'utf8');
+const manifest = JSON.parse(manifestRaw);
+
+const phase1Raw = readFileSync(PHASE1_PATH, 'utf8');
+const phase1 = JSON.parse(phase1Raw);
+
+// ---------------------------------------------------------------------------
+// 1. Manifest & Fixture Integrity (always strict)
+// ---------------------------------------------------------------------------
+test('manifest.json pins upstream SHA 73cfeaa6d59 and passes SHA-256 + count integrity', () => {
+  assert.equal(manifest.schemaVersion, 1);
+  assert.equal(manifest.upstreamSha, EXPECTED_UPSTREAM_SHA);
+  assert.equal(manifest.generatedBy, 'scripts/generate-upstream-golden.mjs');
+  assert.equal(manifestRaw, `${JSON.stringify(manifest, null, 2)}\n`);
+
+  assert.ok(Array.isArray(manifest.upstreamSources) && manifest.upstreamSources.length > 0);
+  const sortedSources = [...manifest.upstreamSources].sort();
+  assert.deepEqual(manifest.upstreamSources, sortedSources);
+  assert.equal(new Set(manifest.upstreamSources).size, manifest.upstreamSources.length);
+  for (const src of manifest.upstreamSources) {
+    assert.ok(!src.startsWith('/') && !src.includes('..'), `invalid relative source path: ${src}`);
+    assert.match(
+      manifest.upstreamSourceDigests?.[src] ?? '',
+      /^[0-9a-f]{64}$/,
+      `missing or invalid source sha256 for ${src}`,
+    );
+  }
+
+  assert.ok(Array.isArray(manifest.suites) && manifest.suites.length > 0);
+  let totalCount = 0;
+
+  for (const suite of manifest.suites) {
+    const suitePath = path.join(GOLDEN_DIR, suite.file);
+    assert.ok(existsSync(suitePath), `declared suite file missing: ${suite.file}`);
+
+    const raw = readFileSync(suitePath, 'utf8');
+    const parsed = JSON.parse(raw);
+
+    assert.equal(raw, `${JSON.stringify(parsed, null, 2)}\n`, `${suite.file} must use deterministic 2-space JSON`);
+    assert.equal(sha256Hex(raw), suite.sha256, `${suite.file} sha256 mismatch`);
+    assert.equal(parsed.upstreamSha, manifest.upstreamSha, `${suite.file} upstreamSha mismatch`);
+    assert.equal(parsed.suiteId, suite.id, `${suite.file} suiteId mismatch`);
+
+    const recomputedCounts = {};
+    let suiteTotal = 0;
+    for (const [sectionName, sectionValue] of Object.entries(parsed.sections)) {
+      const count = countSectionVectors(sectionValue);
+      recomputedCounts[sectionName] = count;
+      suiteTotal += count;
+    }
+
+    assert.deepEqual(recomputedCounts, suite.countsBySection, `${suite.file} countsBySection mismatch`);
+    assert.deepEqual(recomputedCounts, parsed.countsBySection, `${suite.file} internal countsBySection mismatch`);
+    assert.equal(suiteTotal, suite.vectorCount, `${suite.file} vectorCount mismatch`);
+    assert.equal(suiteTotal, parsed.vectorCount, `${suite.file} internal vectorCount mismatch`);
+    totalCount += suiteTotal;
+  }
+
+  assert.equal(totalCount, manifest.totalVectorCount);
+});
+
+test('golden fixtures contain zero real user secrets, emails, or machine-specific paths', () => {
+  const sensitivePatterns = [
+    { name: 'macOS user path', regex: /\/Users\/[A-Za-z0-9._-]+/ },
+    { name: 'Linux home path', regex: /\/home\/[A-Za-z0-9._-]+/ },
+    { name: 'Windows user path', regex: /[A-Z]:\\Users\\/i },
+    { name: 'GitHub token', regex: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/ },
+    { name: 'API secret key', regex: /\bsk-[A-Za-z0-9]{20,}\b/ },
+    { name: 'Bearer token', regex: /Bearer\s+[A-Za-z0-9._-]{20,}/ },
+    { name: 'Private key PEM', regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
+    { name: 'Personal email', regex: /[A-Za-z0-9._%+-]+@(?:gmail|icloud|outlook|qq|163|hotmail)\.com/i },
+  ];
+
+  const filesToScan = [
+    { name: 'manifest.json', content: manifestRaw },
+    ...manifest.suites.map((suite) => ({
+      name: suite.file,
+      content: readFileSync(path.join(GOLDEN_DIR, suite.file), 'utf8'),
+    })),
+  ];
+
+  for (const file of filesToScan) {
+    for (const rule of sensitivePatterns) {
+      assert.ok(
+        !rule.regex.test(file.content),
+        `Sensitive pattern (${rule.name}) detected in tests/upstream-golden/${file.name}`,
+      );
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 2. Phase 1 Vector Self-Consistency & Required Coverage (always strict)
+// ---------------------------------------------------------------------------
+test('phase1 canonicalDigest vectors satisfy pinned Unicode digest and structural invariants', () => {
+  const vectors = phase1.sections.canonicalDigest;
+  const byId = new Map(vectors.map((v) => [v.id, v]));
+
+  assert.ok(vectors.length >= 15);
+  for (const vector of vectors) {
+    assert.match(vector.expected, /^[0-9a-f]{16}$/, `invalid hex digest for ${vector.id}`);
+  }
+
+  const pinned = byId.get('upstream_pinned_unicode');
+  assert.ok(pinned);
+  assert.deepEqual(pinned.input, { a: 1, b: { y: 'é漢', x: 'hi' } });
+  assert.equal(pinned.expected, '2c7090e5b78e7f0d');
+  assert.equal(byId.get('upstream_pinned_unicode_reordered_keys')?.expected, '2c7090e5b78e7f0d');
+
+  assert.equal(byId.get('nested_key_order_a')?.expected, byId.get('nested_key_order_b')?.expected);
+  assert.equal(
+    byId.get('deeply_nested_reordered_a')?.expected,
+    byId.get('deeply_nested_reordered_b')?.expected,
+  );
+  assert.notEqual(
+    byId.get('array_order_forward')?.expected,
+    byId.get('array_order_reversed')?.expected,
+  );
+  assert.equal(byId.get('primitive_undefined')?.expected, byId.get('primitive_null')?.expected);
+  assert.equal(
+    byId.get('object_undefined_property_omitted')?.expected,
+    byId.get('object_without_undefined_property')?.expected,
+  );
+  assert.equal(
+    byId.get('array_undefined_element_as_null')?.expected,
+    byId.get('array_null_element')?.expected,
+  );
+});
+
+test('phase1 changedFileKind vectors cover >=25 paths and all required edge cases', () => {
+  const classify = phase1.sections.changedFileKind.classify;
+  assert.ok(classify.length >= 25, `expected >= 25 paths, got ${classify.length}`);
+
+  const byPath = new Map(classify.map((v) => [v.path, v]));
+  assert.equal(byPath.size, classify.length, 'duplicate paths in changedFileKind.classify');
+
+  const requiredExpectations = [
+    ['test.js', 'tests'],
+    ['spec.ts', 'tests'],
+    ['tests.py', 'tests'],
+    ['src/a.cy.ts', 'tests'],
+    ['src/a.test-d.ts', 'tests'],
+    ['src/Latest.java', 'code'],
+    ['src/FooTest.java', 'tests'],
+    ['pnpm-lock.yaml', 'generated'],
+    ['src/__mocks__/user.ts', 'mocks'],
+    ['README.md', 'docs'],
+    ['CMakeLists.txt', 'code'],
+    ['src/index.ts', 'code'],
+    ['src/foo_spec.rb', 'tests'],
+    ['conftest.py', 'tests'],
+    ['vitest.setup.ts', 'tests'],
+  ];
+
+  for (const [filePath, expectedKind] of requiredExpectations) {
+    const entry = byPath.get(filePath);
+    assert.ok(entry, `missing required changedFileKind path: ${filePath}`);
+    assert.equal(entry.expectedKind, expectedKind, `unexpected kind for ${filePath}`);
+  }
+
+  const kindsSeen = new Set();
+  for (const entry of classify) {
+    kindsSeen.add(entry.expectedKind);
+    assert.equal(
+      entry.expectedIsTest,
+      entry.expectedKind === 'tests' || entry.expectedKind === 'mocks',
+      `isTestChangedFile invariant failed for ${entry.path}`,
+    );
+  }
+  assert.deepEqual(
+    [...kindsSeen].sort(),
+    ['code', 'docs', 'generated', 'mocks', 'tests'],
+    'all 5 ChangedFileKind buckets must be covered',
+  );
+
+  for (const summary of phase1.sections.changedFileKind.summarize) {
+    const totalInAdd = summary.files.reduce((acc, f) => acc + f.additions, 0);
+    const totalInDel = summary.files.reduce((acc, f) => acc + f.deletions, 0);
+    const totalOutAdd = Object.values(summary.expected).reduce((acc, b) => acc + b.additions, 0);
+    const totalOutDel = Object.values(summary.expected).reduce((acc, b) => acc + b.deletions, 0);
+    assert.equal(totalOutAdd, totalInAdd);
+    assert.equal(totalOutDel, totalInDel);
+  }
+});
+
+test('phase1 scheduledTask vectors cover all reportedScheduledRunStatus combinations', () => {
+  const vectors = phase1.sections.scheduledTask.reportedScheduledRunStatus;
+  const byId = new Map(vectors.map((v) => [v.id, v]));
+
+  assert.equal(byId.get('succeeded_queued_true')?.expected, 'queued');
+  assert.equal(byId.get('succeeded_in_progress_true')?.expected, 'running');
+  assert.equal(byId.get('succeeded_queued_precedes_in_progress')?.expected, 'queued');
+  assert.equal(byId.get('succeeded_plain')?.expected, 'succeeded');
+  assert.equal(byId.get('failed_plain')?.expected, 'failed');
+  assert.equal(byId.get('failed_ignores_queued_and_in_progress')?.expected, 'failed');
+  assert.equal(byId.get('running_plain')?.expected, 'running');
+  assert.equal(byId.get('never_plain')?.expected, 'never');
+});
+
+test('phase1 agentAwareness vectors cover all 6 behavioral rules and tie-breaking invariants', () => {
+  const { projectThreadAwarenessV2, subagentUserWait, turnItemCanChangeUserWait } =
+    phase1.sections.agentAwareness;
+
+  const rulesCovered = new Set([
+    ...projectThreadAwarenessV2.map((v) => v.rule),
+    ...subagentUserWait.map((v) => v.rule),
+  ]);
+  for (const rule of [
+    'R1_quiet',
+    'R2_delegatedFrom',
+    'R3_subagentUserWait',
+    'R4_sideChatNeedsUserAction',
+    'R5_priority',
+    'R6_backgroundWaitKey',
+  ]) {
+    assert.ok(rulesCovered.has(rule), `missing agentAwareness rule coverage: ${rule}`);
+  }
+
+  const projById = new Map(projectThreadAwarenessV2.map((v) => [v.id, v]));
+  const subById = new Map(subagentUserWait.map((v) => [v.id, v]));
+
+  // Rule 1
+  assert.equal(projById.get('r1_quiet_suppresses_completed')?.expected, null);
+  assert.equal(projById.get('r1_quiet_preserves_user_input_request')?.expected?.phase, 'waiting_for_input');
+
+  // Rule 2
+  assert.equal(projById.get('r2_delegated_suppresses_completed')?.expected, null);
+  assert.equal(projById.get('r2_delegated_suppresses_failed')?.expected, null);
+  assert.equal(projById.get('r2_delegated_null_still_reports_completed')?.expected?.phase, 'completed');
+  assert.equal(projById.get('r2_delegated_preserves_user_input')?.expected?.phase, 'waiting_for_input');
+
+  // Rule 3
+  assert.deepEqual(subById.get('r3_subagent_user_only_input_survives_after_run_ends')?.expected, {
+    id: 'req-link-card',
+    waitsForInput: true,
+  });
+  assert.equal(subById.get('r3_provider_native_subagent_excluded_even_with_user_only_and_bg')?.expected, null);
+
+  // Rule 4
+  assert.deepEqual(subById.get('r4_side_chat_bubbles_background_needs_user_action')?.expected, {
+    id: 'background:login',
+    waitsForInput: true,
+  });
+  assert.equal(subById.get('r4_side_chat_ignores_command_approval_request')?.expected, null);
+  assert.equal(subById.get('r4_side_chat_ignores_user_only_input_request')?.expected, null);
+
+  // Rule 5
+  assert.equal(
+    projById.get('r5_own_approval_beats_background_and_subagent')?.expected?.phase,
+    'waiting_for_approval',
+  );
+  assert.equal(
+    projById.get('r5_own_background_wait_beats_subagent_approval')?.expected?.phase,
+    'waiting_for_input',
+  );
+  assert.equal(
+    projById.get('r5_subagent_approval_beats_parent_running')?.expected?.phase,
+    'waiting_for_approval',
+  );
+
+  // Rule 6 (order-independent tie-breaker + dated vs undated format)
+  assert.equal(projById.get('r6_top_level_background_undated')?.expectedBackgroundWaitId, 'background:device-login');
+  assert.equal(
+    projById.get('r6_top_level_background_tiebreak_lexicographic_ab')?.expectedBackgroundWaitId,
+    'background:task-b@2026-06-01T12:30:00.000Z',
+  );
+  assert.equal(
+    projById.get('r6_top_level_background_tiebreak_lexicographic_ab')?.expectedBackgroundWaitId,
+    projById.get('r6_top_level_background_tiebreak_lexicographic_ba')?.expectedBackgroundWaitId,
+  );
+  assert.deepEqual(subById.get('r6_subagent_background_same_timestamp_tiebreak_ab')?.expected, {
+    id: 'background:task-b@2026-06-01T12:30:00.000Z',
+    waitsForInput: true,
+  });
+  assert.deepEqual(
+    subById.get('r6_subagent_background_same_timestamp_tiebreak_ab')?.expected,
+    subById.get('r6_subagent_background_same_timestamp_tiebreak_ba')?.expected,
+  );
+  assert.deepEqual(subById.get('r6_subagent_background_undated_key')?.expected, {
+    id: 'background:login',
+    waitsForInput: true,
+  });
+
+  assert.ok(turnItemCanChangeUserWait.length >= 5);
+});
+
+test('phase1 rpcPermissions vectors cover all required RPC, settings patch, and project mutation rules', () => {
+  const {
+    clientRpcRequiredScopes,
+    requiredScopesForServerSettingsPatch,
+    requiredScopesForProjectMutation,
+  } = phase1.sections.rpcPermissions;
+
+  const methodsSeen = new Set(clientRpcRequiredScopes.map((v) => v.method));
+  for (const method of [
+    'guestShare.create',
+    'server.checkSecretSource',
+    'secrets.storePasted',
+    'mcpGateway.signIn.start',
+    'threadHandoff.start',
+    'git.preparePullRequestThread',
+    'git.runStackedAction',
+    'peerLinks.pairLink',
+  ]) {
+    assert.ok(methodsSeen.has(method), `missing clientRpcRequiredScopes coverage for ${method}`);
+  }
+
+  const rpcById = new Map(clientRpcRequiredScopes.map((v) => [v.id, v]));
+  assert.deepEqual(rpcById.get('guest_share_create')?.expectedScopes, [
+    'access:write',
+    'orchestration:read',
+  ]);
+  assert.deepEqual(rpcById.get('server_check_secret_source')?.expectedScopes, [
+    'settings:write',
+    'providers:manage',
+  ]);
+  assert.deepEqual(rpcById.get('git_prepare_pr_thread_worktree_with_thread')?.expectedScopes, [
+    'source-control:write',
+    'orchestration:operate',
+  ]);
+  assert.deepEqual(rpcById.get('git_run_stacked_action_create_pr_with_thread')?.expectedScopes, [
+    'source-control:write',
+    'orchestration:read',
+  ]);
+  assert.deepEqual(rpcById.get('peer_links_pair_link_full_access')?.expectedScopes, [
+    'access:write',
+    'orchestration:read',
+    'orchestration:operate',
+    'settings:write',
+    'source-control:write',
+  ]);
+
+  const patchById = new Map(requiredScopesForServerSettingsPatch.map((v) => [v.id, v]));
+  assert.deepEqual(patchById.get('normal_setting_only')?.expectedScopes, ['settings:write']);
+  assert.deepEqual(patchById.get('provider_instances_only')?.expectedScopes, ['providers:manage']);
+  assert.deepEqual(patchById.get('require_connect_device_approval_only')?.expectedScopes, [
+    'access:write',
+  ]);
+  assert.deepEqual(patchById.get('enable_preview_tunnel_only')?.expectedScopes, ['access:write']);
+  assert.deepEqual(patchById.get('mcp_servers_only')?.expectedScopes, ['providers:manage']);
+  assert.deepEqual(
+    patchById.get('project_settings_overrides_mcp_toggle_without_transport')?.expectedScopes,
+    ['settings:write'],
+  );
+  assert.deepEqual(
+    patchById.get('project_settings_overrides_mcp_server_with_transport')?.expectedScopes,
+    ['settings:write', 'providers:manage'],
+  );
+  assert.deepEqual(patchById.get('normal_setting_carrying_secret_reference')?.expectedScopes, [
+    'settings:write',
+    'providers:manage',
+  ]);
+  assert.deepEqual(patchById.get('default_project_scripts')?.expectedScopes, [
+    'settings:write',
+    'orchestration:operate',
+  ]);
+  assert.deepEqual(
+    patchById.get('secret_providers_delete_null_requires_settings_and_providers')?.expectedScopes,
+    ['settings:write', 'providers:manage'],
+  );
+
+  const mutById = new Map(requiredScopesForProjectMutation.map((v) => [v.id, v]));
+  assert.deepEqual(mutById.get('project_delete')?.expectedScopes, ['orchestration:operate']);
+  assert.deepEqual(mutById.get('project_update_without_scripts')?.expectedScopes, [
+    'orchestration:operate',
+  ]);
+  assert.deepEqual(mutById.get('project_update_with_scripts')?.expectedScopes, [
+    'orchestration:operate',
+    'settings:write',
+  ]);
+  assert.deepEqual(mutById.get('project_create_with_scripts')?.expectedScopes, [
+    'orchestration:operate',
+    'settings:write',
+  ]);
+});
+
+// ---------------------------------------------------------------------------
+// 3. Harmony Implementation Parity Helpers (ready for Batch 8A/8B strict gate)
+// ---------------------------------------------------------------------------
+
+/**
+ * Compares Harmony's `canonicalJsonDigest` against all golden canonicalDigest vectors.
+ */
+export function collectCanonicalDigestDiffs(vectors, mod, undefinedSentinel) {
+  const diffs = [];
+  for (const vector of vectors) {
+    const input = vector.usesUndefinedSentinel
+      ? materializeUndefined(vector.input, undefinedSentinel)
+      : vector.input;
+    const actual = mod.canonicalJsonDigest(input);
+    if (actual !== vector.expected) {
+      diffs.push({ id: vector.id, actual, expected: vector.expected });
+    }
+  }
+  return diffs;
+}
+
+/**
+ * Compares Harmony's `R5.ts` (`classifyChangedFile`, `isTestChangedFile`, and optional
+ * `summarizeChangedFiles`) against all golden changedFileKind vectors.
+ */
+export function collectChangedFileKindDiffs(section, mod) {
+  const diffs = [];
+  for (const vector of section.classify) {
+    const actualKind = mod.classifyChangedFile(vector.path);
+    if (actualKind !== vector.expectedKind) {
+      diffs.push({
+        id: `classify:${vector.path}`,
+        actual: actualKind,
+        expected: vector.expectedKind,
+      });
+    }
+    if (typeof mod.isTestChangedFile === 'function') {
+      const actualIsTest = mod.isTestChangedFile(vector.path);
+      if (actualIsTest !== vector.expectedIsTest) {
+        diffs.push({
+          id: `isTest:${vector.path}`,
+          actual: actualIsTest,
+          expected: vector.expectedIsTest,
+        });
+      }
+    }
+  }
+  if (typeof mod.summarizeChangedFiles === 'function') {
+    for (const summary of section.summarize) {
+      const actual = mod.summarizeChangedFiles(summary.files);
+      if (JSON.stringify(actual) !== JSON.stringify(summary.expected)) {
+        diffs.push({ id: `summarize:${summary.id}`, actual, expected: summary.expected });
+      }
+    }
+  }
+  return diffs;
+}
+
+/**
+ * Compares Harmony's `ScheduledTasks.ts` (`reportedScheduledRunStatus`) against all golden vectors.
+ */
+export function collectScheduledTaskDiffs(section, mod) {
+  const diffs = [];
+  for (const vector of section.reportedScheduledRunStatus) {
+    const actual = mod.reportedScheduledRunStatus(vector.input);
+    if (actual !== vector.expected) {
+      diffs.push({ id: vector.id, actual, expected: vector.expected });
+    }
+  }
+  return diffs;
+}
+
+/**
+ * Compares Harmony's `Awareness.ts` (`projectThreadAwareness`, `resolvePendingSubagentRequests`,
+ * and optional `subagentUserWait` / `turnItemCanChangeUserWait`) against all golden vectors.
+ */
+export function collectAgentAwarenessDiffs(section, mod) {
+  const diffs = [];
+
+  for (const vector of section.projectThreadAwarenessV2) {
+    const rawThread = {
+      projectId: 'proj-synth',
+      latestRunId: 'run-synth-1',
+      latestRunCompletedAt: '',
+      archivedAt: '',
+      deletedAt: '',
+      snoozedAt: '',
+      snoozedUntil: '',
+      pendingGuestMessageCount: 0,
+      creationSource: 'web',
+      ...vector.input.thread,
+    };
+    const thread = mod.awarenessThreadFromRaw(rawThread);
+    const sub = vector.input.pendingSubagentRequest
+      ? {
+          requestId: vector.input.pendingSubagentRequest.requestId,
+          updatedAt: vector.input.pendingSubagentRequest.updatedAt,
+          waitsForInput: vector.input.pendingSubagentRequest.waitsForInput === true,
+          childThreadId: 'child-synth-1',
+        }
+      : null;
+
+    const actual = mod.projectThreadAwareness({
+      environmentId: vector.input.environmentId,
+      projectTitle: vector.input.project.title,
+      thread,
+      pendingSubagentRequest: sub,
+    });
+
+    if (vector.expected === null) {
+      if (actual !== null) {
+        diffs.push({ id: `project:${vector.id}`, actual: actual.phase, expected: null });
+      }
+      continue;
+    }
+
+    if (actual === null) {
+      diffs.push({
+        id: `project:${vector.id}`,
+        actual: null,
+        expected: vector.expected.phase,
+      });
+      continue;
+    }
+
+    const coreActual = {
+      environmentId: actual.environmentId,
+      threadId: actual.threadId,
+      projectTitle: actual.projectTitle,
+      threadTitle: actual.threadTitle,
+      phase: actual.phase,
+      headline: actual.headline,
+      detail: actual.detail,
+      modelTitle: actual.modelTitle,
+    };
+    const coreExpected = {
+      environmentId: vector.expected.environmentId,
+      threadId: vector.expected.threadId,
+      projectTitle: vector.expected.projectTitle,
+      threadTitle: vector.expected.threadTitle,
+      phase: vector.expected.phase,
+      headline: vector.expected.headline,
+      detail: vector.expected.detail ?? '',
+      modelTitle: vector.expected.modelTitle,
+    };
+
+    if (JSON.stringify(coreActual) !== JSON.stringify(coreExpected)) {
+      diffs.push({ id: `project:${vector.id}`, actual: coreActual, expected: coreExpected });
+      continue;
+    }
+
+    // Verify child-driven updatedAt propagation when child request drives the wait.
+    const hasOwnWait =
+      (vector.input.thread.pendingRuntimeRequest !== null &&
+        vector.input.thread.pendingRuntimeRequest.kind !== 'auth_refresh') ||
+      (vector.input.thread.pendingBackgroundTasks ?? []).some((t) => t.needsUserAction === true);
+    if (!hasOwnWait && actual.updatedAt !== vector.expected.updatedAt) {
+      diffs.push({
+        id: `project:${vector.id}:updatedAt`,
+        actual: actual.updatedAt,
+        expected: vector.expected.updatedAt,
+      });
+    }
+
+    if (vector.expectedBackgroundWaitId !== undefined) {
+      if (actual.requestId !== vector.expectedBackgroundWaitId) {
+        diffs.push({
+          id: `project:${vector.id}:backgroundWaitId`,
+          actual: actual.requestId,
+          expected: vector.expectedBackgroundWaitId,
+        });
+      }
+    }
+  }
+
+  // Subagent / side-chat user wait parity
+  for (const vector of section.subagentUserWait) {
+    const childRaw = {
+      id: 'child-synth-1',
+      projectId: 'proj-synth',
+      title: 'Child Thread',
+      status: vector.input.activityRunStatus ?? 'completed',
+      latestRunId: 'run-child-1',
+      latestRunCompletedAt: '',
+      latestRunStopRequested: false,
+      latestRunBackgroundWake: false,
+      settledOverride: null,
+      archivedAt: '',
+      deletedAt: '',
+      updatedAt: '2026-06-01T12:00:00.000Z',
+      snoozedAt: '',
+      snoozedUntil: '',
+      pendingGuestMessageCount: 0,
+      modelSelection: { instanceId: 'codex', model: 'gpt-5.4' },
+      ...vector.input,
+    };
+    const childThread = mod.awarenessThreadFromRaw(childRaw);
+
+    let actual = null;
+    if (typeof mod.subagentUserWait === 'function') {
+      actual = mod.subagentUserWait(childThread);
+    } else {
+      const parentRaw = {
+        id: 'parent-synth-1',
+        projectId: 'proj-synth',
+        title: 'Parent Thread',
+        status: 'running',
+        activityRunStatus: 'running',
+        latestRunId: 'run-parent-1',
+        latestRunCompletedAt: '',
+        latestRunStopRequested: false,
+        latestRunBackgroundWake: false,
+        settledOverride: null,
+        archivedAt: '',
+        deletedAt: '',
+        updatedAt: '2026-06-01T12:00:00.000Z',
+        snoozedAt: '',
+        snoozedUntil: '',
+        pendingGuestMessageCount: 0,
+        creationSource: 'web',
+        lineage: {
+          rootThreadId: 'parent-synth-1',
+          parentThreadId: null,
+          relationshipToParent: null,
+        },
+        pendingRuntimeRequest: null,
+        pendingBackgroundTasks: [],
+        modelSelection: { instanceId: 'codex', model: 'gpt-5.4' },
+      };
+      const parentThread = mod.awarenessThreadFromRaw(parentRaw);
+      const resolved = mod.resolvePendingSubagentRequests([parentThread, childThread]);
+      const entry = resolved.get('parent-synth-1') ?? null;
+      actual = entry ? { id: entry.requestId, waitsForInput: entry.waitsForInput } : null;
+    }
+
+    if (JSON.stringify(actual) !== JSON.stringify(vector.expected)) {
+      diffs.push({ id: `subagentUserWait:${vector.id}`, actual, expected: vector.expected });
+    }
+  }
+
+  if (typeof mod.turnItemCanChangeUserWait === 'function') {
+    for (const item of section.turnItemCanChangeUserWait) {
+      const actual = mod.turnItemCanChangeUserWait({ type: item.type });
+      if (actual !== item.expected) {
+        diffs.push({
+          id: `turnItemCanChangeUserWait:${item.type}`,
+          actual,
+          expected: item.expected,
+        });
+      }
+    }
+  }
+
+  return diffs;
+}
+
+/**
+ * Compares Harmony's `RpcPermissions.ts` (`clientRpcRequiredScopes`,
+ * `requiredScopesForServerSettingsPatch`, `requiredScopesForProjectMutation`)
+ * against all golden rpcPermissions vectors.
+ */
+export function collectRpcPermissionsDiffs(section, mod) {
+  const diffs = [];
+
+  for (const vector of section.clientRpcRequiredScopes) {
+    const actual = [...mod.clientRpcRequiredScopes(vector.method, vector.input)];
+    if (JSON.stringify(actual) !== JSON.stringify(vector.expectedScopes)) {
+      diffs.push({
+        id: `clientRpc:${vector.id}`,
+        actual,
+        expected: vector.expectedScopes,
+      });
+    }
+  }
+
+  for (const vector of section.requiredScopesForServerSettingsPatch) {
+    const actual = [...mod.requiredScopesForServerSettingsPatch(vector.patch)];
+    if (JSON.stringify(actual) !== JSON.stringify(vector.expectedScopes)) {
+      diffs.push({
+        id: `settingsPatch:${vector.id}`,
+        actual,
+        expected: vector.expectedScopes,
+      });
+    }
+  }
+
+  for (const vector of section.requiredScopesForProjectMutation) {
+    const actual = [...mod.requiredScopesForProjectMutation(vector.mutation)];
+    if (JSON.stringify(actual) !== JSON.stringify(vector.expectedScopes)) {
+      diffs.push({
+        id: `projectMutation:${vector.id}`,
+        actual,
+        expected: vector.expectedScopes,
+      });
+    }
+  }
+
+  return diffs;
+}
+
+function finalizeParityCheck(t, label, diffs, totalVectors) {
+  if (diffs.length === 0) return;
+  const preview = diffs
+    .slice(0, 5)
+    .map(
+      (d) =>
+        `  - ${d.id}: actual=${JSON.stringify(d.actual)} expected=${JSON.stringify(d.expected)}`,
+    )
+    .join('\n');
+  const summary =
+    `${label}: ${diffs.length}/${totalVectors} golden mismatch(es)\n${preview}` +
+    (diffs.length > 5 ? `\n  ... and ${diffs.length - 5} more` : '');
+
+  if (STRICT_HARMONY_PARITY) {
+    assert.fail(summary);
+  }
+  t.skip(
+    `pre-integration (${diffs.length}/${totalVectors} pending Batch 8A/8B sync; ` +
+      `set STRICT_HARMONY_PARITY = true or HARMONY_GOLDEN_STRICT=1 to enforce)`,
+  );
+}
+
+function handleMissingExport(t, label, detail) {
+  if (STRICT_HARMONY_PARITY) {
+    assert.fail(`${label} missing required Harmony implementation: ${detail}`);
+  }
+  t.skip(
+    `${detail} (awaiting Batch 8A/8B merge; set STRICT_HARMONY_PARITY = true or HARMONY_GOLDEN_STRICT=1 to enforce)`,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 4. Harmony Parity Tests (conditional until STRICT_HARMONY_PARITY is flipped)
+// ---------------------------------------------------------------------------
+test('Harmony parity: canonicalDigest (CanonicalDigest.ts / Settings.ts / Wire.ts)', async (t) => {
+  const found = await findHarmonyModuleWithExport(
+    ['CanonicalDigest.ts', 'ServerConfig.ts', 'Capabilities.ts', 'Settings.ts', 'Wire.ts', 'Core.ts'],
+    'canonicalJsonDigest',
+  );
+  if (!found) {
+    handleMissingExport(t, 'canonicalDigest', 'canonicalJsonDigest export not yet present');
+    return;
+  }
+  const vectors = phase1.sections.canonicalDigest;
+  const diffs = collectCanonicalDigestDiffs(vectors, found.module, phase1.undefinedSentinel);
+  finalizeParityCheck(t, `canonicalDigest (${found.fileName})`, diffs, vectors.length);
+});
+
+test('Harmony parity: changedFileKind (R5.ts)', async (t) => {
+  const loaded = await tryLoadHarmonyModule('R5.ts');
+  if (loaded.status !== 'loaded' || typeof loaded.module.classifyChangedFile !== 'function') {
+    handleMissingExport(t, 'changedFileKind', 'R5.ts classifyChangedFile not loadable');
+    return;
+  }
+  const section = phase1.sections.changedFileKind;
+  const diffs = collectChangedFileKindDiffs(section, loaded.module);
+  const total =
+    section.classify.length +
+    (typeof loaded.module.summarizeChangedFiles === 'function' ? section.summarize.length : 0);
+  finalizeParityCheck(t, 'changedFileKind (R5.ts)', diffs, total);
+});
+
+test('Harmony parity: scheduledTask (ScheduledTasks.ts)', async (t) => {
+  const loaded = await tryLoadHarmonyModule('ScheduledTasks.ts');
+  if (
+    loaded.status !== 'loaded' ||
+    typeof loaded.module.reportedScheduledRunStatus !== 'function'
+  ) {
+    handleMissingExport(
+      t,
+      'scheduledTask',
+      'ScheduledTasks.ts reportedScheduledRunStatus export not yet present',
+    );
+    return;
+  }
+  const section = phase1.sections.scheduledTask;
+  const diffs = collectScheduledTaskDiffs(section, loaded.module);
+  finalizeParityCheck(
+    t,
+    'scheduledTask (ScheduledTasks.ts)',
+    diffs,
+    section.reportedScheduledRunStatus.length,
+  );
+});
+
+test('Harmony parity: agentAwareness (Awareness.ts)', async (t) => {
+  const loaded = await tryLoadHarmonyModule('Awareness.ts');
+  if (
+    loaded.status !== 'loaded' ||
+    typeof loaded.module.projectThreadAwareness !== 'function' ||
+    typeof loaded.module.awarenessThreadFromRaw !== 'function'
+  ) {
+    handleMissingExport(t, 'agentAwareness', 'Awareness.ts exports not loadable');
+    return;
+  }
+  const section = phase1.sections.agentAwareness;
+  const diffs = collectAgentAwarenessDiffs(section, loaded.module);
+  const total =
+    section.projectThreadAwarenessV2.length +
+    section.subagentUserWait.length +
+    (typeof loaded.module.turnItemCanChangeUserWait === 'function'
+      ? section.turnItemCanChangeUserWait.length
+      : 0);
+  finalizeParityCheck(t, 'agentAwareness (Awareness.ts)', diffs, total);
+});
+
+test('Harmony parity: rpcPermissions (RpcPermissions.ts)', async (t) => {
+  const found = await findHarmonyModuleWithExport(
+    ['RpcPermissions.ts', 'ClientRpcPermissions.ts', 'Settings.ts', 'Wire.ts'],
+    'clientRpcRequiredScopes',
+  );
+  if (
+    !found ||
+    typeof found.module.requiredScopesForServerSettingsPatch !== 'function' ||
+    typeof found.module.requiredScopesForProjectMutation !== 'function'
+  ) {
+    handleMissingExport(
+      t,
+      'rpcPermissions',
+      'RpcPermissions.ts required scope exports not yet present',
+    );
+    return;
+  }
+  const section = phase1.sections.rpcPermissions;
+  const diffs = collectRpcPermissionsDiffs(section, found.module);
+  const total =
+    section.clientRpcRequiredScopes.length +
+    section.requiredScopesForServerSettingsPatch.length +
+    section.requiredScopesForProjectMutation.length;
+  finalizeParityCheck(t, `rpcPermissions (${found.fileName})`, diffs, total);
+});

@@ -122,3 +122,12 @@ export const localNotificationsUrl = data(compile(localNotificationsSource));
 const pushKitSource = (await readFile(new URL('../entry/src/main/ets/protocol/PushKit.ts', import.meta.url), 'utf8'))
   .replace("'./LocalNotifications'", JSON.stringify(localNotificationsUrl));
 export const pushKitUrl = data(compile(pushKitSource));
+
+const capabilitiesSource = (await readFile(new URL('../entry/src/main/ets/protocol/Capabilities.ts', import.meta.url), 'utf8'))
+  .replace("'./Wire'", JSON.stringify(wireUrl));
+export const capabilitiesUrl = data(compile(capabilitiesSource));
+
+const rpcPermissionsSource = (await readFile(new URL('../entry/src/main/ets/protocol/RpcPermissions.ts', import.meta.url), 'utf8'))
+  .replace("'./Wire'", JSON.stringify(wireUrl))
+  .replace("'./Capabilities'", JSON.stringify(capabilitiesUrl));
+export const rpcPermissionsUrl = data(compile(rpcPermissionsSource));

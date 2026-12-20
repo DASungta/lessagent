@@ -83,6 +83,12 @@ function createRelayHarness(src, allow, secret) {
     const sentToApp = [];
     const port = {
       onmessage: null,
+      closed: false,
+      closeCalls: 0,
+      close() {
+        this.closed = true;
+        this.closeCalls += 1;
+      },
       postMessage(data) {
         sentToApp.push(data);
       },
@@ -117,7 +123,7 @@ test('mcpAppRelayDocument emits strict sandbox, escapes attributes/scripts, and 
   const maliciousSecret = 'sec</script>&\u2028\u2029';
   const html = McpApp.mcpAppRelayDocument(maliciousSrc, maliciousAllow, maliciousSecret);
 
-  assert.ok(html.includes('<iframe id="app" sandbox="allow-scripts allow-forms" allow="'));
+  assert.ok(html.includes('<iframe id="app" sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer" allow="'));
   assert.equal(html.includes('allow-same-origin'), false);
   assert.equal(html.includes('allow-top-navigation'), false);
   assert.equal(html.includes('allow-popups'), false);
@@ -136,7 +142,8 @@ test('mcpAppRelayDocument emits strict sandbox, escapes attributes/scripts, and 
   const h = createRelayHarness(maliciousSrc, 'clipboard-write', maliciousSecret);
   assert.equal(h.frame.src, maliciousSrc);
   const srcIndex = h.eventsOrder.indexOf('frame:src');
-  assert.ok(srcIndex >= 2);
+  assert.ok(srcIndex >= 3);
+  assert.ok(h.eventsOrder.indexOf('window:pagehide') < srcIndex);
   assert.ok(h.eventsOrder.indexOf('frame:load') < srcIndex);
   assert.ok(h.eventsOrder.indexOf('window:message') < srcIndex);
 });
@@ -186,18 +193,25 @@ test('relay enforces MessagePort handshake, alive-probe liveness, 256 cap, activ
   const h = createRelayHarness('https://host.test/app.html', 'clipboard-write', secret);
   const port = h.createMockPort();
 
-  // Valid handshake binds port and notifies host via outer control discriminator
+  // Valid handshake binds port and notifies host via outer control discriminator with receivedProof
   h.dispatchWindowMessage({
     source: h.frameContentWindow,
-    data: { t3: McpApp.MCP_APP_DOCUMENT_MESSAGE },
+    data: { t3: McpApp.MCP_APP_DOCUMENT_MESSAGE, proof: 'proof-token-1' },
     ports: [port]
   });
   assert.equal(h.hostPosts.length, 1);
   const rawLinked = JSON.parse(h.hostPosts[0]);
   assert.equal(rawLinked.control, 'linked');
   assert.equal(rawLinked.message, undefined);
+  assert.equal(rawLinked.receivedProof, 'proof-token-1');
   const linkedEnv = McpApp.parseMcpAppRelayEnvelope(h.hostPosts[0], secret, 2, 2);
-  assert.deepEqual(linkedEnv, { kind: 'control', control: 'linked', linked: true, active: false });
+  assert.deepEqual(linkedEnv, {
+    kind: 'control',
+    control: 'linked',
+    linked: true,
+    receivedProof: 'proof-token-1',
+    active: false
+  });
 
   // First load reports frame_loaded with linked: true via outer control discriminator
   h.dispatchFrameLoad();
