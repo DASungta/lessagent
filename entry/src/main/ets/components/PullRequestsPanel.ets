@@ -1008,10 +1008,12 @@ export struct PullRequestsPanel {
       this.lineStart = -1;
       this.lineEnd = -1;
     }
+    this.patchFiles = []; this.diffError = '';
+    this.selectedFile = ''; this.selectedHunk = '';
+    this.lineStart = -1; this.lineEnd = -1;
     if (!autoRefresh || isDifferentPr) {
-      this.detail = undefined; this.activity = undefined; this.patchFiles = []; this.diffError = '';
+      this.detail = undefined; this.activity = undefined;
       this.invalidateAboutWorkflowRuns();
-      this.selectedFile = ''; this.selectedHunk = '';
       this.error = ''; this.notice = '';
       this.guide = undefined; this.guideError = ''; this.guideBusy = false; this.activityError = '';
       this.liveChecks = []; this.liveChecksState = '';
@@ -2215,6 +2217,10 @@ export struct PullRequestsPanel {
 
   private addLineDraft(hunk: DiffHunk): void {
     if (!this.lineComment.trim() || this.lineStart < 0) return;
+    if (this.readingDetail) {
+      this.error = 'PR 差异正在刷新，请等待最新提交加载完成后再添加行内评论。';
+      return;
+    }
     const currentHead = (this.reviewedHeadSha || this.detail?.headSha || '').trim();
     if (!currentHead) {
       this.error = '当前 PR 缺少提交 SHA，请先刷新核对最新提交后再操作。';

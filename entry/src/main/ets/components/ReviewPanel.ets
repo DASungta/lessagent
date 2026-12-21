@@ -496,20 +496,6 @@ export struct ReviewPanel {
     this.activeTargetKey = nextKey;
     if (!connection || !this.cwd) { this.error = '当前会话没有工作目录'; return; }
     if (this.mode === 'branch-range' && !this.baseRef.trim()) { this.error = '请输入对比分支'; return; }
-    const previousSelectedPath = preserveSelection ? this.selectedPath : '';
-    const previousSelectedRepoKey = preserveSelection ? this.selectedFileRepoKey : '';
-    const previousSelectedHunk = preserveSelection ? this.selectedHunk : '';
-    const previousStart = preserveSelection ? this.start : -1;
-    const previousEnd = preserveSelection ? this.end : -1;
-    const previousFileFingerprint = preserveSelection
-      ? (this.selectionFileFingerprint || this.fileFingerprintFor(previousSelectedPath, previousSelectedRepoKey))
-      : '';
-    const previousHunkObj = preserveSelection && previousSelectedPath && previousSelectedHunk
-      ? this.currentHunk()
-      : undefined;
-    const previousRowsSignature = preserveSelection
-      ? (this.selectionSnapshotText || this.selectedRowsSignature(previousHunkObj, previousStart, previousEnd))
-      : '';
     this.loading = true; this.error = '';
     if (!preserveSelection) {
       this.selectedPath = ''; this.selectedFileRepoKey = '';
@@ -526,19 +512,33 @@ export struct ReviewPanel {
         this.syncVcsSummarySubscriptions([this.cwd]);
         const preview = await this.fetchPreviewWithCompletion(connection, this.cwd, effectiveBaseRef, this.mode, gen);
         if (gen !== this.loadGeneration) return;
+        const liveSelectedPath = preserveSelection ? this.selectedPath : '';
+        const liveSelectedRepoKey = preserveSelection ? this.selectedFileRepoKey : '';
+        const liveSelectedHunk = preserveSelection ? this.selectedHunk : '';
+        const liveStart = preserveSelection ? this.start : -1;
+        const liveEnd = preserveSelection ? this.end : -1;
+        const liveFileFingerprint = preserveSelection && liveSelectedPath
+          ? (this.selectionFileFingerprint || this.fileFingerprintFor(liveSelectedPath, liveSelectedRepoKey))
+          : '';
+        const liveHunkObj = preserveSelection && liveSelectedPath && liveSelectedHunk
+          ? this.currentHunk()
+          : undefined;
+        const liveRowsSignature = preserveSelection && liveSelectedPath && liveStart >= 0
+          ? (this.selectionSnapshotText || this.selectedRowsSignature(liveHunkObj, liveStart, liveEnd))
+          : '';
         this.sources = preview.sources;
         this.sourceIndex = 0;
         this.activeTargetKey = this.currentTargetKey();
         this.files = preview.sources.length ? this.parseSourceWithCache(this.cwd, preview.sources[0]) : [];
-        if (preserveSelection && previousSelectedPath) {
+        if (preserveSelection && liveSelectedPath) {
           this.reconcileSelectionAfterAutoRefresh(
-            previousSelectedPath,
-            previousSelectedRepoKey,
-            previousSelectedHunk,
-            previousStart,
-            previousEnd,
-            previousFileFingerprint,
-            previousRowsSignature
+            liveSelectedPath,
+            liveSelectedRepoKey,
+            liveSelectedHunk,
+            liveStart,
+            liveEnd,
+            liveFileFingerprint,
+            liveRowsSignature
           );
         }
         if (preview.incomplete) this.error = '部分 Diff 无法读取；已显示可用文件';
@@ -587,6 +587,20 @@ export struct ReviewPanel {
         }
       }
       if (gen !== this.loadGeneration) return;
+      const liveSelectedPath = preserveSelection ? this.selectedPath : '';
+      const liveSelectedRepoKey = preserveSelection ? this.selectedFileRepoKey : '';
+      const liveSelectedHunk = preserveSelection ? this.selectedHunk : '';
+      const liveStart = preserveSelection ? this.start : -1;
+      const liveEnd = preserveSelection ? this.end : -1;
+      const liveFileFingerprint = preserveSelection && liveSelectedPath
+        ? (this.selectionFileFingerprint || this.fileFingerprintFor(liveSelectedPath, liveSelectedRepoKey))
+        : '';
+      const liveHunkObj = preserveSelection && liveSelectedPath && liveSelectedHunk
+        ? this.currentHunk()
+        : undefined;
+      const liveRowsSignature = preserveSelection && liveSelectedPath && liveStart >= 0
+        ? (this.selectionSnapshotText || this.selectedRowsSignature(liveHunkObj, liveStart, liveEnd))
+        : '';
       this.repoGroups = groups;
       if (this.selectedRepoKey && !groups.some((g: RepoReviewGroup) => g.key === this.selectedRepoKey)) {
         this.selectedRepoKey = '';
@@ -599,15 +613,15 @@ export struct ReviewPanel {
         for (const f of g.files) flat.push(f);
       }
       this.files = flat;
-      if (preserveSelection && previousSelectedPath) {
+      if (preserveSelection && liveSelectedPath) {
         this.reconcileSelectionAfterAutoRefresh(
-          previousSelectedPath,
-          previousSelectedRepoKey,
-          previousSelectedHunk,
-          previousStart,
-          previousEnd,
-          previousFileFingerprint,
-          previousRowsSignature
+          liveSelectedPath,
+          liveSelectedRepoKey,
+          liveSelectedHunk,
+          liveStart,
+          liveEnd,
+          liveFileFingerprint,
+          liveRowsSignature
         );
       }
       if (anyIncomplete) this.error = '部分仓库 Diff 无法读取；已显示可用文件';

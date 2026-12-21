@@ -710,6 +710,11 @@ test('Phase 2 R1 H1: ReviewPanel skips offline VCS watch without throwing and re
   });
   await wait(15);
   assert.equal(previewCalls, beforeStale, 'stale generation VCS callback must be ignored');
+  // Verify Index.ets binds ReviewPanel.connectionKey to reactive @State scheduledConnectionKey (H1)
+  const indexSource = await readFile(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
+  assert.match(indexSource, /@State\s+scheduledConnectionKey:\s*string/);
+  assert.match(indexSource, /ReviewPanel\(\{\s*connection:\s*client,\s*\n\s*connectionKey:\s*this\.scheduledConnectionKey,/);
+  assert.match(indexSource, /this\.scheduledConnectionKey\s*=\s*this\.selectedLocalId\s*\+\s*':'\s*\+\s*client\.generationValue\(\)\s*\+\s*':'\s*\+\s*\n?\s*String\(client\.ready\)/);
   panel.aboutToDisappear();
   assert.equal(unsubCalls, 2);
 });
@@ -835,6 +840,71 @@ test('Phase 2 R1 H2: ReviewPanel auto-refresh guards shrunk hunks, changed lines
   assert.equal(panel.comment, 'Discuss f', 'disappeared file must not wipe unsaved comment');
   assert.equal(panel.pendingCommentId, draftId2);
   assert.equal(panel.commenting, true);
+
+  // Scenario 4 (R2 H2): switching a.ts -> b.ts while load(true) is pending must validate b.ts against b.ts's own snapshot
+  const makeTwoFileDiff = (aLine, bLine) => [
+    'diff --git a/src/a.ts b/src/a.ts',
+    '--- a/src/a.ts',
+    '+++ b/src/a.ts',
+    '@@ -1,2 +1,2 @@',
+    ' const x = 1;',
+    aLine,
+    'diff --git a/src/b.ts b/src/b.ts',
+    '--- a/src/b.ts',
+    '+++ b/src/b.ts',
+    '@@ -1,2 +1,2 @@',
+    ' const y = 1;',
+    bLine
+  ].join('\n');
+  let holdPreview = false;
+  let releasePreview = null;
+  let nextTwoDiff = makeTwoFileDiff('+return true;', '+return false;');
+  let nextTwoStats = [
+    { path: 'src/a.ts', additions: 1, deletions: 0, fingerprint: 'fp-A' },
+    { path: 'src/b.ts', additions: 1, deletions: 0, fingerprint: 'fp-B-OLD' }
+  ];
+  panel.connection.reviewDiffPreview = async () => {
+    if (holdPreview) {
+      await new Promise((r) => { releasePreview = r; });
+    }
+    return {
+      incomplete: false,
+      sources: [{
+        id: 'working-tree', kind: 'working-tree', title: 'Working Tree',
+        commitSubject: '', baseRef: 'HEAD', headRef: '',
+        diff: nextTwoDiff, diffHash: nextTwoStats[1].fingerprint, truncated: false,
+        files: nextTwoStats
+      }]
+    };
+  };
+  await panel.load(false);
+  panel.selectedPath = 'src/a.ts';
+  panel.pickRow(panel.currentEntry().file.hunks[0], 1); // +return true; in a.ts
+
+  // Start auto-refresh and hold response
+  holdPreview = true;
+  nextTwoDiff = makeTwoFileDiff('+return true;', '+return true;'); // b.ts changed +return false -> +return true
+  nextTwoStats = [
+    { path: 'src/a.ts', additions: 1, deletions: 0, fingerprint: 'fp-A' },
+    { path: 'src/b.ts', additions: 1, deletions: 0, fingerprint: 'fp-B-NEW' }
+  ];
+  const pendingLoad = panel.load(true);
+  await wait(10);
+
+  // Switch to b.ts during pending refresh, pick +return false;, type comment
+  panel.selectedPath = 'src/b.ts';
+  panel.clearCommentDraft();
+  panel.pickRow(panel.currentEntry().file.hunks[0], 1);
+  panel.openCommentEditor();
+  panel.comment = 'Why return false?';
+
+  // Resolve refresh -> b.ts changed from fp-B-OLD (+return false;) to fp-B-NEW (+return true;)
+  releasePreview();
+  await pendingLoad;
+  assert.equal(panel.start, -1, 'b.ts selection must be invalidated using b.ts live snapshot, not stale a.ts snapshot');
+  await panel.submitComment(panel.currentEntry().file.hunks[0]);
+  assert.equal(composed.length, 0, 'must never compose comment for b.ts against mutated +return true; line');
+  assert.equal(panel.comment, 'Why return false?', 'unsaved b.ts comment draft must be preserved');
   panel.aboutToDisappear();
 });
 
@@ -950,5 +1020,57 @@ test('Phase 2 R1 H3: PullRequestsPanel auto-refresh preserves editTitle/editBody
   assert.equal(panel.editTitle, 'MidFlightTitle');
   assert.equal(panel.editBody, 'MidFlightBody');
   assert.equal(panel.reviewedHeadSha, 'sha-3');
+
+  // Case 3 (R2 N1): while auto-refresh detail returns new sha-4 and pullRequestDiff is STILL pending,
+  // old patchFiles must be cleared and addLineDraft must refuse to bind old diff lines to sha-4.
+  holdDetail = false;
+  let holdDiff = false;
+  let releaseDiff = null;
+  let activePrPatch = [
+    'diff --git a/src/c.ts b/src/c.ts',
+    '--- a/src/c.ts',
+    '+++ b/src/c.ts',
+    '@@ -1,1 +1,1 @@',
+    '+dangerousCall();'
+  ].join('\n');
+  panel.connection.pullRequestDiff = async () => {
+    if (holdDiff) {
+      await new Promise((r) => { releaseDiff = r; });
+    }
+    return { patch: activePrPatch, truncated: false, nextCursor: null };
+  };
+  await panel.open(panel.selected, panel.detailConnection, undefined, false);
+  assert.equal(panel.patchFiles.length, 1);
+  const oldHunk = panel.patchFiles[0].hunks[0];
+  panel.selectedFile = 'src/c.ts';
+  panel.editing = true;
+  panel.editDirty = true;
+  panel.editTitle = 'KeepTitleDuringDiffLoad';
+  panel.editBody = 'KeepBodyDuringDiffLoad';
+
+  // Trigger auto-refresh to sha-4 with diff held pending
+  serverHead = 'sha-4';
+  holdDiff = true;
+  activePrPatch = activePrPatch.replace('+dangerousCall();', '+unrelatedCall();');
+  const pendingAuto = panel.open(panel.selected, panel.detailConnection, undefined, true);
+  await wait(15);
+  // Detail arrived (reviewedHeadSha = sha-4), diff still pending
+  assert.equal(panel.reviewedHeadSha, 'sha-4');
+  assert.equal(panel.patchFiles.length, 0, 'old patchFiles must be cleared before new diff arrives');
+  assert.equal(panel.selectedFile, '', 'old selectedFile must be cleared before new diff arrives');
+  panel.lineStart = 0;
+  panel.lineEnd = 0;
+  panel.lineComment = 'Reviewing dangerousCall';
+  panel.drafts = [];
+  panel.addLineDraft(oldHunk);
+  assert.equal(panel.drafts.length, 0, 'must refuse adding line draft against old hunk while new diff is in flight');
+  assert.equal(panel.editTitle, 'KeepTitleDuringDiffLoad', 'title edit stays preserved during auto-refresh');
+  assert.equal(panel.editBody, 'KeepBodyDuringDiffLoad', 'body edit stays preserved during auto-refresh');
+
+  releaseDiff();
+  await pendingAuto;
+  assert.equal(panel.patchFiles.length, 1);
+  assert.equal(panel.editTitle, 'KeepTitleDuringDiffLoad');
+  assert.equal(panel.editBody, 'KeepBodyDuringDiffLoad');
   panel.aboutToDisappear();
 });

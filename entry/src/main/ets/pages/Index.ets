@@ -13519,7 +13519,7 @@ struct Index {
                   onOpenLink: (url: string) => { void this.openLink(url, this.filesOverrideCwd || this.currentWorkspace()); } })
               } else if (this.page === 'review') {
                 ReviewPanel({ connection: client,
-                  connectionKey: (client.ready ? '1:' : '0:') + String(client.generationValue()),
+                  connectionKey: this.scheduledConnectionKey,
                   cwd: this.currentWorkspace(), threadId: this.threadId,
                   projectId: this.projectId,
                   worktreePath: this.draftMode ? this.draftWorkspace.worktreePath : client.threadWorktreePath(),
