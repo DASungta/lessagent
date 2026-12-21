@@ -112,6 +112,7 @@ export class CloudEnvironmentTransport {
       }
       throw error as Error;
     }
+    this.assertActive();
     const row = record(result.value);
     const accessToken = text(row.access_token);
     const expiresIn = row.expires_in as number;
@@ -127,6 +128,7 @@ export class CloudEnvironmentTransport {
       expiresAt: Date.now() + expiresIn * 1000,
       thumbprint
     };
+    this.assertActive();
     await this.store.save(token);
     return cloudEnvironmentToken(token as Object);
   }

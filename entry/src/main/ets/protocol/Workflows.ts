@@ -57,6 +57,19 @@ export interface WorkflowRunSubject {
   url: string | null;
 }
 
+export interface WorkflowRunProgressStep {
+  name: string;
+  kind: string;
+  status: string;
+  startedAt: string;
+}
+
+export interface WorkflowRunProgress {
+  done: number;
+  failed: number;
+  step: WorkflowRunProgressStep | null;
+}
+
 export interface WorkflowRun {
   runId: string;
   workflow: string;
@@ -72,6 +85,7 @@ export interface WorkflowRun {
   parentStep: string | null;
   tags?: string[];
   subject?: WorkflowRunSubject;
+  progress?: WorkflowRunProgress;
   startedAt: string;
   updatedAt: string;
   endedAt: string | null;
@@ -130,11 +144,17 @@ export interface WorkflowCounts {
   total: number;
 }
 
+export interface WorkflowRunsUnlisted {
+  runs: number;
+  questions: number;
+}
+
 export interface WorkflowRunsSnapshot {
   workflows: WorkflowSummary[];
   runs: WorkflowRun[];
   questions: WorkflowQuestion[];
   definition?: WorkflowDefinitionState;
+  unlisted?: WorkflowRunsUnlisted;
 }
 
 export interface WorkflowClosedQuestion {
@@ -148,6 +168,7 @@ export interface WorkflowRunsChange {
   removed: string[];
   questions: WorkflowQuestion[];
   closed: WorkflowClosedQuestion[];
+  unlisted?: WorkflowRunsUnlisted;
 }
 
 export type WorkflowRunsUpdate = WorkflowRunsSnapshot | WorkflowRunsChange;
@@ -162,6 +183,8 @@ export interface WorkflowRunDetail {
   run: WorkflowRun;
   steps: WorkflowStep[];
   references: WorkflowRunReference[];
+  questions: WorkflowQuestion[];
+  children: WorkflowRun[];
 }
 
 export interface WorkflowRunsAboutResult {
@@ -619,6 +642,43 @@ function parseOptionalSubject(raw: Object | undefined): WorkflowRunSubject | und
   }
 }
 
+function parseWorkflowRunProgressStep(raw: Object | undefined): WorkflowRunProgressStep | null {
+  const row = optionalRecord(raw);
+  if (!row) return null;
+  const name = nonEmptyStringOrNull(row.name);
+  const kind = trimmedNonEmpty(row.kind);
+  const status = trimmedNonEmpty(row.status);
+  const startedAt = trimmedNonEmpty(row.startedAt);
+  if (name === null || kind === null || status === null || startedAt === null) {
+    return null;
+  }
+  return { name, kind, status, startedAt };
+}
+
+function parseOptionalProgress(raw: Object | undefined): WorkflowRunProgress | undefined {
+  const row = optionalRecord(raw);
+  if (!row) return undefined;
+  if (typeof row.done !== 'number' || !Number.isFinite(row.done) || row.done < 0) return undefined;
+  if (typeof row.failed !== 'number' || !Number.isFinite(row.failed) || row.failed < 0) return undefined;
+  return {
+    done: Math.floor(row.done),
+    failed: Math.floor(row.failed),
+    step: parseWorkflowRunProgressStep(row.step)
+  };
+}
+
+function parseOptionalUnlisted(raw: Object | undefined): WorkflowRunsUnlisted | undefined {
+  const row = optionalRecord(raw);
+  if (!row) return undefined;
+  const hasRuns = typeof row.runs === 'number' && Number.isFinite(row.runs) && row.runs >= 0;
+  const hasQuestions = typeof row.questions === 'number' && Number.isFinite(row.questions) && row.questions >= 0;
+  if (!hasRuns && !hasQuestions) return undefined;
+  return {
+    runs: hasRuns ? Math.floor(row.runs as number) : 0,
+    questions: hasQuestions ? Math.floor(row.questions as number) : 0
+  };
+}
+
 function parseStringList(raw: Object | undefined): string[] {
   if (!Array.isArray(raw)) return [];
   const items: string[] = [];
@@ -662,6 +722,10 @@ function parseWorkflowRun(raw: Object): WorkflowRun {
   const subject = parseOptionalSubject(row.subject);
   if (subject !== undefined) {
     run.subject = subject;
+  }
+  const progress = parseOptionalProgress(row.progress);
+  if (progress !== undefined) {
+    run.progress = progress;
   }
   return run;
 }
@@ -795,6 +859,10 @@ export function parseWorkflowRunsSnapshot(raw: Object): WorkflowRunsSnapshot {
   if (definition !== undefined) {
     snapshot.definition = definition;
   }
+  const unlisted = parseOptionalUnlisted(root.unlisted);
+  if (unlisted !== undefined) {
+    snapshot.unlisted = unlisted;
+  }
   return snapshot;
 }
 
@@ -807,13 +875,18 @@ export function parseWorkflowRunsUpdate(raw: Object): WorkflowRunsUpdate {
       const id = removedRaw[i];
       if (id.length > 0) removed.push(id);
     }
-    return {
+    const change: WorkflowRunsChange = {
       _tag: 'changed',
       runs: compactArray(root.runs, parseWorkflowRun),
       removed,
       questions: compactArray(root.questions, parseWorkflowQuestion),
       closed: compactArray(root.closed, parseClosedQuestion)
     };
+    const unlisted = parseOptionalUnlisted(root.unlisted);
+    if (unlisted !== undefined) {
+      change.unlisted = unlisted;
+    }
+    return change;
   }
   if (root._tag !== undefined) {
     throw new Error('不支持的工作流更新类型');
@@ -852,6 +925,10 @@ function mergeByKey<A>(
   return Array.from(fresh.values()).concat(kept);
 }
 
+function byText(left: string, right: string): number {
+  return left === right ? 0 : (left < right ? -1 : 1);
+}
+
 export function applyWorkflowRunsUpdate(
   snapshot: WorkflowRunsSnapshot | undefined,
   update: WorkflowRunsUpdate
@@ -869,6 +946,7 @@ export function applyWorkflowRunsUpdate(
   runs.sort((left: WorkflowRun, right: WorkflowRun): number =>
     left.startedAt === right.startedAt ? 0 : (left.startedAt < right.startedAt ? 1 : -1)
   );
+  // Questions are closed solely via explicit `update.closed`, never inferred from bounded `runs`/`removed`.
   const closedKeys: string[] = [];
   for (let i = 0; i < update.closed.length; i += 1) {
     closedKeys.push(workflowQuestionKey(update.closed[i].runId, update.closed[i].name));
@@ -880,7 +958,9 @@ export function applyWorkflowRunsUpdate(
     (question: WorkflowQuestion): string => workflowQuestionKey(question.runId, question.name)
   );
   questions.sort((left: WorkflowQuestion, right: WorkflowQuestion): number =>
-    left.askedAt === right.askedAt ? 0 : (left.askedAt < right.askedAt ? -1 : 1)
+    byText(left.askedAt, right.askedAt) ||
+    byText(left.runId, right.runId) ||
+    byText(left.name, right.name)
   );
   const next: WorkflowRunsSnapshot = {
     workflows: base.workflows,
@@ -889,6 +969,10 @@ export function applyWorkflowRunsUpdate(
   };
   if (base.definition !== undefined) {
     next.definition = base.definition;
+  }
+  // Upstream WorkflowEngine sends current `unlisted` on every changed frame and omits it when 0.
+  if (update.unlisted !== undefined) {
+    next.unlisted = update.unlisted;
   }
   return next;
 }
@@ -907,8 +991,97 @@ export function parseWorkflowRunDetail(raw: Object): WorkflowRunDetail {
   return {
     run: parseWorkflowRun(root.run),
     steps: compactArray(root.steps, parseWorkflowStep),
-    references: compactArray(root.references, parseWorkflowRunReference)
+    references: compactArray(root.references, parseWorkflowRunReference),
+    questions: compactArray(root.questions, parseWorkflowQuestion),
+    children: compactArray(root.children, parseWorkflowRun)
   };
+}
+
+export function withWorkflowRun(
+  snapshot: WorkflowRunsSnapshot,
+  detail: WorkflowRunDetail | null | undefined
+): WorkflowRunsSnapshot {
+  if (detail === null || detail === undefined ||
+    snapshot.runs.some((run: WorkflowRun) => run.runId === detail.run.runId)) {
+    return snapshot;
+  }
+  const detailQuestions = Array.isArray(detail.questions) ? detail.questions : [];
+  const existingKeys = new Set<string>();
+  for (let i = 0; i < snapshot.questions.length; i += 1) {
+    existingKeys.add(workflowQuestionKey(snapshot.questions[i].runId, snapshot.questions[i].name));
+  }
+  const addedQuestions: WorkflowQuestion[] = [];
+  for (let i = 0; i < detailQuestions.length; i += 1) {
+    const q = detailQuestions[i];
+    const key = workflowQuestionKey(q.runId, q.name);
+    if (!existingKeys.has(key)) {
+      existingKeys.add(key);
+      addedQuestions.push(q);
+    }
+  }
+  const next: WorkflowRunsSnapshot = {
+    workflows: snapshot.workflows,
+    runs: snapshot.runs.concat([detail.run]),
+    questions: snapshot.questions.concat(addedQuestions)
+  };
+  if (snapshot.definition !== undefined) {
+    next.definition = snapshot.definition;
+  }
+  if (snapshot.unlisted !== undefined) {
+    next.unlisted = snapshot.unlisted;
+  }
+  return next;
+}
+
+export function workflowRunChildren(
+  node: WorkflowRunNode,
+  detail: WorkflowRunDetail | null | undefined
+): WorkflowRun[] {
+  const byId = new Map<string, WorkflowRun>();
+  if (detail !== null && detail !== undefined && Array.isArray(detail.children)) {
+    for (let i = 0; i < detail.children.length; i += 1) {
+      byId.set(detail.children[i].runId, detail.children[i]);
+    }
+  }
+  for (let i = 0; i < node.children.length; i += 1) {
+    byId.set(node.children[i].run.runId, node.children[i].run);
+  }
+  return Array.from(byId.values());
+}
+
+export function hasUnlistedWorkflowItems(unlisted: WorkflowRunsUnlisted | undefined): boolean {
+  return unlisted !== undefined && (unlisted.runs > 0 || unlisted.questions > 0);
+}
+
+export function workflowUnlistedNotice(unlisted: WorkflowRunsUnlisted | undefined): string {
+  if (unlisted === undefined || (unlisted.runs <= 0 && unlisted.questions <= 0)) {
+    return '';
+  }
+  if (unlisted.runs > 0 && unlisted.questions > 0) {
+    return '当前仅展示最近有界列表，另有 ' + String(unlisted.runs) + ' 个待处理运行（' +
+      String(unlisted.questions) + ' 个未回答提问）超出列表上限。';
+  }
+  if (unlisted.runs > 0) {
+    return '当前仅展示最近有界列表，另有 ' + String(unlisted.runs) + ' 个待处理运行超出列表上限。';
+  }
+  return '当前仅展示最近有界列表，另有 ' + String(unlisted.questions) + ' 个未回答提问超出列表上限。';
+}
+
+export function workflowRunProgressSummary(progress: WorkflowRunProgress | undefined): string {
+  if (progress === undefined) return '';
+  const parts: string[] = [];
+  if (progress.done > 0) {
+    parts.push('已完成 ' + String(progress.done) + ' 步');
+  }
+  if (progress.failed > 0) {
+    parts.push('失败 ' + String(progress.failed) + ' 步');
+  }
+  if (progress.step !== null) {
+    const stepName = progress.step.name.replace(/[-_]/g, ' ').trim() || progress.step.name;
+    const prefix = progress.step.status === 'running' ? '当前：' : '最近：';
+    parts.push(prefix + stepName);
+  }
+  return parts.join(' · ');
 }
 
 export function parseWorkflowRunsAbout(raw: Object): WorkflowRunsAboutResult {

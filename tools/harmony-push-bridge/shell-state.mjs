@@ -50,6 +50,8 @@ export class BridgeShellState {
     this.resumeCursor = -1;
     this.hasSnapshot = false;
     this.liveSynced = false;
+    this.waitingForResume = false;
+    this.receivedAuthoritativeSnapshot = false;
   }
 
   getThreadMeta(threadId) {
@@ -60,6 +62,8 @@ export class BridgeShellState {
     if (this.cursor >= 0) this.resumeCursor = this.cursor;
     this.cursor = -1;
     this.liveSynced = false;
+    this.waitingForResume = this.resumeCursor >= 0;
+    this.receivedAuthoritativeSnapshot = false;
   }
 
   clear() {
@@ -71,6 +75,8 @@ export class BridgeShellState {
     this.resumeCursor = -1;
     this.hasSnapshot = false;
     this.liveSynced = false;
+    this.waitingForResume = false;
+    this.receivedAuthoritativeSnapshot = false;
   }
 
   apply(frame) {
@@ -78,7 +84,20 @@ export class BridgeShellState {
     if (!item || typeof item.kind !== 'string') return { kind: 'ignored' };
 
     if (item.kind === 'synchronized') {
+      const wasWaiting = this.waitingForResume;
+      this.waitingForResume = false;
+      const floor = this.cursor >= 0 ? this.cursor : this.resumeCursor;
       if (this.cursor < 0 && this.resumeCursor >= 0) this.cursor = this.resumeCursor;
+      if (
+        wasWaiting &&
+        !this.receivedAuthoritativeSnapshot &&
+        typeof item.throughSequence === 'number' &&
+        Number.isSafeInteger(item.throughSequence) &&
+        item.throughSequence > floor
+      ) {
+        this.cursor = item.throughSequence;
+        this.resumeCursor = item.throughSequence;
+      }
       const wasSynced = this.liveSynced;
       if (this.hasSnapshot) this.liveSynced = true;
       return { kind: 'synchronized', becameLiveSynced: !wasSynced && this.liveSynced };
@@ -136,6 +155,8 @@ export class BridgeShellState {
       }
       this.cursor = seq;
       this.resumeCursor = seq;
+      this.waitingForResume = false;
+      this.receivedAuthoritativeSnapshot = true;
       this.hasSnapshot = true;
       this.liveSynced = true;
       return { kind: 'snapshot', sequence: seq };

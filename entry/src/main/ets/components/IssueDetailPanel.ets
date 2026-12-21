@@ -703,10 +703,10 @@ export struct IssueDetailPanel {
       this.localId,
       this.environmentId,
       this.projectId,
-      this.tracker,
-      this.host,
-      this.scope,
-      this.issueKey
+      this.tracker.trim().toLowerCase(),
+      this.host.trim().toLowerCase(),
+      this.scope.trim().toLowerCase(),
+      this.issueKey.trim().toLowerCase()
     ]);
   }
 
@@ -884,14 +884,20 @@ export struct IssueDetailPanel {
           (livePrincipal.length > 0 || provenance.sessionRef === client.sessionAccess);
       }
     }
+    const normalizedTracker = this.tracker.trim().toLowerCase();
+    const normalizedScope = this.scope.trim().toLowerCase();
+    const normalizedKey = this.issueKey.trim().toLowerCase();
+    const candidateTracker = candidate !== undefined ? candidate.tracker.trim().toLowerCase() : '';
+    const candidateScope = candidate !== undefined ? candidate.scope.trim().toLowerCase() : '';
+    const candidateKey = candidate !== undefined ? candidate.key.trim().toLowerCase() : '';
     if (
       canReadNow &&
       provenanceMatches &&
       candidate !== undefined &&
       candidate.projectId === this.projectId &&
-      candidate.tracker === this.tracker &&
-      candidate.scope === this.scope &&
-      candidate.key === this.issueKey &&
+      candidateTracker === normalizedTracker &&
+      candidateScope === normalizedScope &&
+      candidateKey === normalizedKey &&
       hostMatches &&
       envMatches
     ) {
@@ -1710,8 +1716,8 @@ export struct IssueDetailPanel {
       this.accessRevokedReason = '';
       this.detail = fetched;
       this.error = '';
-      if (fetched.commentsCursor === null || fetched.commentsCursor.length === 0) {
-        // Upstream defines commentsCursor: null as the complete conversation; drop older pages and invalidate in-flight paging.
+      if (fetched.commentsUnavailable === true || fetched.commentsCursor === null || fetched.commentsCursor.length === 0) {
+        // Upstream defines commentsCursor: null (or commentsUnavailable: true) as non-pageable; drop older pages and invalidate in-flight paging.
         this.loadedOlderComments = [];
         this.olderCommentsAnchorId = '';
         this.olderCommentsSeq += 1;
@@ -3196,6 +3202,17 @@ export struct IssueDetailPanel {
     return '';
   }
 
+  private commentsUnavailableActive(): boolean {
+    return this.detail !== undefined && this.detail.commentsUnavailable === true;
+  }
+
+  private activityEmptyNotice(): string {
+    if (this.commentsUnavailableActive()) {
+      return '评论暂不可用';
+    }
+    return '暂无评论或动态记录。';
+  }
+
   private activitySectionTitle(): string {
     if (this.detail !== undefined && this.detail.commentCount > 0) {
       return '动态 · ' + String(this.detail.commentCount) + ' 条评论';
@@ -4409,8 +4426,8 @@ export struct IssueDetailPanel {
             .width('100%')
         }
 
-        if (this.timelineItems.length === 0) {
-          Text('暂无评论或动态记录。')
+        if (this.commentsUnavailableActive()) {
+          Text('评论暂不可用')
             .fontSize(FontSize.callout)
             .lineHeight(LineHeight.callout)
             .fontColor($r('app.color.muted'))
@@ -4418,6 +4435,19 @@ export struct IssueDetailPanel {
             .padding(Space.md)
             .backgroundColor($r('app.color.card'))
             .borderRadius(Radius.card)
+        }
+
+        if (this.timelineItems.length === 0) {
+          if (!this.commentsUnavailableActive()) {
+            Text('暂无评论或动态记录。')
+              .fontSize(FontSize.callout)
+              .lineHeight(LineHeight.callout)
+              .fontColor($r('app.color.muted'))
+              .width('100%')
+              .padding(Space.md)
+              .backgroundColor($r('app.color.card'))
+              .borderRadius(Radius.card)
+          }
         } else {
           Column({ space: Space.xs }) {
             ForEach(

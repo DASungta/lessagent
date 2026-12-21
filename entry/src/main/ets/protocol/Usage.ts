@@ -1,4 +1,4 @@
-import { compactArray, compactObjects, record, objects, text, sequence } from './Wire';
+import { compactArray, compactObjects, optionalRecord, record, objects, text, sequence } from './Wire';
 
 export const USAGE_CONTRACT_VERSION: number = 6;
 export const USAGE_MERGE_COMPATIBLE_SINCE: number = 4;
@@ -90,11 +90,29 @@ export interface UsageSourceView {
   refreshing: boolean;
 }
 
+export type ProviderUsageAccess = 'allowed' | 'denied';
+
+export interface UsageAccessRequest {
+  instanceId: string;
+  driver: string;
+  provider: string;
+  paths: string[];
+  reads: string;
+}
+
+export interface UsageAccessDecision {
+  instanceId: string;
+  driver: string;
+  access: ProviderUsageAccess;
+}
+
 export interface UsageSummaryView {
   readAt: string;
   pricing: string;
   buckets: UsageBucketView[];
   notices: string[];
+  accessRequests?: UsageAccessRequest[];
+  needsUsageAccess?: boolean;
   contractVersion?: number;
   sinceDay?: string;
   untilDay?: string;
@@ -472,6 +490,216 @@ export function enumerateUsageHourStarts(sinceTime: string, untilTime: string): 
   return result;
 }
 
+export function usageAccessReadsLabel(driver: string): string {
+  switch (driver) {
+    case 'claudeAgent':
+    case 'grok':
+    case 'antigravity':
+      return '会话历史与登录状态';
+    case 'opencode':
+      return '用量数据库与 Go Key';
+    case 'cursor':
+      return 'Cursor 账号用量';
+    default:
+      return '会话历史';
+  }
+}
+
+function parseUsageAccessRequest(raw: Object): UsageAccessRequest {
+  const row = record(raw);
+  const instanceId = text(row.instanceId).trim();
+  const driver = text(row.driver).trim();
+  if (!instanceId || !driver) throw new Error('用量授权请求无效');
+  const provider = optionalText(row.provider).trim() || usageProviderKind(driver) || driver;
+  const paths: string[] = [];
+  if (Array.isArray(row.paths)) {
+    const rawPaths = row.paths as Object[];
+    for (let i = 0; i < rawPaths.length; i += 1) {
+      const entry = rawPaths[i];
+      if (typeof entry === 'string' && entry.trim().length > 0) {
+        paths.push(entry.trim());
+      }
+    }
+  }
+  let reads = '';
+  if (typeof row.reads === 'string' && row.reads.trim().length > 0) {
+    reads = row.reads.trim();
+  } else if (Array.isArray(row.reads)) {
+    const parts: string[] = [];
+    const rawReads = row.reads as Object[];
+    for (let i = 0; i < rawReads.length; i += 1) {
+      const item = rawReads[i];
+      if (typeof item === 'string' && item.trim().length > 0) {
+        parts.push(item.trim());
+      }
+    }
+    reads = parts.join('、');
+  }
+  if (!reads) {
+    reads = usageAccessReadsLabel(driver);
+  }
+  return { instanceId, driver, provider, paths, reads };
+}
+
+export function unansweredUsageAccessRequests(
+  canAnswer: boolean,
+  summary: UsageSummaryView | undefined,
+  config: Record<string, Object> | undefined,
+): UsageAccessRequest[] {
+  if (!canAnswer || summary === undefined || config === undefined) return [];
+  const rawRequests = summary.accessRequests;
+  if (!Array.isArray(rawRequests) || rawRequests.length === 0) return [];
+  const settings = optionalRecord(config.settings);
+  if (settings === undefined) return [];
+  const providerInstances = optionalRecord(settings.providerInstances);
+  const providers = Array.isArray(config.providers) ? (config.providers as Object[]) : [];
+  const enabledIds: Set<string> = new Set();
+  for (let i = 0; i < providers.length; i += 1) {
+    const p = optionalRecord(providers[i]);
+    if (p !== undefined && typeof p.instanceId === 'string' && p.enabled === true) {
+      enabledIds.add(p.instanceId);
+    }
+  }
+  const result: UsageAccessRequest[] = [];
+  for (let i = 0; i < rawRequests.length; i += 1) {
+    const req = rawRequests[i];
+    if (!enabledIds.has(req.instanceId)) continue;
+    const existing = providerInstances !== undefined ? optionalRecord(providerInstances[req.instanceId]) : undefined;
+    if (existing !== undefined && existing.usageAccess !== undefined && existing.usageAccess !== null) {
+      continue;
+    }
+    result.push(req);
+  }
+  return result;
+}
+
+export function withProviderUsageAccess(
+  existingInstance: Object | undefined,
+  driver: string,
+  access: ProviderUsageAccess,
+): Record<string, Object> {
+  const cleanDriver = typeof driver === 'string' ? driver.trim() : '';
+  if (!cleanDriver) throw new Error('Provider 驱动类型无效');
+  if (access !== 'allowed' && access !== 'denied') throw new Error('用量授权选项无效');
+  const next: Record<string, Object> = {};
+  const existing = optionalRecord(existingInstance);
+  if (existing !== undefined) {
+    const keys = Object.keys(existing);
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      if (existing[k] !== undefined) {
+        next[k] = existing[k];
+      }
+    }
+  }
+  if (typeof next.driver !== 'string' || (next.driver as string).trim().length === 0) {
+    next.driver = cleanDriver;
+  }
+  next.usageAccess = access;
+  return next;
+}
+
+export function buildUsageAccessSettingsUpdatePayload(
+  existingInstance: Object | undefined,
+  instanceId: string,
+  driver: string,
+  access: ProviderUsageAccess,
+): Record<string, Object> {
+  const cleanInstanceId = typeof instanceId === 'string' ? instanceId.trim() : '';
+  if (!cleanInstanceId) throw new Error('Provider 实例标识无效');
+  const patch: Record<string, Object> = {};
+  const mutation: Record<string, Object> = {
+    operation: 'upsert',
+    instanceId: cleanInstanceId,
+    instance: withProviderUsageAccess(existingInstance, driver, access),
+  };
+  return {
+    patch,
+    providerInstanceMutation: mutation,
+  };
+}
+
+export async function submitUsageAccessDecisions(
+  connection: UsageReadConnection,
+  expectedEnvironmentId: string,
+  decisions: UsageAccessDecision[],
+): Promise<Record<string, Object>> {
+  if (!connection.ready) throw new Error('环境未连接，无法保存用量授权');
+  const initialScope = connection.canScope('providers:manage');
+  if (initialScope !== true) {
+    throw new Error(
+      initialScope === undefined
+        ? '会话权限尚未确认，暂无法保存用量授权'
+        : '当前连接缺少管理 Provider 权限，无法保存用量授权',
+    );
+  }
+  if (decisions.length === 0) {
+    return connection.config;
+  }
+  const generation = connection.generationValue();
+  const emptyParams: Record<string, Object> = {};
+  const freshConfig = record(await connection.rpcRequest('server.getConfig', emptyParams, 15000, false));
+  if (!connection.ready || connection.generationValue() !== generation) {
+    throw new Error('环境连接已变化，请重试');
+  }
+  if (connection.canScope('providers:manage') !== true) {
+    throw new Error('管理 Provider 权限已变化，无法保存用量授权');
+  }
+  const envObj = optionalRecord(freshConfig.environment);
+  const liveEnvId = envObj !== undefined && typeof envObj.environmentId === 'string' ? envObj.environmentId : '';
+  if (expectedEnvironmentId && liveEnvId && liveEnvId !== expectedEnvironmentId) {
+    throw new Error('目标环境身份已变化，请刷新后重试');
+  }
+  const freshSettings = optionalRecord(freshConfig.settings);
+  const providerInstances = freshSettings !== undefined ? optionalRecord(freshSettings.providerInstances) : undefined;
+  const freshProviders = Array.isArray(freshConfig.providers) ? (freshConfig.providers as Object[]) : [];
+  const enabledIds: Set<string> = new Set();
+  for (let i = 0; i < freshProviders.length; i += 1) {
+    const p = optionalRecord(freshProviders[i]);
+    if (p !== undefined && typeof p.instanceId === 'string' && p.enabled === true) {
+      enabledIds.add(p.instanceId);
+    }
+  }
+  const written: UsageAccessDecision[] = [];
+  for (let i = 0; i < decisions.length; i += 1) {
+    const decision = decisions[i];
+    if (!enabledIds.has(decision.instanceId)) continue;
+    if (!connection.ready || connection.generationValue() !== generation) {
+      throw new Error('环境连接已变化，请刷新核对授权状态');
+    }
+    if (connection.canScope('providers:manage') !== true) {
+      throw new Error('管理 Provider 权限已变化，无法保存用量授权');
+    }
+    const existing = providerInstances !== undefined ? providerInstances[decision.instanceId] : undefined;
+    const payload = buildUsageAccessSettingsUpdatePayload(
+      existing,
+      decision.instanceId,
+      decision.driver,
+      decision.access,
+    );
+    await connection.rpcRequest('server.updateSettings', payload, 15000, false);
+    written.push(decision);
+  }
+  if (!connection.ready || connection.generationValue() !== generation) {
+    throw new Error('环境连接已变化，请刷新核对授权状态');
+  }
+  const verifiedConfig = record(await connection.rpcRequest('server.getConfig', emptyParams, 15000, false));
+  if (!connection.ready || connection.generationValue() !== generation) {
+    throw new Error('环境连接已变化，请刷新核对授权状态');
+  }
+  const verifiedSettings = optionalRecord(verifiedConfig.settings);
+  const verifiedInstances =
+    verifiedSettings !== undefined ? optionalRecord(verifiedSettings.providerInstances) : undefined;
+  for (let i = 0; i < written.length; i += 1) {
+    const decision = written[i];
+    const saved = verifiedInstances !== undefined ? optionalRecord(verifiedInstances[decision.instanceId]) : undefined;
+    if (saved === undefined || saved.usageAccess !== decision.access) {
+      throw new Error('服务端回读结果与用量授权设置不一致，请刷新核对');
+    }
+  }
+  return verifiedConfig;
+}
+
 export function parseUsageSummaryContract(value: Object): number {
   const root = record(value);
   return finite(root.contractVersion);
@@ -553,6 +781,11 @@ export function parseUsageSummary(value: Object): UsageSummaryView {
     } catch (_) {}
   }
 
+  const accessRequests: UsageAccessRequest[] =
+    root.accessRequests !== undefined && root.accessRequests !== null
+      ? compactArray(root.accessRequests, parseUsageAccessRequest)
+      : [];
+
   return {
     contractVersion,
     readAt: text(root.readAt),
@@ -563,6 +796,8 @@ export function parseUsageSummary(value: Object): UsageSummaryView {
     buckets,
     sources,
     notices,
+    accessRequests,
+    needsUsageAccess: accessRequests.length > 0,
     modelFilterKey:
       root.modelFilter !== undefined && root.modelFilter !== null ? JSON.stringify(root.modelFilter) : '',
   };

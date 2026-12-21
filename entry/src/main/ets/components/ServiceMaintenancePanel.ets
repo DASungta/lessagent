@@ -5,6 +5,8 @@ import { AppButton } from './ui/AppButton';
 import { FontSize, LineHeight, Sizes, Space } from '../common/Theme';
 import { T3Client } from '../services/T3Client';
 import { configEnvironmentId } from '../protocol/Wire';
+import { AgentFeedbackMode } from '../protocol/AgentFeedback';
+import { LabsSettings, readLabsSettings, writeAgentFeedbackMode } from '../protocol/LabsSettings';
 import {
   DatabaseStorageView, ReleaseCheck, ServiceMaintenance, canRequestDatabaseReclaim, checkServiceRelease,
   readDatabaseStorage, readMaintenance, requestDatabaseReclaim, verifyDatabaseReclaim
@@ -21,6 +23,13 @@ export struct ServiceMaintenancePanel {
   @State release: ReleaseCheck | undefined = undefined;
   @State reclaimNeedsRefresh: boolean = false;
   @State busy: boolean = false;
+  @State feedbackMode: AgentFeedbackMode | undefined = undefined;
+  @State feedbackLocked: boolean = false;
+  @State feedbackManagedBy: string = '组织';
+  @State feedbackEnvironmentId: string = '';
+  @State feedbackNeedsRefresh: boolean = false;
+  @State feedbackBusy: boolean = false;
+  @State feedbackMessage: string = '';
   private epoch: number = 0;
 
   aboutToAppear(): void {
@@ -37,21 +46,44 @@ export struct ServiceMaintenancePanel {
     return this.epoch === epoch && this.connection === connection && this.environmentId(connection) === environmentId;
   }
   private async refresh(): Promise<void> {
-    if (this.busy) return;
+    if (this.busy || this.feedbackBusy) return;
     this.info = undefined;
     this.database = undefined;
     this.release = undefined;
     this.databaseStatus = '';
     this.message = '';
+    this.feedbackMode = undefined;
+    this.feedbackLocked = false;
+    this.feedbackEnvironmentId = '';
+    this.feedbackMessage = '';
     const connection = this.connection;
     const environmentId = connection ? this.environmentId(connection) : '';
     if (!connection || !environmentId) { this.message = '请先连接一个环境'; return; }
+    if (connection.canScope('settings:write') === undefined && typeof connection.refreshSessionAccess === 'function') {
+      void connection.refreshSessionAccess();
+    }
     const epoch = ++this.epoch;
     this.busy = true;
     try {
       const info = await readMaintenance(connection, environmentId);
       if (!this.current(connection, environmentId, epoch)) return;
       this.info = info;
+      try {
+        const labsSnapshot: LabsSettings = await readLabsSettings(connection, environmentId);
+        if (this.current(connection, environmentId, epoch)) {
+          this.feedbackMode = labsSnapshot.agentFeedback.value;
+          this.feedbackLocked = labsSnapshot.agentFeedback.locked;
+          this.feedbackManagedBy = labsSnapshot.managedBy || '组织';
+          this.feedbackEnvironmentId = labsSnapshot.environmentId;
+          this.feedbackNeedsRefresh = false;
+        }
+      } catch (_) {
+        if (this.epoch === epoch) {
+          this.feedbackMode = undefined;
+          this.feedbackLocked = false;
+        }
+      }
+      if (!this.current(connection, environmentId, epoch)) return;
       if (!info.databaseSupported) {
         this.databaseStatus = '当前服务未提供数据库存储状态';
       } else {
@@ -163,11 +195,52 @@ export struct ServiceMaintenancePanel {
     if (release.updateAvailable) return '可用版本 ' + release.registryVersion + '（检查时服务版本 ' + release.installedVersion + '）';
     return '发布源暂无较新版本（检查时服务版本 ' + release.installedVersion + '）';
   }
+  private canEditFeedback(): boolean {
+    const connection = this.connection;
+    return !this.busy && !this.feedbackBusy && !this.feedbackNeedsRefresh && !!connection && connection.ready &&
+      this.feedbackEnvironmentId.length > 0 && this.environmentId(connection) === this.feedbackEnvironmentId &&
+      connection.canScope('settings:write') === true && this.feedbackMode !== undefined && !this.feedbackLocked;
+  }
+  private feedbackAccessMessage(): string {
+    const connection = this.connection;
+    if (!connection || !connection.ready || this.feedbackMode === undefined) return '';
+    if (this.feedbackLocked) return '此项已由 ' + (this.feedbackManagedBy || '组织') + ' 策略锁定，无法修改';
+    const allowed = connection.canScope('settings:write');
+    if (allowed === false) return '当前连接仅可查看，无权修改 Agent 反馈设置';
+    if (allowed !== true) return '正在确认当前连接权限，暂不可修改 Agent 反馈设置';
+    return '';
+  }
+  private async chooseFeedbackMode(mode: AgentFeedbackMode): Promise<void> {
+    const connection = this.connection;
+    const environmentId = this.feedbackEnvironmentId;
+    if (!connection || !environmentId || !this.canEditFeedback()) return;
+    if (this.feedbackMode === mode) return;
+    const epoch = ++this.epoch;
+    this.feedbackBusy = true;
+    this.feedbackMessage = '';
+    try {
+      const result = await writeAgentFeedbackMode(connection, environmentId, mode);
+      if (this.current(connection, environmentId, epoch)) {
+        this.feedbackMode = result.agentFeedback.value;
+        this.feedbackLocked = result.agentFeedback.locked;
+        this.feedbackManagedBy = result.managedBy || '组织';
+        this.feedbackNeedsRefresh = false;
+        this.feedbackMessage = '已保存并核对服务端结果';
+      }
+    } catch (_) {
+      if (this.epoch === epoch) {
+        this.feedbackNeedsRefresh = true;
+        this.feedbackMessage = '修改未确认，请刷新核对';
+      }
+    } finally {
+      if (this.epoch === epoch) this.feedbackBusy = false;
+    }
+  }
 
   build() {
     Column({ space: 0 }) {
       TopBar({ title: '服务维护', showBack: true, backLabel: '返回设置', onBack: () => this.onBack() }) {
-        AppButton({ label: '刷新', kind: 'text', disabled: this.busy, onTap: () => { void this.refresh(); } })
+        AppButton({ label: '刷新', kind: 'text', disabled: this.busy || this.feedbackBusy, onTap: () => { void this.refresh(); } })
       }
       Scroll() {
         Column({ space: 0 }) {
@@ -253,6 +326,43 @@ export struct ServiceMaintenancePanel {
                 .padding({ left: 14, right: 14, top: Space.xs, bottom: Space.xs })
                 .constraintSize({ minHeight: Sizes.formRowMin })
                 .justifyContent(FlexAlign.Center)
+              }
+            }
+
+            if (this.feedbackMode !== undefined) {
+              GroupCard({
+                title: this.feedbackLocked
+                  ? '诊断与 Agent 反馈（' + (this.feedbackManagedBy || '组织') + ' 管理）'
+                  : '诊断与 Agent 反馈',
+                footnote: this.feedbackMessage || this.feedbackAccessMessage()
+              }) {
+                FormRow({
+                  kind: 'choice',
+                  label: '关闭',
+                  subtitle: 'Agent 不会向上游服务端团队发送任何问题反馈。',
+                  checked: this.feedbackMode === 'off',
+                  disabled: !this.canEditFeedback(),
+                  isFirst: true,
+                  onTap: () => { void this.chooseFeedbackMode('off'); }
+                })
+                FormRow({
+                  kind: 'choice',
+                  label: '仅我主动要求时',
+                  subtitle: '默认模式。要求反馈时在会话中展示脱敏报告卡片，经您确认后才发送。',
+                  checked: this.feedbackMode === 'on-request',
+                  disabled: !this.canEditFeedback(),
+                  isFirst: false,
+                  onTap: () => { void this.chooseFeedbackMode('on-request'); }
+                })
+                FormRow({
+                  kind: 'choice',
+                  label: '自动上报',
+                  subtitle: 'Agent 遇到服务端异常问题时也会自动发起上报。',
+                  checked: this.feedbackMode === 'auto',
+                  disabled: !this.canEditFeedback(),
+                  isFirst: false,
+                  onTap: () => { void this.chooseFeedbackMode('auto'); }
+                })
               }
             }
           }

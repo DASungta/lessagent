@@ -4,7 +4,7 @@ import { FormRow } from './ui/FormRow';
 import { AppButton } from './ui/AppButton';
 import { FontSize, LineHeight, Sizes, Space } from '../common/Theme';
 import { EnvironmentEntry } from '../protocol/Environment';
-import { AgentFeedbackMode } from '../protocol/AgentFeedback';
+import { AgentFeedbackMode, agentFeedbackModeLabel } from '../protocol/AgentFeedback';
 import { LabsField, LabsSettingKey, LabsSettings, readLabsSettings, writeAgentFeedbackMode, writeLabsSetting } from '../protocol/LabsSettings';
 import { T3Client } from '../services/T3Client';
 
@@ -240,36 +240,19 @@ export struct LabsSettingsPanel {
               }
               if (this.snapshot.agentFeedback.value !== undefined) {
                 GroupCard({
-                  title: this.snapshot.agentFeedback.locked
-                    ? 'Agent 反馈（Beta · ' + this.snapshot.managedBy + ' 管理）'
-                    : 'Agent 反馈（Beta）'
+                  title: 'Agent 反馈',
+                  footnote: 'Agent 反馈已移至「设置 → 服务维护」中统一管理。'
                 }) {
                   FormRow({
-                    kind: 'choice',
-                    label: '关闭',
-                    subtitle: 'Agent 不会向上游服务端团队发送任何问题反馈。',
-                    checked: this.snapshot.agentFeedback.value === 'off',
-                    disabled: !this.canEditFeedback(),
-                    isFirst: true,
-                    onTap: () => { void this.chooseFeedbackMode('off'); }
-                  })
-                  FormRow({
-                    kind: 'choice',
-                    label: '仅我主动要求时',
-                    subtitle: '要求反馈时在会话中展示脱敏报告卡片，经您确认后才发送。',
-                    checked: this.snapshot.agentFeedback.value === 'on-request',
-                    disabled: !this.canEditFeedback(),
-                    isFirst: false,
-                    onTap: () => { void this.chooseFeedbackMode('on-request'); }
-                  })
-                  FormRow({
-                    kind: 'choice',
-                    label: '自动上报',
-                    subtitle: 'Agent 遇到服务端异常问题时也会自动发起上报。',
-                    checked: this.snapshot.agentFeedback.value === 'auto',
-                    disabled: !this.canEditFeedback(),
-                    isFirst: false,
-                    onTap: () => { void this.chooseFeedbackMode('auto'); }
+                    kind: 'value',
+                    label: '已移至服务维护',
+                    subtitle: this.snapshot.agentFeedback.locked
+                      ? '由 ' + (this.snapshot.managedBy || '组织') + ' 策略锁定，请在「设置 → 服务维护」查看'
+                      : '请前往「设置 → 服务维护」调整 Agent 反馈模式',
+                    value: agentFeedbackModeLabel(this.snapshot.agentFeedback.value),
+                    valueMuted: true,
+                    chevron: false,
+                    isFirst: true
                   })
                 }
               }

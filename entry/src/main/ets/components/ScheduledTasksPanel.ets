@@ -2,7 +2,7 @@ import { TopBar } from './ui/TopBar';
 import { GroupCard } from './ui/GroupCard';
 import { FormRow } from './ui/FormRow';
 import { AppButton } from './ui/AppButton';
-import { StatusBadge } from './ui/StatusBadge';
+import { BadgeTone, StatusBadge } from './ui/StatusBadge';
 import { FontSize, LineHeight, Radius, Sizes, Space, Weight } from '../common/Theme';
 import { T3Client } from '../services/T3Client';
 import { configEnvironmentId, record } from '../protocol/Wire';
@@ -13,7 +13,7 @@ import { providerCatalog, ProviderView, ProviderModelView } from '../protocol/Pr
 import { ScheduledTaskView, ScheduleDraft, readScheduledTasks, scheduledTaskInput, mutateScheduledTask,
   scheduledTaskModelReplacementNeedsConfirmation, readScheduledWorkspaceOptions, ScheduledWorkspaceOptions,
   ScheduledWorkspaceSelectionError, ScheduledWorkspaceStrategy,
-  scheduledTaskWorktreeBaseRef } from '../protocol/ScheduledTasks';
+  scheduledTaskWorktreeBaseRef, reportedScheduledRunStatus } from '../protocol/ScheduledTasks';
 
 export function scheduleWeekdaySelection(current: string, day: number): string {
   const days = current ? current.split(',') : ['0', '1', '2', '3', '4', '5', '6'];
@@ -495,10 +495,18 @@ export struct ScheduledTasksPanel {
   }
   private runLabel(value: string): string {
     if (value === 'never') return '尚未运行';
+    if (value === 'queued') return '排队中';
     if (value === 'running') return '运行中';
     if (value === 'succeeded') return '已成功';
     if (value === 'failed') return '失败';
     return value;
+  }
+  private runStatusTone(value: string): BadgeTone {
+    if (value === 'queued') return 'warning';
+    if (value === 'running') return 'info';
+    if (value === 'succeeded') return 'success';
+    if (value === 'failed') return 'danger';
+    return 'neutral';
   }
   private scheduleLabel(value: Object): string {
     const schedule = record(value);
@@ -1020,6 +1028,12 @@ export struct ScheduledTasksPanel {
                     text: this.selected.enabled ? '已启用' : '已停用',
                     tone: this.selected.enabled ? 'success' : 'neutral'
                   })
+                  if (reportedScheduledRunStatus(this.selected) !== 'never') {
+                    StatusBadge({
+                      text: this.runLabel(reportedScheduledRunStatus(this.selected)),
+                      tone: this.runStatusTone(reportedScheduledRunStatus(this.selected))
+                    })
+                  }
                 }.width('100%').alignItems(VerticalAlign.Center)
                 Text(this.scheduleLabel(this.selected.schedule) +
                   (record(this.selected.schedule).type === 'fixed_time' && this.timeZone ? ' · ' + this.timeZone : ''))
@@ -1047,7 +1061,7 @@ export struct ScheduledTasksPanel {
               if (this.selected.nextRunAt) {
                 FormRow({ kind: 'value', label: '下次运行', value: this.selected.nextRunAt, valueMuted: true, chevron: false })
               }
-              FormRow({ kind: 'value', label: '最近运行', value: this.runLabel(this.selected.lastRunStatus), valueMuted: true, chevron: false })
+              FormRow({ kind: 'value', label: '最近运行', value: this.runLabel(reportedScheduledRunStatus(this.selected)), valueMuted: true, chevron: false })
             }
 
             if (this.selected.blocked) {
@@ -1099,6 +1113,12 @@ export struct ScheduledTasksPanel {
                         .fontSize(FontSize.caption).lineHeight(LineHeight.caption)
                         .fontColor($r('app.color.muted')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
                     }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+                    if (reportedScheduledRunStatus(task) !== 'never') {
+                      StatusBadge({
+                        text: this.runLabel(reportedScheduledRunStatus(task)),
+                        tone: this.runStatusTone(reportedScheduledRunStatus(task))
+                      })
+                    }
                     StatusBadge({
                       text: task.enabled ? '启用' : '停用',
                       tone: task.enabled ? 'success' : 'neutral'
@@ -1114,7 +1134,7 @@ export struct ScheduledTasksPanel {
                     this.selected = this.tasks.find((item: ScheduledTaskView) => item.id === task.id);
                     this.notice = '';
                   })
-                }, (task: ScheduledTaskView) => task.id + ':' + task.updatedAt)
+                }, (task: ScheduledTaskView) => task.id + ':' + task.updatedAt + ':' + reportedScheduledRunStatus(task))
               }
             }
           }

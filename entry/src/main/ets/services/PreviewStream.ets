@@ -2,9 +2,12 @@ import { webSocket } from '@kit.NetworkKit';
 import { image } from '@kit.ImageKit';
 import { record, text } from '../protocol/Wire';
 import { shouldBypassSystemProxy } from '../protocol/Hosts';
-import { PreviewViewport, PreviewControl, PreviewSelectMenu, previewStreamViewport, previewControl, previewCanSend,
+import { PreviewViewport, PreviewControl, PreviewSelectMenu, PreviewHostSetupInfo,
+  previewStreamViewport, previewControl, previewCanSend,
   isPreviewLatencyProbe, previewJpeg, previewSourceOversized, previewDecodeSize, previewOutputSize,
   parsePreviewSelectMenuSafe, previewJsonMessageType, previewSelectMenuClosedId,
+  parsePreviewHostSetup, parsePreviewUnavailable, formatPreviewCloseError,
+  PREVIEW_STREAM_HOST_SETUP_CLOSE_CODE,
   PREVIEW_MAX_MESSAGE_CHARS, PREVIEW_MAX_SELECT_MESSAGE_CHARS,
   PREVIEW_MAX_CONSECUTIVE_OVERSIZE_FRAMES, PREVIEW_SELECT_MENU_OVERSIZED_NOTICE } from '../protocol/Preview';
 
@@ -18,10 +21,13 @@ export class PreviewStream {
   onSelectMenu: (menu: PreviewSelectMenu | undefined) => void = () => {};
   onStatus: (status: string) => void = () => {};
   onNotice: (notice: string) => void = () => {};
+  onHostSetup: (setup: PreviewHostSetupInfo) => void = () => {};
   onFailure: (message: string) => void = () => {};
   private socket: webSocket.WebSocket | undefined = undefined;
   private control: PreviewControl | undefined = undefined;
   private activeSelectMenuId: string = '';
+  private preCloseFailure: string = '';
+  private preCloseHostSetup: PreviewHostSetupInfo | undefined = undefined;
   private generation: number = 0;
   private decoding: boolean = false;
   private viewportRevision: number = 0;
@@ -58,8 +64,17 @@ export class PreviewStream {
     socket.on('close', (_, result: webSocket.CloseResult) => {
       if (generation !== this.generation) return;
       const code = result ? result.code : 0;
-      this.fail(code === 4404 ? '远端预览页已关闭' : code === 4503 ? '服务器浏览器尚未就绪，请安装或配置 Chromium' :
-        code === 4401 || code === 1008 ? '预览访问已失效，请重新连接' : '预览已断开；操作结果请重连后核对');
+      const reason = result && typeof result.reason === 'string' ? result.reason : '';
+      let setup = this.preCloseHostSetup;
+      if (setup === undefined && code === PREVIEW_STREAM_HOST_SETUP_CLOSE_CODE && reason.length > 0) {
+        setup = parsePreviewHostSetup(reason);
+        if (setup !== undefined) {
+          this.onHostSetup(setup);
+        }
+      }
+      const preCloseNotice: string | PreviewHostSetupInfo | undefined =
+        setup !== undefined ? setup : (this.preCloseFailure.length > 0 ? this.preCloseFailure : undefined);
+      this.fail(formatPreviewCloseError(code, reason, preCloseNotice));
     });
     this.onStatus('正在连接远端画面…');
     try {
@@ -75,6 +90,8 @@ export class PreviewStream {
     this.generation++;
     const socket = this.socket; this.socket = undefined; this.control = undefined;
     this.activeSelectMenuId = '';
+    this.preCloseFailure = '';
+    this.preCloseHostSetup = undefined;
     this.pending = undefined; this.decoding = false; this.consecutiveOversized = 0;
     if (socket) void socket.close().catch(() => {});
   }
@@ -123,6 +140,20 @@ export class PreviewStream {
       if (id && id === this.activeSelectMenuId) {
         this.activeSelectMenuId = '';
         this.onSelectMenu(undefined);
+      }
+    }
+    else if (type === 'hostSetup') {
+      const setup = parsePreviewHostSetup(value);
+      if (setup !== undefined) {
+        this.preCloseHostSetup = setup;
+        this.preCloseFailure = setup.message;
+        this.onHostSetup(setup);
+      }
+    }
+    else if (type === 'unavailable') {
+      const unavailable = parsePreviewUnavailable(value);
+      if (unavailable.length > 0) {
+        this.preCloseFailure = unavailable;
       }
     }
     else if (type === 'fileChooser') this.onStatus('远端要求上传文件；当前请在桌面端处理');

@@ -219,6 +219,7 @@ export interface IssueDetail extends IssueSummary {
   comments: IssueComment[];
   commentAudiences?: boolean;
   commentsCursor: string | null;
+  commentsUnavailable?: boolean;
   events: IssueEvent[];
   linkedPullRequests: IssueLinkedPullRequest[];
 }
@@ -1010,6 +1011,7 @@ export function parseIssueDetail(raw: Object | undefined): IssueDetail {
     body: typeof row.body === 'string' ? row.body : '',
     comments: compactArray(row.comments, parseIssueComment),
     commentsCursor: nonEmptyVerbatim(row.commentsCursor),
+    commentsUnavailable: row.commentsUnavailable === true,
     events: compactArray(row.events, parseIssueEvent),
     linkedPullRequests: compactArray(row.linkedPullRequests, parseIssueLinkedPullRequest)
   };
@@ -1142,9 +1144,16 @@ function parseIssueLinkedThread(raw: Object): IssueLinkedThread {
 export function parseIssueLinkedThreadsResult(raw: Object | undefined): IssueLinkedThreadsResult {
   const row = optionalRecord(raw);
   if (row === undefined) return { threads: [] };
-  return {
-    threads: compactArray(row.threads, parseIssueLinkedThread)
-  };
+  const parsed = compactArray(row.threads, parseIssueLinkedThread);
+  const seen: Set<string> = new Set();
+  const threads: IssueLinkedThread[] = [];
+  for (let i = 0; i < parsed.length; i += 1) {
+    const item = parsed[i];
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    threads.push(item);
+  }
+  return { threads };
 }
 
 function parseIssueTrackerCredentialField(raw: Object): IssueTrackerCredentialField {
@@ -1830,8 +1839,24 @@ export function threadIssueUnlinkCommand(
   };
 }
 
+export function canonicalIssueKey(key: string): string {
+  return key.trim().toLowerCase();
+}
+
 export function issueIdentityKey(tracker: string, host: string, scope: string, key: string): string {
-  return tracker.toLowerCase() + '\u0000' + host.toLowerCase() + '\u0000' + scope.toLowerCase() + '\u0000' + key;
+  return (
+    tracker.trim().toLowerCase() + '\u0000' +
+    host.trim().toLowerCase() + '\u0000' +
+    scope.trim().toLowerCase() + '\u0000' +
+    canonicalIssueKey(key)
+  );
+}
+
+export function issueKeysEqual(left: ThreadIssueKey, right: ThreadIssueKey): boolean {
+  return (
+    issueIdentityKey(left.tracker, left.host, left.scope, left.key) ===
+    issueIdentityKey(right.tracker, right.host, right.scope, right.key)
+  );
 }
 
 export function issueRowIdentity(entry: IssueListEntry): string {
@@ -2190,9 +2215,13 @@ export function tagIssueEntries(
   return result;
 }
 
-function issueMergeKey(entry: IssueListEntry): string {
-  if (entry.url.length > 0) return 'url:' + entry.url;
+function issueMergeIdentityKey(entry: IssueListEntry): string {
   return 'id:' + issueIdentityKey(entry.tracker, entry.host, entry.scope, entry.key);
+}
+
+function issueMergeUrlKey(entry: IssueListEntry): string {
+  const trimmed = entry.url.trim();
+  return trimmed.length > 0 ? 'url:' + trimmed.toLowerCase() : '';
 }
 
 function issueSortTimestamp(entry: IssueListEntry, sort: IssueListSort): number {
@@ -2206,14 +2235,34 @@ export function mergeIssueEntries(
   sort?: IssueListSort
 ): IssueListEntry[] {
   const effectiveSort: IssueListSort = sort === 'created' ? 'created' : 'updated';
-  const byKey: Map<string, IssueListEntry> = new Map();
+  const bySlot: Map<string, IssueListEntry> = new Map();
+  const idToSlot: Map<string, string> = new Map();
+  const urlToSlot: Map<string, string> = new Map();
+  const upsert = (entry: IssueListEntry): void => {
+    const idKey = issueMergeIdentityKey(entry);
+    const urlKey = issueMergeUrlKey(entry);
+    const existingById = idToSlot.get(idKey);
+    const existingByUrl = urlKey.length > 0 ? urlToSlot.get(urlKey) : undefined;
+    const slot = existingByUrl ?? existingById ?? (urlKey.length > 0 ? urlKey : idKey);
+    if (existingById !== undefined && existingById !== slot) {
+      bySlot.delete(existingById);
+    }
+    if (existingByUrl !== undefined && existingByUrl !== slot) {
+      bySlot.delete(existingByUrl);
+    }
+    bySlot.set(slot, entry);
+    idToSlot.set(idKey, slot);
+    if (urlKey.length > 0) {
+      urlToSlot.set(urlKey, slot);
+    }
+  };
   for (let i = 0; i < existing.length; i += 1) {
-    byKey.set(issueMergeKey(existing[i]), existing[i]);
+    upsert(existing[i]);
   }
   for (let i = 0; i < incoming.length; i += 1) {
-    byKey.set(issueMergeKey(incoming[i]), incoming[i]);
+    upsert(incoming[i]);
   }
-  const merged = Array.from(byKey.values());
+  const merged = Array.from(bySlot.values());
   merged.sort((left: IssueListEntry, right: IssueListEntry): number =>
     issueSortTimestamp(right, effectiveSort) - issueSortTimestamp(left, effectiveSort)
   );

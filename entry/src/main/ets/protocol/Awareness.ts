@@ -15,6 +15,22 @@ export interface AwarenessBackgroundTask {
   taskId: string;
   kind: string;
   awaited: boolean;
+  needsUserAction?: boolean;
+  needsUserActionAt?: string;
+}
+
+export interface BackgroundUserWaitMatch {
+  taskId: string;
+  at: string;
+}
+
+export interface SubagentUserWait {
+  id: string;
+  waitsForInput: boolean;
+}
+
+export interface AwarenessTurnItemLike {
+  type: string;
 }
 
 export interface AwarenessThread {
@@ -27,6 +43,8 @@ export interface AwarenessThread {
   latestRunCompletedAt: string;
   latestRunStopRequested: boolean;
   latestRunBackgroundWake: boolean;
+  latestRunQuiet?: boolean;
+  delegatedFrom?: string | Object | null;
   settledOverride: string;
   archivedAt: string;
   deletedAt: string;
@@ -58,6 +76,10 @@ export interface AwarenessThreadViewLike {
   latestRunCompletedAt: string;
   latestRunStopRequested?: boolean;
   latestRunBackgroundWake?: boolean;
+  latestRunQuiet?: boolean;
+  delegatedFrom?: string | Object | null;
+  delegatedFromEnvironmentId?: string;
+  delegatedFromThreadId?: string;
   settledOverride: string;
   archivedAt: string;
   deletedAt: string;
@@ -211,6 +233,52 @@ export function backgroundWorkHoldsCompletion(tasks: AwarenessBackgroundTask[]):
   return false;
 }
 
+export function backgroundWorkNeedsUserAction(tasks: AwarenessBackgroundTask[]): boolean {
+  for (let i = 0; i < tasks.length; i += 1) {
+    if (tasks[i].needsUserAction === true) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function latestNeedsUserActionBackgroundTask(
+  tasks: AwarenessBackgroundTask[]
+): BackgroundUserWaitMatch | null {
+  let best: BackgroundUserWaitMatch | null = null;
+  for (let i = 0; i < tasks.length; i += 1) {
+    const candidate = tasks[i];
+    if (candidate.needsUserAction !== true) continue;
+    const at = typeof candidate.needsUserActionAt === 'string' ? candidate.needsUserActionAt : '';
+    if (
+      best === null ||
+      at > best.at ||
+      (at === best.at && candidate.taskId > best.taskId)
+    ) {
+      best = { taskId: candidate.taskId, at };
+    }
+  }
+  return best;
+}
+
+export function backgroundUserWaitId(tasks: AwarenessBackgroundTask[]): string {
+  const best = latestNeedsUserActionBackgroundTask(tasks);
+  if (best === null) return '';
+  return best.at === ''
+    ? 'background:' + best.taskId
+    : 'background:' + best.taskId + '@' + best.at;
+}
+
+export function turnItemCanChangeUserWait(item: AwarenessTurnItemLike): boolean {
+  return item.type === 'secret_request' || item.type === 'link_request' || item.type === 'user_message';
+}
+
+function hasDelegatedFrom(value: string | Object | null | undefined): boolean {
+  if (value === undefined || value === null) return false;
+  if (typeof value === 'string') return value.trim() !== '';
+  return true;
+}
+
 export function monitorHoldsWakeCompletion(thread: AwarenessThread): boolean {
   if (!thread.latestRunBackgroundWake) return false;
   for (let i = 0; i < thread.pendingBackgroundTasks.length; i += 1) {
@@ -254,26 +322,47 @@ export function isSnoozedCompletion(thread: AwarenessThread, phase: AwarenessPha
   return isThreadSnoozed(thread, completedAtMs);
 }
 
-// Parity with upstream agentAwareness.ts `subagentAwaitsUser`.
-export function subagentAwaitsUser(thread: AwarenessThread): boolean {
-  if (thread.archivedAt !== '' || thread.deletedAt !== '') return false;
+// Parity with upstream agentAwareness.ts `subagentUserWait`.
+export function subagentUserWait(thread: AwarenessThread): SubagentUserWait | null {
+  if (thread.archivedAt !== '' || thread.deletedAt !== '') return null;
+  const subagent =
+    thread.lineageRelationship === 'subagent' && !isProviderNativeSubagentThread(thread);
+  if (!subagent && thread.lineageSideChat !== true) return null;
   const kind = thread.pendingRequestKind;
-  return kind !== '' &&
+  if (
+    subagent &&
+    kind !== '' &&
     kind !== 'auth_refresh' &&
     (kind !== 'user_input' || thread.pendingRequestUserOnly === true) &&
-    thread.lineageRelationship === 'subagent' &&
-    !isProviderNativeSubagentThread(thread) &&
-    thread.activityRunStatus !== '';
+    (thread.activityRunStatus !== '' || kind === 'user_input')
+  ) {
+    return {
+      id: thread.pendingRequestId || (thread.id + ':' + kind + ':' + thread.pendingRequestCreatedAt),
+      waitsForInput: kind === 'user_input'
+    };
+  }
+  const bgId = backgroundUserWaitId(thread.pendingBackgroundTasks);
+  if (bgId === '') return null;
+  return {
+    id: bgId,
+    waitsForInput: true
+  };
+}
+
+export function subagentAwaitsUser(thread: AwarenessThread): boolean {
+  if (thread.lineageRelationship !== 'subagent' || isProviderNativeSubagentThread(thread)) {
+    return false;
+  }
+  return subagentUserWait(thread) !== null;
 }
 
 export function sideChatAwaitsUser(thread: AwarenessThread): boolean {
   if (thread.archivedAt !== '' || thread.deletedAt !== '') return false;
-  const kind = thread.pendingRequestKind;
-  return thread.lineageSideChat === true && kind !== '' && kind !== 'auth_refresh';
+  return thread.lineageSideChat === true && backgroundWorkNeedsUserAction(thread.pendingBackgroundTasks);
 }
 
 export function childThreadAwaitsUser(thread: AwarenessThread): boolean {
-  return subagentAwaitsUser(thread) || sideChatAwaitsUser(thread);
+  return subagentUserWait(thread) !== null;
 }
 
 export function findTopLevelThreadId(
@@ -318,13 +407,23 @@ export function resolvePendingSubagentRequests(
   const result = new Map<string, SubagentRequestAwareness>();
   for (let i = 0; i < threads.length; i += 1) {
     const child = threads[i];
-    if (!childThreadAwaitsUser(child)) continue;
+    const wait = subagentUserWait(child);
+    if (wait === null) continue;
     const topId = findTopLevelThreadId(child, byId);
     if (!topId) continue;
+    const bgMatch = wait.id.startsWith('background:')
+      ? latestNeedsUserActionBackgroundTask(child.pendingBackgroundTasks)
+      : null;
+    let childUpdatedAt = child.updatedAt || child.pendingRequestCreatedAt;
+    if (bgMatch !== null && bgMatch.at !== '') {
+      if (!childUpdatedAt || compareIsoTime(bgMatch.at, childUpdatedAt) > 0) {
+        childUpdatedAt = bgMatch.at;
+      }
+    }
     const candidate: SubagentRequestAwareness = {
-      requestId: child.pendingRequestId || (child.id + ':' + child.pendingRequestKind + ':' + child.pendingRequestCreatedAt),
-      updatedAt: child.updatedAt || child.pendingRequestCreatedAt,
-      waitsForInput: child.pendingRequestKind === 'user_input',
+      requestId: wait.id,
+      updatedAt: childUpdatedAt,
+      waitsForInput: wait.waitsForInput,
       childThreadId: child.id
     };
     const existing = result.get(topId);
@@ -342,6 +441,9 @@ function resolveAwarenessPhase(
   if (thread.pendingRequestKind === 'user_input') return 'waiting_for_input';
   if (thread.pendingRequestKind !== '' && thread.pendingRequestKind !== 'auth_refresh') {
     return 'waiting_for_approval';
+  }
+  if (backgroundWorkNeedsUserAction(thread.pendingBackgroundTasks)) {
+    return 'waiting_for_input';
   }
   if (subagentRequest !== null) {
     return subagentRequest.waitsForInput ? 'waiting_for_input' : 'waiting_for_approval';
@@ -377,7 +479,14 @@ export function projectThreadAwareness(
   const subagentRequest = input.pendingSubagentRequest ?? null;
   const phase = resolveAwarenessPhase(thread, subagentRequest);
   if (phase === null) return null;
-  if (phase === 'completed' && thread.latestRunStopRequested === true) return null;
+  // Rule 1: stopped or quiet runs only suppress completed, never user waits or failures.
+  if (phase === 'completed' && (thread.latestRunStopRequested === true || thread.latestRunQuiet === true)) {
+    return null;
+  }
+  // Rule 2: delegated threads suppress terminal completed/failed outcomes, never user waits.
+  if (hasDelegatedFrom(thread.delegatedFrom) && (phase === 'completed' || phase === 'failed')) {
+    return null;
+  }
 
   const runStatus = thread.activityRunStatus || thread.status;
   const settledOverride = input.ignoreSettledOverride === true ? '' : thread.settledOverride;
@@ -393,20 +502,24 @@ export function projectThreadAwareness(
 
   if (isSnoozedCompletion(thread, phase)) return null;
 
-  const ownWaiting = thread.pendingRequestKind !== '' && thread.pendingRequestKind !== 'auth_refresh';
+  const ownRuntimeWaiting = thread.pendingRequestKind !== '' && thread.pendingRequestKind !== 'auth_refresh';
+  const ownBackgroundWaitId = !ownRuntimeWaiting ? backgroundUserWaitId(thread.pendingBackgroundTasks) : '';
+  const ownWaiting = ownRuntimeWaiting || ownBackgroundWaitId !== '';
   const childDrivenWait =
     !ownWaiting &&
     subagentRequest !== null &&
     (phase === 'waiting_for_approval' || phase === 'waiting_for_input');
 
-  const requestId = ownWaiting
+  const requestId = ownRuntimeWaiting
     ? thread.pendingRequestId
-    : childDrivenWait && subagentRequest !== null
-      ? subagentRequest.requestId
-      : '';
+    : ownBackgroundWaitId !== ''
+      ? ownBackgroundWaitId
+      : childDrivenWait && subagentRequest !== null
+        ? subagentRequest.requestId
+        : '';
 
   let updatedAt = thread.updatedAt;
-  if (childDrivenWait && subagentRequest !== null && subagentRequest.updatedAt) {
+  if (subagentRequest !== null && subagentRequest.updatedAt) {
     if (!updatedAt || compareIsoTime(subagentRequest.updatedAt, updatedAt) > 0) {
       updatedAt = subagentRequest.updatedAt;
     }
@@ -448,13 +561,30 @@ function parseTasks(rawTasks: Object | undefined): AwarenessBackgroundTask[] {
     tasks.push({
       taskId: typeof row.taskId === 'string' ? row.taskId : '',
       kind: typeof row.kind === 'string' ? row.kind : '',
-      awaited: row.awaited === true
+      awaited: row.awaited === true,
+      needsUserAction: row.needsUserAction === true,
+      needsUserActionAt: typeof row.needsUserActionAt === 'string' ? row.needsUserActionAt : ''
     });
   }
   return tasks;
 }
 
+function normalizeDelegatedFrom(value: Object | undefined | null): string | Object | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'string') return value.trim() !== '' ? value : null;
+  return value;
+}
+
 export function awarenessThreadFromView(view: AwarenessThreadViewLike): AwarenessThread {
+  let delegatedFrom: string | Object | null = normalizeDelegatedFrom(view.delegatedFrom);
+  if (delegatedFrom === null) {
+    const envId = typeof view.delegatedFromEnvironmentId === 'string' ? view.delegatedFromEnvironmentId.trim() : '';
+    const threadId = typeof view.delegatedFromThreadId === 'string' ? view.delegatedFromThreadId.trim() : '';
+    if (envId !== '' || threadId !== '') {
+      const ref: Record<string, string> = { environmentId: envId, threadId };
+      delegatedFrom = ref;
+    }
+  }
   return {
     id: view.id,
     projectId: view.projectId,
@@ -465,6 +595,8 @@ export function awarenessThreadFromView(view: AwarenessThreadViewLike): Awarenes
     latestRunCompletedAt: view.latestRunCompletedAt,
     latestRunStopRequested: view.latestRunStopRequested === true,
     latestRunBackgroundWake: view.latestRunBackgroundWake === true,
+    latestRunQuiet: view.latestRunQuiet === true,
+    delegatedFrom,
     settledOverride: view.settledOverride,
     archivedAt: view.archivedAt,
     deletedAt: view.deletedAt,
@@ -511,6 +643,8 @@ export function awarenessThreadFromRaw(raw: Record<string, Object>): AwarenessTh
     latestRunCompletedAt: asString(raw.latestRunCompletedAt),
     latestRunStopRequested: raw.latestRunStopRequested === true,
     latestRunBackgroundWake: raw.latestRunBackgroundWake === true,
+    latestRunQuiet: raw.latestRunQuiet === true,
+    delegatedFrom: normalizeDelegatedFrom(raw.delegatedFrom),
     settledOverride: asString(raw.settledOverride),
     archivedAt: asString(raw.archivedAt),
     deletedAt: asString(raw.deletedAt),

@@ -213,6 +213,8 @@ export class ShellState {
   liveSynced: boolean = false;
   liveSyncEpoch: number = 0;
   changeSeq: number = 0;
+  private waitingForResume: boolean = false;
+  private receivedAuthoritativeSnapshot: boolean = false;
   private changeLog: ShellThreadChange[] = [];
   private recordThreadChange(threadId: string): void {
     this.changeSeq += 1;
@@ -246,11 +248,15 @@ export class ShellState {
     this.resumeCursor = -1;
     this.hasSnapshot = true;
     this.liveSynced = false;
+    this.waitingForResume = false;
+    this.receivedAuthoritativeSnapshot = false;
   }
   resetForReconnect(): void {
     if (this.cursor >= 0) this.resumeCursor = this.cursor;
     this.cursor = -1;
     this.liveSynced = false;
+    this.waitingForResume = this.resumeCursor >= 0;
+    this.receivedAuthoritativeSnapshot = false;
   }
   clear(): void {
     this.projects = [];
@@ -260,6 +266,8 @@ export class ShellState {
     this.resumeCursor = -1;
     this.hasSnapshot = false;
     this.liveSynced = false;
+    this.waitingForResume = false;
+    this.receivedAuthoritativeSnapshot = false;
     this.liveSyncEpoch += 1;
     this.changeSeq += 1;
     this.changeLog = [];
@@ -267,7 +275,20 @@ export class ShellState {
   apply(value: Object): void {
     const item = record(value);
     if (item.kind === 'synchronized') {
+      const wasWaiting = this.waitingForResume;
+      this.waitingForResume = false;
+      const floor = this.cursor >= 0 ? this.cursor : this.resumeCursor;
       if (this.cursor < 0 && this.resumeCursor >= 0) this.cursor = this.resumeCursor;
+      if (
+        wasWaiting &&
+        !this.receivedAuthoritativeSnapshot &&
+        typeof item.throughSequence === 'number' &&
+        Number.isSafeInteger(item.throughSequence) &&
+        item.throughSequence > floor
+      ) {
+        this.cursor = item.throughSequence as number;
+        this.resumeCursor = item.throughSequence as number;
+      }
       if (this.hasSnapshot && !this.liveSynced) {
         this.liveSynced = true;
         this.liveSyncEpoch += 1;
@@ -295,6 +316,8 @@ export class ShellState {
         compactArray(objects(snapshot.archivedThreads), (t: Object) => threadView(t));
       this.cursor = cursor;
       this.resumeCursor = cursor;
+      this.waitingForResume = false;
+      this.receivedAuthoritativeSnapshot = true;
       this.hasSnapshot = true;
       this.liveSynced = true;
       this.liveSyncEpoch += 1;
@@ -583,6 +606,69 @@ export interface Question {
   required: boolean;
   custom: boolean;
   initial: string;
+  minSelections: number;
+}
+export function effectiveQuestionMinSelections(q: Question): number {
+  const raw = q.minSelections;
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) {
+    return raw;
+  }
+  return q.multi && q.required ? 1 : 0;
+}
+export function questionSelectionCount(
+  q: Question,
+  answer: Object | undefined,
+  customText: string = '',
+  attachmentCount: number = 0
+): number {
+  let count = 0;
+  const seen = new Set<string>();
+  if (Array.isArray(answer)) {
+    for (const entry of answer as Object[]) {
+      if (typeof entry === 'string') {
+        const trimmed = entry.trim();
+        if (trimmed.length > 0 && !seen.has(trimmed)) {
+          seen.add(trimmed);
+          count += 1;
+        }
+      }
+    }
+  } else if (typeof answer === 'string') {
+    const trimmed = answer.trim();
+    if (trimmed.length > 0) {
+      seen.add(trimmed);
+      count += 1;
+    }
+  }
+  const allowCustom = q.custom !== false;
+  const trimmedCustom = allowCustom && typeof customText === 'string' ? customText.trim() : '';
+  if (trimmedCustom.length > 0 && !seen.has(trimmedCustom)) {
+    count += 1;
+  } else if (allowCustom && count === 0 && attachmentCount > 0) {
+    count += 1;
+  }
+  return count;
+}
+export function isQuestionAnswerValid(
+  q: Question,
+  answer: Object | undefined,
+  customText: string = '',
+  attachmentCount: number = 0
+): boolean {
+  const count = questionSelectionCount(q, answer, customText, attachmentCount);
+  if (q.multi) {
+    const min = effectiveQuestionMinSelections(q);
+    if (q.required) {
+      const requiredMin = min > 0 ? min : 1;
+      return count >= requiredMin;
+    }
+    if (count === 0) return true;
+    return count >= min;
+  }
+  if (q.required) {
+    return count >= 1;
+  }
+  return true;
 }
 export interface QuestionDisplay {
   question: Question;
@@ -664,6 +750,7 @@ export interface SecretField {
   label: string;
   placeholder: string;
   secret: boolean;
+  optional?: boolean;
 }
 export function parseSecretFields(value: Object | undefined): SecretField[] {
   if (!Array.isArray(value)) return [];
@@ -679,12 +766,16 @@ export function parseSecretFields(value: Object | undefined): SecretField[] {
     if (row.placeholder !== undefined && typeof row.placeholder !== 'string') continue;
     if (row.secret !== undefined && typeof row.secret !== 'boolean') continue;
     seen.add(name);
-    result.push({
+    const field: SecretField = {
       name,
       label,
       placeholder: typeof row.placeholder === 'string' ? row.placeholder : '',
       secret: row.secret !== false
-    });
+    };
+    if (row.optional === true) {
+      field.optional = true;
+    }
+    result.push(field);
   }
   return result;
 }
@@ -758,6 +849,13 @@ export function cards(requests: Record<string, Object>[], items: Record<string, 
           const header = text(q.header).trim();
           const body = text(q.question).trim();
           const combinedLabel = header && body && header !== body ? header + ': ' + body : (body || header);
+          const multi = q.multiSelect === true;
+          const required = q.required !== false;
+          const rawMinSelections = q.minSelections;
+          const minSelections =
+            typeof rawMinSelections === 'number' && Number.isSafeInteger(rawMinSelections) && rawMinSelections >= 0
+              ? (rawMinSelections as number)
+              : (multi && required ? 1 : 0);
           return {
             id: text(q.id),
             header,
@@ -767,10 +865,11 @@ export function cards(requests: Record<string, Object>[], items: Record<string, 
             optionItems,
             descriptions: optionItems.map((o: QuestionOption) => o.description),
             values: optionItems.map((o: QuestionOption) => o.value),
-            multi: q.multiSelect === true,
-            required: q.required !== false,
+            multi,
+            required,
             custom: q.allowCustomAnswer !== false,
-            initial: typeof q.initialAnswer === 'string' ? q.initialAnswer : ''
+            initial: typeof q.initialAnswer === 'string' ? q.initialAnswer : '',
+            minSelections
           };
         }) : [];
         const approvalOptions: ApprovalChoice[] = item.type === 'approval_request' && item.options !== undefined ?
@@ -821,7 +920,9 @@ export function secretValuesFromMap(fields: SecretField[], values: Map<string, s
   const entries: [string, string][] = [];
   for (const field of fields) {
     const raw = values.get(field.name);
-    entries.push([field.name, raw !== undefined ? raw : '']);
+    const value = raw !== undefined ? raw : '';
+    if (field.optional === true && value.trim().length === 0) continue;
+    entries.push([field.name, value]);
   }
   return Object.fromEntries(entries) as Record<string, string>;
 }
@@ -833,15 +934,26 @@ export function secretValuesAnswer(threadId: string, turnItemId: string, values:
   const entries: [string, string][] = [];
   if (expectedFields !== undefined) {
     if (expectedFields.length === 0) throw new Error('此敏感输入请求不支持多字段提交');
-    const keys = Object.keys(values);
-    if (keys.length !== expectedFields.length) throw new Error('提交字段与请求不匹配');
+    const expectedNames = new Set<string>();
+    for (const field of expectedFields) expectedNames.add(field.name);
+    for (const key of Object.keys(values)) {
+      if (!expectedNames.has(key)) throw new Error('提交字段与请求不匹配');
+    }
     for (const field of expectedFields) {
-      if (!Object.prototype.hasOwnProperty.call(values, field.name) || typeof values[field.name] !== 'string') {
+      const hasOwn = Object.prototype.hasOwnProperty.call(values, field.name);
+      const raw = hasOwn ? values[field.name] : undefined;
+      if (raw !== undefined && typeof raw !== 'string') {
         throw new Error('请填写所有敏感字段');
       }
-      const trimmed = values[field.name].trim();
-      if (!trimmed) throw new Error('请填写所有敏感字段');
-      entries.push([field.name, trimmed]);
+      const trimmed = typeof raw === 'string' ? raw.trim() : '';
+      if (trimmed.length > 0) {
+        entries.push([field.name, trimmed]);
+      } else if (field.optional !== true) {
+        throw new Error('请填写所有敏感字段');
+      }
+    }
+    if (entries.length === 0) {
+      throw new Error('请至少填写一个敏感字段');
     }
   } else {
     const keys = Object.keys(values);

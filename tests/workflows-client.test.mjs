@@ -281,7 +281,7 @@ async function flushMicrotasks() {
   await new Promise((resolve) => setImmediate(resolve));
 }
 
-test('config.workflowsEnabled parses true, false, missing field from older servers, live updates and disconnect reset', async () => {
+test('config.workflowsEnabled stays pure while derived client.workflowsEnabled tracks true, false, missing field, live updates and disconnect reset', async () => {
   // 1. Default before connect is false, config remains empty object until snapshot loads
   const enabledEnv = await setup({ settings: { workflowsEnabled: true } });
   try {
@@ -291,7 +291,8 @@ test('config.workflowsEnabled parses true, false, missing field from older serve
     await enabledEnv.client.connect('https://wf.test', 'synthetic');
     await flushMicrotasks();
     assert.equal(enabledEnv.client.workflowsEnabled, true);
-    assert.equal(enabledEnv.client.config.workflowsEnabled, true);
+    assert.equal(Object.prototype.hasOwnProperty.call(enabledEnv.client.config, 'workflowsEnabled'), false);
+    assert.equal(enabledEnv.client.config.settings.workflowsEnabled, true);
 
     // Live settingsUpdated delta turns workflowsEnabled off and back on
     enabledEnv.socket().emit({
@@ -300,7 +301,8 @@ test('config.workflowsEnabled parses true, false, missing field from older serve
       values: [{ type: 'settingsUpdated', payload: { settings: { workflowsEnabled: false } } }]
     });
     assert.equal(enabledEnv.client.workflowsEnabled, false);
-    assert.equal(enabledEnv.client.config.workflowsEnabled, false);
+    assert.equal(Object.prototype.hasOwnProperty.call(enabledEnv.client.config, 'workflowsEnabled'), false);
+    assert.equal(enabledEnv.client.config.settings.workflowsEnabled, false);
 
     enabledEnv.socket().emit({
       _tag: 'Chunk',
@@ -308,7 +310,8 @@ test('config.workflowsEnabled parses true, false, missing field from older serve
       values: [{ type: 'settingsUpdated', payload: { settings: { workflowsEnabled: true } } }]
     });
     assert.equal(enabledEnv.client.workflowsEnabled, true);
-    assert.equal(enabledEnv.client.config.workflowsEnabled, true);
+    assert.equal(Object.prototype.hasOwnProperty.call(enabledEnv.client.config, 'workflowsEnabled'), false);
+    assert.equal(enabledEnv.client.config.settings.workflowsEnabled, true);
 
     enabledEnv.client.disconnect();
     assert.equal(enabledEnv.client.workflowsEnabled, false);
@@ -322,7 +325,8 @@ test('config.workflowsEnabled parses true, false, missing field from older serve
   try {
     await disabledEnv.client.connect('https://wf.test', 'synthetic');
     assert.equal(disabledEnv.client.workflowsEnabled, false);
-    assert.equal(disabledEnv.client.config.workflowsEnabled, false);
+    assert.equal(Object.prototype.hasOwnProperty.call(disabledEnv.client.config, 'workflowsEnabled'), false);
+    assert.equal(disabledEnv.client.config.settings.workflowsEnabled, false);
   } finally {
     disabledEnv.client.disconnect();
   }
@@ -332,7 +336,7 @@ test('config.workflowsEnabled parses true, false, missing field from older serve
   try {
     await legacyEnv.client.connect('https://wf.test', 'synthetic');
     assert.equal(legacyEnv.client.workflowsEnabled, false);
-    assert.equal(legacyEnv.client.config.workflowsEnabled, false);
+    assert.equal(Object.prototype.hasOwnProperty.call(legacyEnv.client.config, 'workflowsEnabled'), false);
   } finally {
     legacyEnv.client.disconnect();
   }

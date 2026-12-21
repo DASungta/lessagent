@@ -485,6 +485,7 @@ export class CloudManager {
 
   private deactivate(): void {
     this.generation++;
+    this.refreshGeneration++;
     this.sessionValue = undefined;
     this.relayValue = undefined;
     this.environments = [];
@@ -543,11 +544,16 @@ export class CloudManager {
     const session = this.sessionValue;
     const relay = this.relayValue;
     if (!session || !relay) throw new Error('请先登录 T3 Connect');
+    const sessionGeneration = this.generation;
     const generation = ++this.refreshGeneration;
+    const isCurrent = (): boolean =>
+      generation === this.refreshGeneration &&
+      sessionGeneration === this.generation &&
+      this.sessionValue?.accountId === session.accountId;
     this.refreshing = true; this.error = ''; this.notify();
     try {
       const listed = await relay.listEnvironments();
-      if (generation !== this.refreshGeneration || this.sessionValue?.accountId !== session.accountId) return;
+      if (!isCurrent()) return;
       this.environments = listed.map((record: RelayEnvironmentRecord): CloudEnvironmentView => ({
         environmentId: record.environmentId,
         label: record.label,
@@ -561,30 +567,30 @@ export class CloudManager {
       }));
       this.notify();
       await Promise.all(listed.map(async (environment: RelayEnvironmentRecord) => {
-        if (generation !== this.refreshGeneration || this.sessionValue?.accountId !== session.accountId) return;
+        if (!isCurrent()) return;
         const view = this.environments.find((row: CloudEnvironmentView) => row.environmentId === environment.environmentId);
         if (!view) return;
         try {
           const status: RelayStatus = await relay.status(environment);
-          if (generation !== this.refreshGeneration) return;
+          if (!isCurrent()) return;
           view.availability = status.status;
           view.statusText = status.status === 'online' ? '可用 · 中继在线' : relayOfflineMessage(status);
           view.traceId = status.traceId;
           await environments?.syncCloudEndpoint(environment.environmentId, session.accountId,
             environment.label, environment.endpoint.httpBaseUrl);
         } catch (error) {
-          if (generation !== this.refreshGeneration) return;
+          if (!isCurrent()) return;
           view.availability = 'error';
           view.error = errorText(error as Object);
           view.statusText = view.error;
         }
-        this.notify();
+        if (isCurrent()) this.notify();
       }));
-      if (generation === this.refreshGeneration && this.sessionValue?.accountId === session.accountId) {
+      if (isCurrent()) {
         this.lastRefreshAt = Date.now();
       }
     } catch (error) {
-      if (generation === this.refreshGeneration) {
+      if (isCurrent()) {
         this.error = errorText(error as Object);
         this.status = this.error;
         if (error instanceof CloudSessionExpiredError) {
@@ -594,7 +600,7 @@ export class CloudManager {
         }
       }
     } finally {
-      if (generation === this.refreshGeneration) { this.refreshing = false; this.notify(); }
+      if (isCurrent()) { this.refreshing = false; this.notify(); }
     }
   }
 

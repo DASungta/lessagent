@@ -180,11 +180,25 @@ export function agentFeedbackAnswerPayload(
   return payload;
 }
 
-export function parseAgentFeedbackMode(value: Object | undefined): AgentFeedbackMode | undefined {
+export const DEFAULT_AGENT_FEEDBACK_MODE: AgentFeedbackMode = 'on-request';
+
+export function parseAgentFeedbackMode(
+  value: Object | undefined,
+  capabilityEnabled: boolean = true
+): AgentFeedbackMode | undefined {
+  if (!capabilityEnabled) return undefined;
+  if (value === undefined || value === null) return DEFAULT_AGENT_FEEDBACK_MODE;
   const row = optionalRecord(value);
   if (!row) return undefined;
+  if (row.mode === undefined || row.mode === null) return DEFAULT_AGENT_FEEDBACK_MODE;
   const raw = typeof row.mode === 'string' ? row.mode : '';
   return VALID_MODES.includes(raw) ? raw as AgentFeedbackMode : undefined;
+}
+
+export function agentFeedbackModeLabel(mode: AgentFeedbackMode): string {
+  if (mode === 'off') return '关闭';
+  if (mode === 'auto') return '自动上报';
+  return '仅我主动要求时';
 }
 
 export function agentFeedbackErrorMessage(error: Object): string {

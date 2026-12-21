@@ -374,18 +374,28 @@ export function resolveTranscriptCommit(
   const rawCapStart = safeSurrogateBoundary(captured.text, rawMin, capturedCaret);
   const rawCapEnd = safeSurrogateBoundary(captured.text, rawMax, true);
   const unchanged = text === captured.text;
+  // A select-all is usually left over from copying the draft, not a request to replace it (#60867).
+  const capturedCoversDraft =
+    captured.text.length > 0 && rawCapStart === 0 && rawCapEnd === captured.text.length;
 
-  // An edit made while recording is never replaced; map past the captured end under both extreme alignments.
-  const mappedEnd = unchanged
-    ? rawCapEnd
-    : Math.max(
-        mapPosition(captured.text, text, rawCapEnd, false),
-        mapPosition(captured.text, text, rawCapEnd, true)
-      );
-  const end = safeSurrogateBoundary(text, mappedEnd, true);
-  const start = unchanged ? safeSurrogateBoundary(text, rawCapStart, false) : end;
-  const safeStart = Math.min(start, end);
-  const safeEnd = Math.max(start, end);
+  let safeStart: number;
+  let safeEnd: number;
+  if (capturedCoversDraft) {
+    safeStart = text.length;
+    safeEnd = text.length;
+  } else {
+    // An edit made while recording is never replaced; map past the captured end under both extreme alignments.
+    const mappedEnd = unchanged
+      ? rawCapEnd
+      : Math.max(
+          mapPosition(captured.text, text, rawCapEnd, false),
+          mapPosition(captured.text, text, rawCapEnd, true)
+        );
+    const end = safeSurrogateBoundary(text, mappedEnd, true);
+    const start = unchanged ? safeSurrogateBoundary(text, rawCapStart, false) : end;
+    safeStart = Math.min(start, end);
+    safeEnd = Math.max(start, end);
+  }
   const isEmptySelection = safeStart === safeEnd;
 
   const language = (locale || 'auto').split(/[-_]/)[0].toLowerCase();

@@ -439,3 +439,28 @@ test('P0-04: WorkspaceActions deleteProjectsBatch freezes expectedThreadIds/snap
   assert.equal(pub.expectedHost, 'gitlab.internal');
   assert.equal(pub.cwd, '/work/a ');
 });
+
+test('D12: downloadAttachment enforces 50 MiB memory cap and rejects oversized attachments before buffering', async () => {
+  const { client } = await setupClient({});
+  try {
+    await client.connect('https://env.test', 'code');
+    await assert.rejects(
+      client.downloadAttachment('att-big', 'archive.bin', 'application/octet-stream', 60 * 1024 * 1024),
+      /50 MiB/
+    );
+  } finally {
+    client.disconnect();
+  }
+});
+
+test('P0-13: LocalNotifications accepts background:<taskId>@<iso> eventId', async () => {
+  const { localNotificationsUrl } = await import('./load-core.mjs');
+  const LN = await import(localNotificationsUrl);
+  const parsed = LN.notificationTarget({
+    environmentId: 'env-1',
+    threadId: 'thread-1',
+    kind: 'input',
+    eventId: 'background:task-9@2026-12-20T01:02:03.000Z'
+  });
+  assert.equal(parsed.eventId, 'background:task-9@2026-12-20T01:02:03.000Z');
+});

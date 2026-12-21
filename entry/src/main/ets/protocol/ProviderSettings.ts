@@ -7,8 +7,9 @@ export interface ProviderView {
 }
 export interface ProviderAuthView {
   instanceId: string; phase: string; flowId: string; interactionId: string; type: string;
-  url: string; code: string; requiresConsent: boolean; expiresAt: number;
+  url: string; code: string; requiresConsent: boolean; acceptsCallback: boolean; callbackKind: string; expiresAt: number;
 }
+export const PROVIDER_CALLBACK_MAX_LENGTH: number = 4096;
 function safeText(value: Object | undefined, fallback: string = ''): string {
   return typeof value === 'string' ? value.slice(0, 256) : fallback;
 }
@@ -68,11 +69,56 @@ export function providerAuthView(value: Object, instanceId: string): ProviderAut
   const type = safeText(interaction.type);
   const expiresAt = row.expiresAt === null || row.expiresAt === undefined ? 0 : Date.parse(String(row.expiresAt));
   if (!Number.isFinite(expiresAt)) throw new Error('登录期限无效');
+  const acceptsCallback = type === 'browser' && interaction.acceptsCallback === true;
+  const rawCallbackKind = type === 'browser' ? interaction.callbackKind : undefined;
+  const callbackKind = rawCallbackKind === 'code' || rawCallbackKind === 'url' ? rawCallbackKind : '';
   return { instanceId, phase: row.phase as string, flowId: identity(row.flowId, true),
     interactionId: identity(interaction.id, true), type,
     url: providerSignInUrl(type === 'browser' || type === 'deviceCode' ? interaction.url : type ? undefined : row.authorizationUrl),
     code: type === 'deviceCode' ? safeText(interaction.userCode) : '',
-    requiresConsent: type === 'browser' && interaction.requiresConsent === true, expiresAt };
+    requiresConsent: type === 'browser' && interaction.requiresConsent === true,
+    acceptsCallback, callbackKind, expiresAt };
+}
+export function validateProviderCallbackInput(raw: string, callbackKind: string): string {
+  const isCode = callbackKind === 'code';
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) {
+    throw new Error(isCode ? '请粘贴一次性验证码' : '请粘贴回调链接');
+  }
+  if (trimmed.length > PROVIDER_CALLBACK_MAX_LENGTH) {
+    throw new Error(isCode ? '一次性验证码超过长度上限，请重新复制' : '回调链接超过长度上限，请重新复制');
+  }
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
+    throw new Error(isCode ? '一次性验证码包含无效字符，请重新粘贴' : '回调链接包含无效字符，请重新粘贴');
+  }
+  if (isCode) {
+    if (/\s/.test(trimmed)) {
+      throw new Error('一次性验证码不能包含空白字符，请重新粘贴');
+    }
+    return trimmed;
+  }
+  if (/[\s\\]/.test(trimmed) || !/^https?:\/\/[^/?#@\s]+(?:[/?#].*)?$/i.test(trimmed)) {
+    throw new Error('回调链接格式无效，请粘贴完整的 http(s) 回调地址');
+  }
+  return trimmed;
+}
+export function providerAuthCompletePayload(
+  instanceId: string,
+  flowId: string,
+  interactionId: string,
+  callbackValue: string,
+  callbackKind: string
+): Record<string, Object> {
+  const cleanInstanceId = identity(instanceId);
+  const cleanFlowId = identity(flowId);
+  identity(interactionId, true);
+  const callbackUrl = validateProviderCallbackInput(callbackValue, callbackKind);
+  const payload: Record<string, Object> = {
+    instanceId: cleanInstanceId,
+    flowId: cleanFlowId,
+    callbackUrl
+  };
+  return payload;
 }
 export function providerAuthActive(state: ProviderAuthView): boolean {
   return ['starting', 'waiting', 'verifying'].includes(state.phase) && (!state.expiresAt || state.expiresAt > Date.now());

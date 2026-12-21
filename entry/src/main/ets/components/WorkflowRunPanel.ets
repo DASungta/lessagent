@@ -33,6 +33,7 @@ import {
   WorkflowRunDetail,
   WorkflowRunNode,
   workflowRunNow,
+  workflowRunProgressSummary,
   WorkflowRunReference,
   workflowRunRefreshKey,
   WorkflowRunsSnapshot,
@@ -533,6 +534,7 @@ export struct WorkflowRunPanel {
   resolveThreadOpenMode: (threadId: string, remoteEnvironmentId: string) => 'direct' | 'linked' | 'unavailable' = () => 'unavailable';
   onBack: () => void = () => {};
   onOpenRun: (runId: string) => void = () => {};
+  onSelectRun: ((runId: string) => void) | undefined = undefined;
   onOpenThread: (threadId: string, remoteEnvironmentId: string) => void = () => {};
   onOpenSubject: (subject: WorkflowRunSubject) => void = () => {};
   onOpenExternalLink: (url: string) => void = () => {};
@@ -811,14 +813,35 @@ export struct WorkflowRunPanel {
   private pruneClosedQuestionDrafts(): void {
     const snap = this.snapshot;
     const targetRunId = this.runId;
-    if (snap === undefined || targetRunId === '') return;
+    if (targetRunId === '') return;
+    const detailMatches = this.detail !== undefined && this.detail.run.runId === targetRunId;
+    let runInSnapshot = false;
+    if (snap !== undefined) {
+      for (let i = 0; i < snap.runs.length; i += 1) {
+        if (snap.runs[i].runId === targetRunId) {
+          runInSnapshot = true;
+          break;
+        }
+      }
+    }
+    if (!runInSnapshot && !detailMatches) return;
     const envId = this.draftEnvId();
     const prefix = envId + '\0' + targetRunId + '\0';
     const openKeys = new Set<string>();
-    for (let i = 0; i < snap.questions.length; i += 1) {
-      const q = snap.questions[i];
-      if (q.runId === targetRunId) {
-        openKeys.add(questionDraftKey(envId, q.runId, q.name, q.askedAt));
+    if (snap !== undefined) {
+      for (let i = 0; i < snap.questions.length; i += 1) {
+        const q = snap.questions[i];
+        if (q.runId === targetRunId) {
+          openKeys.add(questionDraftKey(envId, q.runId, q.name, q.askedAt));
+        }
+      }
+    }
+    if (!runInSnapshot && detailMatches && this.detail !== undefined && Array.isArray(this.detail.questions)) {
+      for (let i = 0; i < this.detail.questions.length; i += 1) {
+        const q = this.detail.questions[i];
+        if (q.runId === targetRunId) {
+          openKeys.add(questionDraftKey(envId, q.runId, q.name, q.askedAt));
+        }
       }
     }
     let changed = false;
@@ -1201,6 +1224,7 @@ export struct WorkflowRunPanel {
       this.accessRevokedDisabled = false;
       this.detail = parsed;
       this.detailError = '';
+      this.pruneClosedQuestionDrafts();
       this.syncViewState();
     } catch (reason) {
       const errObj = reason as Object;
@@ -1262,42 +1286,110 @@ export struct WorkflowRunPanel {
     if (!this.hasReadAccess() || this.accessRevoked) return undefined;
     const targetRunId = this.runId;
     if (targetRunId === '') return undefined;
+    const detailMatches = this.detail !== undefined && this.detail.run.runId === targetRunId;
+    const detailChildren: WorkflowRun[] = detailMatches && this.detail !== undefined && Array.isArray(this.detail.children)
+      ? this.detail.children
+      : [];
+    const detailQuestions: WorkflowQuestion[] = detailMatches && this.detail !== undefined && Array.isArray(this.detail.questions)
+      ? this.detail.questions
+      : [];
+
     if (this.snapshot !== undefined) {
       const groups = groupWorkflowRuns(this.snapshot.workflows, this.snapshot.runs, this.snapshot.questions);
       const allNodes = allWorkflowRunNodes(groups);
       for (let i = 0; i < allNodes.length; i += 1) {
         const candidate = allNodes[i];
         if (candidate.run.runId === targetRunId) {
-          if (this.detail !== undefined && this.detail.run.runId === targetRunId) {
+          if (detailMatches && this.detail !== undefined) {
             const detailRun = this.detail.run;
             const liveRun = candidate.run;
             const chosenRun = detailRun.updatedAt > liveRun.updatedAt ? detailRun : liveRun;
+            const childById = new Map<string, WorkflowRunNode>();
+            for (let c = 0; c < detailChildren.length; c += 1) {
+              const childRun = detailChildren[c];
+              childById.set(childRun.runId, { run: childRun, children: [], questions: [] });
+            }
+            for (let c = 0; c < candidate.children.length; c += 1) {
+              childById.set(candidate.children[c].run.runId, candidate.children[c]);
+            }
+            const mergedChildren = Array.from(childById.values()).sort((left: WorkflowRunNode, right: WorkflowRunNode): number =>
+              left.run.startedAt.localeCompare(right.run.startedAt)
+            );
+            const mergedQuestions = candidate.questions.slice();
+            const allowDetailQuestions = detailRun.updatedAt > liveRun.updatedAt ||
+              (this.snapshot.unlisted !== undefined && this.snapshot.unlisted.questions > 0);
+            if (allowDetailQuestions && detailQuestions.length > 0) {
+              const seenKeys = new Set<string>();
+              for (let q = 0; q < mergedQuestions.length; q += 1) {
+                seenKeys.add(workflowQuestionKey(mergedQuestions[q].runId, mergedQuestions[q].name));
+              }
+              for (let q = 0; q < detailQuestions.length; q += 1) {
+                const dq = detailQuestions[q];
+                if (dq.runId !== targetRunId) continue;
+                const key = workflowQuestionKey(dq.runId, dq.name);
+                if (!seenKeys.has(key)) {
+                  seenKeys.add(key);
+                  mergedQuestions.push(dq);
+                }
+              }
+            }
             return {
               run: chosenRun,
-              children: candidate.children,
-              questions: candidate.questions
+              children: mergedChildren,
+              questions: mergedQuestions
             };
           }
           return candidate;
         }
       }
     }
-    if (this.detail !== undefined && this.detail.run.runId === targetRunId) {
+    if (detailMatches && this.detail !== undefined) {
       const questions: WorkflowQuestion[] = [];
-      const children: WorkflowRunNode[] = [];
+      const seenQuestionKeys = new Set<string>();
       if (this.snapshot !== undefined) {
         for (let i = 0; i < this.snapshot.questions.length; i += 1) {
-          if (this.snapshot.questions[i].runId === targetRunId) {
-            questions.push(this.snapshot.questions[i]);
-          }
-        }
-        for (let i = 0; i < this.snapshot.runs.length; i += 1) {
-          const item = this.snapshot.runs[i];
-          if (item.parentRunId === targetRunId) {
-            children.push({ run: item, children: [], questions: [] });
+          const sq = this.snapshot.questions[i];
+          if (sq.runId === targetRunId) {
+            const key = workflowQuestionKey(sq.runId, sq.name);
+            if (!seenQuestionKeys.has(key)) {
+              seenQuestionKeys.add(key);
+              questions.push(sq);
+            }
           }
         }
       }
+      for (let i = 0; i < detailQuestions.length; i += 1) {
+        const dq = detailQuestions[i];
+        if (dq.runId !== targetRunId) continue;
+        const key = workflowQuestionKey(dq.runId, dq.name);
+        if (!seenQuestionKeys.has(key)) {
+          seenQuestionKeys.add(key);
+          questions.push(dq);
+        }
+      }
+
+      const childById = new Map<string, WorkflowRunNode>();
+      for (let i = 0; i < detailChildren.length; i += 1) {
+        const childRun = detailChildren[i];
+        childById.set(childRun.runId, { run: childRun, children: [], questions: [] });
+      }
+      if (this.snapshot !== undefined) {
+        for (let i = 0; i < this.snapshot.runs.length; i += 1) {
+          const item = this.snapshot.runs[i];
+          if (item.parentRunId === targetRunId) {
+            const childQuestions: WorkflowQuestion[] = [];
+            for (let q = 0; q < this.snapshot.questions.length; q += 1) {
+              if (this.snapshot.questions[q].runId === item.runId) {
+                childQuestions.push(this.snapshot.questions[q]);
+              }
+            }
+            childById.set(item.runId, { run: item, children: [], questions: childQuestions });
+          }
+        }
+      }
+      const children = Array.from(childById.values()).sort((left: WorkflowRunNode, right: WorkflowRunNode): number =>
+        left.run.startedAt.localeCompare(right.run.startedAt)
+      );
       return {
         run: this.detail.run,
         children,
@@ -1565,6 +1657,14 @@ export struct WorkflowRunPanel {
       if (node.children[i].run.runId === childRunId) return node.children[i];
     }
     return undefined;
+  }
+
+  private selectChildRun(runId: string): void {
+    if (this.onSelectRun !== undefined) {
+      this.onSelectRun(runId);
+    } else {
+      this.onOpenRun(runId);
+    }
   }
 
   private stateOf(node: WorkflowRunNode): WorkflowRunStateView {
@@ -1982,7 +2082,7 @@ export struct WorkflowRunPanel {
         label: '查看子工作流',
         kind: 'secondary',
         compact: true,
-        onTap: () => this.onOpenRun(childRun.runId)
+        onTap: () => this.selectChildRun(childRun.runId)
       })
     }
     .width('100%')
@@ -2236,6 +2336,15 @@ export struct WorkflowRunPanel {
         if (this.activeNode.run.subject !== undefined) {
           this.headerSubjectLink()
         }
+
+        if (this.activeNode.run.progress !== undefined &&
+          workflowRunProgressSummary(this.activeNode.run.progress) !== '') {
+          Text(workflowRunProgressSummary(this.activeNode.run.progress))
+            .fontSize(FontSize.caption)
+            .lineHeight(LineHeight.caption)
+            .fontColor(this.activeNode.run.progress.failed > 0 ? $r('app.color.danger') : $r('app.color.muted'))
+            .width('100%')
+        }
       }
       .width('100%')
       .padding(Space.md)
@@ -2279,6 +2388,72 @@ export struct WorkflowRunPanel {
           this.onOpenSubject(this.activeNode.run.subject);
         }
       })
+    }
+  }
+
+  @Builder
+  childrenCard() {
+    if (this.activeNode !== undefined && this.activeNode.children.length > 0) {
+      GroupCard({ title: '子工作流' }) {
+        ForEach(
+          this.activeNode.children,
+          (child: WorkflowRunNode, index: number) => {
+            Row({ space: Space.xs }) {
+              WorkflowChip({ name: child.run.workflow })
+              Column({ space: 2 }) {
+                Row({ space: Space.xs }) {
+                  Text(child.run.title)
+                    .fontSize(FontSize.callout)
+                    .lineHeight(LineHeight.callout)
+                    .fontWeight(Weight.medium)
+                    .fontColor($r('app.color.ink'))
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .layoutWeight(1)
+                  StatusBadge({
+                    text: this.stateOf(child).word,
+                    tone: runBadgeTone(this.stateOf(child).tone)
+                  })
+                }
+                .width('100%')
+                .alignItems(VerticalAlign.Center)
+
+                Text(
+                  child.run.progress !== undefined && workflowRunProgressSummary(child.run.progress) !== ''
+                    ? workflowRunProgressSummary(child.run.progress)
+                    : workflowRunNow(child)
+                )
+                  .fontSize(FontSize.caption)
+                  .lineHeight(LineHeight.caption)
+                  .fontColor($r('app.color.muted'))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+
+              Image($r('app.media.ui_chevron_right'))
+                .width(Sizes.chevron)
+                .height(Sizes.chevron)
+                .opacity(0.6)
+                .accessibilityLevel('no')
+            }
+            .width('100%')
+            .constraintSize({ minHeight: Sizes.formRowMin })
+            .padding({ left: Space.md, right: Space.md, top: Space.xs, bottom: Space.xs })
+            .border({
+              width: { top: index === 0 ? 0 : Sizes.hairline },
+              color: { top: $r('app.color.separator') }
+            })
+            .alignItems(VerticalAlign.Center)
+            .onClick(() => this.selectChildRun(child.run.runId))
+          },
+          (child: WorkflowRunNode, index: number) =>
+            child.run.runId + ':' + child.run.status + ':' + child.run.updatedAt + ':' +
+              String(child.questions.length) + ':' + String(index)
+        )
+      }
     }
   }
 
@@ -2454,6 +2629,8 @@ export struct WorkflowRunPanel {
             (q: WorkflowQuestion) =>
               this.draftKeyFor(q) + ':' + (this.hasOperateAccess() ? 'op' : 'ro')
           )
+
+          this.childrenCard()
         } else {
           if (this.detailError !== '') {
             Text('刷新步骤失败：' + this.detailError)
@@ -2532,6 +2709,7 @@ export struct WorkflowRunPanel {
           }
 
           this.runResultCard()
+          this.childrenCard()
           this.referencesCard()
         }
       }

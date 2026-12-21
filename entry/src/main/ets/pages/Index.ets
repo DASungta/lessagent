@@ -131,7 +131,7 @@ import { takePairingLink } from '../services/PairingInbox';
 import { PairingTarget, pairingFormTarget, pairingOriginOf, parsePairingLink } from '../protocol/Pairing';
 import { formatWorktreeLayoutError } from '../protocol/WorktreeSettings';
 import { AttachmentPicker } from '../services/AttachmentPicker';
-import { client, bindClient, T3Client } from '../services/T3Client';
+import { ATTACHMENT_MEMORY_CAP_BYTES, client, bindClient, T3Client } from '../services/T3Client';
 import { environments, EnvironmentRegistry } from '../services/EnvironmentRegistry';
 import { EnvironmentEntry, environmentRoutes, DirectRoute } from '../protocol/Environment';
 import { ConnectionsPanel } from '../components/ConnectionsPanel';
@@ -145,6 +145,7 @@ import {
   readLocalFileUriBytes,
   saveBytesToDocumentPicker,
   saveBytesToPhotoGallery,
+  saveStreamToDocumentPicker,
   shareBytesWithSystemSheet
 } from '../services/MediaActions';
 import { FilesPanel } from '../components/FilesPanel';
@@ -194,10 +195,10 @@ import { advanceConnectDeviceWatermark, ClerkSsoProvider, CloudDevice, CloudPair
   PendingNewDeviceAlert, takePendingNewDeviceAlert, unseenConnectDevices } from '../protocol/Cloud';
 import { ConnectDevicesSeenStore } from '../storage/CloudPrefsStore';
 import {
-  ArchiveEnvironmentEntry, ArchiveProjectGroup, ProjectGroup, ProjectIconView, ProjectView, ScopedProject, ScopedThread, ThreadCapabilities,
-  ThreadProjectRef, ThreadShelfState, ThreadView, attachPendingSubagentRequests, buildArchiveGroups, buildProjectGroups, buildThreadShelves,
+  ArchiveEnvironmentEntry, ArchiveProjectGroup, isProviderNativeReadOnlySubagent, ProjectGroup, ProjectIconView, ProjectView, ScopedProject, ScopedThread, ThreadCapabilities,
+  ThreadHandoffView, ThreadProjectRef, ThreadShelfState, ThreadView, attachPendingSubagentRequests, buildArchiveGroups, buildProjectGroups, buildThreadShelves,
   isListedThread, newTaskDestination, pickableProjectGroups, projectGroupRefs, projectView, samePath, scopedProjectView, scopedThreadView,
-  sortProjectGroups, threadView, topOfPinnedRun
+  sortProjectGroups, threadComposerReadOnlyReason, threadHandoffClosesComposer, threadView, topOfPinnedRun
 } from '../protocol/Projects';
 import {
   WorktreeRepositoryChoice,
@@ -4532,12 +4533,15 @@ struct Index {
   }
 
   private async runFork(sideChat: boolean): Promise<void> {
-    if (!client.thread || this.busy) return;
+    if (!client.thread || this.busy || this.unknown || client.mutationPending) return;
     const latestRun = client.thread.runs.length ? client.thread.runs[client.thread.runs.length - 1] : undefined;
     const runId = latestRun && typeof latestRun.id === 'string' ? latestRun.id : '';
+    const owner = client;
+    const originThreadId = this.threadId;
     this.busy = true;
     try {
-      const id = await client.forkThread(runId, sideChat);
+      const id = await owner.forkThread(runId, sideChat);
+      if (!this.alive || owner !== client || this.threadId !== originThreadId) return;
       this.panelOpen = false;
       if (sideChat) {
         this.busy = false;
@@ -4928,8 +4932,12 @@ struct Index {
     const add = (value: Object): void => {
       try {
         const item = record(value);
+        const rawFull = typeof item.fullSizeBytes === 'number' && Number.isFinite(item.fullSizeBytes) && item.fullSizeBytes > 0
+          ? item.fullSizeBytes : undefined;
+        const rawSize = typeof item.sizeBytes === 'number' && Number.isFinite(item.sizeBytes) ? item.sizeBytes : 0;
+        const effectiveSize = rawFull !== undefined ? rawFull : rawSize;
         const attachment: DraftAttachment = { type: text(item.type || 'file'), id: text(item.id),
-          name: text(item.name), mimeType: text(item.mimeType), sizeBytes: Number(item.sizeBytes) };
+          name: text(item.name), mimeType: text(item.mimeType), sizeBytes: effectiveSize };
         if (attachment.id && attachment.name && attachment.sizeBytes > 0 &&
           !rows.some((row: DraftAttachment) => row.id === attachment.id)) rows.push(attachment);
       } catch (_) {}
@@ -4978,10 +4986,18 @@ struct Index {
   private async saveAttachment(): Promise<void> {
     const item = this.selectedAttachment;
     if (!item || this.busy) return;
-    this.busy = true; this.attachmentStatus = '正在下载…';
+    this.busy = true;
+    this.attachmentStatus = item.sizeBytes > ATTACHMENT_MEMORY_CAP_BYTES ? '正在流式下载大附件…' : '正在下载…';
     try {
-      const bytes = await client.downloadAttachment(item.id, item.name, item.mimeType);
-      const outcome = await saveBytesToDocumentPicker(bytes, item.name);
+      let outcome: 'saved' | 'cancelled';
+      if (item.sizeBytes > ATTACHMENT_MEMORY_CAP_BYTES) {
+        outcome = await saveStreamToDocumentPicker(item.name, async (writeChunk: (chunk: ArrayBuffer) => void) => {
+          await client.downloadAttachmentToStream(item.id, item.name, item.mimeType, writeChunk);
+        });
+      } else {
+        const bytes = await client.downloadAttachment(item.id, item.name, item.mimeType, item.sizeBytes);
+        outcome = await saveBytesToDocumentPicker(bytes, item.name);
+      }
       this.attachmentStatus = outcome === 'saved' ? '已保存到所选位置' : '已取消保存';
     } catch (error) { this.attachmentStatus = '保存失败：' + (error as Error).message; }
     finally { this.busy = false; }
@@ -4995,9 +5011,19 @@ struct Index {
       await this.saveAttachment();
       return;
     }
+    if (item.sizeBytes > ATTACHMENT_MEMORY_CAP_BYTES) {
+      this.busy = true; this.attachmentStatus = '附件超过 50 MiB，正在打开系统浏览器下载…';
+      try {
+        const url = await client.attachmentUrl(item.id, item.name, item.mimeType, false);
+        await this.openExternalUrl(url);
+        this.attachmentStatus = '附件超过 50 MiB 内存安全上限，已交由系统浏览器下载（也可改用“保存到文件”流式保存）';
+      } catch (error) { this.attachmentStatus = '打开下载链接失败：' + (error as Error).message; }
+      finally { this.busy = false; }
+      return;
+    }
     this.busy = true; this.attachmentStatus = '正在保存到相册…';
     try {
-      const bytes = await client.downloadAttachment(item.id, item.name, item.mimeType);
+      const bytes = await client.downloadAttachment(item.id, item.name, item.mimeType, item.sizeBytes);
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const outcome = await saveBytesToPhotoGallery(context, bytes, item.name, item.mimeType, kind, viaSaveButton);
       this.attachmentStatus = outcome === 'saved' ? '已保存到相册' : '已取消保存';
@@ -5009,9 +5035,20 @@ struct Index {
     const item = this.selectedAttachment;
     if (!item || this.busy) return;
     const owner = client; const scope = this.selectedLocalId; const threadId = this.threadId;
+    if (item.sizeBytes > ATTACHMENT_MEMORY_CAP_BYTES) {
+      this.busy = true; this.attachmentStatus = '附件超过 50 MiB，正在打开系统浏览器下载…';
+      try {
+        const url = await owner.attachmentUrl(item.id, item.name, item.mimeType, false);
+        if (owner !== client || scope !== this.selectedLocalId || threadId !== this.threadId) throw new Error('分享目标已变化');
+        await this.openExternalUrl(url);
+        this.attachmentStatus = '附件超过 50 MiB 内存安全上限，已交由系统浏览器下载（也可改用“保存到文件”流式保存）';
+      } catch (error) { this.attachmentStatus = '打开下载链接失败：' + (error as Error).message; }
+      finally { this.busy = false; }
+      return;
+    }
     this.busy = true; this.attachmentStatus = '正在准备分享…';
     try {
-      const bytes = await owner.downloadAttachment(item.id, item.name, item.mimeType);
+      const bytes = await owner.downloadAttachment(item.id, item.name, item.mimeType, item.sizeBytes);
       if (owner !== client || scope !== this.selectedLocalId || threadId !== this.threadId) throw new Error('分享目标已变化');
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const kind = this.attachmentMediaKind(item);
@@ -5132,6 +5169,34 @@ struct Index {
     finally { this.busy = false; }
   }
 
+  private currentThreadView(): ThreadView | undefined {
+    if (this.draftMode || !this.threadId) return undefined;
+    const fromShell = this.threads.find((item: ThreadView) => item.id === this.threadId);
+    if (fromShell) return fromShell;
+    if (client.thread && client.thread.threadId === this.threadId && Object.keys(client.thread.details).length > 0) {
+      try { return threadView(client.thread.details); } catch (_) {}
+    }
+    return undefined;
+  }
+
+  private currentThreadReadOnlyReason(): string {
+    return threadComposerReadOnlyReason(this.currentThreadView());
+  }
+
+  private currentThreadHandoff(): ThreadHandoffView | undefined {
+    return this.currentThreadView()?.handoff;
+  }
+
+  private openHandoffTarget(handoff: ThreadHandoffView): void {
+    if (!handoff.targetThreadId) return;
+    const currentEnvId = client.currentEnvironmentId();
+    if (!handoff.targetEnvironmentId || handoff.targetEnvironmentId === currentEnvId) {
+      void this.watch(handoff.targetThreadId);
+    } else {
+      void this.openSideThread('linked', handoff.targetThreadId, handoff.targetEnvironmentId, handoff.targetEnvironmentLabel);
+    }
+  }
+
   private async queueAction(
     action: string,
     id: string,
@@ -5139,15 +5204,23 @@ struct Index {
     prompt: string,
     modelSelection?: ModelSelection
   ): Promise<void> {
-    if (this.busy || this.unknown) return;
+    if (this.busy || this.unknown) throw new Error('当前有未完成或待核对的操作，请稍后重试');
+    if (!this.draftMode && typeof this.currentThreadReadOnlyReason === 'function') {
+      const readOnlyReason = this.currentThreadReadOnlyReason();
+      if (readOnlyReason) {
+        this.status = readOnlyReason;
+        throw new Error(readOnlyReason);
+      }
+    }
     const owner = client; this.busy = true;
     try {
       if (action === 'promote') await owner.promoteQueued(id);
       else await owner.queue(action, id, before, prompt, modelSelection);
       if (owner === client) this.status = '队列操作已确认';
-    }
-    catch (error) { this.status = (error as Error).message; }
-    finally { this.busy = false; }
+    } catch (error) {
+      this.status = (error as Error).message;
+      throw error as Error;
+    } finally { this.busy = false; }
   }
 
   private async watch(
@@ -5245,6 +5318,13 @@ struct Index {
   private async send(): Promise<void> {
     if (voiceSession.blocksSubmission(this.draftKey())) return;
     if (this.busy) return;
+    if (!this.draftMode && typeof this.currentThreadReadOnlyReason === 'function') {
+      const readOnlyReason = this.currentThreadReadOnlyReason();
+      if (readOnlyReason) {
+        this.status = readOnlyReason;
+        return;
+      }
+    }
     this.busy = true;
     this.inlineMentionTrigger = undefined;
     this.inlineMentionItems = [];
@@ -9654,9 +9734,8 @@ struct Index {
         active: !!client.thread && client.thread.runs.some((run: Record<string, Object>) =>
           ['preparing', 'starting', 'running', 'waiting'].includes(String(run.status))),
         status: this.status, onClose: () => this.panelOpen = false,
-        onAction: (action: string, id: string, before: string | null, prompt: string, modelSelection?: ModelSelection) => {
-          void this.queueAction(action, id, before, prompt, modelSelection);
-        } })
+        onAction: (action: string, id: string, before: string | null, prompt: string, modelSelection?: ModelSelection) =>
+          this.queueAction(action, id, before, prompt, modelSelection) })
     } else if (this.panel === 'snooze' && this.snoozeThread) {
       SnoozePanel({ thread: this.snoozeThread, settings: this.workspace().presets(this.snoozeThread.localId),
         onClose: () => { this.panelOpen = false; this.snoozeThread = undefined; },
@@ -11247,6 +11326,32 @@ struct Index {
       }.width('100%').padding({ left: Space.sm, right: Space.sm, top: Space.xxs, bottom: Space.xxs })
     }
     Column({ space: 0 }) {
+      if (!this.draftMode && (this.currentThreadReadOnlyReason() !== '' ||
+        (this.currentThreadHandoff()?.status === 'failed' && !!this.currentThreadHandoff()?.failure))) {
+        Column({ space: Space.xxs }) {
+          Text(this.currentThreadReadOnlyReason() ||
+            ('会话迁移失败：' + (this.currentThreadHandoff()?.failure || '')))
+            .fontSize(FontSize.caption).lineHeight(LineHeight.caption)
+            .fontColor(this.currentThreadHandoff()?.status === 'failed' ? $r('app.color.danger') : $r('app.color.muted'))
+            .width('100%')
+          if (this.currentThreadHandoff()?.targetThreadId) {
+            AppButton({
+              label: '前往目标会话',
+              kind: 'secondary',
+              compact: true,
+              onTap: () => {
+                const handoff = this.currentThreadHandoff();
+                if (handoff) this.openHandoffTarget(handoff);
+              }
+            })
+          }
+        }
+        .width('100%')
+        .padding({ left: Space.sm, right: Space.sm, top: Space.xs, bottom: Space.xs })
+        .backgroundColor($r('app.color.card'))
+        .border({ width: { bottom: Sizes.hairline }, color: $r('app.color.border') })
+        .alignItems(HorizontalAlign.Start)
+      }
       if (this.isVoiceBannerVisibleForCurrentDraft()) {
         ComposerVoiceBanner({
           phase: this.voiceSnapshot.state.phase,

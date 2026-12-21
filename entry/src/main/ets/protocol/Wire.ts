@@ -399,6 +399,7 @@ export interface ChatAttachment {
   name: string;
   mimeType: string;
   sizeBytes: number;
+  fullSizeBytes?: number;
 }
 
 export interface ChatMessage {
@@ -423,6 +424,105 @@ export function isHeldRun(run: Record<string, Object>): boolean {
   return false;
 }
 
+// Preserve server-recorded fields that lifecycle run updates omit (upstream ProjectionStore.ts).
+export function preserveRunRecordedFields(
+  current: Record<string, Object> | undefined,
+  next: Record<string, Object>
+): Record<string, Object> {
+  if (current === undefined) return next;
+  const patch: Record<string, Object> = {};
+  let patched = false;
+  if (next.output === undefined && current.output !== undefined) {
+    patch.output = current.output;
+    patched = true;
+  }
+  if (next.restartCancelledBackgroundWork === undefined && current.restartCancelledBackgroundWork !== undefined) {
+    patch.restartCancelledBackgroundWork = current.restartCancelledBackgroundWork;
+    patched = true;
+  }
+  if (next.delegatedCompletion === undefined && current.delegatedCompletion !== undefined) {
+    patch.delegatedCompletion = current.delegatedCompletion;
+    patched = true;
+  }
+  if (next.explicitQueue === undefined && current.explicitQueue !== undefined) {
+    patch.explicitQueue = current.explicitQueue;
+    patched = true;
+  }
+  return patched ? Object.assign({}, next, patch) : next;
+}
+
+// Upstream packages/shared/src/orchestrationV2Timeline.ts:9-23 (with OpenCode compaction exception).
+export function withPreviousProviderTurnUsage(
+  turns: Record<string, Object>[],
+  next: Record<string, Object>
+): Record<string, Object> {
+  if (next.tokenUsage !== undefined) return next;
+  const nativeTurnRef = optionalRecord(next.nativeTurnRef);
+  if (
+    nativeTurnRef !== undefined &&
+    nativeTurnRef.driver === 'opencode' &&
+    next.completedAt !== null &&
+    next.completedAt !== undefined &&
+    next.turnTokenUsage !== undefined
+  ) {
+    return next;
+  }
+  const nextId = typeof next.id === 'string' ? next.id : '';
+  const existing = nextId ? turns.find((turn: Record<string, Object>) => turn.id === nextId) : undefined;
+  if (existing === undefined || existing.tokenUsage === undefined) return next;
+  return Object.assign({}, next, { tokenUsage: existing.tokenUsage });
+}
+
+function canonicalPullRequestSegment(segment: string): string {
+  try {
+    return encodeURIComponent(decodeURIComponent(segment).toLowerCase()).toLowerCase();
+  } catch (_) {
+    return segment.toLowerCase();
+  }
+}
+
+export function normalizePullRequestLinkKey(link: Record<string, Object>): string {
+  const rawHost = typeof link.authority === 'string' && link.authority.trim()
+    ? link.authority
+    : (typeof link.host === 'string' ? link.host : '');
+  const rawRepo = typeof link.repository === 'string' ? link.repository : '';
+  const num = typeof link.number === 'number' && Number.isFinite(link.number) ? link.number : NaN;
+  if (!rawHost.trim() || !rawRepo.trim() || !Number.isFinite(num)) return '';
+  const host = rawHost.trim().toLowerCase();
+  const repo = rawRepo.trim().replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '')
+    .split('/').map((segment: string) => canonicalPullRequestSegment(segment)).join('/');
+  return host + '/' + repo + '#' + String(num);
+}
+
+// Upstream 25 full-thread DomainEvents whose payload is the complete OrchestrationV2AppThread.
+const FULL_THREAD_REPLACEMENT_EVENTS: string[] = [
+  'thread.created',
+  'thread.archived',
+  'thread.unarchived',
+  'thread.deleted',
+  'thread.settled',
+  'thread.unsettled',
+  'thread.snoozed',
+  'thread.unsnoozed',
+  'thread.auto-settle-set',
+  'thread.pinned',
+  'thread.unpinned',
+  'thread.pin-reordered',
+  'thread.active-reordered',
+  'thread.metadata-updated',
+  'thread.runtime-mode-updated',
+  'thread.interaction-mode-updated',
+  'thread.model-selection-updated',
+  'thread.provider-switched',
+  'thread.guest-share-updated',
+  'thread.pull-request-synced',
+  'thread.issue-synced',
+  'thread.visited',
+  'thread.tags-updated',
+  'thread.tool-overrides-updated',
+  'thread.marked-unread'
+];
+
 export class ThreadState {
   threadId: string;
   cursor: number = -1;
@@ -433,6 +533,8 @@ export class ThreadState {
   items: Record<string, Object>[] = [];
   checkpoints: Record<string, Object>[] = [];
   checkpointScopes: Record<string, Object>[] = [];
+  contextHandoffs: Record<string, Object>[] = [];
+  contextTransfers: Record<string, Object>[] = [];
   details: Record<string, Object> = {};
   runs: Record<string, Object>[] = [];
   attempts: Record<string, Object>[] = [];
@@ -554,6 +656,8 @@ export class ThreadState {
       this.requests = projection.runtimeRequests ? compactObjects(projection.runtimeRequests) : [];
       this.checkpoints = projection.checkpoints ? compactObjects(projection.checkpoints) : [];
       this.checkpointScopes = projection.checkpointScopes ? compactObjects(projection.checkpointScopes) : [];
+      this.contextHandoffs = projection.contextHandoffs ? compactObjects(projection.contextHandoffs) : [];
+      this.contextTransfers = projection.contextTransfers ? compactObjects(projection.contextTransfers) : [];
       const rawItems = visible.length ? visible : (projection.turnItems ? compactObjects(projection.turnItems) : []);
       this.items = rawItems.map((entry: Record<string, Object>) => this.restoreDedupedTurnItem(entry));
       this.messages = [];
@@ -599,8 +703,16 @@ export class ThreadState {
     else if (type === 'runtime-request.updated') this.merge(this.requests, record(event.payload));
     else if (type === 'checkpoint.captured' || type === 'checkpoint.updated') this.merge(this.checkpoints, record(event.payload));
     else if (type === 'checkpoint-scope.created' || type === 'checkpoint-scope.updated') this.merge(this.checkpointScopes, record(event.payload));
+    else if (type === 'checkpoint.rollback-requested') {
+      // Explicit no-op; advances cursor without altering client-projected entities.
+    }
+    else if (type === 'context-handoff.updated') this.merge(this.contextHandoffs, record(event.payload));
+    else if (type === 'context-transfer.created' || type === 'context-transfer.updated') this.merge(this.contextTransfers, record(event.payload));
     else if (type === 'run.created' || type === 'run.updated') {
-      const run = record(event.payload);
+      const rawRun = record(event.payload);
+      const runId = text(rawRun.id);
+      const existingRun = this.runs.find((row: Record<string, Object>) => row.id === runId);
+      const run = preserveRunRecordedFields(existingRun, rawRun);
       this.merge(this.runs, run);
       if (!isHeldRun(run) && typeof run.id === 'string' && run.id) {
         const releasedRunId = run.id as string;
@@ -619,6 +731,31 @@ export class ThreadState {
         (typeof run.status === 'string' ? run.status : '');
       if (runStatus) this.notices = '任务状态：' + runStatus;
     }
+    else if (type === 'run.background-work-cancelled') {
+      const payload = record(event.payload);
+      const runId = text(payload.runId);
+      const cancelledWork = compactObjects(objects(payload.restartCancelledBackgroundWork));
+      for (let i = 0; i < this.runs.length; i += 1) {
+        if (this.runs[i].id === runId) {
+          this.runs[i] = Object.assign({}, this.runs[i], {
+            restartCancelledBackgroundWork: cancelledWork
+          });
+        }
+      }
+    }
+    else if (type === 'run.output-submitted') {
+      const payload = record(event.payload);
+      const runId = text(payload.runId);
+      const output = record(payload.output);
+      text(output.submittedAt);
+      if (Object.prototype.hasOwnProperty.call(output, 'value')) {
+        for (let i = 0; i < this.runs.length; i += 1) {
+          if (this.runs[i].id === runId) {
+            this.runs[i] = Object.assign({}, this.runs[i], { output });
+          }
+        }
+      }
+    }
     else if (type === 'run-attempt.created' || type === 'run-attempt.updated') this.merge(this.attempts, record(event.payload));
     else if (type === 'plan.updated') this.merge(this.plans, record(event.payload));
     else if (type === 'subagent.updated') {
@@ -630,7 +767,10 @@ export class ThreadState {
       }
       this.merge(this.subagents, payload);
     }
-    else if (type === 'provider-turn.updated') this.merge(this.providerTurns, record(event.payload));
+    else if (type === 'provider-turn.updated') {
+      const payload = record(event.payload);
+      this.merge(this.providerTurns, withPreviousProviderTurnUsage(this.providerTurns, payload));
+    }
     else if (type === 'provider-thread.updated') {
       const payload = record(event.payload);
       this.merge(this.providerThreads, payload);
@@ -661,35 +801,56 @@ export class ThreadState {
       const payload = record(event.payload);
       if (Array.isArray(payload.pullRequests)) {
         this.details = Object.assign({}, this.details, { pullRequests: payload.pullRequests });
-      } else if (typeof payload.host === 'string' && typeof payload.repository === 'string' && typeof payload.number === 'number') {
-        const current = Array.isArray(this.details.pullRequests) ? compactObjects(this.details.pullRequests) : [];
-        const host = String(payload.host).toLowerCase();
-        const repo = String(payload.repository).toLowerCase();
-        const num = payload.number as number;
-        const filtered = current.filter((link: Record<string, Object>) =>
-          !(String(link.host || '').toLowerCase() === host &&
-            String(link.repository || '').toLowerCase() === repo &&
-            link.number === num));
-        if (payload.action !== 'unlinked') {
-          const nextLink = payload.link !== undefined && payload.link !== null ? record(payload.link) : payload;
-          filtered.push(nextLink);
+      } else {
+        const nextLink = payload.link !== undefined && payload.link !== null ? record(payload.link) : payload;
+        const targetKey = normalizePullRequestLinkKey(nextLink) || normalizePullRequestLinkKey(payload);
+        if (targetKey) {
+          const current = Array.isArray(this.details.pullRequests) ? compactObjects(this.details.pullRequests) : [];
+          if (payload.action === 'unlinked') {
+            const filtered = current.filter((link: Record<string, Object>) =>
+              normalizePullRequestLinkKey(link) !== targetKey);
+            this.details = Object.assign({}, this.details, { pullRequests: filtered });
+          } else {
+            // Upstream threadPullRequests.ts:438: replace matching normalized key and deduplicate;
+            // never append when unmatched (e.g. a PR already unlinked).
+            let replaced = false;
+            const nextLinks: Record<string, Object>[] = [];
+            for (let i = 0; i < current.length; i += 1) {
+              const link = current[i];
+              if (normalizePullRequestLinkKey(link) !== targetKey) {
+                nextLinks.push(link);
+              } else if (!replaced) {
+                replaced = true;
+                nextLinks.push(nextLink);
+              }
+            }
+            this.details = Object.assign({}, this.details, { pullRequests: nextLinks });
+          }
         }
-        this.details = Object.assign({}, this.details, { pullRequests: filtered });
       }
     }
-    else if ([
-      'thread.metadata-updated', 'thread.model-selection-updated', 'thread.runtime-mode-updated',
-      'thread.interaction-mode-updated', 'thread.updated',
-      'thread.settled', 'thread.unsettled', 'thread.snoozed', 'thread.unsnoozed',
-      'thread.auto-settle-set', 'thread.pinned', 'thread.unpinned',
-      'thread.pin-reordered', 'thread.active-reordered',
-      'thread.archived', 'thread.unarchived', 'thread.deleted',
-      'thread.provider-switched', 'thread.guest-share-updated', 'thread.pull-request-synced',
-      'thread.issue-synced',
-      'thread.visited', 'thread.tags-updated', 'thread.marked-unread'
-    ].includes(type)) {
+    else if (FULL_THREAD_REPLACEMENT_EVENTS.includes(type)) {
       const payload = record(event.payload);
-      this.details = Object.assign({}, this.details, payload);
+      if (text(payload.id) !== this.threadId) throw new Error('会话事件载荷身份不一致');
+      this.details = payload;
+    }
+    else if (type === 'thread.updated') {
+      const payload = record(event.payload);
+      const isFullThread =
+        payload.id === this.threadId &&
+        typeof payload.projectId === 'string' &&
+        typeof payload.title === 'string' &&
+        typeof payload.status === 'string' &&
+        typeof payload.createdAt === 'string' &&
+        typeof payload.updatedAt === 'string';
+      if (isFullThread) {
+        this.details = payload;
+      } else {
+        if (payload.id !== undefined && text(payload.id) !== this.threadId) {
+          throw new Error('会话事件载荷身份不一致');
+        }
+        this.details = Object.assign({}, this.details, payload);
+      }
     }
     this.cursor = cursor;
     this.resumeCursor = cursor;
@@ -782,9 +943,17 @@ export class ThreadState {
       const mimeType = typeof row.mimeType === 'string' ? row.mimeType.trim() : '';
       const type = typeof row.type === 'string' && row.type.trim() ? row.type.trim() :
         (mimeType.toLowerCase().startsWith('image/') ? 'image' : 'file');
-      const sizeBytes = typeof row.sizeBytes === 'number' && Number.isFinite(row.sizeBytes) ? row.sizeBytes : 0;
+      const validFullSize = typeof row.fullSizeBytes === 'number' && Number.isFinite(row.fullSizeBytes) && row.fullSizeBytes >= 0
+        ? row.fullSizeBytes as number : undefined;
+      const validSize = typeof row.sizeBytes === 'number' && Number.isFinite(row.sizeBytes) && row.sizeBytes >= 0
+        ? row.sizeBytes as number : 0;
+      const sizeBytes = validFullSize !== undefined ? validFullSize : validSize;
       if (id && name) {
-        items.push({ id, type, name, mimeType, sizeBytes });
+        const attachment: ChatAttachment = { id, type, name, mimeType, sizeBytes };
+        if (validFullSize !== undefined) {
+          attachment.fullSizeBytes = validFullSize;
+        }
+        items.push(attachment);
       }
     }
     return items;

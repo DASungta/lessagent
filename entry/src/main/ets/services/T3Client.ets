@@ -459,6 +459,9 @@ export interface CloudTransport {
   reset(): Promise<void>;
 }
 
+export const ATTACHMENT_MEMORY_CAP_BYTES: number = 50 * 1024 * 1024;
+export const ATTACHMENT_STREAM_MAX_BYTES: number = 2 * 1024 * 1024 * 1024;
+
 export class T3Client implements VoiceHttpClient {
   status: string = '未连接';
   lastConnectionError: string = '';
@@ -552,6 +555,7 @@ export class T3Client implements VoiceHttpClient {
   addProjectBaseDirectory: string = '';
   ghqCloneLayout: boolean = false;
   workflowsEnabled: boolean = false;
+  configDigestBaselineValid: boolean = false;
   snoozePresets: SnoozePresetSetting[] = snoozeSettingsFrom(undefined);
   offeredSourceControlProviders: Record<string, boolean> = {};
   sessionAccess: Object | undefined = undefined;
@@ -2111,9 +2115,6 @@ export class T3Client implements VoiceHttpClient {
     }
     this.offersPeerLinks = offersPeerLinksFromConfig(config);
     this.workflowsEnabled = !!settings && record(settings).workflowsEnabled === true;
-    if (Object.keys(this.config).length > 0) {
-      this.config['workflowsEnabled'] = this.workflowsEnabled;
-    }
     const state = record(await this.httpJson(this.activeBase(), '/api/auth/session', http.RequestMethod.GET,
       '', saved?.token || '', false, !!this.cloud));
     if (rpc !== this.rpc) throw new Error('连接已变更');
@@ -2226,8 +2227,8 @@ export class T3Client implements VoiceHttpClient {
           const settingsObj = refreshed.settings !== undefined && refreshed.settings !== null
             ? record(refreshed.settings) : undefined;
           this.workflowsEnabled = settingsObj !== undefined && settingsObj.workflowsEnabled === true;
-          refreshed['workflowsEnabled'] = this.workflowsEnabled;
           this.config = refreshed;
+          this.configDigestBaselineValid = false;
         }
         this.emitUpdate();
       }
@@ -3123,8 +3124,8 @@ export class T3Client implements VoiceHttpClient {
     this.addProjectBaseDirectory = objectText(this.serverSettings, 'addProjectBaseDirectory');
     this.ghqCloneLayout = objectBool(this.serverSettings, 'ghqCloneLayout');
     this.workflowsEnabled = this.serverSettings.workflowsEnabled === true;
-    nextConfig['workflowsEnabled'] = this.workflowsEnabled;
     this.config = nextConfig;
+    this.configDigestBaselineValid = nextConfig.environment !== undefined && nextConfig.environment !== null;
     this.snoozePresets = snoozeSettingsFrom(this.serverSettings.snoozePresets);
     this.offeredSourceControlProviders = offeredProvidersFrom(this.serverSettings.offeredSourceControlProviders);
     this.captureDirectAddresses(nextConfig);
@@ -3273,6 +3274,7 @@ export class T3Client implements VoiceHttpClient {
     this.addProjectBaseDirectory = '';
     this.ghqCloneLayout = false;
     this.workflowsEnabled = false;
+    this.configDigestBaselineValid = false;
     this.snoozePresets = snoozeSettingsFrom(undefined);
     this.offeredSourceControlProviders = {};
     this.sessionAccess = undefined;
@@ -5161,20 +5163,101 @@ export class T3Client implements VoiceHttpClient {
   async htmlRenderUrl(attachmentId: string, title: string): Promise<string> {
     return this.attachmentUrl(attachmentId, htmlRenderFileName(title), 'text/html', true);
   }
-  async downloadAttachment(id: string, name: string, mimeType: string): Promise<ArrayBuffer> {
+  async downloadAttachment(
+    id: string,
+    name: string,
+    mimeType: string,
+    expectedSizeBytes: number = 0
+  ): Promise<ArrayBuffer> {
+    if (expectedSizeBytes > ATTACHMENT_MEMORY_CAP_BYTES) {
+      throw new Error('附件超过 50 MiB 内存安全上限，请使用“保存到文件”流式保存或通过系统浏览器下载');
+    }
     const url = await this.attachmentUrl(id, name, mimeType, false);
     const request = http.createHttp();
     try {
       const options: http.HttpRequestOptions = withDirectProxyPolicy(url, {
         method: http.RequestMethod.GET, usingCache: false,
-        maxRedirects: 0, connectTimeout: 10000, readTimeout: 120000, maxLimit: 100 * 1024 * 1024,
+        maxRedirects: 0, connectTimeout: 10000, readTimeout: 120000, maxLimit: ATTACHMENT_MEMORY_CAP_BYTES,
         expectDataType: http.HttpDataType.ARRAY_BUFFER
       });
       const response = await request.request(url, options);
       if (response.responseCode !== 200) throw new Error('附件下载失败（' + response.responseCode + '）');
-      if (response.result instanceof ArrayBuffer) return response.result;
+      if (response.result instanceof ArrayBuffer) {
+        if (response.result.byteLength > ATTACHMENT_MEMORY_CAP_BYTES) {
+          throw new Error('附件超过 50 MiB 内存安全上限，请使用“保存到文件”流式保存或通过系统浏览器下载');
+        }
+        return response.result;
+      }
       throw new Error('附件响应不是二进制数据');
     } finally { request.destroy(); }
+  }
+  async downloadAttachmentToStream(
+    id: string,
+    name: string,
+    mimeType: string,
+    onChunk: (chunk: ArrayBuffer) => void,
+    maxBytes: number = ATTACHMENT_STREAM_MAX_BYTES
+  ): Promise<number> {
+    const cap = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.min(maxBytes, ATTACHMENT_STREAM_MAX_BYTES) : ATTACHMENT_STREAM_MAX_BYTES;
+    const url = await this.attachmentUrl(id, name, mimeType, false);
+    const rpc = this.rpc;
+    const generation = this.generation;
+    const request = http.createHttp();
+    let totalBytes = 0;
+    let streamError: Error | undefined = undefined;
+    const failStream = (err: Error): void => {
+      if (!streamError) streamError = err;
+      try { request.destroy(); } catch (_) {}
+    };
+    try {
+      request.on('headersReceive', (header: Object) => {
+        if (streamError) return;
+        const length = parseContentLengthHeader(header);
+        if (length !== undefined && length > cap) {
+          failStream(new Error('附件大小超过流式下载上限'));
+        }
+      });
+      request.on('dataReceive', (chunk: ArrayBuffer) => {
+        if (streamError) return;
+        if (rpc !== this.rpc || generation !== this.generation) {
+          failStream(new Error('连接已变更，流式下载已中止'));
+          return;
+        }
+        if (!(chunk instanceof ArrayBuffer) || chunk.byteLength <= 0) return;
+        if (totalBytes + chunk.byteLength > cap) {
+          failStream(new Error('附件累计字节超过流式下载上限'));
+          return;
+        }
+        try {
+          onChunk(chunk);
+          totalBytes += chunk.byteLength;
+        } catch (err) {
+          failStream(err instanceof Error ? err : new Error(String(err || '写入流失败')));
+        }
+      });
+      const options: http.HttpRequestOptions = withDirectProxyPolicy(url, {
+        method: http.RequestMethod.GET,
+        usingCache: false,
+        maxRedirects: 0,
+        connectTimeout: 10000,
+        readTimeout: 300000,
+        expectDataType: http.HttpDataType.ARRAY_BUFFER
+      });
+      const code = await request.requestInStream(url, options);
+      if (streamError) throw streamError;
+      if (rpc !== this.rpc || generation !== this.generation) {
+        throw new Error('连接已变更，流式下载已中止');
+      }
+      if (code !== 200) throw new Error('附件流式下载失败（' + code + '）');
+      return totalBytes;
+    } catch (reason) {
+      if (streamError) throw streamError;
+      throw reason instanceof Error ? reason : new Error(String(reason || '附件流式下载失败'));
+    } finally {
+      try { request.off('headersReceive'); } catch (_) {}
+      try { request.off('dataReceive'); } catch (_) {}
+      try { request.destroy(); } catch (_) {}
+    }
   }
   clearWorktreeSetup(): void {
     const previous = this.worktreeChunk;

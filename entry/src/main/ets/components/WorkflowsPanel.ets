@@ -3,6 +3,7 @@ import { relativeTime } from '../protocol/Projects';
 import {
   defaultWorkflowListTab,
   groupWorkflowRuns,
+  hasUnlistedWorkflowItems,
   listedWorkflowRuns,
   WORKFLOW_OTHER_KIND,
   workflowChip,
@@ -15,13 +16,16 @@ import {
   workflowRunLists,
   WorkflowRunNode,
   workflowRunNow,
+  WorkflowRunProgress,
+  workflowRunProgressSummary,
   workflowRunsForTab,
   WorkflowRunsSnapshot,
   workflowRunState,
   WorkflowRunStateView,
   WorkflowRunSubject,
   WorkflowRunTone,
-  workflowSubjectLine
+  workflowSubjectLine,
+  workflowUnlistedNotice
 } from '../protocol/Workflows';
 import { AppButton } from './ui/AppButton';
 import { GroupCard } from './ui/GroupCard';
@@ -52,6 +56,9 @@ interface WorkflowEnvSectionModel {
   totalRuns: number;
   registeredWorkflows: number;
   definitionProblem: string;
+  unlistedRuns: number;
+  unlistedQuestions: number;
+  unlistedNotice: string;
 }
 
 interface WorkflowPanelComputed {
@@ -61,6 +68,8 @@ interface WorkflowPanelComputed {
   anyLoading: boolean;
   activeTab: WorkflowListTab;
   needsYouCount: number;
+  totalUnlistedRuns: number;
+  totalUnlistedQuestions: number;
   kinds: WorkflowQuestionKind[];
   sections: WorkflowEnvSectionModel[];
   hasVisibleContent: boolean;
@@ -68,6 +77,15 @@ interface WorkflowPanelComputed {
 }
 
 const TAB_ORDER: WorkflowListTab[] = ['needs-you', 'running', 'all'];
+const PROGRESS_TRACK_SLOTS: number[] = [0, 1, 2, 3, 4, 5];
+
+function progressSignature(progress: WorkflowRunProgress | undefined): string {
+  if (progress === undefined) return '';
+  const stepPart = progress.step !== null
+    ? progress.step.name + ':' + progress.step.status
+    : '';
+  return String(progress.done) + '/' + String(progress.failed) + '/' + stepPart;
+}
 
 function workflowBadgeTone(tone: WorkflowRunTone): BadgeTone {
   if (tone === 'input') return 'warning';
@@ -196,6 +214,8 @@ function emptyWorkflowPanelState(): WorkflowPanelComputed {
     anyLoading: false,
     activeTab: 'all',
     needsYouCount: 0,
+    totalUnlistedRuns: 0,
+    totalUnlistedQuestions: 0,
     kinds: [],
     sections: [],
     hasVisibleContent: false,
@@ -327,7 +347,9 @@ export struct WorkflowsPanel {
         enabledEntries.push(entry);
         if (entry.loading) anyLoading = true;
         if (entry.snapshot !== undefined) {
-          if (entry.snapshot.runs.length > 0) hasAnyRuns = true;
+          if (entry.snapshot.runs.length > 0 || hasUnlistedWorkflowItems(entry.snapshot.unlisted)) {
+            hasAnyRuns = true;
+          }
           totalRegisteredWorkflows += entry.snapshot.workflows.length;
         }
       }
@@ -361,6 +383,8 @@ export struct WorkflowsPanel {
         : openingTab;
 
     let needsYouCount = 0;
+    let totalUnlistedRuns = 0;
+    let totalUnlistedQuestions = 0;
     const kindSources: WorkflowQuestionKindSource[] = [];
     const sections: WorkflowEnvSectionModel[] = [];
     let hasVisibleContent = false;
@@ -377,10 +401,19 @@ export struct WorkflowsPanel {
           showSkipped,
           totalRuns: 0,
           registeredWorkflows: 0,
-          definitionProblem: ''
+          definitionProblem: '',
+          unlistedRuns: 0,
+          unlistedQuestions: 0,
+          unlistedNotice: ''
         });
         continue;
       }
+
+      const unlistedRuns = snap.unlisted !== undefined ? snap.unlisted.runs : 0;
+      const unlistedQuestions = snap.unlisted !== undefined ? snap.unlisted.questions : 0;
+      const unlistedNotice = workflowUnlistedNotice(snap.unlisted);
+      totalUnlistedRuns += unlistedRuns;
+      totalUnlistedQuestions += unlistedQuestions;
 
       const defaultVisible = listedWorkflowRuns(snap.runs, false);
       const defaultLists = workflowRunLists(
@@ -400,7 +433,7 @@ export struct WorkflowsPanel {
         ? inTab
         : inTab.filter((node: WorkflowRunNode) => workflowRunAsksKind(snap.workflows, node, effectiveKind));
 
-      if (filtered.length > 0 || (activeTab === 'all' && tabVisible.skipped > 0)) {
+      if (filtered.length > 0 || (activeTab === 'all' && tabVisible.skipped > 0) || unlistedNotice !== '') {
         hasVisibleContent = true;
       }
 
@@ -413,7 +446,10 @@ export struct WorkflowsPanel {
         registeredWorkflows: snap.workflows.length,
         definitionProblem: snap.definition !== undefined && snap.definition.problem !== null
           ? snap.definition.problem.trim()
-          : ''
+          : '',
+        unlistedRuns,
+        unlistedQuestions,
+        unlistedNotice
       });
     }
 
@@ -428,6 +464,8 @@ export struct WorkflowsPanel {
       anyLoading,
       activeTab,
       needsYouCount,
+      totalUnlistedRuns,
+      totalUnlistedQuestions,
       kinds,
       sections,
       hasVisibleContent,
@@ -436,11 +474,12 @@ export struct WorkflowsPanel {
   }
 
   private tabItems(needsYouCount: number): WorkflowTabItem[] {
+    const hasUnlisted = this.panelState.totalUnlistedRuns > 0 || this.panelState.totalUnlistedQuestions > 0;
+    const needsLabel = needsYouCount > 0
+      ? '待你处理 ' + String(needsYouCount) + (hasUnlisted ? '+' : '')
+      : (hasUnlisted ? '待你处理 +' : '待你处理');
     return [
-      {
-        value: 'needs-you',
-        label: needsYouCount > 0 ? '待你处理 ' + String(needsYouCount) : '待你处理'
-      },
+      { value: 'needs-you', label: needsLabel },
       { value: 'running', label: '运行中' },
       { value: 'all', label: '全部' }
     ];
@@ -486,12 +525,13 @@ export struct WorkflowsPanel {
       const n = section.nodes[i];
       nodeParts.push(
         n.run.runId + '@' + n.run.updatedAt + ':' + n.run.status + ':' +
-          String(n.questions.length) + ':' + n.run.title
+          String(n.questions.length) + ':' + progressSignature(n.run.progress) + ':' + n.run.title
       );
     }
     return section.entry.localId + ':' + this.panelState.activeTab + ':' + this.selectedKindKey() + ':' +
       (this.panelState.enabledEntries.length > 1 ? 'm' : 's') + ':' +
       String(section.skippedCount) + ':' + (section.showSkipped ? '1' : '0') + ':' +
+      String(section.unlistedRuns) + ':' + String(section.unlistedQuestions) + ':' +
       section.entry.error + ':' + (section.entry.loading ? '1' : '0') + ':' +
       (section.entry.connected ? '1' : '0') + ':' + section.definitionProblem + ':' +
       String(this.refreshTick) + ':' + String(Math.floor(this.nowMs / 60000)) + ':' + nodeParts.join('|');
@@ -627,6 +667,10 @@ export struct WorkflowsPanel {
         this.subjectLink(entry, node.run.subject)
       }
 
+      if (node.run.progress !== undefined && workflowRunProgressSummary(node.run.progress) !== '') {
+        this.progressRow(node, node.run.progress)
+      }
+
       Row({ space: Space.xs }) {
         Text(workflowRunNow(node))
           .fontSize(FontSize.caption)
@@ -660,6 +704,64 @@ export struct WorkflowsPanel {
 
   private stateOf(node: WorkflowRunNode): WorkflowRunStateView {
     return workflowRunState(node);
+  }
+
+  private progressFilledCount(node: WorkflowRunNode, progress: WorkflowRunProgress): number {
+    const slots = PROGRESS_TRACK_SLOTS.length;
+    const ended = node.run.endedAt !== null;
+    return Math.min(progress.done, ended ? slots : slots - 1);
+  }
+
+  private progressDotColor(node: WorkflowRunNode, progress: WorkflowRunProgress, slotIndex: number): Resource {
+    const ended = node.run.endedAt !== null;
+    const filled = this.progressFilledCount(node, progress);
+    const tone = this.stateOf(node).tone;
+    if (!ended && slotIndex === filled) {
+      if (tone === 'input') return $r('app.color.warning');
+      if (tone === 'failed' || progress.failed > 0) return $r('app.color.danger');
+      if (tone === 'working') return $r('app.color.primary');
+      return $r('app.color.muted');
+    }
+    if (slotIndex < filled) {
+      if (ended && tone === 'done') return $r('app.color.success');
+      if (ended && tone === 'failed') return $r('app.color.danger');
+      return $r('app.color.ink');
+    }
+    return $r('app.color.border');
+  }
+
+  @Builder
+  progressRow(node: WorkflowRunNode, progress: WorkflowRunProgress) {
+    Row({ space: Space.xs }) {
+      Row({ space: 4 }) {
+        ForEach(
+          PROGRESS_TRACK_SLOTS,
+          (slot: number) => {
+            Row()
+              .width(node.run.endedAt === null && slot === this.progressFilledCount(node, progress) ? 7 : 5)
+              .height(node.run.endedAt === null && slot === this.progressFilledCount(node, progress) ? 7 : 5)
+              .borderRadius(Radius.full)
+              .backgroundColor(this.progressDotColor(node, progress, slot))
+          },
+          (slot: number) =>
+            node.run.runId + ':slot:' + String(slot) + ':' + progressSignature(progress) + ':' +
+              (node.run.endedAt === null ? 'live' : 'ended') + ':' + this.stateOf(node).tone
+        )
+      }
+      .alignItems(VerticalAlign.Center)
+      .flexShrink(0)
+      .accessibilityLevel('no')
+
+      Text(workflowRunProgressSummary(progress))
+        .fontSize(FontSize.caption)
+        .lineHeight(LineHeight.caption)
+        .fontColor(progress.failed > 0 ? $r('app.color.danger') : $r('app.color.muted'))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Center)
   }
 
   @Builder
@@ -727,6 +829,35 @@ export struct WorkflowsPanel {
           .borderRadius(Radius.tool)
       }
 
+      if (section.unlistedNotice !== '') {
+        Column({ space: 4 }) {
+          Row({ space: Space.xs }) {
+            StatusBadge({ text: '列表已截断', tone: 'warning' })
+            if (section.unlistedRuns > 0) {
+              Text('另有 ' + String(section.unlistedRuns) + ' 个运行未展开')
+                .fontSize(FontSize.caption)
+                .lineHeight(LineHeight.caption)
+                .fontWeight(Weight.medium)
+                .fontColor($r('app.color.warning'))
+            }
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          Text(section.unlistedNotice)
+            .fontSize(FontSize.caption)
+            .lineHeight(LineHeight.caption)
+            .fontColor($r('app.color.muted'))
+            .width('100%')
+        }
+        .width('100%')
+        .padding(Space.sm)
+        .backgroundColor($r('app.color.warning_bg'))
+        .border({ width: Sizes.hairline, color: $r('app.color.warning_border'), radius: Radius.tool })
+        .borderRadius(Radius.tool)
+        .alignItems(HorizontalAlign.Start)
+      }
+
       if (section.entry.loading && section.entry.snapshot === undefined) {
         Row({ space: Space.xs }) {
           LoadingProgress()
@@ -763,7 +894,8 @@ export struct WorkflowsPanel {
             },
             (node: WorkflowRunNode, index: number) =>
               section.entry.localId + ':' + node.run.runId + ':' + node.run.updatedAt + ':' +
-                node.run.status + ':' + String(node.questions.length) + ':' + String(index) + ':' +
+                node.run.status + ':' + String(node.questions.length) + ':' +
+                progressSignature(node.run.progress) + ':' + String(index) + ':' +
                 String(Math.floor(this.nowMs / 60000))
           )
         }
@@ -861,6 +993,7 @@ export struct WorkflowsPanel {
           (section: WorkflowEnvSectionModel) => {
             if (section.nodes.length > 0 ||
               (this.panelState.activeTab === 'all' && section.skippedCount > 0) ||
+              section.unlistedNotice !== '' ||
               section.entry.error !== '' ||
               (section.entry.loading && section.entry.snapshot === undefined) ||
               section.definitionProblem !== '') {

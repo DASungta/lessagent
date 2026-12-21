@@ -572,6 +572,7 @@ export class CloudAuth {
     this.pendingSsoStrategy = '';
     this.workingClientToken = '';
     this.cachedTemplateToken = undefined;
+    this.mintInFlight = undefined;
     this.status = '已登录';
   }
 
@@ -584,6 +585,7 @@ export class CloudAuth {
     this.pendingSsoStrategy = '';
     this.workingClientToken = '';
     this.cachedTemplateToken = undefined;
+    this.mintInFlight = undefined;
     this.status = '未登录';
     if (revokeRemote && previous) {
       try {

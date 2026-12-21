@@ -111,13 +111,28 @@ test('ThreadState tracks providerThreads, providerSessions, nodes, subagent body
   });
   assert.equal(state.providerSessions.length, 0);
 
-  // thread.settled and thread.visit-recorded update details
+  // thread.settled replaces thread details and thread.visit-recorded patches visit fields
   state.apply({
     kind: 'event',
     sequence: 15,
-    event: { threadId: 't1', type: 'thread.settled', payload: { id: 't1', settledOverride: 'settled' } }
+    event: {
+      threadId: 't1',
+      type: 'thread.settled',
+      payload: {
+        id: 't1',
+        projectId: 'p1',
+        title: 'Main',
+        activeProviderThreadId: 'pt-2',
+        settledOverride: 'settled',
+        settledAt: '2026-01-01T00:04:00.000Z',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:04:00.000Z'
+      }
+    }
   });
   assert.equal(state.details.settledOverride, 'settled');
+  assert.equal(state.details.title, 'Main');
+  assert.equal(state.details.activeProviderThreadId, 'pt-2');
   state.apply({
     kind: 'event',
     sequence: 16,

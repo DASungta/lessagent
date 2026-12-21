@@ -26,7 +26,7 @@ export const EXPECTED_UPSTREAM_SHA = '73cfeaa6d59afc7fd9d2eb82b65f8df523428893';
 // === 1-LINE INTEGRATION SWITCH (Batch 8A/8B) ===
 // Flip `false` -> `true` once R5.ts, Awareness.ts, ScheduledTasks.ts,
 // CanonicalDigest.ts, and RpcPermissions.ts are all synced to 73cfeaa6d59.
-const STRICT_HARMONY_PARITY = process.env.HARMONY_GOLDEN_STRICT === '1' || false;
+const STRICT_HARMONY_PARITY = process.env.HARMONY_GOLDEN_STRICT !== '0';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TEST_DIR, '..');

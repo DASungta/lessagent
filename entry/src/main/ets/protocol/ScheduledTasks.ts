@@ -7,7 +7,22 @@ export interface ScheduledTaskView {
   id: string; title: string; prompt: string; enabled: boolean; schedule: Object;
   projectId: string; threadId: string | null; threadMode?: string;
   workspaceStrategy: Object; modelSelection: Object; runtimeMode: string; interactionMode: string;
-  updatedAt: string; nextRunAt: string; lastRunStatus: string; blocked: boolean; creationSource?: string;
+  updatedAt: string; nextRunAt: string; lastRunStatus: string;
+  lastRunQueued?: boolean; lastRunInProgress?: boolean;
+  blocked: boolean; creationSource?: string;
+}
+
+export interface ScheduledRunStatusInput {
+  lastRunStatus: string;
+  lastRunQueued?: boolean;
+  lastRunInProgress?: boolean;
+}
+
+export function reportedScheduledRunStatus(task: ScheduledRunStatusInput): string {
+  if (task.lastRunStatus !== 'succeeded') return task.lastRunStatus;
+  if (task.lastRunQueued === true) return 'queued';
+  if (task.lastRunInProgress === true) return 'running';
+  return 'succeeded';
 }
 export interface ScheduledTaskSnapshot { tasks: ScheduledTaskView[]; timeZone: string; }
 export interface ScheduleConnection {
@@ -88,6 +103,12 @@ export function scheduleSnapshot(value: Object): ScheduledTaskSnapshot {
         updatedAt: required(row.updatedAt), nextRunAt: typeof row.nextRunAt === 'string' ? row.nextRunAt : '',
         lastRunStatus: required(row.lastRunStatus), blocked: typeof row.blockedByPolicy === 'string',
         creationSource: typeof row.creationSource === 'string' ? row.creationSource : undefined };
+      if (typeof row.lastRunQueued === 'boolean') {
+        view.lastRunQueued = row.lastRunQueued;
+      }
+      if (typeof row.lastRunInProgress === 'boolean') {
+        view.lastRunInProgress = row.lastRunInProgress;
+      }
       seen.push(id);
       tasks.push(view);
     } catch (_) {}

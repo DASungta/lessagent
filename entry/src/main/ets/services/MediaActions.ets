@@ -103,6 +103,35 @@ export async function saveBytesToDocumentPicker(bytes: ArrayBuffer, fileName: st
   return 'saved';
 }
 
+/** Streams chunks directly into a user-selected document location without buffering the entire file in RAM. */
+export async function saveStreamToDocumentPicker(
+  fileName: string,
+  streamToWriter: (writeChunk: (chunk: ArrayBuffer) => void) => Promise<void>
+): Promise<MediaSaveOutcome> {
+  const options = new picker.DocumentSaveOptions();
+  options.newFileNames = [sanitizeMediaFileName(fileName, 'media')];
+  const targets = await new picker.DocumentViewPicker().save(options);
+  if (!targets || targets.length === 0) return 'cancelled';
+  const handle = fileIo.openSync(targets[0], fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+  try {
+    await streamToWriter((chunk: ArrayBuffer) => {
+      if (chunk.byteLength <= 0) return;
+      const total = chunk.byteLength;
+      let offset = 0;
+      while (offset < total) {
+        const slice = offset === 0 ? chunk : chunk.slice(offset);
+        const written = fileIo.writeSync(handle.fd, slice);
+        if (written <= 0) throw new Error('流式写入文件失败');
+        offset += written;
+      }
+    });
+    fileIo.fsyncSync(handle.fd);
+  } finally {
+    fileIo.closeSync(handle);
+  }
+  return 'saved';
+}
+
 /** Writes bytes to a managed share cache file and opens the HarmonyOS system Share Sheet. */
 export async function shareBytesWithSystemSheet(
   context: common.UIAbilityContext,

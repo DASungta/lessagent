@@ -284,8 +284,8 @@ test('golden fixtures: subagent and side-chat waiting requests roll up multi-hop
   assert.equal(rolledInput.phase, 'waiting_for_input');
   assert.equal(rolledInput.dedupeKey, 'env-1|root-1|waiting_for_input|secret-req');
 
-  // Side chat waiting for input rolls up to parent thread
-  const sideChat = makeRawShell({
+  // Side chat ordinary runtime request does NOT roll up to parent (upstream rule R4: only needsUserAction background work bubbles)
+  const sideChatRuntimeReq = makeRawShell({
     id: 'side-1',
     status: 'waiting',
     activityRunStatus: null,
@@ -293,7 +293,21 @@ test('golden fixtures: subagent and side-chat waiting requests roll up multi-hop
     pendingRuntimeRequest: { id: 'side-req-1', kind: 'user_input', createdAt: '2026-12-03T02:05:00.000Z' },
     updatedAt: '2026-12-03T02:05:00.000Z'
   });
-  const rolledSide = projectBothPaths(root, [root, sideChat]);
-  assert.equal(rolledSide.phase, 'waiting_for_input');
-  assert.equal(rolledSide.dedupeKey, 'env-1|root-1|waiting_for_input|side-req-1');
+  const rolledSideRuntime = projectBothPaths(root, [root, sideChatRuntimeReq]);
+  assert.equal(rolledSideRuntime.phase, 'completed');
+
+  // Side chat background task with needsUserAction DOES roll up to parent as waiting_for_input
+  const sideChatBg = makeRawShell({
+    id: 'side-2',
+    status: 'completed',
+    activityRunStatus: null,
+    lineage: { relationshipToParent: 'fork', parentThreadId: 'root-1', sideChat: true, workflowStep: false },
+    pendingBackgroundTasks: [
+      { taskId: 'bg-side-1', kind: 'background_task', label: 'Wait login', needsUserAction: true, needsUserActionAt: '2026-12-03T02:06:00.000Z' }
+    ],
+    updatedAt: '2026-12-03T02:06:00.000Z'
+  });
+  const rolledSideBg = projectBothPaths(root, [root, sideChatBg]);
+  assert.equal(rolledSideBg.phase, 'waiting_for_input');
+  assert.equal(rolledSideBg.dedupeKey, 'env-1|root-1|waiting_for_input|background:bg-side-1@2026-12-03T02:06:00.000Z');
 });

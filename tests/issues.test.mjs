@@ -182,7 +182,7 @@ test('Wire.ThreadState.apply updates details on thread.issue-synced events', () 
     event: {
       threadId: 'thread-1',
       type: 'thread.issue-synced',
-      payload: { issues: [linkedIssue] }
+      payload: { id: 'thread-1', title: 'Investigate', issues: [linkedIssue] }
     }
   });
   assert.deepEqual(state.details.issues, [linkedIssue]);

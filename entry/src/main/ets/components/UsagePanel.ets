@@ -36,10 +36,15 @@ import {
   PooledLimitReset,
   PooledLimitWindow,
   PooledLimitWindowEntry,
+  ProviderUsageAccess,
   ResetCreditChoiceView,
   resetCreditChoicesForAccount,
+  submitUsageAccessDecisions,
   toggleUsageEnvironmentSelection,
+  unansweredUsageAccessRequests,
   USAGE_CONTRACT_VERSION,
+  UsageAccessDecision,
+  UsageAccessRequest,
   UsageChartBar,
   UsageChartSegment,
   UsageContractMismatch,
@@ -124,6 +129,29 @@ interface RefreshProvidersPayload {
   refreshModels: boolean;
 }
 
+interface UsageAccessPromptItem {
+  environmentId: string;
+  environmentLabel: string;
+  instanceId: string;
+  driver: string;
+  displayName: string;
+  reads: string;
+  paths: string[];
+}
+
+interface EnvUsageAccessGroup {
+  environmentId: string;
+  environmentLabel: string;
+  canManage: boolean;
+  manageScopePending: boolean;
+  prompts: UsageAccessPromptItem[];
+}
+
+interface EnvAccessError {
+  environmentId: string;
+  message: string;
+}
+
 const CHART_HEIGHT: number = 180;
 const AUTO_LIMITS_REFRESH_MS: number = 5 * 60000;
 
@@ -201,6 +229,7 @@ export struct UsagePanel {
   @Prop embedded: boolean = false;
   @Prop bottomInset: number = 0;
   onDetailChange: (open: boolean) => void = () => {};
+  onUsageAccessUpdated: (environmentId: string) => void = () => {};
   onBack: () => void = () => {};
 
   @State activeView: string = 'cost';
@@ -232,6 +261,10 @@ export struct UsagePanel {
   @State emailRevealed: boolean = false;
   @State redeemBusy: boolean = false;
   @State redeemStatus: string = '';
+  @State usageAccessGroups: EnvUsageAccessGroup[] = [];
+  @State accessDeclinedKeys: string[] = [];
+  @State accessSavingEnvId: string = '';
+  @State accessErrors: EnvAccessError[] = [];
 
   private alive: boolean = false;
   private pullRefreshInFlight: boolean = false;
@@ -425,6 +458,7 @@ export struct UsagePanel {
     }
     this.limitSnapshots = snapshots;
     this.recomputeLimitsView();
+    this.recomputeUsageAccessGroups();
   }
 
   private recomputeLimitsView(): void {
@@ -511,6 +545,167 @@ export struct UsagePanel {
 
     this.usageDimmed = !hasAnswered && hasStale;
     this.usageProgressLabel = label;
+    this.recomputeUsageAccessGroups();
+  }
+
+  private resolveProviderDisplayName(cfg: Record<string, Object> | undefined, instanceId: string, driver: string): string {
+    if (cfg !== undefined && Array.isArray(cfg.providers)) {
+      const list = cfg.providers as Object[];
+      for (let i = 0; i < list.length; i += 1) {
+        const row = optionalRecord(list[i]);
+        if (row !== undefined && row.instanceId === instanceId) {
+          if (typeof row.displayName === 'string' && row.displayName.trim().length > 0) {
+            return row.displayName.trim();
+          }
+          break;
+        }
+      }
+    }
+    return usageProviderLabel(driver) || instanceId;
+  }
+
+  private findExactClientForEnvironment(envId: string): T3Client | undefined {
+    const targets = this.targetEnvironments();
+    const hit = targets.find((item: EnvTarget) => item.environmentId === envId);
+    if (hit !== undefined) return hit.client;
+    return targets.length === 0 ? this.connection : undefined;
+  }
+
+  private recomputeUsageAccessGroups(): void {
+    const groups: EnvUsageAccessGroup[] = [];
+    for (let i = 0; i < this.selectedEnvs.length; i += 1) {
+      const env = this.selectedEnvs[i];
+      if (!env.isConnected || env.summary === undefined) continue;
+      const client = this.findExactClientForEnvironment(env.environmentId);
+      const cfg = this.liveConfigs.get(env.environmentId) || (client?.ready ? client.config : undefined);
+      const unanswered: UsageAccessRequest[] = unansweredUsageAccessRequests(true, env.summary, cfg);
+      if (unanswered.length === 0) continue;
+      const manageScope = client?.ready ? client.canScope('providers:manage') : false;
+      if (manageScope === undefined && client !== undefined && typeof client.refreshSessionAccess === 'function') {
+        void client.refreshSessionAccess();
+      }
+      const prompts: UsageAccessPromptItem[] = [];
+      for (let j = 0; j < unanswered.length; j += 1) {
+        const req = unanswered[j];
+        prompts.push({
+          environmentId: env.environmentId,
+          environmentLabel: env.label,
+          instanceId: req.instanceId,
+          driver: req.driver,
+          displayName: this.resolveProviderDisplayName(cfg, req.instanceId, req.driver),
+          reads: req.reads,
+          paths: req.paths,
+        });
+      }
+      groups.push({
+        environmentId: env.environmentId,
+        environmentLabel: env.label,
+        canManage: manageScope === true,
+        manageScopePending: manageScope === undefined,
+        prompts,
+      });
+    }
+    this.usageAccessGroups = groups;
+  }
+
+  private usageAccessKey(environmentId: string, instanceId: string): string {
+    return environmentId + '\u0000' + instanceId;
+  }
+
+  private isUsageAccessAllowed(environmentId: string, instanceId: string): boolean {
+    return !this.accessDeclinedKeys.includes(this.usageAccessKey(environmentId, instanceId));
+  }
+
+  private toggleUsageAccessPrompt(environmentId: string, instanceId: string, allowed: boolean): void {
+    const key = this.usageAccessKey(environmentId, instanceId);
+    const exists = this.accessDeclinedKeys.includes(key);
+    if (allowed && exists) {
+      this.accessDeclinedKeys = this.accessDeclinedKeys.filter((item: string) => item !== key);
+    } else if (!allowed && !exists) {
+      this.accessDeclinedKeys = this.accessDeclinedKeys.concat([key]);
+    }
+  }
+
+  private allPromptsDeclined(group: EnvUsageAccessGroup): boolean {
+    for (let i = 0; i < group.prompts.length; i += 1) {
+      if (this.isUsageAccessAllowed(group.environmentId, group.prompts[i].instanceId)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private accessErrorFor(environmentId: string): string {
+    for (let i = 0; i < this.accessErrors.length; i += 1) {
+      if (this.accessErrors[i].environmentId === environmentId) {
+        return this.accessErrors[i].message;
+      }
+    }
+    return '';
+  }
+
+  private setAccessError(environmentId: string, message: string): void {
+    const next: EnvAccessError[] = this.accessErrors.filter(
+      (item: EnvAccessError) => item.environmentId !== environmentId,
+    );
+    if (message.length > 0) {
+      next.push({ environmentId, message });
+    }
+    this.accessErrors = next;
+  }
+
+  private async submitEnvUsageAccess(group: EnvUsageAccessGroup, allowSelected: boolean): Promise<void> {
+    if (this.accessSavingEnvId.length > 0) return;
+    const client = this.findExactClientForEnvironment(group.environmentId);
+    if (!client || !client.ready) {
+      this.setAccessError(group.environmentId, '该环境尚未连接，请连接后再试');
+      return;
+    }
+    const manageScope = client.canScope('providers:manage');
+    if (manageScope !== true) {
+      this.setAccessError(
+        group.environmentId,
+        manageScope === undefined
+          ? '会话权限尚未确认，暂无法保存用量授权'
+          : '当前连接缺少管理 Provider 权限，无法保存用量授权',
+      );
+      return;
+    }
+    const decisions: UsageAccessDecision[] = [];
+    for (let i = 0; i < group.prompts.length; i += 1) {
+      const prompt = group.prompts[i];
+      const access: ProviderUsageAccess =
+        allowSelected && this.isUsageAccessAllowed(group.environmentId, prompt.instanceId) ? 'allowed' : 'denied';
+      decisions.push({
+        instanceId: prompt.instanceId,
+        driver: prompt.driver,
+        access,
+      });
+    }
+    this.accessSavingEnvId = group.environmentId;
+    this.setAccessError(group.environmentId, '');
+    try {
+      const latestConfig = await submitUsageAccessDecisions(client, group.environmentId, decisions);
+      if (!this.alive) return;
+      this.liveConfigs.set(group.environmentId, latestConfig);
+      const prefix = group.environmentId + '\u0000';
+      this.accessDeclinedKeys = this.accessDeclinedKeys.filter((item: string) => !item.startsWith(prefix));
+      this.setAccessError(group.environmentId, '');
+      this.rebuildLimitSnapshots();
+      this.onUsageAccessUpdated(group.environmentId);
+      void this.loadAllUsage(false);
+    } catch (error) {
+      if (this.alive) {
+        this.setAccessError(
+          group.environmentId,
+          (error as Error).message || '无法保存用量读取授权，请刷新核对后重试',
+        );
+      }
+    } finally {
+      if (this.alive && this.accessSavingEnvId === group.environmentId) {
+        this.accessSavingEnvId = '';
+      }
+    }
   }
 
   private async fetchOneLimitConfig(envId: string, client: T3Client, seq: number): Promise<boolean> {
@@ -1640,6 +1835,167 @@ export struct UsagePanel {
   }
 
   @Builder
+  usageAccessCards() {
+    ForEach(
+      this.usageAccessGroups,
+      (group: EnvUsageAccessGroup) => {
+        Column({ space: Space.md }) {
+          Column({ space: 4 }) {
+            Row({ space: Space.xs }) {
+              Text('允许读取 Agent 用量？')
+                .fontSize(FontSize.headline)
+                .lineHeight(LineHeight.headline)
+                .fontWeight(Weight.semibold)
+                .fontColor($r('app.color.ink'))
+                .layoutWeight(1)
+              Text(group.environmentLabel)
+                .fontSize(FontSize.caption)
+                .lineHeight(LineHeight.caption)
+                .fontColor($r('app.color.primary_text'))
+                .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+                .backgroundColor($r('app.color.info_bg'))
+                .borderRadius(Radius.full)
+            }.width('100%').alignItems(VerticalAlign.Center)
+
+            Text('T3 仅在您确认后才会读取此环境内所选 Agent 的本地用量记录。')
+              .fontSize(FontSize.callout)
+              .lineHeight(LineHeight.callout)
+              .fontColor($r('app.color.muted'))
+              .width('100%')
+          }.width('100%').alignItems(HorizontalAlign.Start)
+
+          Column() {
+            ForEach(
+              group.prompts,
+              (prompt: UsageAccessPromptItem, index: number) => {
+                Row({ space: Space.sm }) {
+                  ProviderLogo({ driver: prompt.driver, logoSize: 20 })
+                  Column({ space: 2 }) {
+                    Text(prompt.displayName)
+                      .fontSize(FontSize.body)
+                      .lineHeight(LineHeight.body)
+                      .fontWeight(Weight.medium)
+                      .fontColor($r('app.color.ink'))
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .width('100%')
+                    Text(prompt.reads)
+                      .fontSize(FontSize.caption)
+                      .lineHeight(LineHeight.caption)
+                      .fontColor($r('app.color.muted'))
+                      .width('100%')
+                  }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+                  Toggle({
+                    type: ToggleType.Switch,
+                    isOn: this.isUsageAccessAllowed(group.environmentId, prompt.instanceId),
+                  })
+                    .selectedColor($r('app.color.primary'))
+                    .switchPointColor(Color.White)
+                    .enabled(group.canManage && this.accessSavingEnvId.length === 0)
+                    .accessibilityText(prompt.displayName + ' 用量读取授权')
+                    .onChange((checked: boolean) => {
+                      this.toggleUsageAccessPrompt(group.environmentId, prompt.instanceId, checked);
+                    })
+                }
+                .width('100%')
+                .constraintSize({ minHeight: Sizes.formRowMin })
+                .padding({ top: Space.xs, bottom: Space.xs })
+                .alignItems(VerticalAlign.Center)
+                .border({
+                  width: { top: index > 0 ? Sizes.hairline : 0 },
+                  color: { top: $r('app.color.separator') },
+                })
+              },
+              (prompt: UsageAccessPromptItem) =>
+                group.environmentId +
+                ':' +
+                prompt.instanceId +
+                ':' +
+                (this.isUsageAccessAllowed(group.environmentId, prompt.instanceId) ? '1' : '0') +
+                ':' +
+                (group.canManage ? '1' : '0') +
+                ':' +
+                this.accessSavingEnvId,
+            )
+          }.width('100%')
+
+          if (!group.canManage) {
+            Text(
+              group.manageScopePending
+                ? '正在确认当前连接权限，暂无法提交用量读取授权。'
+                : '当前连接缺少管理 Provider 权限，无法修改此环境的用量读取授权。',
+            )
+              .fontSize(FontSize.caption)
+              .lineHeight(LineHeight.caption)
+              .fontColor($r('app.color.warning'))
+              .width('100%')
+          }
+
+          if (this.accessErrorFor(group.environmentId).length > 0) {
+            Text(this.accessErrorFor(group.environmentId))
+              .fontSize(FontSize.caption)
+              .lineHeight(LineHeight.caption)
+              .fontColor($r('app.color.danger'))
+              .width('100%')
+          }
+
+          Column({ space: Space.xs }) {
+            AppButton({
+              label: this.accessSavingEnvId === group.environmentId ? '正在保存…' : '允许所选',
+              kind: 'primary',
+              fill: true,
+              loading: this.accessSavingEnvId === group.environmentId,
+              disabled:
+                !group.canManage ||
+                this.accessSavingEnvId.length > 0 ||
+                this.allPromptsDeclined(group),
+              onTap: () => {
+                void this.submitEnvUsageAccess(group, true);
+              },
+            })
+            AppButton({
+              label: '全部拒绝',
+              kind: 'secondary',
+              fill: true,
+              disabled: !group.canManage || this.accessSavingEnvId.length > 0,
+              onTap: () => {
+                void this.submitEnvUsageAccess(group, false);
+              },
+            })
+          }.width('100%')
+
+          Text('后续可在桌面端或网页端「设置 → Providers」中单独调整每个 Agent。')
+            .fontSize(FontSize.caption)
+            .lineHeight(LineHeight.caption)
+            .fontColor($r('app.color.muted_tertiary'))
+            .width('100%')
+        }
+        .width('100%')
+        .padding(Space.md)
+        .backgroundColor($r('app.color.group'))
+        .border({ width: Sizes.hairline, color: $r('app.color.border'), radius: 24 })
+        .borderRadius(24)
+        .alignItems(HorizontalAlign.Start)
+      },
+      (group: EnvUsageAccessGroup) =>
+        group.environmentId +
+        ':' +
+        group.prompts.map((p: UsageAccessPromptItem) => p.instanceId).join(',') +
+        ':' +
+        (group.canManage ? '1' : '0') +
+        ':' +
+        (group.manageScopePending ? '1' : '0') +
+        ':' +
+        this.accessSavingEnvId +
+        ':' +
+        this.accessDeclinedKeys.join('|') +
+        ':' +
+        this.accessErrorFor(group.environmentId),
+    )
+  }
+
+  @Builder
   usageTabContent() {
     Column({ space: Space.lg }) {
       UsageSegmentedControl({
@@ -1650,6 +2006,7 @@ export struct UsagePanel {
       })
 
       this.chatGptSharedRow()
+      this.usageAccessCards()
 
       if (this.mergedUsage.duplicateSources.length > 0) {
         Text('跨环境共享同一记录目录的来源仅计入一次：' + this.mergedUsage.duplicateSources.join('、'))

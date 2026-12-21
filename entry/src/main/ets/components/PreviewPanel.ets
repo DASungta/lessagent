@@ -1,9 +1,10 @@
 import { image } from '@kit.ImageKit';
+import { pasteboard } from '@kit.BasicServicesKit';
 import { FontSize, LineHeight, Opacity, Radius, Sizes, Space, Weight } from '../common/Theme';
 import { AppButton } from './ui/AppButton';
 import { TopBar } from './ui/TopBar';
 import { PreviewStream } from '../services/PreviewStream';
-import { PreviewViewport, PreviewControl, PreviewDialog, PreviewSelectMenu, PreviewSelectOption,
+import { PreviewViewport, PreviewControl, PreviewDialog, PreviewHostSetupInfo, PreviewSelectMenu, PreviewSelectOption,
   PreviewTab, PreviewResizeViewport, PreviewResizeChoice, PreviewZoomResult,
   DEFAULT_PREVIEW_ZOOM_FACTOR, PREVIEW_RESIZE_CHOICES, PREVIEW_ZOOM_LEVELS, previewFrameMatchesViewport,
   previewDialogDraftReset, previewDialogResponse, previewSelectMenuResponse,
@@ -45,6 +46,7 @@ export struct PreviewPanel {
     return '等待取得控制权';
   }
   @State error: string = '';
+  @State hostSetupCommand: string = '';
   @State address: string = '';
   @State input: string = '';
   @State busy: boolean = false;
@@ -145,6 +147,7 @@ export struct PreviewPanel {
     this.stream?.stop(); this.stream = undefined;
     this.canOperate = false; this.controlling = false; this.serverControlGeneration = -1; this.hasTouch = false;
     this.controller = '';
+    this.hostSetupCommand = '';
     this.viewportPending = true; this.viewport = { width: 0, height: 0 };
     this.expectedViewport = undefined; this.pendingAdjustment = ''; this.viewportLabel = '';
     if (!keepFrame) {
@@ -272,6 +275,10 @@ export struct PreviewPanel {
         this.selectMenu = menu;
       };
       stream.onStatus = (status: string): void => { if (generation !== this.generation) return; this.status = status; };
+      stream.onHostSetup = (setup: PreviewHostSetupInfo): void => {
+        if (generation !== this.generation) return;
+        this.hostSetupCommand = setup.command;
+      };
       stream.onNotice = (notice: string): void => {
         if (generation !== this.generation || !this.foreground || !this.isCurrent()) return;
         this.selectMenu = undefined;
@@ -694,6 +701,29 @@ export struct PreviewPanel {
             .fontColor($r('app.color.muted')).width('100%')
           if (this.error) {
             Text(this.error).fontSize(FontSize.callout).lineHeight(LineHeight.callout).fontColor($r('app.color.danger')).width('100%')
+          }
+          if (this.hostSetupCommand) {
+            Row({ space: Space.xs }) {
+              Text(this.hostSetupCommand)
+                .fontSize(FontSize.caption).lineHeight(LineHeight.caption)
+                .fontColor($r('app.color.ink')).layoutWeight(1).copyOption(CopyOptions.InApp)
+              AppButton({
+                label: '复制命令',
+                kind: 'secondary',
+                compact: true,
+                onTap: () => {
+                  try {
+                    const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.hostSetupCommand);
+                    void pasteboard.getSystemPasteboard().setData(data).then(() => {
+                      this.status = '已复制安装命令（请在宿主机终端手动执行）';
+                    }).catch(() => {});
+                  } catch (_) {}
+                }
+              })
+            }
+            .width('100%').padding(Space.xs)
+            .backgroundColor($r('app.color.card')).borderRadius(Radius.card)
+            .alignItems(VerticalAlign.Center)
           }
           if (this.frameSkipped) {
             Text((this.frame ? '已跳过超限画面，当前显示上一帧。' : '已跳过超限画面。') +

@@ -12,9 +12,12 @@ import {
   SecretField,
   answerSelected,
   approvalTextParts,
+  effectiveQuestionMinSelections,
   inputAnswers,
+  isQuestionAnswerValid,
   pushHooksApprovalRows,
   questionDisplays,
+  questionSelectionCount,
   redactUrlForStatus,
   secretRequestErrorMessage,
   secretValuesFromMap
@@ -77,9 +80,15 @@ export struct RequestCard {
   }
 
   private choose(q: Question, value: string): void {
-    if (this.customAnswers.has(q.id)) {
-      this.customAnswers.delete(q.id);
-      this.customAnswers = new Map(this.customAnswers);
+    const combineCustomWithMulti = q.multi && effectiveQuestionMinSelections(q) > 1;
+    if (!combineCustomWithMulti) {
+      if (q.initial) {
+        this.customAnswers.set(q.id, '');
+        this.customAnswers = new Map(this.customAnswers);
+      } else if (this.customAnswers.has(q.id)) {
+        this.customAnswers.delete(q.id);
+        this.customAnswers = new Map(this.customAnswers);
+      }
     }
     if (q.multi) {
       const values = (this.answers.get(q.id) || []) as string[];
@@ -89,18 +98,21 @@ export struct RequestCard {
   }
 
   private selected(q: Question, value: string): boolean {
-    const custom = this.customAnswers.get(q.id);
-    return (!custom || !custom.trim()) && answerSelected(this.answers.get(q.id), value);
+    if (q.multi && effectiveQuestionMinSelections(q) > 1) {
+      return answerSelected(this.answers.get(q.id), value);
+    }
+    const custom = this.customText(q);
+    return !custom.trim() && answerSelected(this.answers.get(q.id), value);
   }
 
   private customText(q: Question): string {
     const custom = this.customAnswers.get(q.id);
-    return custom !== undefined ? custom : '';
+    if (custom !== undefined) return custom;
+    return q.initial ? q.initial : '';
   }
 
   private hasCustomText(q: Question): boolean {
-    const custom = this.customAnswers.get(q.id);
-    return custom !== undefined && custom.trim().length > 0;
+    return this.customText(q).trim().length > 0;
   }
 
   private hasSelectedOption(q: Question): boolean {
@@ -110,8 +122,37 @@ export struct RequestCard {
     return false;
   }
 
+  private questionValid(q: Question): boolean {
+    return isQuestionAnswerValid(
+      q,
+      this.answers.get(q.id),
+      this.customText(q),
+      this.questionAttachments(q.id).length
+    );
+  }
+
   private questionAnswered(q: Question): boolean {
-    return this.hasCustomText(q) || this.hasSelectedOption(q) || (q.custom && this.questionAttachments(q.id).length > 0);
+    const count = questionSelectionCount(
+      q,
+      this.answers.get(q.id),
+      this.customText(q),
+      this.questionAttachments(q.id).length
+    );
+    return count > 0 && this.questionValid(q);
+  }
+
+  private questionMinHint(q: Question): string {
+    if (!q.multi) return '';
+    const min = effectiveQuestionMinSelections(q);
+    if (min <= 1) return '';
+    const count = questionSelectionCount(
+      q,
+      this.answers.get(q.id),
+      this.customText(q),
+      this.questionAttachments(q.id).length
+    );
+    if (count >= min) return '';
+    return '至少选择 ' + min + ' 项' + (count > 0 ? '（已选 ' + count + '/' + min + '）' : '');
   }
 
   private requiredProgress(): number[] {
@@ -128,7 +169,11 @@ export struct RequestCard {
 
   private allRequiredAnswered(): boolean {
     const counts = this.requiredProgress();
-    return counts[0] >= counts[1];
+    if (counts[0] < counts[1]) return false;
+    for (const q of this.card.questions) {
+      if (!this.questionValid(q)) return false;
+    }
+    return true;
   }
 
   private progressBadgeText(displays: QuestionDisplay[]): string {
@@ -326,11 +371,71 @@ export struct RequestCard {
   private finalAnswers(): Record<string, Object> {
     const result: Record<string, Object> = {};
     for (const q of this.card.questions) {
-      const custom = this.customAnswers.get(q.id);
-      if (custom !== undefined && custom.trim()) result[q.id] = custom;
-      else if (this.answers.has(q.id)) result[q.id] = this.answers.get(q.id) as Object;
+      const allowCustom = q.custom !== false;
+      const rawCustom = this.customAnswers ? this.customAnswers.get(q.id) : undefined;
+      const effectiveCustom = rawCustom !== undefined ? rawCustom : (q.initial ? q.initial : '');
+      const trimmedCustom = allowCustom && typeof effectiveCustom === 'string' ? effectiveCustom.trim() : '';
+      const rawAnswer = this.answers ? this.answers.get(q.id) : undefined;
+      if (q.multi && this.questionMinSelectionsOf(q) > 1 && Array.isArray(rawAnswer)) {
+        const selected: string[] = [];
+        for (const entry of rawAnswer as Object[]) {
+          if (typeof entry === 'string' && entry.trim().length > 0 && !selected.includes(entry)) {
+            selected.push(entry);
+          }
+        }
+        if (trimmedCustom.length > 0 && !selected.includes(trimmedCustom)) {
+          selected.push(trimmedCustom);
+        }
+        if (selected.length > 0) result[q.id] = selected;
+        else if (rawAnswer !== undefined) result[q.id] = rawAnswer;
+      } else if (trimmedCustom.length > 0) {
+        result[q.id] = effectiveCustom;
+      } else if (this.answers && this.answers.has(q.id)) {
+        result[q.id] = this.answers.get(q.id) as Object;
+      }
     }
     return result;
+  }
+
+  private questionMinSelectionsOf(q: Question): number {
+    const raw = q.minSelections;
+    if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) {
+      return raw;
+    }
+    return q.multi && q.required ? 1 : 0;
+  }
+
+  private questionSelectionCountOf(q: Question): number {
+    const answer = this.answers ? this.answers.get(q.id) : undefined;
+    let count = 0;
+    const seen = new Set<string>();
+    if (Array.isArray(answer)) {
+      for (const entry of answer as Object[]) {
+        if (typeof entry === 'string') {
+          const trimmed = entry.trim();
+          if (trimmed.length > 0 && !seen.has(trimmed)) {
+            seen.add(trimmed);
+            count += 1;
+          }
+        }
+      }
+    } else if (typeof answer === 'string') {
+      const trimmed = answer.trim();
+      if (trimmed.length > 0) {
+        seen.add(trimmed);
+        count += 1;
+      }
+    }
+    const allowCustom = q.custom !== false;
+    const rawCustom = this.customAnswers ? this.customAnswers.get(q.id) : undefined;
+    const customText = rawCustom !== undefined ? rawCustom : (q.initial ? q.initial : '');
+    const trimmedCustom = allowCustom && typeof customText === 'string' ? customText.trim() : '';
+    if (trimmedCustom.length > 0 && !seen.has(trimmedCustom)) {
+      count += 1;
+    } else if (allowCustom && count === 0 && this.questionAttachments(q.id).length > 0) {
+      count += 1;
+    }
+    return count;
   }
 
   private hasSecretFields(): boolean {
@@ -362,10 +467,13 @@ export struct RequestCard {
 
   private allSecretFieldsFilled(): boolean {
     if (!this.hasSecretFields()) return this.secretValue.trim().length > 0;
+    let filledCount = 0;
     for (const field of this.card.secretFields) {
-      if (this.secretFieldText(field.name).trim().length === 0) return false;
+      const filled = this.secretFieldText(field.name).trim().length > 0;
+      if (filled) filledCount += 1;
+      else if (field.optional !== true) return false;
     }
-    return true;
+    return filledCount > 0;
   }
 
   private finalSecretValues(): Record<string, string> {
@@ -418,6 +526,10 @@ export struct RequestCard {
       }
       return;
     }
+    if (this.card.kind === 'secret' && decision !== 'decline' && hasFields && !this.allSecretFieldsFilled()) {
+      this.status = '请填写所有必填敏感字段，并至少填写一项';
+      return;
+    }
     this.busy = true;
     const value = this.secretValue;
     const multiValues = this.finalSecretValues();
@@ -436,8 +548,20 @@ export struct RequestCard {
       else {
         if (this.card.kind === 'input') {
           for (const q of this.card.questions) {
-            const answer = answers[q.id];
-            if (q.required && (answer === undefined || (typeof answer === 'string' && !answer.trim()) || (Array.isArray(answer) && (answer.length === 0 || answer.every((value: Object) => typeof value === 'string' && !value.trim()))))) throw new Error('请回答所有必填问题');
+            const count = this.questionSelectionCountOf(q);
+            if (q.multi) {
+              const min = this.questionMinSelectionsOf(q);
+              if (q.required) {
+                const requiredMin = min > 0 ? min : 1;
+                if (count < requiredMin) {
+                  throw new Error(requiredMin > 1 ? '请至少选择 ' + requiredMin + ' 项' : '请回答所有必填问题');
+                }
+              } else if (count > 0 && count < min) {
+                throw new Error('请至少选择 ' + min + ' 项');
+              }
+            } else if (q.required && count < 1) {
+              throw new Error('请回答所有必填问题');
+            }
           }
         }
         const attachmentAnswers: Record<string, Object[]> = {};
@@ -628,7 +752,7 @@ export struct RequestCard {
             Column({ space: Space.xs }) {
               ForEach(this.card.secretFields, (field: SecretField) => {
                 Column({ space: 4 }) {
-                  Text(field.label)
+                  Text(field.optional === true ? field.label + '（可选）' : field.label)
                     .fontSize(FontSize.caption)
                     .lineHeight(LineHeight.caption)
                     .fontWeight(Weight.medium)
@@ -829,7 +953,14 @@ export struct RequestCard {
                   .layoutWeight(1)
                 Row({ space: Space.xxs }) {
                   if (display.question.multi) {
-                    StatusBadge({ text: '多选', tone: 'neutral' })
+                    StatusBadge({
+                      text: effectiveQuestionMinSelections(display.question) > 1
+                        ? '多选 · 至少选择 ' + effectiveQuestionMinSelections(display.question) + ' 项'
+                        : '多选',
+                      tone: this.questionMinHint(display.question).length > 0 && !this.questionValid(display.question)
+                        ? 'warning'
+                        : 'neutral'
+                    })
                   }
                   if (this.questionAnswered(display.question)) {
                     StatusBadge({
@@ -847,6 +978,13 @@ export struct RequestCard {
               }
               .width('100%')
               .alignItems(VerticalAlign.Top)
+              if (this.questionMinHint(display.question).length > 0) {
+                Text(this.questionMinHint(display.question))
+                  .fontSize(FontSize.caption)
+                  .lineHeight(LineHeight.caption)
+                  .fontColor($r('app.color.warning'))
+                  .width('100%')
+              }
             }
             if (display.question.optionItems.length > 0) {
               Column({ space: Space.xs }) {

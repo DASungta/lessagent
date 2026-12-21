@@ -34,6 +34,109 @@ export interface GeneratedImageEntry {
   promptPreview: string;
 }
 
+export interface HandoffRequestView {
+  id: string;
+  runId: string;
+  status: string;
+  handoffStatus: string;
+  failed: boolean;
+  failure: string;
+  environmentId: string;
+  label: string;
+  projectId: string;
+  continuationPrompt: string;
+  acceptedEnvironmentId: string;
+  acceptedLabel: string;
+  acceptedHandoffId: string;
+  targetEnvironmentId: string;
+  targetLabel: string;
+  summaryText: string;
+}
+
+const HANDOFF_REQUEST_STATUSES: string[] = ['pending', 'accepted', 'declined', 'cancelled', 'failed'];
+
+function extractHandoffFailureText(value: Object | undefined): string {
+  if (typeof value === 'string') return value.trim();
+  const row = asObjectRecord(value);
+  if (row && typeof row.message === 'string') return (row.message as string).trim();
+  return '';
+}
+
+function formatHandoffRequestSummary(status: string, targetLabel: string, failure: string): string {
+  if (status === 'failed' || failure.length > 0) {
+    const base = targetLabel ? '迁移至 ' + targetLabel + ' 失败' : '会话迁移失败';
+    return failure ? base + '：' + failure : base;
+  }
+  if (status === 'pending') {
+    return targetLabel ? '请求迁移至 ' + targetLabel : '请求迁移会话';
+  }
+  if (status === 'accepted') {
+    return targetLabel ? '已同意迁移至 ' + targetLabel : '已同意迁移';
+  }
+  if (status === 'declined') {
+    return targetLabel ? '已拒绝迁移至 ' + targetLabel : '已拒绝迁移';
+  }
+  if (status === 'cancelled') {
+    return targetLabel ? '已取消迁移至 ' + targetLabel : '已取消迁移';
+  }
+  return targetLabel ? '会话迁移 · ' + targetLabel : '会话迁移';
+}
+
+export function parseHandoffRequestItem(item: Record<string, Object> | Object | undefined): HandoffRequestView | undefined {
+  const row = asObjectRecord(item);
+  if (!row || optional(row.type) !== 'handoff_request') return undefined;
+  const id = optional(row.id).trim();
+  if (!id) return undefined;
+
+  const rawHandoffStatus = optional(row.handoffStatus).trim().toLowerCase();
+  const rawItemStatus = optional(row.status).trim().toLowerCase();
+  const wireStatus = rawHandoffStatus || (HANDOFF_REQUEST_STATUSES.includes(rawItemStatus) ? rawItemStatus : 'pending');
+  const failure = extractHandoffFailureText(row.failure) || extractHandoffFailureText(row.lastError);
+  const failed = wireStatus === 'failed' || failure.length > 0;
+  // Upstream preserves wire handoffStatus === 'accepted' with failure set for backward compatibility;
+  // surface effective status 'failed' so callers never render accepted + failure as a success.
+  const effectiveStatus = failed ? 'failed' : wireStatus;
+
+  const environmentId = optional(row.environmentId).trim() || optional(row.targetEnvironmentId).trim();
+  const label = optional(row.label).trim() || optional(row.targetEnvironmentLabel).trim();
+  const projectId = optional(row.projectId).trim();
+  const continuationPrompt = optional(row.continuationPrompt).trim();
+  const acceptedEnvironmentId = optional(row.acceptedEnvironmentId).trim();
+  const acceptedLabel = optional(row.acceptedLabel).trim();
+  const acceptedHandoffId = optional(row.acceptedHandoffId).trim();
+  const targetEnvironmentId = acceptedEnvironmentId || environmentId;
+  const targetLabel = acceptedLabel || label;
+  const summaryText = formatHandoffRequestSummary(effectiveStatus, targetLabel, failure);
+
+  return {
+    id,
+    runId: optional(row.runId).trim(),
+    status: effectiveStatus,
+    handoffStatus: wireStatus,
+    failed,
+    failure,
+    environmentId,
+    label,
+    projectId,
+    continuationPrompt,
+    acceptedEnvironmentId,
+    acceptedLabel,
+    acceptedHandoffId,
+    targetEnvironmentId,
+    targetLabel,
+    summaryText
+  };
+}
+
+export function extractHandoffRequests(items: Record<string, Object>[]): HandoffRequestView[] {
+  const result: HandoffRequestView[] = [];
+  for (const item of items) {
+    const parsed = parseHandoffRequestItem(item);
+    if (parsed !== undefined) result.push(parsed);
+  }
+  return result;
+}
+
 const MAX_TOOL_OUTPUT_IMAGES = 8;
 const MAX_FORMATTED_TOOL_CHARS = 32000;
 const RASTER_TOOL_IMAGE_MIMES: string[] = [
@@ -295,6 +398,18 @@ export function formatTurnItemExpandedOutput(item: Record<string, Object>, fallb
     if (inputText) return inputText;
     return fallback;
   }
+  if (type === 'handoff_request') {
+    const req = parseHandoffRequestItem(item);
+    if (req !== undefined) {
+      const sections: string[] = [];
+      if (req.targetLabel) sections.push('目标机器：' + req.targetLabel);
+      if (req.failure) sections.push('失败原因：' + req.failure);
+      if (req.continuationPrompt) sections.push(req.continuationPrompt);
+      if (sections.length > 0) return sections.join('\n');
+      return req.summaryText;
+    }
+    return fallback;
+  }
   const directOutput = typeof item.output === 'string' ? item.output : formatDynamicToolValue(item.output);
   if (directOutput) return directOutput;
   return fallback;
@@ -481,6 +596,23 @@ export function activityLines(items: Record<string, Object>[]): ActivityLine[] {
     }
     if (type === 'handoff') {
       result.push({ itemId: id, kind: type, status, label: '上下文交接', text: optional(item.summary) });
+      continue;
+    }
+    if (type === 'handoff_request') {
+      const req = parseHandoffRequestItem(item);
+      if (req !== undefined) {
+        const detailLines: string[] = [];
+        if (req.targetLabel) detailLines.push('目标机器：' + req.targetLabel);
+        if (req.failure) detailLines.push('失败原因：' + req.failure);
+        if (req.continuationPrompt) detailLines.push(req.continuationPrompt);
+        result.push({
+          itemId: req.id,
+          kind: 'handoff_request',
+          status: req.status,
+          label: req.summaryText,
+          text: detailLines.join('\n')
+        });
+      }
       continue;
     }
     if (type === 'checkpoint') {
@@ -812,6 +944,25 @@ export function activitySummary(line: ActivityLine): ActivitySummary {
   }
   if (line.kind === 'error') {
     return { icon: 'info', title: line.label || '错误', badge: '失败', badgeTone: 'danger', additions: '', deletions: '' };
+  }
+  if (line.kind === 'handoff_request') {
+    const reqStatus = (line.status || '').trim().toLowerCase();
+    if (reqStatus === 'failed') {
+      return { icon: 'info', title: line.label || '会话迁移失败', badge: '失败', badgeTone: 'danger', additions: '', deletions: '' };
+    }
+    if (reqStatus === 'accepted') {
+      return { icon: 'info', title: line.label || '已同意迁移', badge: '已同意', badgeTone: 'success', additions: '', deletions: '' };
+    }
+    if (reqStatus === 'pending') {
+      return { icon: 'info', title: line.label || '请求迁移会话', badge: '待确认', badgeTone: 'neutral', additions: '', deletions: '' };
+    }
+    if (reqStatus === 'declined') {
+      return { icon: 'info', title: line.label || '已拒绝迁移', badge: '已拒绝', badgeTone: 'neutral', additions: '', deletions: '' };
+    }
+    if (reqStatus === 'cancelled') {
+      return { icon: 'info', title: line.label || '已取消迁移', badge: '已取消', badgeTone: 'neutral', additions: '', deletions: '' };
+    }
+    return { icon: 'info', title: line.label || '会话迁移', badge: '', badgeTone: 'neutral', additions: '', deletions: '' };
   }
   if (line.kind === 'dynamic_tool' || line.kind === 'tool_call') {
     const status = statusBadge(line.label, '进行中', line.status);
@@ -1291,7 +1442,7 @@ function normalizeGroupWorkItems(
         index === workItems.length - 1 && prominentItems.length === 0;
       return isTrailingActiveReasoning ? item : Object.assign({}, item, { status: settledStatus });
     }
-    if (runSettled && type !== 'subagent') {
+    if (runSettled && type !== 'subagent' && type !== 'handoff_request') {
       return Object.assign({}, item, { status: settledStatus });
     }
     return item;
@@ -1339,7 +1490,12 @@ function buildWorkGroup(
   const defaultExpanded = groupRunning || groupInterrupted || (isTail && runActivelyWorking);
   const revParts: string[] = [];
   for (const item of normalizedWork) {
-    revParts.push(optional(item.id) + ':' + optional(item.status) + ':' + String(item.exitCode ?? ''));
+    if (optional(item.type) === 'handoff_request') {
+      const req = parseHandoffRequestItem(item);
+      revParts.push(optional(item.id) + ':' + (req ? req.status + ':' + req.failure : optional(item.status)));
+    } else {
+      revParts.push(optional(item.id) + ':' + optional(item.status) + ':' + String(item.exitCode ?? ''));
+    }
   }
   for (const item of prominentItems) {
     revParts.push(optional(item.id) + ':' + optional(item.status));

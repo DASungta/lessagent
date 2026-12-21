@@ -840,3 +840,125 @@ export function applyPreviewEvent(current: ThreadPreviewTabsState, value: Object
   };
   return applySinglePreviewEvent(withBuffer, row, threadId);
 }
+
+export const PREVIEW_STREAM_UNAVAILABLE_CLOSE_CODE = 4500;
+export const PREVIEW_STREAM_HOST_SETUP_CLOSE_CODE = 4503;
+const PREVIEW_MAX_HOST_SETUP_COMMAND_CHARS = 1024;
+
+export interface PreviewHostSetupInfo {
+  need: string;
+  command: string;
+  message: string;
+}
+
+export function previewHostSetupMessage(need: string, command: string): string {
+  const suffix = command.length > 0 ? '：' + command : '';
+  if (need === 'sandbox') {
+    return command.length > 0
+      ? '服务器浏览器沙箱尚未配置，请在宿主机终端手动运行以下命令后重试' + suffix
+      : '服务器浏览器沙箱尚未配置，请在宿主机完成 Chromium 沙箱配置后重试';
+  }
+  if (need === 'libraries') {
+    return command.length > 0
+      ? '服务器缺少 Chromium 运行所需的系统依赖库，请在宿主机终端手动运行以下命令后重试' + suffix
+      : '服务器缺少 Chromium 运行所需的系统依赖库，请在宿主机安装依赖后重试';
+  }
+  return '服务器浏览器尚未就绪，请安装或配置 Chromium' + suffix;
+}
+
+export function parsePreviewHostSetup(
+  value: Object | string | undefined | null
+): PreviewHostSetupInfo | undefined {
+  if (value === undefined || value === null) return undefined;
+  let obj: Record<string, Object> | undefined = undefined;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed || trimmed.charCodeAt(0) !== 123) return undefined;
+    try {
+      const parsed = JSON.parse(trimmed) as Object;
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, Object>;
+      }
+    } catch (_) {
+      return undefined;
+    }
+  } else if (typeof value === 'object' && !Array.isArray(value)) {
+    obj = value as Record<string, Object>;
+  }
+  if (obj === undefined) return undefined;
+  const rawNeed = typeof obj.need === 'string' ? obj.need.trim() : '';
+  const rawCommand = typeof obj.command === 'string' ? obj.command.trim() : '';
+  const rawMessage = typeof obj.message === 'string' ? obj.message.trim() : '';
+  if (rawNeed.length > 64 || /[\u0000-\u001f\u007f]/.test(rawNeed)) return undefined;
+  if (/[\u0000-\u001f\u007f]/.test(rawCommand)) return undefined;
+  if (!rawNeed && !rawCommand && !rawMessage) return undefined;
+  const need = rawNeed || 'sandbox';
+  const command = clampPreviewText(rawCommand, PREVIEW_MAX_HOST_SETUP_COMMAND_CHARS);
+  const message = rawMessage.length > 0
+    ? clampPreviewText(rawMessage, PREVIEW_MAX_DIALOG_TEXT_CHARS)
+    : previewHostSetupMessage(need, command);
+  return { need, command, message };
+}
+
+export function parsePreviewUnavailable(value: Object | string | undefined | null): string {
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return '';
+    if (trimmed.charCodeAt(0) === 123) {
+      try {
+        const parsed = JSON.parse(trimmed) as Object;
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsePreviewUnavailable(parsed);
+        }
+      } catch (_) {}
+    }
+    return clampPreviewText(trimmed, PREVIEW_MAX_DIALOG_TEXT_CHARS);
+  }
+  if (typeof value !== 'object' || Array.isArray(value)) return '';
+  const row = value as Record<string, Object>;
+  const raw = typeof row.message === 'string'
+    ? row.message.trim()
+    : (typeof row.reason === 'string' ? row.reason.trim() : '');
+  return raw.length > 0 ? clampPreviewText(raw, PREVIEW_MAX_DIALOG_TEXT_CHARS) : '';
+}
+
+export function formatPreviewCloseError(
+  code: number,
+  reason: string,
+  preCloseNotice?: string | PreviewHostSetupInfo | null
+): string {
+  if (preCloseNotice !== undefined && preCloseNotice !== null) {
+    if (typeof preCloseNotice === 'string') {
+      const trimmedNotice = preCloseNotice.trim();
+      if (trimmedNotice.length > 0) {
+        return clampPreviewText(trimmedNotice, PREVIEW_MAX_DIALOG_TEXT_CHARS);
+      }
+    } else if (typeof preCloseNotice === 'object') {
+      const msg = typeof preCloseNotice.message === 'string' ? preCloseNotice.message.trim() : '';
+      if (msg.length > 0) {
+        return clampPreviewText(msg, PREVIEW_MAX_DIALOG_TEXT_CHARS);
+      }
+      const fallback = previewHostSetupMessage(preCloseNotice.need || '', preCloseNotice.command || '');
+      if (fallback.length > 0) return fallback;
+    }
+  }
+  const cleanReason = typeof reason === 'string' ? reason.trim() : '';
+  if (code === PREVIEW_STREAM_HOST_SETUP_CLOSE_CODE) {
+    const parsedSetup = parsePreviewHostSetup(cleanReason);
+    if (parsedSetup !== undefined) {
+      return parsedSetup.message;
+    }
+    return '服务器浏览器尚未就绪，请安装或配置 Chromium';
+  }
+  if (code === PREVIEW_STREAM_UNAVAILABLE_CLOSE_CODE) {
+    const parsedUnavailable = parsePreviewUnavailable(cleanReason);
+    if (parsedUnavailable.length > 0) {
+      return parsedUnavailable;
+    }
+    return '服务器浏览器当前不可用，请检查服务端浏览器安装状态';
+  }
+  if (code === 4404) return '远端预览页已关闭';
+  if (code === 4401 || code === 1008) return '预览访问已失效，请重新连接';
+  return '预览已断开；操作结果请重连后核对';
+}

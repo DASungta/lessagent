@@ -49,6 +49,35 @@ export interface ProjectView {
   hasCustomTitle: boolean;
 }
 
+export interface ThreadHandoffView {
+  status: string;
+  targetEnvironmentId: string;
+  targetEnvironmentLabel: string;
+  targetThreadId: string;
+  failure: string;
+  startedAt: string;
+  updatedAt: string;
+}
+
+export interface ThreadLinkOriginView {
+  environmentId: string;
+  label: string;
+  linkId: string;
+  adopted: boolean;
+}
+
+export interface ThreadHandoffLike {
+  handoff?: ThreadHandoffView;
+}
+
+export interface ThreadNativeSubagentLike {
+  creationSource?: string;
+  lineageRelationship?: string;
+  isProviderNativeSubagent?: boolean;
+}
+
+export const THREAD_HANDOFF_STATUSES: string[] = ['pending', 'departing', 'departed', 'failed'];
+
 export interface ThreadView {
   id: string;
   label: string;
@@ -70,6 +99,7 @@ export interface ThreadView {
   latestRunCompletedAt: string;
   latestRunStopRequested: boolean;
   latestRunBackgroundWake: boolean;
+  latestRunQuiet?: boolean;
   lastError: string;
   lastErrorClass: string;
   createdAt: string;
@@ -105,6 +135,10 @@ export interface ThreadView {
   pendingBackgroundTasks: Record<string, Object>[];
   goal: Record<string, Object> | undefined;
   deletedAt: string;
+  handoff?: ThreadHandoffView;
+  linkOrigin?: ThreadLinkOriginView;
+  handoffBlocked?: boolean;
+  isProviderNativeSubagent?: boolean;
 }
 
 export interface ScopedProject extends ProjectView {
@@ -424,6 +458,87 @@ function modelSelection(value: Object | undefined): { instanceId: string; model:
   return { instanceId: optionalText(row.instanceId, 'Provider 实例'), model: optionalText(row.model, '模型') };
 }
 
+function optionalSafeId(value: Object | undefined): string {
+  if (typeof value !== 'string') return '';
+  if (!value || value.length > MAX_ENTITY_ID_LENGTH || /[\u0000-\u001f\u007f]/.test(value)) return '';
+  return value;
+}
+
+function optionalSafeIso(value: Object | undefined): string {
+  if (typeof value !== 'string' || !value) return '';
+  if (!Number.isFinite(Date.parse(value))) return '';
+  return value;
+}
+
+export function parseThreadHandoff(value: Object | undefined): ThreadHandoffView | undefined {
+  if (value === undefined || value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined;
+  }
+  const row = value as Record<string, Object>;
+  const rawState = typeof row.state === 'string'
+    ? row.state.trim().toLowerCase()
+    : (typeof row.status === 'string' ? row.status.trim().toLowerCase() : '');
+  if (!rawState || !THREAD_HANDOFF_STATUSES.includes(rawState)) {
+    return undefined;
+  }
+  return {
+    status: rawState,
+    targetEnvironmentId: optionalSafeId(row.environmentId) || optionalSafeId(row.targetEnvironmentId),
+    targetEnvironmentLabel: optionalDisplayText(row.label) || optionalDisplayText(row.targetEnvironmentLabel),
+    targetThreadId: optionalSafeId(row.threadId) || optionalSafeId(row.targetThreadId),
+    failure: optionalDisplayText(row.lastError) || optionalDisplayText(row.failure),
+    startedAt: optionalSafeIso(row.startedAt) || optionalSafeIso(row.acceptedAt),
+    updatedAt: optionalSafeIso(row.updatedAt)
+  };
+}
+
+export function parseThreadLinkOrigin(value: Object | undefined): ThreadLinkOriginView | undefined {
+  if (value === undefined || value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined;
+  }
+  const row = value as Record<string, Object>;
+  const environmentId = optionalSafeId(row.environmentId);
+  const linkId = optionalSafeId(row.sessionId) || optionalSafeId(row.linkId);
+  const label = optionalDisplayText(row.label);
+  const adopted = row.adopted === true;
+  if (!environmentId && !linkId && !label) {
+    return undefined;
+  }
+  return {
+    environmentId,
+    label,
+    linkId,
+    adopted
+  };
+}
+
+export function threadHandoffClosesComposer(thread: ThreadHandoffLike | undefined): boolean {
+  if (thread === undefined || thread.handoff === undefined) return false;
+  return thread.handoff.status === 'departing' || thread.handoff.status === 'departed';
+}
+
+export function isProviderNativeReadOnlySubagent(thread: ThreadNativeSubagentLike | undefined): boolean {
+  if (thread === undefined) return false;
+  if (thread.isProviderNativeSubagent === true) return true;
+  return thread.creationSource === 'provider' && thread.lineageRelationship === 'subagent';
+}
+
+export function threadComposerReadOnlyReason(thread: ThreadView | undefined): string {
+  if (thread === undefined) return '';
+  if (thread.handoff !== undefined) {
+    if (thread.handoff.status === 'departing') {
+      return '此会话正在迁移至目标机器，暂不可发送新消息（未发送草稿已保留）';
+    }
+    if (thread.handoff.status === 'departed') {
+      return '此会话已迁移至目标机器，请前往目标会话继续';
+    }
+  }
+  if (isProviderNativeReadOnlySubagent(thread)) {
+    return '此子智能体由 Provider 原生管理，仅支持只读查看';
+  }
+  return '';
+}
+
 export function threadView(value: Object): ThreadView {
   const row = record(value);
   const model = modelSelection(row.modelSelection);
@@ -431,6 +546,12 @@ export function threadView(value: Object): ThreadView {
   const lineage = row.lineage === undefined || row.lineage === null ? undefined : record(row.lineage);
   const delegatedFrom = row.delegatedFrom === undefined || row.delegatedFrom === null ? undefined : record(row.delegatedFrom);
   const titleRegeneration = row.titleRegeneration === undefined || row.titleRegeneration === null ? undefined : record(row.titleRegeneration);
+  const creationSource = typeof row.creationSource === 'string' ? row.creationSource : '';
+  const lineageRelationship = lineage === undefined ? '' : optionalText(lineage.relationshipToParent, '会话关系');
+  const handoff = parseThreadHandoff(row.handoff);
+  const linkOrigin = parseThreadLinkOrigin(row.linkOrigin);
+  const handoffBlocked = optionalBoolean(row.handoffBlocked);
+  const isProviderNativeSubagent = creationSource === 'provider' && lineageRelationship === 'subagent';
   return {
     id: cleanId(row.id, '会话标识'),
     label: cleanDisplayText(row.title, '会话名称', '新会话'),
@@ -438,9 +559,9 @@ export function threadView(value: Object): ThreadView {
     providerInstanceId: (typeof row.providerInstanceId === 'string' ? row.providerInstanceId : '') || model.instanceId,
     model: model.model,
     interactionMode: typeof row.interactionMode === 'string' ? row.interactionMode : '',
-    creationSource: typeof row.creationSource === 'string' ? row.creationSource : '',
+    creationSource,
     branch: optionalDisplayText(row.branch),
-    worktreePath: optionalDisplayText(row.worktreePath),
+    worktreePath: optionalRawPath(row.worktreePath),
     status: typeof row.status === 'string' ? row.status : '',
     activityRunStatus: typeof row.activityRunStatus === 'string' ? row.activityRunStatus : '',
     activityRunStartedAt: optionalIso(row.activityRunStartedAt, '活动运行开始时间'),
@@ -452,6 +573,7 @@ export function threadView(value: Object): ThreadView {
     latestRunCompletedAt: optionalIso(row.latestRunCompletedAt, '运行完成时间'),
     latestRunStopRequested: optionalBoolean(row.latestRunStopRequested),
     latestRunBackgroundWake: optionalBoolean(row.latestRunBackgroundWake),
+    latestRunQuiet: optionalBoolean(row.latestRunQuiet),
     lastError: typeof row.lastError === 'string' ? row.lastError : '',
     lastErrorClass: typeof row.lastErrorClass === 'string' ? row.lastErrorClass : '',
     createdAt: optionalIso(row.createdAt, '会话创建时间'),
@@ -478,7 +600,7 @@ export function threadView(value: Object): ThreadView {
     hasActionableProposedPlan: optionalBoolean(row.hasActionableProposedPlan),
     titleRegenerationRequestId: titleRegeneration === undefined ? '' : optionalText(titleRegeneration.requestId, '重生成请求'),
     titleRegenerationStartedAt: titleRegeneration === undefined ? '' : optionalIso(titleRegeneration.startedAt, '重生成时间'),
-    lineageRelationship: lineage === undefined ? '' : optionalText(lineage.relationshipToParent, '会话关系'),
+    lineageRelationship,
     lineageParentThreadId: lineage === undefined ? '' : optionalText(lineage.parentThreadId, '父会话'),
     lineageSideChat: lineage !== undefined && optionalBoolean(lineage.sideChat),
     lineageWorkflowStep: lineage !== undefined && optionalBoolean(lineage.workflowStep),
@@ -488,7 +610,11 @@ export function threadView(value: Object): ThreadView {
     pendingBackgroundTasks: compactObjects(row.pendingBackgroundTasks),
     goal: row.goal !== undefined && row.goal !== null && typeof row.goal === 'object' && !Array.isArray(row.goal)
       ? row.goal as Record<string, Object> : undefined,
-    deletedAt: optionalIso(row.deletedAt, '会话删除时间')
+    deletedAt: optionalIso(row.deletedAt, '会话删除时间'),
+    handoff,
+    linkOrigin,
+    handoffBlocked,
+    isProviderNativeSubagent
   };
 }
 
@@ -867,18 +993,28 @@ function isChildRunLiveForRollup(thread: ThreadView): boolean {
   return ['preparing', 'starting', 'running', 'waiting'].includes(thread.status);
 }
 
+function threadBackgroundNeedsUserAction(tasks: Record<string, Object>[] | undefined): boolean {
+  if (!tasks || !tasks.length) return false;
+  return tasks.some((task: Record<string, Object>) => task.needsUserAction === true);
+}
+
 function ownSubagentRollupRequest(thread: ThreadView): string {
-  if (!thread.pendingKind || thread.pendingKind === 'auth_refresh') return '';
   if (thread.lineageRelationship !== 'subagent' && !thread.delegatedFromThreadId) return '';
   if (thread.creationSource === 'provider' && thread.lineageRelationship === 'subagent') return '';
-  if (!isChildRunLiveForRollup(thread)) return '';
-  if (thread.pendingKind !== 'user_input') return 'approval';
-  return thread.pendingUserOnly ? 'user_only_input' : 'user_input';
+  if (thread.pendingKind && thread.pendingKind !== 'auth_refresh') {
+    const allowsCrossRun = thread.pendingKind === 'user_input' && thread.pendingUserOnly === true;
+    if (isChildRunLiveForRollup(thread) || allowsCrossRun) {
+      if (thread.pendingKind !== 'user_input') return 'approval';
+      return thread.pendingUserOnly ? 'user_only_input' : 'user_input';
+    }
+  }
+  if (threadBackgroundNeedsUserAction(thread.pendingBackgroundTasks)) return 'user_only_input';
+  return '';
 }
 
 function ownSideChatRollupRequest(thread: ThreadView): string {
-  if (!thread.pendingKind || thread.pendingKind === 'auth_refresh' || !thread.lineageSideChat) return '';
-  return thread.pendingKind === 'user_input' ? 'user_input' : 'approval';
+  if (!thread.lineageSideChat) return '';
+  return threadBackgroundNeedsUserAction(thread.pendingBackgroundTasks) ? 'user_only_input' : '';
 }
 
 export function attachPendingSubagentRequests(threads: ScopedThread[]): ScopedThread[] {
@@ -1151,7 +1287,12 @@ export function scopedThreadView(thread: ThreadView, localId: string, environmen
     lastSnoozeWakeAt: thread.lastSnoozeWakeAt,
     pendingBackgroundTasks: thread.pendingBackgroundTasks,
     goal: thread.goal,
-    deletedAt: thread.deletedAt, localId, environmentId, environmentLabel, projectLabel, projectIcon,
+    deletedAt: thread.deletedAt,
+    handoff: thread.handoff,
+    linkOrigin: thread.linkOrigin,
+    handoffBlocked: thread.handoffBlocked === true,
+    isProviderNativeSubagent: isProviderNativeReadOnlySubagent(thread),
+    localId, environmentId, environmentLabel, projectLabel, projectIcon,
     pendingSubagentRequest: ''
   };
 }

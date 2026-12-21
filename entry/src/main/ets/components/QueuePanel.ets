@@ -16,6 +16,36 @@ import { FormRow } from './ui/FormRow';
 import { StatusBadge } from './ui/StatusBadge';
 import { TopBar } from './ui/TopBar';
 
+export type QueueEditSubmitState = 'idle' | 'submitting' | 'succeeded' | 'rejected' | 'unknown';
+
+export const QUEUE_EDIT_UNKNOWN_NOTICE = '操作结果未确认，请先刷新队列核对，不会自动重试';
+
+export interface QueueEditFailureInfo {
+  state: QueueEditSubmitState;
+  message: string;
+}
+
+export function isQueueEditUnknownMessage(message: string): boolean {
+  return message.includes('未确认') || message.includes('未知') || message.includes('核对');
+}
+
+export function classifyQueueEditFailure(error: Object | undefined): QueueEditFailureInfo {
+  const raw = error instanceof Error
+    ? error.message
+    : (typeof error === 'string' ? error : '');
+  const trimmed = raw.trim();
+  if (isQueueEditUnknownMessage(trimmed)) {
+    return {
+      state: 'unknown',
+      message: QUEUE_EDIT_UNKNOWN_NOTICE
+    };
+  }
+  return {
+    state: 'rejected',
+    message: trimmed || '保存失败，请检查后重试'
+  };
+}
+
 @Component
 export struct QueuePanel {
   @Prop runs: QueuedRun[] = [];
@@ -24,12 +54,22 @@ export struct QueuePanel {
   @Prop busy: boolean = false;
   @Prop active: boolean = false;
   @Prop status: string = '';
-  onAction: (action: string, runId: string, beforeRunId: string | null, prompt: string, modelSelection?: ModelSelection) => void = () => {};
+  onAction: (action: string, runId: string, beforeRunId: string | null, prompt: string, modelSelection?: ModelSelection) => void | Promise<void> = () => {};
   onClose: () => void = () => {};
   @State editingId: string = '';
   @State editedText: string = '';
   @State editingModelSelection: ModelSelection | undefined = undefined;
   @State editingModelPickerOpen: boolean = false;
+  @State editSubmitState: QueueEditSubmitState = 'idle';
+  @State editError: string = '';
+
+  private isEditSubmitting(): boolean {
+    return this.editSubmitState === 'submitting';
+  }
+
+  private isPanelLocked(): boolean {
+    return this.busy || this.isEditSubmitting();
+  }
 
   private cloneSelection(selection: ModelSelection | undefined): ModelSelection | undefined {
     if (!selection) return undefined;
@@ -86,36 +126,52 @@ export struct QueuePanel {
   }
 
   private setEditingOption(id: string, value: string | boolean): void {
+    if (this.isEditSubmitting()) return;
     const sel = this.editingModelSelection;
     if (!sel) return;
     const options: OptionSelection[] = (sel.options || []).filter((opt: OptionSelection) => opt.id !== id);
     options.push({ id, value });
     this.editingModelSelection = { instanceId: sel.instanceId, model: sel.model, options };
+    if (this.editSubmitState === 'rejected') {
+      this.editSubmitState = 'idle';
+      this.editError = '';
+    }
   }
 
   private clearEditingOption(id: string): void {
+    if (this.isEditSubmitting()) return;
     const sel = this.editingModelSelection;
     if (!sel) return;
     const options: OptionSelection[] = (sel.options || []).filter((opt: OptionSelection) => opt.id !== id);
     this.editingModelSelection = options.length > 0
       ? { instanceId: sel.instanceId, model: sel.model, options }
       : { instanceId: sel.instanceId, model: sel.model };
+    if (this.editSubmitState === 'rejected') {
+      this.editSubmitState = 'idle';
+      this.editError = '';
+    }
   }
 
   private beginEdit(run: QueuedRun): void {
+    if (this.isEditSubmitting()) return;
     this.editingId = run.id;
     this.editedText = run.text;
     this.editingModelSelection = run.followsThreadSelection === true
       ? undefined
       : this.cloneSelection(run.modelSelection);
     this.editingModelPickerOpen = false;
+    this.editSubmitState = 'idle';
+    this.editError = '';
   }
 
-  private cancelEdit(): void {
+  private cancelEdit(force: boolean = false): void {
+    if (!force && this.isEditSubmitting()) return;
     this.editingId = '';
     this.editedText = '';
     this.editingModelSelection = undefined;
     this.editingModelPickerOpen = false;
+    this.editSubmitState = 'idle';
+    this.editError = '';
   }
 
   private queueRowKey(run: QueuedRun): string {
@@ -130,12 +186,42 @@ export struct QueuePanel {
     ]);
   }
 
-  private saveEdit(run: QueuedRun): void {
+  private async invokeAction(
+    action: string,
+    runId: string,
+    beforeRunId: string | null,
+    prompt: string,
+    modelSelection?: ModelSelection
+  ): Promise<void> {
+    if (this.isPanelLocked()) return;
+    try {
+      await this.onAction(action, runId, beforeRunId, prompt, modelSelection);
+    } catch (_) {}
+  }
+
+  private async saveEdit(run: QueuedRun): Promise<void> {
+    if (this.isPanelLocked()) return;
+    if (this.editingId !== run.id) return;
     const trimmed = this.editedText.trim();
     if (!trimmed) return;
-    const nextModel = queuedEditModelSelection(run, this.editingModelSelection);
-    this.cancelEdit();
-    this.onAction('edit', run.id, null, trimmed, nextModel);
+    // Freeze submission snapshot and keep draft/mentions intact until confirmed (#59559, #60313).
+    const targetRunId = run.id;
+    const nextModel = this.cloneSelection(queuedEditModelSelection(run, this.editingModelSelection));
+    this.editSubmitState = 'submitting';
+    this.editError = '';
+    try {
+      await this.onAction('edit', targetRunId, null, trimmed, nextModel);
+      if (this.editingId === targetRunId) {
+        this.editSubmitState = 'succeeded';
+        this.cancelEdit(true);
+      }
+    } catch (error) {
+      if (this.editingId === targetRunId) {
+        const failure = classifyQueueEditFailure(error as Object);
+        this.editSubmitState = failure.state;
+        this.editError = failure.message;
+      }
+    }
   }
 
   build() {
@@ -144,7 +230,7 @@ export struct QueuePanel {
         title: '消息队列 · ' + this.runs.length,
         showBack: true,
         closeStyle: true,
-        onBack: () => { if (!this.busy) this.onClose(); }
+        onBack: () => { if (!this.isPanelLocked()) this.onClose(); }
       })
       Column({ space: Space.sm }) {
         if (this.runs.some((run: QueuedRun) => run.held)) {
@@ -152,8 +238,8 @@ export struct QueuePanel {
             label: '恢复队列',
             kind: 'primary',
             fill: true,
-            disabled: this.busy,
-            onTap: () => this.onAction('resume', '', null, '')
+            disabled: this.isPanelLocked(),
+            onTap: () => { void this.invokeAction('resume', '', null, ''); }
           })
         }
         List({ space: Space.sm }) {
@@ -163,6 +249,13 @@ export struct QueuePanel {
                 Row({ space: Space.xs }) {
                   Text('#' + (index + 1)).fontSize(FontSize.caption).fontColor($r('app.color.muted'))
                   StatusBadge({ text: run.held ? '暂停' : '等待中', tone: run.held ? 'warning' : 'info' })
+                  if (this.editingId === run.id && this.editSubmitState === 'submitting') {
+                    StatusBadge({ text: '保存中', tone: 'info' })
+                  } else if (this.editingId === run.id && this.editSubmitState === 'rejected') {
+                    StatusBadge({ text: '保存失败', tone: 'danger' })
+                  } else if (this.editingId === run.id && this.editSubmitState === 'unknown') {
+                    StatusBadge({ text: '结果未知', tone: 'warning' })
+                  }
                   if (this.editingId !== run.id && this.runModelSummary(run)) {
                     Text(this.runModelSummary(run))
                       .fontSize(FontSize.caption)
@@ -175,14 +268,21 @@ export struct QueuePanel {
                 }.width('100%').alignItems(VerticalAlign.Center)
                 if (this.editingId === run.id) {
                   TextArea({ text: this.editedText })
-                    .onChange((value: string) => { this.editedText = value; })
+                    .onChange((value: string) => {
+                      if (this.isEditSubmitting()) return;
+                      this.editedText = value;
+                      if (this.editSubmitState === 'rejected') {
+                        this.editSubmitState = 'idle';
+                        this.editError = '';
+                      }
+                    })
                     .height(110)
                     .fontSize(FontSize.body)
                     .fontColor($r('app.color.ink'))
                     .backgroundColor($r('app.color.group'))
                     .borderRadius(Radius.button)
                     .padding(Space.sm)
-                    .enabled(!this.busy)
+                    .enabled(!this.isPanelLocked())
 
                   Row({ space: Space.xs }) {
                     Text('模型：' + this.editingModelSummary(run))
@@ -196,8 +296,12 @@ export struct QueuePanel {
                         label: this.editingModelPickerOpen ? '收起模型' : '调整模型',
                         kind: 'text',
                         compact: true,
-                        disabled: this.busy,
-                        onTap: () => { this.editingModelPickerOpen = !this.editingModelPickerOpen; }
+                        disabled: this.isPanelLocked(),
+                        onTap: () => {
+                          if (!this.isPanelLocked()) {
+                            this.editingModelPickerOpen = !this.editingModelPickerOpen;
+                          }
+                        }
                       })
                     }
                   }.width('100%').alignItems(VerticalAlign.Center)
@@ -208,10 +312,11 @@ export struct QueuePanel {
                         .value(this.editingModelSelection ? this.modelLabel(this.editingModelSelection) : this.editingModelSummary(run))
                         .width('100%')
                         .constraintSize({ minHeight: 38 })
-                        .enabled(!this.busy)
+                        .enabled(!this.isPanelLocked())
                         .backgroundColor($r('app.color.group'))
                         .fontColor($r('app.color.ink'))
                         .onSelect((idx: number) => {
+                          if (this.isPanelLocked()) return;
                           const picked = this.models[idx];
                           if (!picked) return;
                           const prev = this.editingModelSelection;
@@ -219,6 +324,10 @@ export struct QueuePanel {
                             this.editingModelSelection = this.cloneSelection(prev);
                           } else {
                             this.editingModelSelection = { instanceId: picked.instanceId, model: picked.model };
+                          }
+                          if (this.editSubmitState === 'rejected') {
+                            this.editSubmitState = 'idle';
+                            this.editError = '';
                           }
                         })
 
@@ -231,7 +340,7 @@ export struct QueuePanel {
                               ? '使用默认值'
                               : this.editingOptionValue(control.id) === true ? '已开启' : '已关闭',
                             checked: this.editingOptionValue(control.id) === true,
-                            disabled: this.busy,
+                            disabled: this.isPanelLocked(),
                             isFirst: optIdx === 0,
                             onToggle: (value: boolean) => this.setEditingOption(control.id, value)
                           })
@@ -243,7 +352,7 @@ export struct QueuePanel {
                                 label: '默认',
                                 kind: 'text',
                                 compact: true,
-                                disabled: this.busy,
+                                disabled: this.isPanelLocked(),
                                 onTap: () => this.clearEditingOption(control.id)
                               })
                             }.width('100%').alignItems(VerticalAlign.Center)
@@ -251,10 +360,11 @@ export struct QueuePanel {
                               .value(control.choices.find((choice: ModelOptionValue) => choice.id === this.editingOptionValue(control.id))?.label || '默认')
                               .width('100%')
                               .constraintSize({ minHeight: 36 })
-                              .enabled(!this.busy)
+                              .enabled(!this.isPanelLocked())
                               .backgroundColor($r('app.color.group'))
                               .fontColor($r('app.color.ink'))
                               .onSelect((idx: number) => {
+                                if (this.isPanelLocked()) return;
                                 const choice = control.choices[idx];
                                 if (choice) this.setEditingOption(control.id, choice.id);
                               })
@@ -271,20 +381,31 @@ export struct QueuePanel {
                     .borderRadius(Radius.button)
                   }
 
+                  if (this.editError) {
+                    Text(this.editError)
+                      .fontSize(FontSize.caption)
+                      .lineHeight(LineHeight.caption)
+                      .fontColor(this.editSubmitState === 'unknown' ? $r('app.color.warning') : $r('app.color.danger'))
+                      .backgroundColor(this.editSubmitState === 'unknown' ? $r('app.color.warning_bg') : $r('app.color.danger_bg'))
+                      .borderRadius(Radius.button)
+                      .padding(Space.xs)
+                      .width('100%')
+                  }
+
                   Row({ space: Space.xs }) {
                     AppButton({
                       label: '取消编辑',
                       kind: 'secondary',
                       compact: true,
-                      disabled: this.busy,
+                      disabled: this.isPanelLocked(),
                       onTap: () => this.cancelEdit()
                     })
                     AppButton({
-                      label: '保存',
+                      label: this.isEditSubmitting() ? '保存中…' : '保存',
                       kind: 'primary',
                       compact: true,
-                      disabled: this.busy || !this.editedText.trim(),
-                      onTap: () => this.saveEdit(run)
+                      disabled: this.isPanelLocked() || !this.editedText.trim(),
+                      onTap: () => { void this.saveEdit(run); }
                     })
                   }.width('100%').justifyContent(FlexAlign.End)
                 } else {
@@ -299,7 +420,7 @@ export struct QueuePanel {
                         label: '编辑',
                         kind: 'secondary',
                         compact: true,
-                        disabled: this.busy || !run.text,
+                        disabled: this.isPanelLocked() || !run.text,
                         onTap: () => this.beginEdit(run)
                       })
                     }.margin({ right: Space.xs, top: Space.xxs })
@@ -309,8 +430,8 @@ export struct QueuePanel {
                           label: '上移',
                           kind: 'secondary',
                           compact: true,
-                          disabled: this.busy,
-                          onTap: () => this.onAction('reorder', run.id, this.runs[index - 1].id, '')
+                          disabled: this.isPanelLocked(),
+                          onTap: () => { void this.invokeAction('reorder', run.id, this.runs[index - 1].id, ''); }
                         })
                       }.margin({ right: Space.xs, top: Space.xxs })
                     }
@@ -320,8 +441,8 @@ export struct QueuePanel {
                           label: '下移',
                           kind: 'secondary',
                           compact: true,
-                          disabled: this.busy,
-                          onTap: () => this.onAction('reorder', run.id, index + 2 < this.runs.length ? this.runs[index + 2].id : null, '')
+                          disabled: this.isPanelLocked(),
+                          onTap: () => { void this.invokeAction('reorder', run.id, index + 2 < this.runs.length ? this.runs[index + 2].id : null, ''); }
                         })
                       }.margin({ right: Space.xs, top: Space.xxs })
                     }
@@ -330,8 +451,8 @@ export struct QueuePanel {
                         label: '立即引导',
                         kind: 'secondary',
                         compact: true,
-                        disabled: this.busy,
-                        onTap: () => this.onAction('promote', run.id, null, '')
+                        disabled: this.isPanelLocked(),
+                        onTap: () => { void this.invokeAction('promote', run.id, null, ''); }
                       })
                     }.margin({ right: Space.xs, top: Space.xxs })
                     if (!this.active) {
@@ -340,8 +461,8 @@ export struct QueuePanel {
                           label: '立即开始',
                           kind: 'secondary',
                           compact: true,
-                          disabled: this.busy,
-                          onTap: () => this.onAction('start', run.id, null, '')
+                          disabled: this.isPanelLocked(),
+                          onTap: () => { void this.invokeAction('start', run.id, null, ''); }
                         })
                       }.margin({ right: Space.xs, top: Space.xxs })
                     }
@@ -350,13 +471,14 @@ export struct QueuePanel {
                         label: '移除',
                         kind: 'danger',
                         compact: true,
-                        disabled: this.busy,
+                        disabled: this.isPanelLocked(),
                         onTap: () => {
+                          if (this.isPanelLocked()) return;
                           AlertDialog.show({
                             title: '移除待发送消息？',
                             message: '此操作会取消这条排队消息。',
                             primaryButton: { value: '取消', action: () => {} },
-                            secondaryButton: { value: '移除', action: () => this.onAction('cancel', run.id, null, '') }
+                            secondaryButton: { value: '移除', action: () => { void this.invokeAction('cancel', run.id, null, ''); } }
                           });
                         }
                       })

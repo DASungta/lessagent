@@ -78,6 +78,7 @@ export class CloudRelay {
     this.assertActive();
     const target = this.target('/v1/client/dpop-token');
     const proof = await this.signer.prove('POST', target);
+    this.assertActive();
     let result: CloudHttpResult;
     try {
       const headers: Record<string, string> = {};
@@ -103,11 +104,13 @@ export class CloudRelay {
     }
     this.assertActive();
     const token = relayToken(result.value, scopes);
+    const thumbprint = await this.signer.thumbprint();
+    this.assertActive();
     const cache: RelayTokenCache = {
       accountId: this.accountId,
       clientId: 't3-mobile',
       relayUrl: this.relayUrl,
-      thumbprint: await this.signer.thumbprint(),
+      thumbprint,
       scopes,
       accessToken: token.accessToken,
       expiresAtMillis: Date.now() + token.expiresIn * 1000
@@ -146,12 +149,14 @@ export class CloudRelay {
       return this.cachedToken;
     }
     const cached = await this.loadCachedToken();
+    this.assertActive();
     if (cached && cached.accessToken !== rejected &&
       relayTokenMatches(cached, this.accountId, 't3-mobile', this.relayUrl, thumbprint, scopes, Date.now())) {
       this.cachedToken = cached;
       return cached;
     }
     if (rejected) {
+      this.assertActive();
       this.cachedToken = undefined;
       try { await this.tokens.clear(); } catch (_) {}
     }
