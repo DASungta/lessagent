@@ -123,12 +123,24 @@ function copyStreamBetweenFds(srcFd: number, dstFd: number): number {
   return copiedBytes;
 }
 
+function isMissingFileError(error: Object): boolean {
+  const code = (error as BusinessError).code;
+  if (code === 13900002) return true;
+  const codeText = String(code);
+  if (codeText === 'ENOENT' || codeText === '13900002') return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return /\bENOENT\b|no such file/i.test(message);
+}
+
 /**
  * Streams chunks into an app-private temporary file first and only commits to the
  * user-selected document target after the download completes and passes integrity checks.
- * Before truncating a pre-existing non-empty destination, takes a local backup so that
+ * Before truncating a pre-existing non-empty destination, takes a verified local backup so
  * mid-copy ENOSPC / short-write / I/O failures restore the original file cleanly instead
- * of leaving partial corruption. Uses a single final fsyncSync per file instead of per-chunk fsync.
+ * of leaving partial corruption. If target state cannot be verified, refuses to truncate.
+ * If automatic restore fails or restores fewer bytes than backed up, keeps the intact
+ * backup file on disk and surfaces an explicit error instead of deleting the last copy.
+ * Uses a single final fsyncSync per file instead of per-chunk fsync.
  */
 export async function saveStreamToDocumentPicker(
   context: common.UIAbilityContext,
@@ -147,7 +159,10 @@ export async function saveStreamToDocumentPicker(
   const tempPath = cacheDir + '/t3-stream-' + uniqueSuffix + '.tmp';
   const backupPath = cacheDir + '/t3-backup-' + uniqueSuffix + '.tmp';
   let tempHandle: fileIo.File | undefined = undefined;
-  let hasBackup = false;
+  let backupCreated = false;
+  let backupComplete = false;
+  let backupBytes = 0;
+  let keepBackupOnExit = false;
   let expectedTempBytes = 0;
   try {
     tempHandle = fileIo.openSync(
@@ -166,27 +181,65 @@ export async function saveStreamToDocumentPicker(
       tempHandle = undefined;
     }
 
-    // Back up any pre-existing non-empty destination before truncating it.
-    let existingBytes = 0;
+    // Probe target and back up any pre-existing content before truncating.
+    // Never truncate if target existence/emptiness cannot be verified.
+    let existingStatSize: number | undefined = undefined;
+    let statUnavailable = false;
     try {
       const existingStat = fileIo.statSync(targets[0]);
-      if (existingStat && existingStat.size > 0) existingBytes = existingStat.size;
-    } catch (_) {}
-    if (existingBytes > 0) {
-      const existingSrc = fileIo.openSync(targets[0], fileIo.OpenMode.READ_ONLY);
+      if (existingStat && typeof existingStat.size === 'number' && existingStat.size >= 0) {
+        existingStatSize = existingStat.size;
+      } else {
+        statUnavailable = true;
+      }
+    } catch (statError) {
+      if (!isMissingFileError(statError as Object)) {
+        statUnavailable = true;
+      }
+    }
+
+    let existingSrc: fileIo.File | undefined = undefined;
+    try {
+      existingSrc = fileIo.openSync(targets[0], fileIo.OpenMode.READ_ONLY);
+    } catch (openErr) {
+      if (!isMissingFileError(openErr as Object) || statUnavailable ||
+        (existingStatSize !== undefined && existingStatSize > 0)) {
+        throw new Error('无法确认目标文件状态或读取原文件，已取消覆盖以保护原文件');
+      }
+    }
+
+    if (existingSrc !== undefined) {
       try {
-        const backupDst = fileIo.openSync(
-          backupPath,
-          fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC
-        );
-        try {
-          const backedUp = copyStreamBetweenFds(existingSrc.fd, backupDst.fd);
-          if (backedUp !== existingBytes) {
-            throw new Error('目标文件备份不完整，已取消覆盖');
+        const probeBuf = new ArrayBuffer(STREAM_COPY_CHUNK_BYTES);
+        const firstRead = fileIo.readSync(existingSrc.fd, probeBuf);
+        if (firstRead > 0) {
+          const backupDst = fileIo.openSync(
+            backupPath,
+            fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC
+          );
+          backupCreated = true;
+          try {
+            const firstView = firstRead === probeBuf.byteLength ? probeBuf : probeBuf.slice(0, firstRead);
+            writeBufferNoSync(backupDst.fd, firstView);
+            let backedUp = firstRead;
+            while (true) {
+              const read = fileIo.readSync(existingSrc.fd, probeBuf);
+              if (read <= 0) break;
+              const view = read === probeBuf.byteLength ? probeBuf : probeBuf.slice(0, read);
+              writeBufferNoSync(backupDst.fd, view);
+              backedUp += read;
+            }
+            fileIo.fsyncSync(backupDst.fd);
+            if (existingStatSize !== undefined && backedUp !== existingStatSize) {
+              throw new Error('目标文件备份不完整，已取消覆盖');
+            }
+            backupComplete = true;
+            backupBytes = backedUp;
+          } finally {
+            fileIo.closeSync(backupDst);
           }
-          hasBackup = true;
-        } finally {
-          fileIo.closeSync(backupDst);
+        } else if (existingStatSize !== undefined && existingStatSize > 0) {
+          throw new Error('目标文件备份不完整，已取消覆盖');
         }
       } finally {
         fileIo.closeSync(existingSrc);
@@ -208,7 +261,8 @@ export async function saveStreamToDocumentPicker(
       } catch (copyError) {
         fileIo.closeSync(dst);
         dstClosed = true;
-        if (hasBackup) {
+        if (backupComplete) {
+          let restoreErrorMessage = '';
           try {
             const bakSrc = fileIo.openSync(backupPath, fileIo.OpenMode.READ_ONLY);
             try {
@@ -217,14 +271,27 @@ export async function saveStreamToDocumentPicker(
                 fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC
               );
               try {
-                copyStreamBetweenFds(bakSrc.fd, restoreDst.fd);
+                const restoredBytes = copyStreamBetweenFds(bakSrc.fd, restoreDst.fd);
+                if (restoredBytes !== backupBytes) {
+                  throw new Error('恢复原文件字节数不完整');
+                }
               } finally {
                 fileIo.closeSync(restoreDst);
               }
             } finally {
               fileIo.closeSync(bakSrc);
             }
-          } catch (_) {}
+          } catch (restoreErr) {
+            keepBackupOnExit = true;
+            restoreErrorMessage = restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
+          }
+          if (keepBackupOnExit) {
+            const copyMsg = copyError instanceof Error ? copyError.message : String(copyError);
+            throw new Error(
+              '写入目标文件失败且自动恢复原文件失败（' + restoreErrorMessage +
+              '），完整原文件备份已保留：' + backupPath + '（原始错误：' + copyMsg + '）'
+            );
+          }
         } else {
           try {
             const clearDst = fileIo.openSync(
@@ -247,7 +314,7 @@ export async function saveStreamToDocumentPicker(
       try { fileIo.closeSync(tempHandle); } catch (_) {}
     }
     try { fileIo.unlinkSync(tempPath); } catch (_) {}
-    if (hasBackup) {
+    if (backupCreated && !keepBackupOnExit) {
       try { fileIo.unlinkSync(backupPath); } catch (_) {}
     }
   }

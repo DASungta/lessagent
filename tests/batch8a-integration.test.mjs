@@ -884,6 +884,10 @@ test('R2-H3 + R2-L3: saveStreamToDocumentPicker restores original file on ENOSPC
   let seq = 0;
   let targetWriteCount = 0;
   let failSecondTargetWrite = true;
+  let persistentTargetEio = false;
+  let failStatOnTarget = false;
+  let failReadOpenOnTarget = false;
+  let failBackupWrite = false;
   let fsyncCount = 0;
   const fdPaths = new Map();
   globalThis[mediaKey] = {
@@ -900,15 +904,26 @@ test('R2-H3 + R2-L3: saveStreamToDocumentPicker restores original file on ENOSPC
     fileIo: {
       OpenMode: { READ_ONLY: 0o0, READ_WRITE: 0o2, CREATE: 0o100, TRUNC: 0o1000 },
       openSync: (p, mode) => {
+        if (p === targetFile && mode === 0 && failReadOpenOnTarget) {
+          throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+        }
         const flags = mode === 0 ? 'r' : 'w+';
         const fd = fs.openSync(p, flags);
         fdPaths.set(fd, p);
         return { fd };
       },
       writeSync: (fd, buf) => {
-        if (fdPaths.get(fd) === targetFile && failSecondTargetWrite) {
+        const p = fdPaths.get(fd);
+        if (failBackupWrite && typeof p === 'string' && p.includes('t3-backup-')) {
+          fs.writeSync(fd, Buffer.from(buf).subarray(0, 8));
+          throw Object.assign(new Error('ENOSPC: no space for backup'), { code: 'ENOSPC' });
+        }
+        if (p === targetFile) {
           targetWriteCount += 1;
-          if (targetWriteCount === 2) {
+          if (persistentTargetEio && targetWriteCount >= 2) {
+            throw Object.assign(new Error('EIO: persistent I/O failure'), { code: 'EIO' });
+          }
+          if (failSecondTargetWrite && targetWriteCount === 2) {
             throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
           }
         }
@@ -925,7 +940,12 @@ test('R2-H3 + R2-L3: saveStreamToDocumentPicker restores original file on ENOSPC
         fs.closeSync(fd);
       },
       unlinkSync: (p) => fs.unlinkSync(p),
-      statSync: (p) => fs.statSync(p)
+      statSync: (p) => {
+        if (p === targetFile && failStatOnTarget) {
+          throw Object.assign(new Error('EIO: stat unavailable'), { code: 'EIO' });
+        }
+        return fs.statSync(p);
+      }
     }
   };
   const mediaTransferUrl = new URL('../entry/src/main/ets/protocol/MediaTransfer.ts', import.meta.url).href;
@@ -943,9 +963,10 @@ test('R2-H3 + R2-L3: saveStreamToDocumentPicker restores original file on ENOSPC
   const ctx = { cacheDir };
 
   try {
-    // 1) ENOSPC on chunk 2 of final copy restores ORIGINAL_SAFE_CONTENT intact and cleans temp+backup!
     const chunkA = new Uint8Array(256 * 1024).fill(65);
     const chunkB = new Uint8Array(256 * 1024).fill(66);
+
+    // 1) ENOSPC on chunk 2 of final copy restores ORIGINAL_SAFE_CONTENT intact and cleans temp+backup!
     await assert.rejects(
       MediaActions.saveStreamToDocumentPicker(ctx, 'big.bin', async (writeChunk) => {
         writeChunk(chunkA.buffer);
@@ -956,8 +977,64 @@ test('R2-H3 + R2-L3: saveStreamToDocumentPicker restores original file on ENOSPC
     assert.equal(fs.readFileSync(targetFile, 'utf8'), 'ORIGINAL_SAFE_CONTENT', 'R2-H3: ENOSPC during final copy must restore original destination file intact');
     assert.deepEqual(fs.readdirSync(cacheDir), [], 'R2-H3: both temp and backup files must be cleaned up');
 
-    // 2) R2-L3: 4 x 256 KiB copy calls fsyncSync at most once per file (temp + backup + dst = 3 total, NOT 12+)
+    // 1b) R2-H3 (Round 3): statSync unavailable still backs up via READ_ONLY stream and restores cleanly on ENOSPC!
+    failStatOnTarget = true;
+    targetWriteCount = 0;
+    await assert.rejects(
+      MediaActions.saveStreamToDocumentPicker(ctx, 'big.bin', async (writeChunk) => {
+        writeChunk(chunkA.buffer);
+        writeChunk(chunkB.buffer);
+      }),
+      /ENOSPC/
+    );
+    assert.equal(fs.readFileSync(targetFile, 'utf8'), 'ORIGINAL_SAFE_CONTENT', 'R2-H3: statSync failure must not skip backup');
+    assert.deepEqual(fs.readdirSync(cacheDir), []);
+
+    // 1c) R2-H3 (Round 3): both statSync and READ_ONLY open fail -> refuses to truncate target!
+    failReadOpenOnTarget = true;
+    await assert.rejects(
+      MediaActions.saveStreamToDocumentPicker(ctx, 'big.bin', async (writeChunk) => {
+        writeChunk(chunkA.buffer);
+      }),
+      /无法确认目标文件状态/
+    );
+    assert.equal(fs.readFileSync(targetFile, 'utf8'), 'ORIGINAL_SAFE_CONTENT', 'R2-H3: unreadable target must never be truncated');
+    assert.deepEqual(fs.readdirSync(cacheDir), []);
+    failStatOnTarget = false;
+    failReadOpenOnTarget = false;
+
+    // 1d) R2-H3 / R3-D4: ENOSPC during backup cleans up incomplete backup and never truncates target!
+    failBackupWrite = true;
+    await assert.rejects(
+      MediaActions.saveStreamToDocumentPicker(ctx, 'big.bin', async (writeChunk) => {
+        writeChunk(chunkA.buffer);
+      }),
+      /ENOSPC/
+    );
+    assert.equal(fs.readFileSync(targetFile, 'utf8'), 'ORIGINAL_SAFE_CONTENT', 'R2-H3: backup ENOSPC must leave target untouched');
+    assert.deepEqual(fs.readdirSync(cacheDir), [], 'R3-D4: incomplete backup file must be cleaned up');
+    failBackupWrite = false;
+
+    // 1e) R2-H3 (Round 3): persistent EIO causes restore failure -> preserves complete backup file on disk & reports explicit error!
     failSecondTargetWrite = false;
+    persistentTargetEio = true;
+    targetWriteCount = 0;
+    await assert.rejects(
+      MediaActions.saveStreamToDocumentPicker(ctx, 'big.bin', async (writeChunk) => {
+        writeChunk(chunkA.buffer);
+        writeChunk(chunkB.buffer);
+      }),
+      /自动恢复原文件失败.*完整原文件备份已保留/
+    );
+    const preserved = fs.readdirSync(cacheDir);
+    assert.equal(preserved.length, 1, 'R2-H3: intact backup MUST be preserved when restore fails');
+    assert.match(preserved[0], /^t3-backup-/);
+    assert.equal(fs.readFileSync(path.join(cacheDir, preserved[0]), 'utf8'), 'ORIGINAL_SAFE_CONTENT');
+    fs.unlinkSync(path.join(cacheDir, preserved[0]));
+    fs.writeFileSync(targetFile, 'ORIGINAL_SAFE_CONTENT');
+    persistentTargetEio = false;
+
+    // 2) R2-L3: 4 x 256 KiB copy calls fsyncSync at most once per file (temp + backup + dst = 3 total, NOT 12+)
     fsyncCount = 0;
     const outcome = await MediaActions.saveStreamToDocumentPicker(ctx, 'big.bin', async (writeChunk) => {
       for (let i = 0; i < 4; i += 1) writeChunk(new Uint8Array(256 * 1024).fill(67 + i).buffer);
