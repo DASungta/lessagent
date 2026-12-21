@@ -62,6 +62,7 @@ export struct ReviewPanel {
   @StorageLink('t3Foreground') @Watch('foregroundChanged') foreground: boolean = true;
   private diffCache: ReviewDiffCache | undefined = new ReviewDiffCache();
   connection: T3Client | undefined = undefined;
+  @Prop @Watch('connectionStateChanged') connectionKey: string = '';
   @Prop @Watch('targetPropsChanged') cwd: string = '';
   @Prop @Watch('targetPropsChanged') threadId: string = '';
   @Prop @Watch('targetPropsChanged') projectId: string = '';
@@ -100,9 +101,12 @@ export struct ReviewPanel {
   private wordDiffCache: Map<string, Map<number, WordDiffSegment[]>> = new Map();
   private vcsSummaryUnsubs: Map<string, () => void> = new Map<string, () => void>();
   private vcsSummaryClients: Map<string, T3Client> = new Map<string, T3Client>();
+  private vcsSummaryGenerations: Map<string, number> = new Map<string, number>();
   private vcsHeadShas: Map<string, string> = new Map<string, string>();
   private vcsStatusRevisions: Map<string, string> = new Map<string, string>();
   private vcsWatchedCwds: string[] = [];
+  private selectionFileFingerprint: string = '';
+  private selectionSnapshotText: string = '';
 
   aboutToAppear(): void {
     this.alive = true;
@@ -125,6 +129,17 @@ export struct ReviewPanel {
     return this.alive && this.foreground !== false;
   }
 
+  private connectionGeneration(conn: T3Client | undefined): number {
+    if (!conn) return 0;
+    return typeof conn.generationValue === 'function' ? conn.generationValue() : 0;
+  }
+
+  private isConnectionReady(conn: T3Client | undefined): boolean {
+    if (!conn) return false;
+    if (typeof conn.ready === 'boolean') return conn.ready;
+    return true;
+  }
+
   private foregroundChanged(): void {
     if (!this.isPanelActive()) {
       this.stopVcsSummarySubscriptions();
@@ -132,7 +147,25 @@ export struct ReviewPanel {
     }
     const cwds = this.vcsWatchedCwds.length > 0 ? this.vcsWatchedCwds : (this.cwd ? [this.cwd] : []);
     this.syncVcsSummarySubscriptions(cwds);
-    void this.load(true);
+    if (this.isConnectionReady(this.connection)) {
+      void this.load(true);
+    }
+  }
+
+  private connectionStateChanged(): void {
+    if (!this.isPanelActive() || !this.isConnectionReady(this.connection)) {
+      this.stopVcsSummarySubscriptions();
+      return;
+    }
+    const cwds = this.vcsWatchedCwds.length > 0 ? this.vcsWatchedCwds : (this.cwd ? [this.cwd] : []);
+    const hadActiveForGen = cwds.length > 0 && cwds.every((cwd: string) =>
+      this.vcsSummaryUnsubs.has(cwd) &&
+      this.vcsSummaryClients.get(cwd) === this.connection &&
+      this.vcsSummaryGenerations.get(cwd) === this.connectionGeneration(this.connection));
+    this.syncVcsSummarySubscriptions(cwds);
+    if (!hadActiveForGen && !this.loading && this.cwd) {
+      void this.load(true);
+    }
   }
 
   private stopVcsSummarySubscriptions(): void {
@@ -141,6 +174,7 @@ export struct ReviewPanel {
     });
     this.vcsSummaryUnsubs.clear();
     this.vcsSummaryClients.clear();
+    this.vcsSummaryGenerations.clear();
   }
 
   private vcsRevisionKey(vcs: VcsView): string {
@@ -172,13 +206,18 @@ export struct ReviewPanel {
       return;
     }
     const conn = this.connection;
-    if (!conn || typeof conn.watchVcsSummary !== 'function') {
+    if (!conn || !this.isConnectionReady(conn) || typeof conn.watchVcsSummary !== 'function') {
       this.stopVcsSummarySubscriptions();
       return;
     }
+    const connGen = this.connectionGeneration(conn);
     const toRemove: string[] = [];
     this.vcsSummaryUnsubs.forEach((_unsub: () => void, cwd: string) => {
-      if (!seen.has(cwd) || this.vcsSummaryClients.get(cwd) !== conn) {
+      if (
+        !seen.has(cwd) ||
+        this.vcsSummaryClients.get(cwd) !== conn ||
+        this.vcsSummaryGenerations.get(cwd) !== connGen
+      ) {
         toRemove.push(cwd);
       }
     });
@@ -186,6 +225,7 @@ export struct ReviewPanel {
       const unsub = this.vcsSummaryUnsubs.get(cwd);
       this.vcsSummaryUnsubs.delete(cwd);
       this.vcsSummaryClients.delete(cwd);
+      this.vcsSummaryGenerations.delete(cwd);
       if (unsub) {
         try { unsub(); } catch (_) {}
       }
@@ -193,11 +233,30 @@ export struct ReviewPanel {
     for (const cwd of clean) {
       if (this.vcsSummaryUnsubs.has(cwd)) continue;
       this.vcsSummaryClients.set(cwd, conn);
-      const unsub = conn.watchVcsSummary(cwd, (vcs: VcsView): void => {
-        this.handleVcsSummary(cwd, conn, vcs);
-      });
-      if (!this.isPanelActive() || !this.vcsWatchedCwds.includes(cwd) || this.vcsSummaryClients.get(cwd) !== conn) {
+      this.vcsSummaryGenerations.set(cwd, connGen);
+      let unsub: (() => void) | undefined = undefined;
+      try {
+        unsub = conn.watchVcsSummary(cwd, (vcs: VcsView): void => {
+          this.handleVcsSummary(cwd, conn, connGen, vcs);
+        });
+      } catch (_) {
         this.vcsSummaryClients.delete(cwd);
+        this.vcsSummaryGenerations.delete(cwd);
+        continue;
+      }
+      if (
+        !this.isPanelActive() ||
+        !this.vcsWatchedCwds.includes(cwd) ||
+        this.connection !== conn ||
+        !this.isConnectionReady(conn) ||
+        this.connectionGeneration(conn) !== connGen ||
+        this.vcsSummaryClients.get(cwd) !== conn ||
+        this.vcsSummaryGenerations.get(cwd) !== connGen
+      ) {
+        if (this.vcsSummaryClients.get(cwd) === conn && this.vcsSummaryGenerations.get(cwd) === connGen) {
+          this.vcsSummaryClients.delete(cwd);
+          this.vcsSummaryGenerations.delete(cwd);
+        }
         try { unsub(); } catch (_) {}
       } else {
         this.vcsSummaryUnsubs.set(cwd, unsub);
@@ -205,8 +264,15 @@ export struct ReviewPanel {
     }
   }
 
-  private handleVcsSummary(cwd: string, sourceConn: T3Client, vcs: VcsView): void {
-    if (!this.isPanelActive() || this.connection !== sourceConn) return;
+  private handleVcsSummary(cwd: string, sourceConn: T3Client, sourceGen: number, vcs: VcsView): void {
+    if (
+      !this.isPanelActive() ||
+      this.connection !== sourceConn ||
+      !this.isConnectionReady(sourceConn) ||
+      this.connectionGeneration(sourceConn) !== sourceGen
+    ) {
+      return;
+    }
     const nextHeadSha = (vcs.headSha || '').trim();
     const prevHeadSha = this.vcsHeadShas.get(cwd) || '';
     let headChanged = false;
@@ -264,6 +330,102 @@ export struct ReviewPanel {
       this.mode + '\0' + this.baseRef.trim() + '\0' + sourceId + '\0' + this.selectedRepoKey;
   }
 
+  private clearLineSelection(): void {
+    this.selectedHunk = '';
+    this.start = -1;
+    this.end = -1;
+    this.selectionFileFingerprint = '';
+    this.selectionSnapshotText = '';
+  }
+
+  private hasUnsavedCommentDraft(): boolean {
+    return this.commenting || this.comment.trim().length > 0 || this.pendingCommentId.length > 0;
+  }
+
+  private selectedRowsSignature(hunk: DiffHunk | undefined, start: number, end: number): string {
+    if (!hunk || start < 0 || end < 0) return '';
+    const from = Math.min(start, end);
+    const to = Math.max(start, end);
+    if (from < 0 || to >= hunk.rows.length) return '';
+    const parts: string[] = [hunk.header];
+    for (let idx = from; idx <= to; idx += 1) {
+      const row = hunk.rows[idx];
+      parts.push(row.kind + ':' + String(row.oldLine) + ':' + String(row.newLine) + ':' + row.text);
+    }
+    return parts.join('\u0001');
+  }
+
+  private fileFingerprintFor(path: string, repoKey: string): string {
+    if (!path) return '';
+    let source: ReviewSource | undefined = undefined;
+    if (this.isMultiRepo()) {
+      const group = this.repoGroups.find((g: RepoReviewGroup) => !repoKey || g.key === repoKey);
+      source = group && group.sources.length > 0 ? group.sources[0] : undefined;
+    } else {
+      source = this.sources[this.sourceIndex];
+    }
+    if (!source || !Array.isArray(source.files)) return '';
+    for (let i = 0; i < source.files.length; i += 1) {
+      const stat = source.files[i];
+      if (stat.path === path && typeof stat.fingerprint === 'string' && stat.fingerprint) {
+        return stat.fingerprint;
+      }
+    }
+    return '';
+  }
+
+  private captureSelectionSnapshot(hunk: DiffHunk): void {
+    this.selectionFileFingerprint = this.fileFingerprintFor(this.selectedPath, this.selectedFileRepoKey);
+    this.selectionSnapshotText = this.selectedRowsSignature(hunk, this.start, this.end);
+  }
+
+  private reconcileSelectionAfterAutoRefresh(
+    previousSelectedPath: string,
+    previousSelectedRepoKey: string,
+    previousSelectedHunk: string,
+    previousStart: number,
+    previousEnd: number,
+    previousFileFingerprint: string,
+    previousRowsSignature: string
+  ): void {
+    if (!previousSelectedPath) return;
+    const hadDraft = this.hasUnsavedCommentDraft();
+    const matchedEntry = this.currentEntry();
+    const matchedFile = matchedEntry ? matchedEntry.file : undefined;
+    if (!matchedFile) {
+      this.selectedPath = '';
+      this.selectedFileRepoKey = '';
+      this.clearLineSelection();
+      if (hadDraft) {
+        const msg = 'Diff 已刷新，原文件已消失；评论草稿已保留，请重新选择文件与代码行后再提交';
+        this.commentError = msg;
+        this.onStatus(msg);
+      } else {
+        this.clearCommentDraft();
+      }
+      return;
+    }
+    if (previousStart < 0 && !previousSelectedHunk) return;
+    const matchedHunk = matchedFile.hunks.find((hunk: DiffHunk) => hunk.header === previousSelectedHunk);
+    const nextFingerprint = this.fileFingerprintFor(previousSelectedPath, previousSelectedRepoKey);
+    const fingerprintChanged = !!previousFileFingerprint && !!nextFingerprint &&
+      previousFileFingerprint !== nextFingerprint;
+    const nextRowsSig = this.selectedRowsSignature(matchedHunk, previousStart, previousEnd);
+    const rowsChanged = !matchedHunk || !nextRowsSig ||
+      (!!previousRowsSignature && nextRowsSig !== previousRowsSignature);
+    if (fingerprintChanged || rowsChanged) {
+      this.clearLineSelection();
+      if (hadDraft) {
+        const msg = 'Diff 已刷新且原选区内容已变化；评论草稿已保留，请重新选择代码行确认后再提交';
+        this.commentError = msg;
+        this.onStatus(msg);
+      }
+      return;
+    }
+    this.selectionFileFingerprint = nextFingerprint || previousFileFingerprint;
+    this.selectionSnapshotText = nextRowsSig;
+  }
+
   private clearCommentDraft(): void {
     this.saveGeneration += 1;
     this.savingComment = false;
@@ -271,8 +433,7 @@ export struct ReviewPanel {
     this.comment = '';
     this.commentError = '';
     this.pendingCommentId = '';
-    this.start = -1;
-    this.end = -1;
+    this.clearLineSelection();
   }
 
   private openCommentEditor(): void {
@@ -337,10 +498,22 @@ export struct ReviewPanel {
     if (this.mode === 'branch-range' && !this.baseRef.trim()) { this.error = '请输入对比分支'; return; }
     const previousSelectedPath = preserveSelection ? this.selectedPath : '';
     const previousSelectedRepoKey = preserveSelection ? this.selectedFileRepoKey : '';
+    const previousSelectedHunk = preserveSelection ? this.selectedHunk : '';
+    const previousStart = preserveSelection ? this.start : -1;
+    const previousEnd = preserveSelection ? this.end : -1;
+    const previousFileFingerprint = preserveSelection
+      ? (this.selectionFileFingerprint || this.fileFingerprintFor(previousSelectedPath, previousSelectedRepoKey))
+      : '';
+    const previousHunkObj = preserveSelection && previousSelectedPath && previousSelectedHunk
+      ? this.currentHunk()
+      : undefined;
+    const previousRowsSignature = preserveSelection
+      ? (this.selectionSnapshotText || this.selectedRowsSignature(previousHunkObj, previousStart, previousEnd))
+      : '';
     this.loading = true; this.error = '';
     if (!preserveSelection) {
       this.selectedPath = ''; this.selectedFileRepoKey = '';
-      this.start = -1; this.end = -1;
+      this.clearLineSelection();
     }
     this.wordDiffCache.clear();
     const effectiveBaseRef = this.mode === 'branch-range' ? this.baseRef.trim() : '';
@@ -358,12 +531,15 @@ export struct ReviewPanel {
         this.activeTargetKey = this.currentTargetKey();
         this.files = preview.sources.length ? this.parseSourceWithCache(this.cwd, preview.sources[0]) : [];
         if (preserveSelection && previousSelectedPath) {
-          const stillPresent = this.files.some((item: DiffFile) => (item.path || item.previousPath) === previousSelectedPath);
-          if (!stillPresent) {
-            this.selectedPath = '';
-            this.selectedFileRepoKey = '';
-            this.clearCommentDraft();
-          }
+          this.reconcileSelectionAfterAutoRefresh(
+            previousSelectedPath,
+            previousSelectedRepoKey,
+            previousSelectedHunk,
+            previousStart,
+            previousEnd,
+            previousFileFingerprint,
+            previousRowsSignature
+          );
         }
         if (preview.incomplete) this.error = '部分 Diff 无法读取；已显示可用文件';
         return;
@@ -424,14 +600,15 @@ export struct ReviewPanel {
       }
       this.files = flat;
       if (preserveSelection && previousSelectedPath) {
-        const stillPresent = groups.some((g: RepoReviewGroup) =>
-          (!previousSelectedRepoKey || g.key === previousSelectedRepoKey) &&
-          g.files.some((item: DiffFile) => (item.path || item.previousPath) === previousSelectedPath));
-        if (!stillPresent) {
-          this.selectedPath = '';
-          this.selectedFileRepoKey = '';
-          this.clearCommentDraft();
-        }
+        this.reconcileSelectionAfterAutoRefresh(
+          previousSelectedPath,
+          previousSelectedRepoKey,
+          previousSelectedHunk,
+          previousStart,
+          previousEnd,
+          previousFileFingerprint,
+          previousRowsSignature
+        );
       }
       if (anyIncomplete) this.error = '部分仓库 Diff 无法读取；已显示可用文件';
     } catch (reason) {
@@ -538,7 +715,14 @@ export struct ReviewPanel {
 
   private diffSelection(hunk: DiffHunk): DiffSelection | undefined {
     const entry = this.currentEntry();
-    if (!entry || this.start < 0) return undefined;
+    if (!entry || this.start < 0 || this.end < 0) return undefined;
+    const from = Math.min(this.start, this.end);
+    const to = Math.max(this.start, this.end);
+    if (from < 0 || to >= hunk.rows.length) return undefined;
+    if (this.selectionSnapshotText) {
+      const liveSig = this.selectedRowsSignature(hunk, this.start, this.end);
+      if (!liveSig || liveSig !== this.selectionSnapshotText) return undefined;
+    }
     const raw = selectedDiff(entry.file, hunk, this.start, this.end);
     if (!entry.relativePath) return raw;
     const qualified = repositoryFilePath(entry.relativePath, raw.filePath);
@@ -633,11 +817,18 @@ export struct ReviewPanel {
 
   private pickRow(hunk: DiffHunk, index: number): void {
     if (this.savingComment) return;
+    if (index < 0 || index >= hunk.rows.length) return;
     if (this.selectedHunk !== hunk.header) {
-      this.selectedHunk = hunk.header; this.start = index; this.end = index; return;
+      this.selectedHunk = hunk.header; this.start = index; this.end = index;
+    } else if (this.start < 0 || this.start !== this.end) {
+      this.start = index; this.end = index;
+    } else {
+      this.end = index;
     }
-    if (this.start < 0 || this.start !== this.end) { this.start = index; this.end = index; }
-    else this.end = index;
+    this.captureSelectionSnapshot(hunk);
+    if (this.commentError && this.commentError.includes('原选区')) {
+      this.commentError = '';
+    }
   }
 
   private headerSubtitle(): string {
@@ -822,10 +1013,15 @@ export struct ReviewPanel {
     .justifyContent(FlexAlign.Center)
     .border({ width: { top: isFirst ? 0 : Sizes.hairline }, color: { top: $r('app.color.separator') } })
     .onClick(() => {
-      this.selectedPath = file.path || file.previousPath;
+      const nextPath = file.path || file.previousPath;
+      const hadSelectedPath = !!this.selectedPath;
+      this.selectedPath = nextPath;
       this.selectedFileRepoKey = repoKey;
-      this.selectedHunk = '';
-      this.clearCommentDraft();
+      if (hadSelectedPath) {
+        this.clearCommentDraft();
+      } else {
+        this.clearLineSelection();
+      }
     })
   }
 
@@ -1032,7 +1228,13 @@ export struct ReviewPanel {
                   disabled: !this.comment.trim() || this.savingComment,
                   onTap: () => {
                     const hunk = this.currentHunk();
-                    if (hunk) void this.submitComment(hunk);
+                    if (!hunk || !this.diffSelection(hunk)) {
+                      const msg = '请先重新选择 Diff 行后再提交评论';
+                      this.commentError = msg;
+                      this.onStatus(msg);
+                      return;
+                    }
+                    void this.submitComment(hunk);
                   }
                 })
               }.width('100%')

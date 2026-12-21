@@ -472,7 +472,7 @@ test('PullRequestsPanel: scoped PR refreshes route detail vs debounced list and 
       selectedFile = ''; selectedHunk = ''; lineStart = -1; lineEnd = -1;
       lineComment = ''; commenting = false; drafts = []; reviewBody = '';
       commentBody = ''; replyThread = ''; replyBody = ''; editing = false;
-      editTitle = ''; editBody = ''; panelMode = '';
+      editTitle = ''; editBody = ''; editDirty = false; panelMode = '';
       guide = undefined; guideBusy = false; guideError = ''; activityError = '';
       liveChecks = []; liveChecksState = '';
       viewedServerStates = {}; viewedOptimistic = {}; viewedError = '';
@@ -615,4 +615,340 @@ test('PullRequestsPanel: scoped PR refreshes route detail vs debounced list and 
   assert.equal(unsubCalls, 3);
   await wait(40);
   assert.equal(detailCalls, 2, 'pending detail refresh must be cancelled on unmount');
+});
+
+test('Phase 2 R1 H1: ReviewPanel skips offline VCS watch without throwing and re-subscribes once on reconnect without stale generation leak', async () => {
+  const source = await readFile(new URL('../entry/src/main/ets/components/ReviewPanel.ets', import.meta.url), 'utf8');
+  const body = source
+    .slice(source.indexOf('@StorageProp(\'t3CodeFontSize\')'), source.indexOf('  private rowBackground('))
+    .replace(/@(?:State|Prop|StorageProp|StorageLink)\s*(?:\([^)]*\))?\s*/g, '')
+    .replace(/@Watch\([^)]*\)\s*/g, '');
+  const pickRowMethod = source.slice(source.indexOf('  private pickRow('), source.indexOf('  private headerSubtitle('));
+  const navHelpers = source.slice(source.indexOf('  private currentHunk('), source.indexOf('  build() {'));
+  const { ReviewPanelHarness } = await import(data(compile(`
+    import {
+      isRelativePathInsideFolder, relativeFolderPath, repositoryFilePath,
+      threadChangedRepositories, threadGitRepositories
+    } from ${JSON.stringify(threadRepositoriesUrl)};
+    import {
+      computeHunkWordDiffs, filterDiffTestFiles, orderParsedDiffFilesForReview,
+      parseDiff, reviewCommentContext, selectedDiff
+    } from ${JSON.stringify(r5Url)};
+    import { ReviewDiffCache } from ${JSON.stringify(reviewDiffCacheUrl)};
+    const setPullRequestHideTestFiles = async () => {};
+    export class ReviewPanelHarness {
+      ${body}
+      ${pickRowMethod}
+      ${navHelpers}
+    }
+  `)));
+
+  const panel = new ReviewPanelHarness();
+  panel.cwd = '/repo';
+  let ready = false;
+  let generation = 1;
+  let subCalls = 0;
+  let unsubCalls = 0;
+  const callbacksByGen = new Map();
+  let previewCalls = 0;
+
+  panel.connection = {
+    get ready() { return ready; },
+    generationValue: () => generation,
+    canReadFiles: () => false,
+    reviewDiffPreview: async () => {
+      previewCalls += 1;
+      if (!ready) throw new Error('请先连接服务器');
+      return {
+        incomplete: false,
+        sources: [{
+          id: 'working-tree', kind: 'working-tree', title: 'Working Tree',
+          commitSubject: '', baseRef: 'HEAD', headRef: '',
+          diff: sampleDiff('src/a.ts', 'old', 'new'), diffHash: 'h1', truncated: false,
+          files: [{ path: 'src/a.ts', additions: 1, deletions: 1, fingerprint: 'fp-1' }]
+        }]
+      };
+    },
+    watchVcsSummary: (_cwd, cb) => {
+      if (!ready) throw new Error('请先连接服务器');
+      subCalls += 1;
+      const g = generation;
+      callbacksByGen.set(g, cb);
+      return () => { unsubCalls += 1; };
+    }
+  };
+
+  // Offline mount & foreground resume must NOT throw synchronously
+  assert.doesNotThrow(() => panel.aboutToAppear());
+  assert.equal(subCalls, 0);
+  panel.foreground = false;
+  panel.foregroundChanged();
+  panel.foreground = true;
+  assert.doesNotThrow(() => panel.foregroundChanged());
+  assert.equal(subCalls, 0);
+
+  // Reconnect at gen 2 -> connectionStateChanged subscribes once
+  ready = true;
+  generation = 2;
+  panel.connectionKey = '1:2';
+  panel.connectionStateChanged();
+  await wait(15);
+  assert.equal(subCalls, 1);
+  assert.equal(unsubCalls, 0);
+
+  // Reconnect at gen 3 -> evicts gen 2 slot and subscribes once for gen 3; stale gen 2 callback ignored
+  generation = 3;
+  panel.connectionKey = '1:3';
+  panel.connectionStateChanged();
+  await wait(15);
+  assert.equal(subCalls, 2);
+  assert.equal(unsubCalls, 1);
+  const beforeStale = previewCalls;
+  callbacksByGen.get(2)({
+    isRepo: true, refName: 'main', headSha: 'stale-sha', filesOmitted: true, fileCount: 1, filesDigest: 'd-stale',
+    files: [], insertions: 1, deletions: 0
+  });
+  await wait(15);
+  assert.equal(previewCalls, beforeStale, 'stale generation VCS callback must be ignored');
+  panel.aboutToDisappear();
+  assert.equal(unsubCalls, 2);
+});
+
+test('Phase 2 R1 H2: ReviewPanel auto-refresh guards shrunk hunks, changed lines, and removed files while preserving unsaved comment drafts', async () => {
+  const r5 = await import(r5Url);
+  const source = await readFile(new URL('../entry/src/main/ets/components/ReviewPanel.ets', import.meta.url), 'utf8');
+  const body = source
+    .slice(source.indexOf('@StorageProp(\'t3CodeFontSize\')'), source.indexOf('  private rowBackground('))
+    .replace(/@(?:State|Prop|StorageProp|StorageLink)\s*(?:\([^)]*\))?\s*/g, '')
+    .replace(/@Watch\([^)]*\)\s*/g, '');
+  const pickRowMethod = source.slice(source.indexOf('  private pickRow('), source.indexOf('  private headerSubtitle('));
+  const navHelpers = source.slice(source.indexOf('  private currentHunk('), source.indexOf('  build() {'));
+  const { ReviewPanelHarness } = await import(data(compile(`
+    import {
+      isRelativePathInsideFolder, relativeFolderPath, repositoryFilePath,
+      threadChangedRepositories, threadGitRepositories
+    } from ${JSON.stringify(threadRepositoriesUrl)};
+    import {
+      computeHunkWordDiffs, filterDiffTestFiles, orderParsedDiffFilesForReview,
+      parseDiff, reviewCommentContext, selectedDiff
+    } from ${JSON.stringify(r5Url)};
+    import { ReviewDiffCache } from ${JSON.stringify(reviewDiffCacheUrl)};
+    const setPullRequestHideTestFiles = async () => {};
+    export class ReviewPanelHarness {
+      ${body}
+      ${pickRowMethod}
+      ${navHelpers}
+    }
+  `)));
+
+  const sixLineDiff = [
+    'diff --git a/src/a.ts b/src/a.ts',
+    '--- a/src/a.ts',
+    '+++ b/src/a.ts',
+    '@@ -1,6 +1,6 @@',
+    ' a',
+    ' b',
+    ' c',
+    ' d',
+    ' e',
+    '+f'
+  ].join('\n');
+  const fourLineDiff = [
+    'diff --git a/src/a.ts b/src/a.ts',
+    '--- a/src/a.ts',
+    '+++ b/src/a.ts',
+    '@@ -1,6 +1,6 @@',
+    ' a',
+    ' b',
+    ' c',
+    '+d2'
+  ].join('\n');
+  const changedLineDiff = sixLineDiff.replace('+f', '+g');
+
+  // Direct R5.selectedDiff out-of-bounds protection
+  const parsedFour = r5.parseDiff(fourLineDiff)[0];
+  assert.throws(() => r5.selectedDiff(parsedFour, parsedFour.hunks[0], 5, 5), /超出当前 Diff 范围/);
+
+  let activeDiff = sixLineDiff;
+  let activeFp = 'fp-six';
+  const composed = [];
+  const panel = new ReviewPanelHarness();
+  panel.cwd = '/repo';
+  panel.onCompose = (ctx) => { composed.push(ctx); return true; };
+  panel.connection = {
+    ready: true,
+    generationValue: () => 1,
+    canReadFiles: () => false,
+    watchVcsSummary: () => () => {},
+    reviewDiffPreview: async () => ({
+      incomplete: false,
+      sources: [{
+        id: 'working-tree', kind: 'working-tree', title: 'Working Tree',
+        commitSubject: '', baseRef: 'HEAD', headRef: '',
+        diff: activeDiff, diffHash: activeFp, truncated: false,
+        files: activeDiff ? [{ path: 'src/a.ts', additions: 1, deletions: 0, fingerprint: activeFp }] : []
+      }]
+    })
+  };
+
+  // Scenario 1: hunk shrinks from 6 rows to 4 rows while row 5 selected with draft
+  await panel.load(false);
+  panel.selectedPath = 'src/a.ts';
+  panel.pickRow(panel.currentEntry().file.hunks[0], 5);
+  panel.openCommentEditor();
+  panel.comment = 'Discuss f';
+  const draftId1 = panel.pendingCommentId;
+
+  activeDiff = fourLineDiff;
+  activeFp = 'fp-four';
+  await panel.load(true);
+  assert.equal(panel.start, -1, 'stale out-of-range selection must be cleared');
+  assert.equal(panel.diffSelection(panel.currentEntry().file.hunks[0]), undefined);
+  assert.equal(panel.comment, 'Discuss f', 'unsaved comment draft must be preserved');
+  assert.equal(panel.pendingCommentId, draftId1);
+  assert.equal(panel.commenting, true);
+
+  // Scenario 2: same path and line count, content +f -> +g
+  activeDiff = sixLineDiff;
+  activeFp = 'fp-six-2';
+  await panel.load(false);
+  panel.selectedPath = 'src/a.ts';
+  panel.pickRow(panel.currentEntry().file.hunks[0], 5);
+  panel.openCommentEditor();
+  panel.comment = 'Discuss f';
+  const draftId2 = panel.pendingCommentId;
+
+  activeDiff = changedLineDiff;
+  activeFp = 'fp-six-g';
+  await panel.load(true);
+  assert.equal(panel.start, -1, 'changed line content must invalidate selection');
+  await panel.submitComment(panel.currentEntry().file.hunks[0]);
+  assert.equal(composed.length, 0, 'must never compose comment against changed +g context');
+  assert.equal(panel.comment, 'Discuss f');
+  assert.equal(panel.pendingCommentId, draftId2);
+
+  // Scenario 3: selected file disappears from diff -> draft & pendingCommentId preserved
+  activeDiff = '';
+  activeFp = 'fp-empty';
+  await panel.load(true);
+  assert.equal(panel.selectedPath, '');
+  assert.equal(panel.comment, 'Discuss f', 'disappeared file must not wipe unsaved comment');
+  assert.equal(panel.pendingCommentId, draftId2);
+  assert.equal(panel.commenting, true);
+  panel.aboutToDisappear();
+});
+
+test('Phase 2 R1 H3: PullRequestsPanel auto-refresh preserves editTitle/editBody (both pre-existing and mid-flight edits) while retaining headSha drift check', async () => {
+  const source = await readFile(new URL('../entry/src/main/ets/components/PullRequestsPanel.ets', import.meta.url), 'utf8');
+  const reads = source.slice(source.indexOf('  private alive:'), source.indexOf('  private async saveEdit()'));
+  const { PanelHarness } = await import(data(compile(`
+    import { configEnvironmentId, optionalRecord, record } from ${JSON.stringify(wireUrl)};
+    import { allWorkflowRunNodes, groupWorkflowRuns, parseWorkflowRunsAbout, readWorkflowQuestion,
+      workflowRunsAboutPayload, workflowRunState } from ${JSON.stringify(workflowsUrl)};
+    import {
+      parsePullRequestRefreshEvent, pullRequestRefreshAffectsList,
+      pullRequestRefreshMatchesTarget, PullRequestRefreshTracker
+    } from ${JSON.stringify(prRefreshUrl)};
+    import { buildStackMergeHeads, canEnableStackAutoMerge, collectPullRequestStackNumbers, computeHunkWordDiffs,
+      evaluatePullRequestStackScope, firstPullRequestCursor, hasPullRequestCursors, isIncompletePullRequestStack,
+      isPullRequestFileViewed, isStalePullRequestHeadError, MAX_CONFIRMED_PULL_REQUEST_STACKS, mergePullRequestRows,
+      normalizePullRequestCursors, orderParsedDiffFilesForReview, parseDiff, parsePullRequestStack, pinPullRequestMutation,
+      pullRequestErrorDetail, pullRequestHasConflictingStackNumbers, pullRequestKnownInStack,
+      pullRequestPatch, pullRequestPinMatches, pullRequestProjectChoices, pullRequestRef, pullRequestStackCacheKey,
+      readConfirmedPullRequestStack, resolveDisableAutoMergeTarget, reviewCommentDraft, singlePullRequestMergeAllowed,
+      tagPullRequestRows, updateConfirmedPullRequestStackCache } from ${JSON.stringify(r5Url)};
+    const localPullRequestSavedViews = () => [];
+    const AlertDialog = { show() {} };
+    export class PanelHarness {
+      foreground = true; panelVisible = true; projectId = 'proj-1'; activeLocalId = '';
+      environments = []; projects = []; connectionFor = () => undefined;
+      refreshTick = 0; openTarget = undefined;
+      onConsumeOpenTarget = () => {}; onDetailChange = () => {}; onStatus = () => {};
+      selectedEnvLocalId = ''; selectedProjectKey = '';
+      busy = false; loading = false; rows = []; errors = [];
+      filter = 'open'; query = ''; requestedQuery = ''; nextCursor = '';
+      involvementFilter = 'all'; draftFilter = ''; reviewFilter = ''; checksFilter = ''; authorFilter = '';
+      selected = undefined; detail = undefined; activity = undefined; tab = 'overview';
+      error = ''; notice = ''; patchFiles = []; diffError = '';
+      selectedFile = ''; selectedHunk = ''; lineStart = -1; lineEnd = -1;
+      lineComment = ''; commenting = false; drafts = []; draftsHeadSha = ''; reviewBody = '';
+      commentBody = ''; replyThread = ''; replyBody = ''; editing = false;
+      editTitle = ''; editBody = ''; editDirty = false; panelMode = '';
+      guide = undefined; guideBusy = false; guideError = ''; activityError = '';
+      liveChecks = []; liveChecksState = '';
+      viewedServerStates = {}; viewedOptimistic = {}; viewedError = '';
+      stackLayers = []; stackNumber = undefined; stackBase = ''; stackFresh = false; stackCheckFailed = false; stackError = '';
+      reviewedHeadSha = ''; draftsStaleHead = false; aboutWorkflowRuns = [];
+      ${reads}
+    }
+  `)));
+
+  const panel = new PanelHarness();
+  panel.prRefreshDebounceMs = 15;
+  let emitRefresh = null;
+  let serverHead = 'sha-1';
+  let releaseMidFlight = null;
+  let holdDetail = false;
+
+  panel.connection = {
+    ready: true,
+    generationValue: () => 1,
+    pullRequestDetail: async (ref) => {
+      if (holdDetail) {
+        await new Promise((r) => { releaseMidFlight = r; });
+      }
+      return {
+        projectId: ref.projectId, repository: ref.repository, number: ref.number,
+        title: 'PR #42', body: '', headSha: serverHead, activity: {}
+      };
+    },
+    pullRequestActivity: async () => ({ comments: [], threads: [], commits: [] }),
+    pullRequestDiff: async () => ({ patch: '', truncated: false, nextCursor: null }),
+    pullRequestChecks: async () => ({ state: 'passing', checks: [] }),
+    pullRequestReviewGuide: async () => undefined,
+    watchPullRequestRefreshes: (cb) => { emitRefresh = cb; return () => {}; }
+  };
+
+  panel.aboutToAppear();
+  await panel.open({ host: 'github.com', projectId: 'proj-1', repository: 'org/repo', number: 42 });
+  assert.equal(panel.editTitle, 'PR #42');
+
+  // Case 1: editing=true before auto-refresh fires -> local title/body preserved AND headSha drift detected
+  panel.editing = true;
+  panel.editTitle = 'LocalTitle';
+  panel.editBody = 'UnsavedInput';
+  panel.editDirty = true;
+  panel.drafts = [{ id: 'd1' }];
+  panel.draftsHeadSha = 'sha-1';
+  serverHead = 'sha-2';
+  emitRefresh({
+    revision: 1, reason: 'mutation',
+    scope: { reference: { projectId: 'proj-1', host: 'github.com', repository: 'org/repo', number: 42 } }
+  });
+  await wait(40);
+  assert.equal(panel.editing, true);
+  assert.equal(panel.editTitle, 'LocalTitle');
+  assert.equal(panel.editBody, 'UnsavedInput');
+  assert.equal(panel.reviewedHeadSha, 'sha-2');
+  assert.equal(panel.draftsStaleHead, true, 'headSha drift check must still run during edit-preserving refresh');
+
+  // Case 2: user enters edit mode & types AFTER auto-refresh started -> mid-flight local edits preserved
+  panel.editing = false;
+  panel.editDirty = false;
+  panel.editTitle = 'PR #42';
+  panel.editBody = '';
+  holdDetail = true;
+  serverHead = 'sha-3';
+  const refreshPromise = panel.open(panel.selected, panel.detailConnection, undefined, true);
+  await wait(10);
+  panel.editing = true;
+  panel.editDirty = true;
+  panel.editTitle = 'MidFlightTitle';
+  panel.editBody = 'MidFlightBody';
+  releaseMidFlight();
+  await refreshPromise;
+  assert.equal(panel.editTitle, 'MidFlightTitle');
+  assert.equal(panel.editBody, 'MidFlightBody');
+  assert.equal(panel.reviewedHeadSha, 'sha-3');
+  panel.aboutToDisappear();
 });

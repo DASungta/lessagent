@@ -13518,7 +13518,9 @@ struct Index {
                   onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); },
                   onOpenLink: (url: string) => { void this.openLink(url, this.filesOverrideCwd || this.currentWorkspace()); } })
               } else if (this.page === 'review') {
-                ReviewPanel({ connection: client, cwd: this.currentWorkspace(), threadId: this.threadId,
+                ReviewPanel({ connection: client,
+                  connectionKey: (client.ready ? '1:' : '0:') + String(client.generationValue()),
+                  cwd: this.currentWorkspace(), threadId: this.threadId,
                   projectId: this.projectId,
                   worktreePath: this.draftMode ? this.draftWorkspace.worktreePath : client.threadWorktreePath(),
                   project: this.draftMode ? this.draftProject() : client.threadProject(),

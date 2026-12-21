@@ -815,9 +815,18 @@ export interface DiffSelection {
 
 /** A selected diff run keeps its header so the composer sees the file and hunk context. */
 export function selectedDiff(file: DiffFile, hunk: DiffHunk, start: number, end: number): DiffSelection {
+  if (!hunk || !Array.isArray(hunk.rows) || hunk.rows.length === 0) {
+    throw new Error('选区已失效，请重新选择 Diff 行');
+  }
   const from = Math.max(0, Math.min(start, end));
   const to = Math.min(hunk.rows.length - 1, Math.max(start, end));
+  if (from >= hunk.rows.length || to < from) {
+    throw new Error('选区超出当前 Diff 范围，请重新选择 Diff 行');
+  }
   const rows = hunk.rows.slice(from, to + 1);
+  if (rows.length === 0) {
+    throw new Error('选区已失效，请重新选择 Diff 行');
+  }
   const first = rows[0];
   const last = rows[rows.length - 1];
   const label = rows.length === 1 ? '行 ' + (first.newLine || first.oldLine) :

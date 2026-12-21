@@ -147,6 +147,7 @@ export struct PullRequestsPanel {
   @State editing: boolean = false;
   @State editTitle: string = '';
   @State editBody: string = '';
+  private editDirty: boolean = false;
   @State candidates: LabelCandidateView[] = [];
   @State reviewerCandidates: ReviewerCandidateView[] = [];
   @State panelMode: string = '';
@@ -373,7 +374,7 @@ export struct PullRequestsPanel {
         return;
       }
       if (!this.busy && !this.readingDetail) {
-        void this.open(this.selected, this.detailConnection, this.detailExpectedEnvId || undefined);
+        void this.open(this.selected, this.detailConnection, this.detailExpectedEnvId || undefined, true);
       }
     }, this.prRefreshDebounceMs) as number;
   }
@@ -862,6 +863,7 @@ export struct PullRequestsPanel {
     this.replyThread = '';
     this.replyBody = '';
     this.editing = false;
+    this.editDirty = false;
   }
 
   private markStackConflict(environmentId: string, prKey: string): void {
@@ -960,7 +962,8 @@ export struct PullRequestsPanel {
   private async open(
     row: PullRequestRow,
     strictConnection?: T3Client,
-    expectedEnvironmentId?: string
+    expectedEnvironmentId?: string,
+    autoRefresh: boolean = false
   ): Promise<void> {
     const connection = strictConnection !== undefined ? strictConnection : this.clientForRow(row);
     if (!this.alive || !connection || (this.busy && !this.readingDetail)) return;
@@ -969,6 +972,9 @@ export struct PullRequestsPanel {
     const nextEnvId = this.envIdFor(connection, row);
     const isDifferentPr = !previousKey || previousKey !== nextKey ||
       (!!this.loadedEnvironmentId && this.loadedEnvironmentId !== nextEnvId);
+    const preserveEditOnStart = !isDifferentPr && (this.editing || this.editDirty);
+    const snapshotEditTitle = this.editTitle;
+    const snapshotEditBody = this.editBody;
     const targetEnvId = (expectedEnvironmentId !== undefined
       ? expectedEnvironmentId
       : (!isDifferentPr ? this.detailExpectedEnvId : '')).trim();
@@ -1002,13 +1008,17 @@ export struct PullRequestsPanel {
       this.lineStart = -1;
       this.lineEnd = -1;
     }
-    this.detail = undefined; this.activity = undefined; this.patchFiles = []; this.diffError = '';
-    this.invalidateAboutWorkflowRuns();
-    this.selectedFile = ''; this.selectedHunk = '';
-    this.error = ''; this.notice = '';
-    this.guide = undefined; this.guideError = ''; this.guideBusy = false; this.activityError = '';
-    this.liveChecks = []; this.liveChecksState = '';
-    this.viewedServerStates = {}; this.viewedOptimistic = {}; this.viewedError = '';
+    if (!autoRefresh || isDifferentPr) {
+      this.detail = undefined; this.activity = undefined; this.patchFiles = []; this.diffError = '';
+      this.invalidateAboutWorkflowRuns();
+      this.selectedFile = ''; this.selectedHunk = '';
+      this.error = ''; this.notice = '';
+      this.guide = undefined; this.guideError = ''; this.guideBusy = false; this.activityError = '';
+      this.liveChecks = []; this.liveChecksState = '';
+      this.viewedServerStates = {}; this.viewedOptimistic = {}; this.viewedError = '';
+    } else {
+      this.error = '';
+    }
     const cachedStack = this.hasStackConflict(nextEnvId, nextKey)
       ? undefined
       : readConfirmedPullRequestStack(this.confirmedStacks, nextEnvId, nextKey);
@@ -1146,10 +1156,24 @@ export struct PullRequestsPanel {
         if (!current()) return;
         this.guide = undefined;
       }
-      this.editTitle = detail.title; this.editBody = detail.body;
+      const keepLocalEdit = !isDifferentPr && (
+        preserveEditOnStart ||
+        this.editing ||
+        this.editDirty ||
+        this.editTitle !== snapshotEditTitle ||
+        this.editBody !== snapshotEditBody
+      );
+      if (!keepLocalEdit) {
+        this.editTitle = detail.title;
+        this.editBody = detail.body;
+        this.editDirty = false;
+      }
     } catch (reason) {
       if (current()) {
         this.error = (reason as Error).message;
+        if (autoRefresh && !isDifferentPr && this.detail) {
+          return;
+        }
         this.selected = undefined;
         this.detailConnection = undefined;
         this.detailExpectedEnvId = '';
@@ -2221,7 +2245,7 @@ export struct PullRequestsPanel {
     this.busy = true; this.error = '';
     try {
       await connection.pullRequestUpdate(this.ref(), this.editTitle, this.editBody);
-      this.editing = false; this.notice = '已保存；请刷新核对';
+      this.editing = false; this.editDirty = false; this.notice = '已保存；请刷新核对';
       const row = this.selected;
       if (row) await this.open(row);
     } catch (reason) { this.error = '保存失败：' + (reason as Error).message; }
@@ -3196,7 +3220,13 @@ export struct PullRequestsPanel {
                 Button('编辑').fontSize(FontSize.callout).fontWeight(Weight.medium)
                   .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).borderRadius(Radius.button)
                   .constraintSize({ minHeight: 38 }).padding({ left: Space.sm, right: Space.sm }).margin({ right: 6, bottom: 6 })
-                  .onClick(() => { this.editing = true; })
+                  .onClick(() => {
+                    if (!this.editDirty && this.detail) {
+                      this.editTitle = this.detail.title;
+                      this.editBody = this.detail.body;
+                    }
+                    this.editing = true;
+                  })
                 if (!this.detail.autoMergeEnabled && this.detail.actions.includes('enable-auto-merge')) {
                   if (this.hasStack()) {
                     if (this.isStackAutoMergeAction()) {
@@ -3287,12 +3317,28 @@ export struct PullRequestsPanel {
               Column({ space: Space.xs }) {
                 TextInput({ text: this.editTitle }).height(40).width('100%').fontSize(FontSize.body).fontColor($r('app.color.ink'))
                   .backgroundColor($r('app.color.group')).borderRadius(Radius.tool).padding({ left: 10, right: 10 })
-                  .onChange((value: string) => { this.editTitle = value; })
+                  .onChange((value: string) => {
+                    if (value !== this.editTitle) this.editDirty = true;
+                    this.editTitle = value;
+                  })
                 TextArea({ text: this.editBody }).constraintSize({ minHeight: 110 }).width('100%').fontSize(FontSize.body)
                   .fontColor($r('app.color.ink')).backgroundColor($r('app.color.group')).borderRadius(Radius.tool).padding(Space.xs)
-                  .onChange((value: string) => { this.editBody = value; })
+                  .onChange((value: string) => {
+                    if (value !== this.editBody) this.editDirty = true;
+                    this.editBody = value;
+                  })
                 Row({ space: Space.xs }) {
-                  AppButton({ label: '取消', kind: 'secondary', compact: true, onTap: () => { this.editing = false; } })
+                  AppButton({
+                    label: '取消', kind: 'secondary', compact: true,
+                    onTap: () => {
+                      this.editing = false;
+                      this.editDirty = false;
+                      if (this.detail) {
+                        this.editTitle = this.detail.title;
+                        this.editBody = this.detail.body;
+                      }
+                    }
+                  })
                   AppButton({ label: '保存', kind: 'primary', compact: true, disabled: this.busy, onTap: () => { void this.saveEdit(); } })
                 }.width('100%')
               }.width('100%').padding(14)
