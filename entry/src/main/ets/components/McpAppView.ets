@@ -281,7 +281,7 @@ export struct McpAppView {
   onExitFullscreen: () => void = () => {};
   onToggleFullscreen: ((entry: McpAppEntry, fullscreen: boolean) => void) | undefined = undefined;
   onOpenExternalLink: (url: string) => void = () => {};
-  onOpenThread: ((environmentId: string, threadId: string) => void) | undefined = undefined;
+  onOpenThread: ((environmentId: string, threadId: string, decodedThreadId?: string) => void) | undefined = undefined;
   onOpenLocalPreview: ((url: string) => void) | undefined = undefined;
   onSendMessage: (body: string, threadId?: string) => Promise<void> = async () => {};
   onStatus: (message: string) => void = () => {};
@@ -892,7 +892,10 @@ export struct McpAppView {
         }
         if (target.kind === 'thread') {
           if (this.onOpenThread && target.threadId) {
-            this.onOpenThread(target.environmentId || this.environmentId, target.threadId);
+            const decodedCandidate = target.threadIdCandidates && target.threadIdCandidates.length > 1
+              ? target.threadIdCandidates[1]
+              : (parsedThread ? parsedThread.decodedThreadId : target.threadId);
+            this.onOpenThread(target.environmentId || this.environmentId, target.threadId, decodedCandidate);
             this.postToPage(mcpAppJsonRpcResultObject(id, {} as Record<string, Object>), boundGeneration);
           } else {
             this.postToPage(mcpAppJsonRpcErrorObject(id, -32000, '当前视图暂不支持打开线程链接'), boundGeneration);

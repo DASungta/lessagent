@@ -1155,6 +1155,230 @@ test('M6 RequestCard: live option update removes stale selections, blocks invali
   assert.deepEqual(maxSent[0], { 'q-targets': ['Web'] });
 });
 
+test('R2-M5 RequestCard: clearing all options (options: [], allowCustom: true) clears selected option Desktop instead of promoting it to custom text, while preserving real manual custom input', async () => {
+  // Include choose()/selected()/customText() in a full interaction harness for RequestCard.ets
+  const chooseSlice = requestCardSource.slice(
+    requestCardSource.indexOf('  private choose('),
+    requestCardSource.indexOf('  private progressBadgeText(')
+  );
+  const FullRequestCardHarness = new Function(
+    'answerSelected',
+    'effectiveQuestionMinSelections',
+    'inputAnswers',
+    'isQuestionAnswerValid',
+    'questionSelectionCount',
+    'redactUrlForStatus',
+    'secretRequestErrorMessage',
+    'secretValuesFromMap',
+    compile('return class { ' + clearMethod + chooseSlice + helperMethods + submitMethods + ' }')
+  )(
+    Core.answerSelected,
+    effectiveQuestionMinSelections,
+    inputAnswers,
+    isQuestionAnswerValid,
+    questionSelectionCount,
+    redactUrlForStatus,
+    secretRequestErrorMessage,
+    secretValuesFromMap
+  );
+
+  const makeSingleQuestion = (values, overrides = {}) => ({
+    id: 'q-platform',
+    header: 'Platform',
+    text: 'Choose target platform',
+    label: 'Platform',
+    options: values.slice(),
+    optionItems: values.map((v) => ({ label: v, description: '', preview: '', value: v, recommended: false })),
+    descriptions: values.map(() => ''),
+    values: values.slice(),
+    multi: false,
+    required: true,
+    custom: true,
+    initial: '',
+    minSelections: 0,
+    ...overrides
+  });
+
+  // Scenario 1 (exact Astra repro): user single-selects option 'Desktop', then card.questions live-updates
+  // to options: [] with custom: true (allowCustom: true) -> 'Desktop' MUST be cleared and MUST NOT be submitted as custom answer!
+  const sent1 = [];
+  const card1 = Object.assign(new FullRequestCardHarness(), {
+    foreground: true,
+    card: {
+      id: 'card-r2m5-1',
+      kind: 'input',
+      requestId: 'req-r2m5-1',
+      enabled: true,
+      questions: [makeSingleQuestion(['Web', 'Desktop'], { custom: true, required: true })],
+      secretFields: []
+    },
+    secretValue: '',
+    secretValues: new Map(),
+    secretVisible: false,
+    fieldVisible: new Map(),
+    answers: new Map(),
+    customAnswers: new Map(),
+    attachments: new Map(),
+    busy: false,
+    submitted: false,
+    status: '',
+    connection: {
+      async respond(_requestId, _decision, answers) {
+        sent1.push(answers);
+      }
+    }
+  });
+
+  card1.choose(card1.card.questions[0], 'Desktop');
+  assert.equal(card1.answers.get('q-platform'), 'Desktop');
+  assert.equal(card1.selected(card1.card.questions[0], 'Desktop'), true);
+  assert.deepEqual(card1.finalAnswers(), { 'q-platform': 'Desktop' });
+
+  // Live update empties all options while keeping custom: true
+  card1.card = {
+    ...card1.card,
+    questions: [makeSingleQuestion([], { custom: true, required: true })]
+  };
+
+  // Immediately (even before reconcile runs): 'Desktop' is NOT treated as custom text or valid answer!
+  assert.deepEqual(card1.sanitizedOptionSelectionsOf(card1.card.questions[0]), []);
+  assert.equal(card1.questionSelectionCountOf(card1.card.questions[0]), 0);
+  assert.equal(card1.questionAnswered(card1.card.questions[0]), false);
+  assert.equal(card1.allRequiredAnswered(), false);
+  assert.deepEqual(card1.finalAnswers(), {});
+  assert.equal(card1.validateQuestionAnswer(card1.card.questions[0]), '请回答所有必填问题');
+
+  // Submitting clears stale 'Desktop' from answers and blocks submission!
+  await card1.submit('');
+  assert.equal(sent1.length, 0, 'stale option Desktop MUST NOT be submitted as custom answer');
+  assert.equal(card1.submitted, false);
+  assert.equal(card1.answers.has('q-platform'), false, 'Desktop must be cleared from answers');
+  assert.equal(card1.customAnswers.has('q-platform'), false);
+  assert.equal(card1.status, '请回答所有必填问题');
+
+  // Attempting choose() when options is [] is also a strict no-op
+  card1.choose(card1.card.questions[0], 'Desktop');
+  assert.equal(card1.answers.has('q-platform'), false);
+
+  // Scenario 2: optional question (required: false) where user selected 'Desktop', then options -> [] with custom: true.
+  // Submit MUST clear 'Desktop' and pause with option-updated notice rather than silently submitting 'Desktop' or empty!
+  const sent2 = [];
+  const card2 = Object.assign(new FullRequestCardHarness(), {
+    foreground: true,
+    card: {
+      id: 'card-r2m5-2',
+      kind: 'input',
+      requestId: 'req-r2m5-2',
+      enabled: true,
+      questions: [makeSingleQuestion(['Web', 'Desktop'], { custom: true, required: false })],
+      secretFields: []
+    },
+    secretValue: '',
+    secretValues: new Map(),
+    secretVisible: false,
+    fieldVisible: new Map(),
+    answers: new Map(),
+    customAnswers: new Map(),
+    attachments: new Map(),
+    busy: false,
+    submitted: false,
+    status: '',
+    connection: {
+      async respond(_requestId, _decision, answers) {
+        sent2.push(answers);
+      }
+    }
+  });
+  card2.choose(card2.card.questions[0], 'Desktop');
+  card2.card = {
+    ...card2.card,
+    questions: [makeSingleQuestion([], { custom: true, required: false })]
+  };
+  await card2.submit('');
+  assert.equal(sent2.length, 0, 'optional question must not submit cleared option Desktop');
+  assert.equal(card2.answers.has('q-platform'), false);
+  assert.match(card2.status, /已移除失效选项/);
+
+  // Scenario 3: user manually entered 'MyCustom' in custom input -> options -> [], custom: true ->
+  // 'MyCustom' IS preserved and submitted cleanly!
+  const sent3 = [];
+  const card3 = Object.assign(new FullRequestCardHarness(), {
+    foreground: true,
+    card: {
+      id: 'card-r2m5-3',
+      kind: 'input',
+      requestId: 'req-r2m5-3',
+      enabled: true,
+      questions: [makeSingleQuestion(['Web', 'Desktop'], { custom: true, required: true })],
+      secretFields: []
+    },
+    secretValue: '',
+    secretValues: new Map(),
+    secretVisible: false,
+    fieldVisible: new Map(),
+    answers: new Map(),
+    customAnswers: new Map([['q-platform', 'MyCustom']]),
+    attachments: new Map(),
+    busy: false,
+    submitted: false,
+    status: '',
+    connection: {
+      async respond(_requestId, _decision, answers) {
+        sent3.push(answers);
+      }
+    }
+  });
+  card3.card = {
+    ...card3.card,
+    questions: [makeSingleQuestion([], { custom: true, required: true })]
+  };
+  assert.equal(card3.customText(card3.card.questions[0]), 'MyCustom');
+  assert.equal(card3.questionAnswered(card3.card.questions[0]), true);
+  assert.deepEqual(card3.finalAnswers(), { 'q-platform': 'MyCustom' });
+  await card3.submit('');
+  assert.equal(sent3.length, 1);
+  assert.deepEqual(sent3[0], { 'q-platform': 'MyCustom' });
+  assert.equal(card3.submitted, true);
+
+  // Scenario 4: even if a live update omits options/optionItems/values keys after user chose 'Desktop',
+  // optionOriginQuestions still remembers 'Desktop' came from an option and clears it!
+  const sent4 = [];
+  const card4 = Object.assign(new FullRequestCardHarness(), {
+    foreground: true,
+    card: {
+      id: 'card-r2m5-4',
+      kind: 'input',
+      requestId: 'req-r2m5-4',
+      enabled: true,
+      questions: [makeSingleQuestion(['Desktop'], { custom: true, required: true })],
+      secretFields: []
+    },
+    secretValue: '',
+    secretValues: new Map(),
+    secretVisible: false,
+    fieldVisible: new Map(),
+    answers: new Map(),
+    customAnswers: new Map(),
+    attachments: new Map(),
+    busy: false,
+    submitted: false,
+    status: '',
+    connection: {
+      async respond(_requestId, _decision, answers) {
+        sent4.push(answers);
+      }
+    }
+  });
+  card4.choose(card4.card.questions[0], 'Desktop');
+  card4.card = {
+    ...card4.card,
+    questions: [{ id: 'q-platform', required: true, custom: true, multi: false }]
+  };
+  await card4.submit('');
+  assert.equal(sent4.length, 0);
+  assert.equal(card4.answers.has('q-platform'), false);
+});
+
 // ---------------------------------------------------------------------------
 // 9. Core.ts & RequestCard.ets — P0-10 SecretField.optional
 // ---------------------------------------------------------------------------

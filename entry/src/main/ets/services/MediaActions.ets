@@ -20,7 +20,7 @@ export type MediaSaveOutcome = 'saved' | 'cancelled';
 
 const MAX_LOCAL_MEDIA_BYTES: number = 100 * 1024 * 1024;
 
-function writeBufferSync(fd: number, bytes: ArrayBuffer): void {
+function writeBufferNoSync(fd: number, bytes: ArrayBuffer): void {
   const total = bytes.byteLength;
   let offset = 0;
   while (offset < total) {
@@ -29,6 +29,10 @@ function writeBufferSync(fd: number, bytes: ArrayBuffer): void {
     if (written <= 0) throw new Error('写入文件失败');
     offset += written;
   }
+}
+
+function writeBufferSync(fd: number, bytes: ArrayBuffer): void {
+  writeBufferNoSync(fd, bytes);
   fileIo.fsyncSync(fd);
 }
 
@@ -105,11 +109,26 @@ export async function saveBytesToDocumentPicker(bytes: ArrayBuffer, fileName: st
 
 const STREAM_COPY_CHUNK_BYTES: number = 256 * 1024;
 
+function copyStreamBetweenFds(srcFd: number, dstFd: number): number {
+  const buf = new ArrayBuffer(STREAM_COPY_CHUNK_BYTES);
+  let copiedBytes = 0;
+  while (true) {
+    const read = fileIo.readSync(srcFd, buf);
+    if (read <= 0) break;
+    const view = read === buf.byteLength ? buf : buf.slice(0, read);
+    writeBufferNoSync(dstFd, view);
+    copiedBytes += read;
+  }
+  fileIo.fsyncSync(dstFd);
+  return copiedBytes;
+}
+
 /**
- * Streams chunks into an app-private temporary file first and only copies into the
+ * Streams chunks into an app-private temporary file first and only commits to the
  * user-selected document target after the download completes and passes integrity checks.
- * Prevents error responses, truncated transfers, or mid-stream cancellations from truncating
- * or corrupting the user's destination file.
+ * Before truncating a pre-existing non-empty destination, takes a local backup so that
+ * mid-copy ENOSPC / short-write / I/O failures restore the original file cleanly instead
+ * of leaving partial corruption. Uses a single final fsyncSync per file instead of per-chunk fsync.
  */
 export async function saveStreamToDocumentPicker(
   context: common.UIAbilityContext,
@@ -124,8 +143,12 @@ export async function saveStreamToDocumentPicker(
     ? context.cacheDir
     : '';
   if (!cacheDir) throw new Error('临时缓存目录不可用，无法安全流式保存');
-  const tempPath = cacheDir + '/t3-stream-' + Date.now() + '-' + util.generateRandomUUID() + '.tmp';
+  const uniqueSuffix = Date.now() + '-' + util.generateRandomUUID();
+  const tempPath = cacheDir + '/t3-stream-' + uniqueSuffix + '.tmp';
+  const backupPath = cacheDir + '/t3-backup-' + uniqueSuffix + '.tmp';
   let tempHandle: fileIo.File | undefined = undefined;
+  let hasBackup = false;
+  let expectedTempBytes = 0;
   try {
     tempHandle = fileIo.openSync(
       tempPath,
@@ -134,19 +157,40 @@ export async function saveStreamToDocumentPicker(
     try {
       await streamToWriter((chunk: ArrayBuffer) => {
         if (chunk.byteLength <= 0) return;
-        const total = chunk.byteLength;
-        let offset = 0;
-        while (offset < total) {
-          const slice = offset === 0 ? chunk : chunk.slice(offset);
-          const written = fileIo.writeSync((tempHandle as fileIo.File).fd, slice);
-          if (written <= 0) throw new Error('流式写入临时文件失败');
-          offset += written;
-        }
+        writeBufferNoSync((tempHandle as fileIo.File).fd, chunk);
+        expectedTempBytes += chunk.byteLength;
       });
       fileIo.fsyncSync(tempHandle.fd);
     } finally {
       fileIo.closeSync(tempHandle);
       tempHandle = undefined;
+    }
+
+    // Back up any pre-existing non-empty destination before truncating it.
+    let existingBytes = 0;
+    try {
+      const existingStat = fileIo.statSync(targets[0]);
+      if (existingStat && existingStat.size > 0) existingBytes = existingStat.size;
+    } catch (_) {}
+    if (existingBytes > 0) {
+      const existingSrc = fileIo.openSync(targets[0], fileIo.OpenMode.READ_ONLY);
+      try {
+        const backupDst = fileIo.openSync(
+          backupPath,
+          fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC
+        );
+        try {
+          const backedUp = copyStreamBetweenFds(existingSrc.fd, backupDst.fd);
+          if (backedUp !== existingBytes) {
+            throw new Error('目标文件备份不完整，已取消覆盖');
+          }
+          hasBackup = true;
+        } finally {
+          fileIo.closeSync(backupDst);
+        }
+      } finally {
+        fileIo.closeSync(existingSrc);
+      }
     }
 
     const src = fileIo.openSync(tempPath, fileIo.OpenMode.READ_ONLY);
@@ -155,17 +199,44 @@ export async function saveStreamToDocumentPicker(
         targets[0],
         fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC
       );
+      let dstClosed = false;
       try {
-        const buf = new ArrayBuffer(STREAM_COPY_CHUNK_BYTES);
-        while (true) {
-          const read = fileIo.readSync(src.fd, buf);
-          if (read <= 0) break;
-          const view = read === buf.byteLength ? buf : buf.slice(0, read);
-          writeBufferSync(dst.fd, view);
+        const copied = copyStreamBetweenFds(src.fd, dst.fd);
+        if (copied !== expectedTempBytes) {
+          throw new Error('写入目标文件字节数不完整');
         }
-        fileIo.fsyncSync(dst.fd);
-      } finally {
+      } catch (copyError) {
         fileIo.closeSync(dst);
+        dstClosed = true;
+        if (hasBackup) {
+          try {
+            const bakSrc = fileIo.openSync(backupPath, fileIo.OpenMode.READ_ONLY);
+            try {
+              const restoreDst = fileIo.openSync(
+                targets[0],
+                fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC
+              );
+              try {
+                copyStreamBetweenFds(bakSrc.fd, restoreDst.fd);
+              } finally {
+                fileIo.closeSync(restoreDst);
+              }
+            } finally {
+              fileIo.closeSync(bakSrc);
+            }
+          } catch (_) {}
+        } else {
+          try {
+            const clearDst = fileIo.openSync(
+              targets[0],
+              fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC
+            );
+            fileIo.closeSync(clearDst);
+          } catch (_) {}
+        }
+        throw copyError as Error;
+      } finally {
+        if (!dstClosed) fileIo.closeSync(dst);
       }
     } finally {
       fileIo.closeSync(src);
@@ -176,6 +247,9 @@ export async function saveStreamToDocumentPicker(
       try { fileIo.closeSync(tempHandle); } catch (_) {}
     }
     try { fileIo.unlinkSync(tempPath); } catch (_) {}
+    if (hasBackup) {
+      try { fileIo.unlinkSync(backupPath); } catch (_) {}
+    }
   }
 }
 

@@ -585,8 +585,13 @@ export struct WorkflowRunPanel {
   private clockTimer: number = -1;
   private snapshotObservedTargetRunId: string | undefined = undefined;
   private snapshotObservedQuestionKeys: Set<string> | undefined = undefined;
+  private snapshotObservedQuestions: Map<string, WorkflowQuestion> | undefined = undefined;
+  private snapshotPreservedUnlistedQuestions: Map<string, WorkflowQuestion> | undefined = undefined;
+  private snapshotObservedRun: WorkflowRun | undefined = undefined;
   private snapshotClosedQuestionKeys: Set<string> | undefined = undefined;
   private snapshotVersionSeq: number | undefined = undefined;
+  private detailObservedTargetRunId: string | undefined = undefined;
+  private detailSnapshotSeq: number | undefined = undefined;
 
   private hasReadAccess(): boolean {
     return this.canRead &&
@@ -663,9 +668,7 @@ export struct WorkflowRunPanel {
     this.detailError = reason !== undefined && reason.trim() !== ''
       ? reason.trim()
       : this.accessRestrictionMessage();
-    this.snapshotObservedTargetRunId = undefined;
-    this.snapshotObservedQuestionKeys = undefined;
-    this.snapshotClosedQuestionKeys = undefined;
+    this.resetSnapshotQuestionTracking();
   }
 
   private currentTargetKey(): string {
@@ -817,27 +820,60 @@ export struct WorkflowRunPanel {
     this.draftVersion += 1;
   }
 
+  private isRunListedInSnapshot(snap: WorkflowRunsSnapshot | undefined, targetRunId: string): boolean {
+    if (snap === undefined || targetRunId === '') return false;
+    for (let i = 0; i < snap.runs.length; i += 1) {
+      if (snap.runs[i].runId === targetRunId) return true;
+    }
+    return false;
+  }
+
+  private findRunInSnapshot(snap: WorkflowRunsSnapshot | undefined, targetRunId: string): WorkflowRun | undefined {
+    if (snap === undefined || targetRunId === '') return undefined;
+    for (let i = 0; i < snap.runs.length; i += 1) {
+      if (snap.runs[i].runId === targetRunId) return snap.runs[i];
+    }
+    return undefined;
+  }
+
+  private resetSnapshotQuestionTracking(): void {
+    this.snapshotObservedTargetRunId = undefined;
+    this.snapshotObservedQuestionKeys = undefined;
+    this.snapshotObservedQuestions = undefined;
+    this.snapshotPreservedUnlistedQuestions = undefined;
+    this.snapshotObservedRun = undefined;
+    this.snapshotClosedQuestionKeys = undefined;
+    this.detailObservedTargetRunId = undefined;
+    this.detailSnapshotSeq = undefined;
+  }
+
   private recordSnapshotQuestionTransitions(): void {
     const targetRunId = this.runId;
     if (targetRunId === '') {
-      this.snapshotObservedTargetRunId = undefined;
-      this.snapshotObservedQuestionKeys = undefined;
-      this.snapshotClosedQuestionKeys = undefined;
+      this.resetSnapshotQuestionTracking();
       return;
     }
     const snap = this.snapshot;
-    if (this.snapshotObservedTargetRunId !== targetRunId) {
-      this.snapshotObservedTargetRunId = targetRunId;
-      const initialKeys = new Set<string>();
-      if (snap !== undefined) {
-        for (let i = 0; i < snap.questions.length; i += 1) {
-          const sq = snap.questions[i];
-          if (sq.runId === targetRunId) {
-            initialKeys.add(workflowQuestionKey(sq.runId, sq.name));
-          }
+    const listedRun = this.findRunInSnapshot(snap, targetRunId);
+    const runInSnapshot = listedRun !== undefined;
+    const currentKeys = new Set<string>();
+    const currentQuestions = new Map<string, WorkflowQuestion>();
+    if (snap !== undefined) {
+      for (let i = 0; i < snap.questions.length; i += 1) {
+        const sq = snap.questions[i];
+        if (sq.runId === targetRunId) {
+          const key = workflowQuestionKey(sq.runId, sq.name);
+          currentKeys.add(key);
+          currentQuestions.set(key, sq);
         }
       }
-      this.snapshotObservedQuestionKeys = initialKeys;
+    }
+    if (this.snapshotObservedTargetRunId !== targetRunId) {
+      this.snapshotObservedTargetRunId = targetRunId;
+      this.snapshotObservedQuestionKeys = currentKeys;
+      this.snapshotObservedQuestions = currentQuestions;
+      this.snapshotPreservedUnlistedQuestions = new Map<string, WorkflowQuestion>();
+      this.snapshotObservedRun = listedRun;
       this.snapshotClosedQuestionKeys = new Set<string>();
       return;
     }
@@ -845,25 +881,63 @@ export struct WorkflowRunPanel {
     if (this.snapshotObservedQuestionKeys === undefined) {
       this.snapshotObservedQuestionKeys = new Set<string>();
     }
+    if (this.snapshotObservedQuestions === undefined) {
+      this.snapshotObservedQuestions = new Map<string, WorkflowQuestion>();
+    }
+    if (this.snapshotPreservedUnlistedQuestions === undefined) {
+      this.snapshotPreservedUnlistedQuestions = new Map<string, WorkflowQuestion>();
+    }
     if (this.snapshotClosedQuestionKeys === undefined) {
       this.snapshotClosedQuestionKeys = new Set<string>();
     }
-    const currentKeys = new Set<string>();
-    for (let i = 0; i < snap.questions.length; i += 1) {
-      const sq = snap.questions[i];
-      if (sq.runId === targetRunId) {
-        currentKeys.add(workflowQuestionKey(sq.runId, sq.name));
+
+    if (runInSnapshot) {
+      // The run is still present in the authoritative bounded snapshot.runs list.
+      // Any previously-open question that disappeared from snapshot.questions is genuinely closed.
+      this.snapshotObservedRun = listedRun;
+      for (const prevKey of Array.from(this.snapshotObservedQuestionKeys)) {
+        if (!currentKeys.has(prevKey)) {
+          this.snapshotClosedQuestionKeys.add(prevKey);
+        }
+      }
+      for (const curKey of Array.from(currentKeys)) {
+        this.snapshotClosedQuestionKeys.delete(curKey);
+      }
+      this.snapshotPreservedUnlistedQuestions.clear();
+      this.snapshotObservedQuestionKeys = currentKeys;
+      this.snapshotObservedQuestions = currentQuestions;
+      return;
+    }
+
+    // The run is NOT in snapshot.runs (evicted from the bounded 500-run list or deep-linked unlisted run).
+    // Disappearance from snapshot.questions NEVER proves a question closed — never mark closed here!
+    if (snap.unlisted !== undefined && snap.unlisted.questions === 0) {
+      // Server explicitly confirmed zero unlisted questions exist anywhere.
+      this.snapshotPreservedUnlistedQuestions.clear();
+      for (const curKey of Array.from(currentKeys)) {
+        this.snapshotClosedQuestionKeys.delete(curKey);
+      }
+      this.snapshotObservedQuestionKeys = currentKeys;
+      this.snapshotObservedQuestions = currentQuestions;
+      return;
+    }
+
+    // Preserve previously-observed open questions (and their drafts) until authoritative detail confirms.
+    for (const prevEntry of Array.from(this.snapshotObservedQuestions.entries())) {
+      const prevKey = prevEntry[0];
+      const prevQuestion = prevEntry[1];
+      if (!currentKeys.has(prevKey) && !this.snapshotClosedQuestionKeys.has(prevKey)) {
+        this.snapshotPreservedUnlistedQuestions.set(prevKey, prevQuestion);
       }
     }
-    for (const prevKey of Array.from(this.snapshotObservedQuestionKeys)) {
-      if (!currentKeys.has(prevKey)) {
-        this.snapshotClosedQuestionKeys.add(prevKey);
-      }
-    }
-    for (const curKey of Array.from(currentKeys)) {
+    for (const curEntry of Array.from(currentQuestions.entries())) {
+      const curKey = curEntry[0];
+      const curQuestion = curEntry[1];
       this.snapshotClosedQuestionKeys.delete(curKey);
+      this.snapshotPreservedUnlistedQuestions.delete(curKey);
+      this.snapshotObservedQuestionKeys.add(curKey);
+      this.snapshotObservedQuestions.set(curKey, curQuestion);
     }
-    this.snapshotObservedQuestionKeys = currentKeys;
   }
 
   private authoritativeQuestionsForRun(targetRunId: string): WorkflowQuestion[] {
@@ -918,9 +992,9 @@ export struct WorkflowRunPanel {
       }
     }
 
+    const closedKeys =
+      this.snapshotObservedTargetRunId === targetRunId ? this.snapshotClosedQuestionKeys : undefined;
     if (allowDetailQuestions) {
-      const closedKeys =
-        this.snapshotObservedTargetRunId === targetRunId ? this.snapshotClosedQuestionKeys : undefined;
       for (let i = 0; i < detailQuestions.length; i += 1) {
         const dq = detailQuestions[i];
         if (dq.runId !== targetRunId) continue;
@@ -933,6 +1007,41 @@ export struct WorkflowRunPanel {
       }
     }
 
+    // When a listed run was evicted from snapshot.runs, preserve its previously-observed open
+    // questions until a fresh workflows.getRunDetail targeting this snapshot (or explicit
+    // unlisted.questions === 0 / listed reappearance) confirms closure.
+    const detailFreshForSnapshot =
+      detailMatches &&
+      this.detailObservedTargetRunId === targetRunId &&
+      (this.detailSnapshotSeq ?? -1) >= (this.snapshotVersionSeq ?? 0);
+    let allowPreservedUnlisted = false;
+    if (
+      liveRun === undefined &&
+      !detailFreshForSnapshot &&
+      this.snapshotObservedTargetRunId === targetRunId &&
+      this.snapshotPreservedUnlistedQuestions !== undefined &&
+      this.snapshotPreservedUnlistedQuestions.size > 0
+    ) {
+      if (snap === undefined) {
+        allowPreservedUnlisted = true;
+      } else if (snap.unlisted !== undefined) {
+        allowPreservedUnlisted = snap.unlisted.questions > 0;
+      } else {
+        allowPreservedUnlisted = detailRun === undefined || detailRun.endedAt === null;
+      }
+    }
+    if (allowPreservedUnlisted && this.snapshotPreservedUnlistedQuestions !== undefined) {
+      for (const pq of Array.from(this.snapshotPreservedUnlistedQuestions.values())) {
+        if (pq.runId !== targetRunId) continue;
+        const key = workflowQuestionKey(pq.runId, pq.name);
+        if (closedKeys !== undefined && closedKeys.has(key)) continue;
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          merged.push(pq);
+        }
+      }
+    }
+
     return merged;
   }
 
@@ -941,16 +1050,22 @@ export struct WorkflowRunPanel {
     const targetRunId = this.runId;
     if (targetRunId === '') return;
     const detailMatches = this.detail !== undefined && this.detail.run.runId === targetRunId;
-    let runInSnapshot = false;
-    if (snap !== undefined) {
-      for (let i = 0; i < snap.runs.length; i += 1) {
-        if (snap.runs[i].runId === targetRunId) {
-          runInSnapshot = true;
-          break;
-        }
+    const runInSnapshot = this.isRunListedInSnapshot(snap, targetRunId);
+    if (!runInSnapshot && !detailMatches) return;
+    // When the run is NOT in the bounded snapshot.runs list, only prune drafts once either:
+    // (1) the snapshot explicitly guarantees zero unlisted questions exist, or
+    // (2) authoritative detail for this run was fetched at or after the latest snapshot version.
+    if (!runInSnapshot) {
+      const zeroUnlistedQuestions =
+        snap !== undefined && snap.unlisted !== undefined && snap.unlisted.questions === 0;
+      const detailFreshForSnapshot =
+        detailMatches &&
+        this.detailObservedTargetRunId === targetRunId &&
+        (this.detailSnapshotSeq ?? -1) >= (this.snapshotVersionSeq ?? 0);
+      if (!zeroUnlistedQuestions && !detailFreshForSnapshot) {
+        return;
       }
     }
-    if (!runInSnapshot && !detailMatches) return;
     const envId = this.draftEnvId();
     const prefix = envId + '\0' + targetRunId + '\0';
     const openKeys = new Set<string>();
@@ -1149,6 +1264,7 @@ export struct WorkflowRunPanel {
       this.clearProtectedDetail();
       return;
     }
+    this.recordSnapshotQuestionTransitions();
     this.syncViewState();
     if (this.runId !== '') {
       void this.loadDetail(true);
@@ -1233,9 +1349,7 @@ export struct WorkflowRunPanel {
     this.cancelDialogError = '';
     this.expandedQuick = {};
     this.expandedSaid = {};
-    this.snapshotObservedTargetRunId = undefined;
-    this.snapshotObservedQuestionKeys = undefined;
-    this.snapshotClosedQuestionKeys = undefined;
+    this.resetSnapshotQuestionTracking();
     if (!this.alive) return;
     if (!this.hasReadAccess()) {
       this.clearProtectedDetail();
@@ -1344,12 +1458,35 @@ export struct WorkflowRunPanel {
       }
       this.accessRevoked = false;
       this.accessRevokedDisabled = false;
+      if (this.snapshotObservedTargetRunId !== targetRunId) {
+        this.recordSnapshotQuestionTransitions();
+      }
       this.detail = parsed;
       this.detailError = '';
+      this.detailObservedTargetRunId = targetRunId;
+      this.detailSnapshotSeq = startSnapVersion;
       if ((this.snapshotVersionSeq ?? 0) === startSnapVersion &&
-        this.snapshotObservedTargetRunId === targetRunId &&
-        this.snapshotClosedQuestionKeys !== undefined) {
-        this.snapshotClosedQuestionKeys.clear();
+        this.snapshotObservedTargetRunId === targetRunId) {
+        if (this.snapshotClosedQuestionKeys !== undefined) {
+          this.snapshotClosedQuestionKeys.clear();
+        }
+        if (this.snapshotPreservedUnlistedQuestions !== undefined) {
+          this.snapshotPreservedUnlistedQuestions.clear();
+        }
+        if (!this.isRunListedInSnapshot(this.snapshot, targetRunId)) {
+          const detailKeys = new Set<string>();
+          const detailMap = new Map<string, WorkflowQuestion>();
+          for (let i = 0; i < parsed.questions.length; i += 1) {
+            const dq = parsed.questions[i];
+            if (dq.runId === targetRunId) {
+              const key = workflowQuestionKey(dq.runId, dq.name);
+              detailKeys.add(key);
+              detailMap.set(key, dq);
+            }
+          }
+          this.snapshotObservedQuestionKeys = detailKeys;
+          this.snapshotObservedQuestions = detailMap;
+        }
       }
       this.pruneClosedQuestionDrafts();
       this.syncViewState();
@@ -1480,6 +1617,20 @@ export struct WorkflowRunPanel {
       return {
         run: this.detail.run,
         children,
+        questions: authoritativeQuestions
+      };
+    }
+    if (
+      this.snapshotObservedTargetRunId === targetRunId &&
+      this.snapshotObservedRun !== undefined &&
+      this.snapshotObservedRun.runId === targetRunId &&
+      this.snapshot !== undefined &&
+      this.snapshot.unlisted !== undefined &&
+      this.snapshot.unlisted.runs > 0
+    ) {
+      return {
+        run: this.snapshotObservedRun,
+        children: [],
         questions: authoritativeQuestions
       };
     }

@@ -6,8 +6,11 @@ import {
   compile,
   composerUrl,
   data,
+  linkedThreadUrl,
+  markdownUrl,
   powerPolicyUrl,
   projectsUrl,
+  sideThreadUrl,
   threadItemsUrl
 } from './load-core.mjs';
 import { resolveTranscriptCommit } from '../entry/src/main/ets/protocol/Voice.ts';
@@ -300,6 +303,102 @@ test('P0-11 QueuePanel: five-state saveEdit locks UI during submitting, cleans u
   assert.match(source, /label:\s*this\.isEditSubmitting\(\)\s*\?\s*'保存中…'\s*:\s*'保存'/);
   assert.match(source, /StatusBadge\(\{\s*text:\s*'结果未知',\s*tone:\s*'warning'\s*\}\)/);
   assert.match(source, /操作结果未确认，请先刷新队列核对，不会自动重试/);
+});
+
+test('R2-M2 QueuePanel: classifyQueueEditFailure prioritizes structured error.outcome over text keywords', async () => {
+  const { mod } = await loadQueuePanelHarness();
+
+  class FakeQueueEditOutcomeError extends Error {
+    constructor(outcome, message) {
+      super(message);
+      this.outcome = outcome;
+    }
+  }
+
+  // 1. outcome: 'not_sent' MUST classify as rejected (safe to retry), never unknown — even if message contains '状态'/'未知'
+  assert.deepEqual(
+    mod.classifyQueueEditFailure(new FakeQueueEditOutcomeError('not_sent', '队列任务状态未知，请同步后再操作')),
+    { state: 'rejected', message: '队列任务状态未知，请同步后再操作' }
+  );
+  assert.deepEqual(
+    mod.classifyQueueEditFailure({ outcome: 'not_sent', message: '' }),
+    { state: 'rejected', message: '未发送请求，请检查后重试' }
+  );
+
+  // 2. outcome: 'rejected' MUST classify as rejected even when message contains '状态未知'/'未确认'/'核对'
+  assert.deepEqual(
+    mod.classifyQueueEditFailure(new FakeQueueEditOutcomeError('rejected', '服务端拒绝：任务状态未知，结果未确认，请核对')),
+    { state: 'rejected', message: '服务端拒绝：任务状态未知，结果未确认，请核对' }
+  );
+  assert.deepEqual(
+    mod.classifyQueueEditFailure({ outcome: 'rejected', message: '   ' }),
+    { state: 'rejected', message: '保存失败，请检查后重试' }
+  );
+
+  // 3. outcome: 'unknown' MUST classify as unknown even when message has no Chinese keywords
+  assert.deepEqual(
+    mod.classifyQueueEditFailure(new FakeQueueEditOutcomeError('unknown', 'transport closed')),
+    { state: 'unknown', message: mod.QUEUE_EDIT_UNKNOWN_NOTICE }
+  );
+  assert.deepEqual(
+    mod.classifyQueueEditFailure({ outcome: 'unknown', message: 'socket reset' }),
+    { state: 'unknown', message: mod.QUEUE_EDIT_UNKNOWN_NOTICE }
+  );
+
+  // 4. Missing/invalid outcome falls back to text keyword heuristics
+  assert.deepEqual(
+    mod.classifyQueueEditFailure(new Error('响应超时，状态未知')),
+    { state: 'unknown', message: mod.QUEUE_EDIT_UNKNOWN_NOTICE }
+  );
+  assert.deepEqual(
+    mod.classifyQueueEditFailure(new Error('队列消息已开始执行')),
+    { state: 'rejected', message: '队列消息已开始执行' }
+  );
+  assert.deepEqual(
+    mod.classifyQueueEditFailure({ outcome: 'other_unrecognized', message: '网络断开，结果未确认' }),
+    { state: 'unknown', message: mod.QUEUE_EDIT_UNKNOWN_NOTICE }
+  );
+
+  // 5. End-to-end saveEdit with structured outcome: 'rejected' carrying '状态未知' stays rejected (not unknown) and preserves draft
+  const run = {
+    id: 'run-r2m2',
+    messageId: 'm-r2m2',
+    text: 'Check @[file:src/main.ts]',
+    position: 0,
+    held: false,
+    attachmentNames: [],
+    modelSelection: { instanceId: 'codex', model: 'gpt-5' },
+    followsThreadSelection: false
+  };
+  const panel = new mod.QueuePanel();
+  panel.runs = [run];
+  panel.beginEdit(run);
+  panel.editedText = 'Updated @[file:src/main.ts]';
+  panel.onAction = async () => {
+    throw new FakeQueueEditOutcomeError('rejected', '服务端拒绝：任务状态未知');
+  };
+  await panel.saveEdit(run);
+  assert.equal(panel.editSubmitState, 'rejected');
+  assert.equal(panel.editError, '服务端拒绝：任务状态未知');
+  assert.equal(panel.editedText, 'Updated @[file:src/main.ts]');
+
+  // End-to-end saveEdit with structured outcome: 'not_sent' stays rejected and preserves draft
+  panel.onAction = async () => {
+    throw new FakeQueueEditOutcomeError('not_sent', '队列任务状态已变化，请同步后再操作');
+  };
+  await panel.saveEdit(run);
+  assert.equal(panel.editSubmitState, 'rejected');
+  assert.equal(panel.editError, '队列任务状态已变化，请同步后再操作');
+  assert.equal(panel.editedText, 'Updated @[file:src/main.ts]');
+
+  // End-to-end saveEdit with structured outcome: 'unknown' transitions to unknown with exact notice
+  panel.onAction = async () => {
+    throw new FakeQueueEditOutcomeError('unknown', 'eof');
+  };
+  await panel.saveEdit(run);
+  assert.equal(panel.editSubmitState, 'unknown');
+  assert.equal(panel.editError, mod.QUEUE_EDIT_UNKNOWN_NOTICE);
+  assert.equal(panel.editedText, 'Updated @[file:src/main.ts]');
 });
 
 // ---------------------------------------------------------------------------
@@ -1597,4 +1696,207 @@ test('M2 CloudAuth race: signOut clear() or session switch during persistRotated
   } finally {
     switchHarness.cleanup();
   }
+});
+
+// ---------------------------------------------------------------------------
+// 6. R2-H1: SideThreadPanel.ets — independent details read-only enforcement
+// ---------------------------------------------------------------------------
+
+async function loadSideThreadPanelHarness() {
+  const source = await readFile(
+    new URL('../entry/src/main/ets/components/SideThreadPanel.ets', import.meta.url),
+    'utf8'
+  );
+  const builderIndex = source.indexOf('\n  @Builder');
+  assert.ok(builderIndex > 0, 'SideThreadPanel.ets must define @Builder');
+
+  const logicOnly = source.slice(0, builderIndex) + '\n}\n';
+  const transformed = logicOnly
+    .replace(/^import [^\n]*from '\.\.\/common\/Theme';\n/m, '')
+    .replace(/^import [^\n]*from '\.\.\/services\/T3Client';\n/m, '')
+    .replace(/from '\.\.\/protocol\/Wire';/, 'from ' + JSON.stringify(wireUrl) + ';')
+    .replace(/from '\.\.\/protocol\/Projects';/, 'from ' + JSON.stringify(projectsUrl) + ';')
+    .replace(/from '\.\.\/protocol\/LinkedThread';/, 'from ' + JSON.stringify(linkedThreadUrl) + ';')
+    .replace(/from '\.\.\/protocol\/PowerPolicy';/, 'from ' + JSON.stringify(powerPolicyUrl) + ';')
+    .replace(/from '\.\.\/protocol\/SideThread';/, 'from ' + JSON.stringify(sideThreadUrl) + ';')
+    .replace(/from '\.\.\/protocol\/ThreadItems';/, 'from ' + JSON.stringify(threadItemsUrl) + ';')
+    .replace(/from '\.\.\/protocol\/Markdown';/, 'from ' + JSON.stringify(markdownUrl) + ';')
+    .replace(/^import [^\n]*from '\.\/(?:MarkdownView|ThreadActivity|ui\/[^\n]*)';\n/gm, '')
+    .replace(/@Component\s*\nexport struct SideThreadPanel \{/, 'class Scroller {}\nexport class SideThreadPanel {')
+    .replace(/^\s*(?:@StorageLink\([^)]*\)\s*)?(?:@Prop\s*)?(?:@Watch\([^)]*\)\s*)?(?:@State\s*)?(?:private\s+)?/gm, (m) => {
+      if (m.includes('@') || m.includes('private')) return '  ';
+      return m;
+    });
+
+  const mod = await import(data(compile(transformed) + '\n//' + Math.random()));
+  const wire = await import(wireUrl);
+  return { mod, wire, source };
+}
+
+test('R2-H1 SideThreadPanel: blocks sendMessage and preserves draft when state.details is departed, departing, or provider-native subagent', async () => {
+  const { mod, wire, source } = await loadSideThreadPanelHarness();
+
+  const makePanel = (targetKind = 'side-chat') => {
+    const sent = [];
+    let streamOnFrame = null;
+    const ownerClient = {
+      ready: true,
+      shell: { projects: [] },
+      generationValue: () => 1,
+      threadCwd: () => '/work/repo',
+      threadReadOnlyReason: () => '',
+      subscribeSideThread: (_tid, onFrame) => {
+        streamOnFrame = onFrame;
+        return () => {};
+      },
+      sendToSideThread: async (tid, text) => {
+        sent.push({ tid, text });
+      }
+    };
+    const panel = new mod.SideThreadPanel();
+    panel.target = {
+      kind: targetKind,
+      localId: 'loc-1',
+      environmentId: 'env-1',
+      environmentLabel: 'Mac',
+      threadId: 'side-thr-1',
+      title: 'Side Thread'
+    };
+    panel.ownerClient = ownerClient;
+    panel.ownerReady = true;
+    panel.foreground = true;
+    return { panel, ownerClient, sent, getOnFrame: () => streamOnFrame };
+  };
+
+  // Case 1: state.details is departed -> zero sendToSideThread calls, draft preserved
+  {
+    const { panel, sent } = makePanel('side-chat');
+    panel.state = new wire.ThreadState('side-thr-1');
+    panel.state.details = {
+      id: 'side-thr-1',
+      projectId: 'proj-1',
+      title: 'Moved Side Chat',
+      handoff: { state: 'departed', handoffId: 'h-1', environmentId: 'env-2', label: 'Mac Studio', threadId: 't-remote' }
+    };
+    panel.prompt = 'keep this unsent draft';
+    await panel.sendMessage();
+    assert.equal(sent.length, 0, 'departed side thread must block sendToSideThread');
+    assert.equal(panel.prompt, 'keep this unsent draft', 'departed side thread must preserve draft');
+    assert.match(panel.errorText, /已迁移/);
+    assert.match(panel.effectiveReadOnlyReason(), /已迁移/);
+  }
+
+  // Case 2: state.details is departing -> zero sendToSideThread calls, draft preserved
+  {
+    const { panel, sent } = makePanel('side-chat');
+    panel.state = new wire.ThreadState('side-thr-1');
+    panel.state.details = {
+      id: 'side-thr-1',
+      projectId: 'proj-1',
+      title: 'Moving Side Chat',
+      handoff: { state: 'departing', handoffId: 'h-2', environmentId: 'env-2', label: 'Mac Studio' }
+    };
+    panel.prompt = 'draft during departing';
+    await panel.sendMessage();
+    assert.equal(sent.length, 0, 'departing side thread must block sendToSideThread');
+    assert.equal(panel.prompt, 'draft during departing', 'departing side thread must preserve draft');
+    assert.match(panel.errorText, /正在迁移/);
+    assert.match(panel.effectiveReadOnlyReason(), /正在迁移/);
+  }
+
+  // Case 3: state.details is provider-native subagent (even when target.kind === 'subagent') -> zero sendToSideThread calls, draft preserved
+  {
+    const { panel, sent } = makePanel('subagent');
+    panel.state = new wire.ThreadState('side-thr-1');
+    panel.state.details = {
+      id: 'side-thr-1',
+      projectId: 'proj-1',
+      title: 'Native Subagent',
+      creationSource: 'provider',
+      lineage: { relationshipToParent: 'subagent', parentThreadId: 'parent-1' }
+    };
+    panel.prompt = 'cannot send to native subagent';
+    await panel.sendMessage();
+    assert.equal(sent.length, 0, 'provider-native subagent must block sendToSideThread');
+    assert.equal(panel.prompt, 'cannot send to native subagent', 'provider-native subagent must preserve draft');
+    assert.match(panel.errorText, /Provider 原生管理/);
+    assert.match(panel.effectiveReadOnlyReason(), /Provider 原生管理/);
+  }
+
+  // Case 4: Partial details (missing projectId) with departed handoff still fails closed
+  {
+    const { panel, sent } = makePanel('side-chat');
+    panel.state = new wire.ThreadState('side-thr-1');
+    panel.state.details = {
+      handoff: { state: 'departed', environmentId: 'env-2', threadId: 't-remote' }
+    };
+    panel.prompt = 'partial details draft';
+    await panel.sendMessage();
+    assert.equal(sent.length, 0, 'partial departed details must fail closed');
+    assert.equal(panel.prompt, 'partial details draft');
+    assert.match(panel.errorText, /已迁移/);
+  }
+
+  // Case 5: owner.threadReadOnlyReason(target.threadId) blocks send even before state.details arrives
+  {
+    const { panel, ownerClient, sent } = makePanel('side-chat');
+    ownerClient.threadReadOnlyReason = (tid) =>
+      tid === 'side-thr-1' ? '此会话已迁移至目标机器，请前往目标会话继续' : '';
+    panel.prompt = 'owner says readonly';
+    await panel.sendMessage();
+    assert.equal(sent.length, 0);
+    assert.equal(panel.prompt, 'owner says readonly');
+    assert.match(panel.errorText, /已迁移/);
+  }
+
+  // Case 6: Live subscription frame transitions side thread to departed -> updates readOnlyReason & blocks send while keeping draft
+  {
+    const { panel, sent, getOnFrame } = makePanel('side-chat');
+    panel.aboutToAppear();
+    panel.prompt = 'typed before migration';
+    const onFrame = getOnFrame();
+    assert.ok(onFrame, 'subscribeSideThread must register frame callback');
+    onFrame({
+      kind: 'snapshot',
+      snapshotSequence: 1,
+      projection: {
+        thread: {
+          id: 'side-thr-1',
+          projectId: 'proj-1',
+          title: 'Live Side',
+          handoff: { state: 'departed', handoffId: 'h-live', environmentId: 'env-2', threadId: 't-remote-2' }
+        },
+        messages: [],
+        runs: [],
+        turnItems: []
+      }
+    });
+    assert.match(panel.readOnlyReason, /已迁移/);
+    await panel.sendMessage();
+    assert.equal(sent.length, 0);
+    assert.equal(panel.prompt, 'typed before migration');
+    panel.aboutToDisappear();
+  }
+
+  // Case 7: Normal writable side-chat still sends and clears draft
+  {
+    const { panel, sent } = makePanel('side-chat');
+    panel.state = new wire.ThreadState('side-thr-1');
+    panel.state.details = {
+      id: 'side-thr-1',
+      projectId: 'proj-1',
+      title: 'Writable Side',
+      creationSource: 'user',
+      lineage: { relationshipToParent: 'fork', parentThreadId: 'parent-1', sideChat: true }
+    };
+    panel.prompt = '  hello side thread  ';
+    await panel.sendMessage();
+    assert.deepEqual(sent, [{ tid: 'side-thr-1', text: 'hello side thread' }]);
+    assert.equal(panel.prompt, '');
+    assert.equal(panel.errorText, '');
+  }
+
+  // Source contract check: build() uses effectiveReadOnlyReason() for the read-only composer banner
+  assert.match(source, /if\s*\(this\.effectiveReadOnlyReason\(\)\)\s*\{/);
+  assert.match(source, /Text\(this\.effectiveReadOnlyReason\(\)\)/);
 });

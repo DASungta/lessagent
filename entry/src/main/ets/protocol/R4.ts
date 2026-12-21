@@ -255,27 +255,69 @@ export function draftSettings(draft: ComposerDraft): TaskSettings {
     interactionMode: draft.interactionMode };
 }
 
+const R4_GIT_REF_MAX_LENGTH = 4096;
+const R4_GIT_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+function isAsciiWhitespace(code: number): boolean {
+  return code === 0x20 || (code >= 0x09 && code <= 0x0d);
+}
+
+// Git forbids ASCII whitespace and control characters in ref names, while Unicode whitespace
+// such as U+00A0 and U+3000 is legal and must not be stripped by String.prototype.trim().
+function trimAsciiWhitespace(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && isAsciiWhitespace(value.charCodeAt(start))) start += 1;
+  while (end > start && isAsciiWhitespace(value.charCodeAt(end - 1))) end -= 1;
+  return end - start === value.length ? value : value.slice(start, end);
+}
+
+function validateOptionalGitRef(value: string, label: string): string {
+  if (!value) return '';
+  if (R4_GIT_CONTROL_CHARS.test(value)) throw new Error(label + '无效');
+  const normalized = trimAsciiWhitespace(value);
+  if (normalized.length > R4_GIT_REF_MAX_LENGTH) throw new Error(label + '无效');
+  return normalized;
+}
+
+function requireGitRef(value: string, label: string): string {
+  const normalized = validateOptionalGitRef(value, label);
+  if (!normalized) throw new Error(label + '无效');
+  return normalized;
+}
+
 interface LaunchRepositoryEntry { path: string; }
 
 export function launchWorkspace(draft: ComposerDraft, isGitRepo: boolean = true): Object {
   if (draft.workspace.mode === 'worktree') {
-    const baseRef = draft.workspace.branch.trim() || (isGitRepo ? '' : 'HEAD');
+    const normalizedBranch = validateOptionalGitRef(draft.workspace.branch, '基础分支');
+    const baseRef = normalizedBranch || (isGitRepo ? '' : 'HEAD');
     if (!baseRef) throw new Error('请选择新工作树的基础分支');
-    const repos: LaunchRepositoryEntry[] | undefined = draft.workspace.repositories !== undefined
-      ? draft.workspace.repositories.map((path: string): LaunchRepositoryEntry => ({ path }))
-      : undefined;
-    return {
+    const payload: Record<string, Object> = {
       type: 'worktree',
       baseRef,
-      startFromOrigin: draft.workspace.startFromOrigin,
-      ...(repos !== undefined ? { repositories: repos } : {})
+      startFromOrigin: draft.workspace.startFromOrigin
     };
+    if (draft.workspace.repositories !== undefined) {
+      const repos: LaunchRepositoryEntry[] = draft.workspace.repositories.map(
+        (path: string): LaunchRepositoryEntry => { return { path }; }
+      );
+      payload.repositories = repos;
+    }
+    return payload;
   }
+  const branch = validateOptionalGitRef(draft.workspace.branch, '分支');
   if (draft.workspace.worktreePath.trim()) {
-    return { type: 'existing_worktree', worktreePath: draft.workspace.worktreePath,
-      ...(draft.workspace.branch.trim() ? { branch: draft.workspace.branch } : {}) };
+    const payload: Record<string, Object> = {
+      type: 'existing_worktree',
+      worktreePath: draft.workspace.worktreePath
+    };
+    if (branch) payload.branch = branch;
+    return payload;
   }
-  return { type: 'root', ...(draft.workspace.branch.trim() ? { branch: draft.workspace.branch } : {}) };
+  const payload: Record<string, Object> = { type: 'root' };
+  if (branch) payload.branch = branch;
+  return payload;
 }
 
 export interface BranchView {
@@ -329,8 +371,10 @@ export function branches(value: Object): BranchView[] {
 
 export function branchListInput(cwd: string, query: string): Object {
   safeToken(cwd, '工作目录', 4096);
-  const trimmed = query.trim().slice(0, 256);
-  return { cwd, ...(trimmed ? { query: trimmed } : {}), limit: 50, refKind: 'all', includeMatchingRemoteRefs: true };
+  const trimmed = trimAsciiWhitespace(query).slice(0, 256);
+  const payload: Record<string, Object> = { cwd, limit: 50, refKind: 'all', includeMatchingRemoteRefs: true };
+  if (trimmed) payload.query = trimmed;
+  return payload;
 }
 
 export function branchPageInput(
@@ -343,7 +387,7 @@ export function branchPageInput(
   safeToken(cwd, '工作目录', 4096);
   const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
   const payload: Record<string, Object> = { cwd, refKind, limit: safeLimit };
-  const trimmed = query.trim().slice(0, 256);
+  const trimmed = trimAsciiWhitespace(query).slice(0, 256);
   if (trimmed) payload.query = trimmed;
   if (cursor !== undefined && Number.isSafeInteger(cursor) && cursor >= 0) {
     payload.cursor = cursor;
@@ -517,14 +561,14 @@ export function refreshStatusInput(cwd: string): Object {
 
 export function createWorktreeInput(cwd: string, base: string): Object {
   safeToken(cwd, '工作目录', 4096);
-  safeToken(base, '基础分支', 256);
-  return { cwd, refName: base, baseRefName: base, path: null };
+  const normalizedBase = requireGitRef(base, '基础分支');
+  return { cwd, refName: normalizedBase, baseRefName: normalizedBase, path: null };
 }
 
 export function switchBranchInput(cwd: string, branch: string): Object {
   safeToken(cwd, '工作目录', 4096);
-  safeToken(branch, '分支', 256);
-  return { cwd, refName: branch };
+  const normalizedBranch = requireGitRef(branch, '分支');
+  return { cwd, refName: normalizedBranch };
 }
 
 export function forkThreadCommand(commandId: string, sourceThreadId: string, targetThreadId: string,

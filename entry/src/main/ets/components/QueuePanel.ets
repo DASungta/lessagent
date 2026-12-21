@@ -25,15 +25,50 @@ export interface QueueEditFailureInfo {
   message: string;
 }
 
+export interface QueueEditErrorLike {
+  outcome?: string;
+  message?: string;
+}
+
 export function isQueueEditUnknownMessage(message: string): boolean {
   return message.includes('未确认') || message.includes('未知') || message.includes('核对');
 }
 
-export function classifyQueueEditFailure(error: Object | undefined): QueueEditFailureInfo {
-  const raw = error instanceof Error
-    ? error.message
-    : (typeof error === 'string' ? error : '');
+export function classifyQueueEditFailure(reason: Object | undefined): QueueEditFailureInfo {
+  let raw = '';
+  let outcome = '';
+  if (typeof reason === 'string') {
+    raw = reason;
+  } else if (reason !== undefined && reason !== null && typeof reason === 'object') {
+    const errLike = reason as QueueEditErrorLike;
+    if (typeof errLike.outcome === 'string') {
+      outcome = errLike.outcome.trim();
+    }
+    if (reason instanceof Error) {
+      raw = reason.message || '';
+    } else if (typeof errLike.message === 'string') {
+      raw = errLike.message;
+    }
+  }
   const trimmed = raw.trim();
+  if (outcome === 'not_sent') {
+    return {
+      state: 'rejected',
+      message: trimmed || '未发送请求，请检查后重试'
+    };
+  }
+  if (outcome === 'rejected') {
+    return {
+      state: 'rejected',
+      message: trimmed || '保存失败，请检查后重试'
+    };
+  }
+  if (outcome === 'unknown') {
+    return {
+      state: 'unknown',
+      message: QUEUE_EDIT_UNKNOWN_NOTICE
+    };
+  }
   if (isQueueEditUnknownMessage(trimmed)) {
     return {
       state: 'unknown',

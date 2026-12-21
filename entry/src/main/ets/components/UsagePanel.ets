@@ -44,6 +44,7 @@ import {
   toggleUsageEnvironmentSelection,
   unansweredUsageAccessRequests,
   USAGE_CONTRACT_VERSION,
+  UsageAccessConflictError,
   UsageAccessDecision,
   UsageAccessPromptConfigSnapshot,
   UsageAccessRequest,
@@ -668,6 +669,45 @@ export struct UsagePanel {
     );
   }
 
+  private labelForAccessInstance(group: EnvUsageAccessGroup, instanceId: string): string {
+    for (let i = 0; i < group.prompts.length; i += 1) {
+      if (group.prompts[i].instanceId === instanceId) {
+        return group.prompts[i].displayName || instanceId;
+      }
+    }
+    return instanceId;
+  }
+
+  private formatUsageAccessConflictNotice(group: EnvUsageAccessGroup, error: UsageAccessConflictError): string {
+    if (error.committedInstanceIds.length === 0) {
+      return error.message || error.reason || '该 Provider 实例配置或授权状态已变更，请刷新后重新确认';
+    }
+    const committedLabels = error.committedInstanceIds.map((id: string) => this.labelForAccessInstance(group, id));
+    const conflictLabels = error.conflictInstanceIds.map((id: string) => this.labelForAccessInstance(group, id));
+    const abortedLabels = error.abortedInstanceIds.map((id: string) => this.labelForAccessInstance(group, id));
+    let notice = '已提交：' + committedLabels.join('、') + '；冲突已中止：' + conflictLabels.join('、');
+    if (abortedLabels.length > 0) {
+      notice += '；未写入：' + abortedLabels.join('、');
+    }
+    const detailReason =
+      error.reason && error.reason !== '该 Provider 实例配置或授权状态已变更，请刷新后重新确认'
+        ? error.reason
+        : '配置或授权状态已变更，请刷新核对';
+    return notice + '（' + detailReason + '）';
+  }
+
+  private applyLiveConfigSnapshot(envId: string, rawConfig: Record<string, Object>): void {
+    const config = cloneRecord(rawConfig);
+    const existing = this.liveConfigs.get(envId);
+    if (config.usageLimitSources === undefined && existing && existing.usageLimitSources !== undefined) {
+      config.usageLimitSources = existing.usageLimitSources;
+    }
+    this.liveConfigs.set(envId, config);
+    const prefix = envId + '\u0000';
+    this.accessDeclinedKeys = this.accessDeclinedKeys.filter((item: string) => !item.startsWith(prefix));
+    this.rebuildLimitSnapshots();
+  }
+
   private async refreshConfigAfterAccessConflict(envId: string, client: T3Client): Promise<void> {
     if (!client.ready) return;
     const gen = client.generationValue();
@@ -675,15 +715,7 @@ export struct UsagePanel {
       const emptyParams: Record<string, Object> = {};
       const rawConfig = record(await client.rpcRequest('server.getConfig', emptyParams, 15000, false));
       if (!this.alive || !client.ready || client.generationValue() !== gen) return;
-      const config = cloneRecord(rawConfig);
-      const existing = this.liveConfigs.get(envId);
-      if (config.usageLimitSources === undefined && existing && existing.usageLimitSources !== undefined) {
-        config.usageLimitSources = existing.usageLimitSources;
-      }
-      this.liveConfigs.set(envId, config);
-      const prefix = envId + '\u0000';
-      this.accessDeclinedKeys = this.accessDeclinedKeys.filter((item: string) => !item.startsWith(prefix));
-      this.rebuildLimitSnapshots();
+      this.applyLiveConfigSnapshot(envId, rawConfig);
       void this.loadAllUsage(false);
     } catch (_) {}
   }
@@ -722,19 +754,26 @@ export struct UsagePanel {
     try {
       const latestConfig = await submitUsageAccessDecisions(client, group.environmentId, decisions);
       if (!this.alive) return;
-      this.liveConfigs.set(group.environmentId, latestConfig);
-      const prefix = group.environmentId + '\u0000';
-      this.accessDeclinedKeys = this.accessDeclinedKeys.filter((item: string) => !item.startsWith(prefix));
+      this.applyLiveConfigSnapshot(group.environmentId, latestConfig);
       this.setAccessError(group.environmentId, '');
-      this.rebuildLimitSnapshots();
       this.onUsageAccessUpdated(group.environmentId);
       void this.loadAllUsage(false);
     } catch (error) {
       if (this.alive) {
-        this.setAccessError(
-          group.environmentId,
-          (error as Error).message || '无法保存用量读取授权，请刷新核对后重试',
-        );
+        if (error instanceof UsageAccessConflictError) {
+          this.setAccessError(group.environmentId, this.formatUsageAccessConflictNotice(group, error));
+          if (error.latestConfig !== undefined) {
+            this.applyLiveConfigSnapshot(group.environmentId, error.latestConfig);
+          }
+          if (error.committedInstanceIds.length > 0) {
+            this.onUsageAccessUpdated(group.environmentId);
+          }
+        } else {
+          this.setAccessError(
+            group.environmentId,
+            (error as Error).message || '无法保存用量读取授权，请刷新核对后重试',
+          );
+        }
         await this.refreshConfigAfterAccessConflict(group.environmentId, client);
       }
     } finally {

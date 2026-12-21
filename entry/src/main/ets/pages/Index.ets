@@ -170,6 +170,7 @@ import {
   parseWorkflowCounts,
   parseWorkflowRunsUpdate,
   workflowNeedsYouCount,
+  WorkflowCounts,
   WorkflowRunSubject,
   WorkflowRunsSnapshot,
   workflowReferenceIssue,
@@ -585,6 +586,7 @@ struct Index {
   private workflowSubKeys: Map<string, string> = new Map();
   private workflowFailedSubKeys: Map<string, string> = new Map();
   private workflowCountsCache: Map<string, number> = new Map();
+  private workflowServerCounts: Map<string, WorkflowCounts> = new Map();
   private workflowCountsFetchedKeys: Map<string, string> = new Map();
   private workflowCountsLastAt: Map<string, number> = new Map();
   private workflowCountsInFlight: Set<string> = new Set();
@@ -6090,7 +6092,16 @@ struct Index {
         !candidate.deleting && candidate.enabled && candidate.environmentId === parsed.environmentId);
       if (ownEntry) {
         const pool = this.scopedThreads.filter((t: ScopedThread) => t.localId === ownEntry.localId);
-        await this.openSideThread('linked', pickThreadId(pool), parsed.environmentId, ownEntry.label);
+        const ownerConn = this.optionalRegistry()?.clients.get(ownEntry.localId);
+        const archivedPool = ownerConn && ownerConn.shell ? ownerConn.shell.archived : [];
+        let matched = '';
+        for (const id of candidates) {
+          if (pool.some((t: ThreadView) => t.id === id) || archivedPool.some((t: ThreadView) => t.id === id)) {
+            matched = id;
+            break;
+          }
+        }
+        await this.openSideThread('linked', matched || (parsed.threadId || parsed.decodedThreadId), parsed.environmentId, ownEntry.label);
         return;
       }
       await this.openSideThread('linked', parsed.threadId || parsed.decodedThreadId, parsed.environmentId, '');
@@ -6418,7 +6429,16 @@ struct Index {
     if (match) return '.' + match[1].toLowerCase();
     return kind === 'video' ? '.mp4' : '.png';
   }
-  private async downloadMediaToLocalCache(owner: T3Client, url: string, kind: string, displayPath: string): Promise<string> {
+  private async downloadMediaToLocalCache(
+    owner: T3Client,
+    url: string,
+    kind: string,
+    displayPath: string,
+    source: string = ''
+  ): Promise<string> {
+    if (source && this.resolveLargeAttachmentForSource(source)) {
+      throw new Error('附件超过 50 MiB 内存安全上限，不支持本地缓存预览，请改用“保存到文件”流式下载');
+    }
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const dir = context.cacheDir + '/t3-media-cache';
     try { fileIo.mkdirSync(dir); } catch (_) {}
@@ -6433,7 +6453,7 @@ struct Index {
       const stat = fileIo.statSync(filePath);
       if (stat.size > 0) return fileUri.getUriFromPath(filePath);
     } catch (_) {}
-    const bytes = await owner.downloadUrlBytes(url);
+    const bytes = await owner.downloadUrlBytes(url, ATTACHMENT_MEMORY_CAP_BYTES);
     const tmpPath = filePath + '.tmp-' + Date.now();
     const file = fileIo.openSync(tmpPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
     try {
@@ -6536,7 +6556,7 @@ struct Index {
     return client.attachmentUrl(item.id, item.name, item.mimeType || 'application/octet-stream', true);
   }
   private async downloadComposerAttachmentPreview(url: string, item: DraftAttachment): Promise<string> {
-    const localUri = await this.downloadMediaToLocalCache(client, url, 'image', item.name);
+    const localUri = await this.downloadMediaToLocalCache(client, url, 'image', item.name, 't3-attachment://' + item.id);
     if (localUri) this.setAttachmentPreviewUri(item.id, localUri);
     return localUri;
   }
@@ -7900,12 +7920,16 @@ struct Index {
       const envKey = liveEnvId || (entry.environmentId || '').trim() || entry.localId;
       const snap = this.workflowSnapshots.get(entry.localId);
       const hasActiveSnap = snap !== undefined && this.workflowUnsubs.has(entry.localId);
+      const serverCounts = this.workflowServerCounts ? this.workflowServerCounts.get(entry.localId) : undefined;
       const hasCachedCount = this.workflowCountsCache.has(entry.localId);
       let tier = 1;
       let count = 0;
       if (hasActiveSnap && snap !== undefined) {
         tier = 3;
-        count = workflowNeedsYouCount(snap);
+        count = workflowNeedsYouCount(snap, serverCounts);
+      } else if (serverCounts !== undefined) {
+        tier = 2;
+        count = workflowNeedsYouCount(snap, serverCounts);
       } else if (hasCachedCount) {
         tier = 2;
         count = this.workflowCountsCache.get(entry.localId) || 0;
@@ -7991,6 +8015,7 @@ struct Index {
   private clearWorkflowStateOnAccessOrOffError(localId: string, conn: T3Client, error: Object | undefined): void {
     this.workflowSnapshots.delete(localId);
     this.workflowCountsCache.delete(localId);
+    if (this.workflowServerCounts) this.workflowServerCounts.delete(localId);
     this.workflowCountsFetchedKeys.delete(localId);
     this.workflowCountsLastAt.delete(localId);
     if (this.workflowCountUpdatedSeq) {
@@ -8027,8 +8052,11 @@ struct Index {
           this.workflowLoading.delete(localId);
           this.workflowErrors.delete(localId);
           this.workflowFailedSubKeys.delete(localId);
-          const needsYou = workflowNeedsYouCount(merged);
-          this.workflowCountsCache.set(localId, needsYou);
+          const serverCounts = this.workflowServerCounts ? this.workflowServerCounts.get(localId) : undefined;
+          const needsYou = workflowNeedsYouCount(merged, serverCounts);
+          if (serverCounts === undefined) {
+            this.workflowCountsCache.set(localId, needsYou);
+          }
           this.markWorkflowCountUpdated(localId);
           this.workflowCountsFetchedKeys.set(localId, subKey + ':1');
           this.rebuildWorkflowEntries();
@@ -8101,6 +8129,7 @@ struct Index {
           liveConn.canScope('orchestration:read') !== true ||
           liveConn.generationValue() !== expectedGen) return;
         const counts = parseWorkflowCounts(raw);
+        if (this.workflowServerCounts) this.workflowServerCounts.set(localId, counts);
         this.workflowCountsCache.set(localId, counts.needsYou);
         this.markWorkflowCountUpdated(localId);
         this.workflowCountsFetchedKeys.set(localId, countKey);
@@ -8115,6 +8144,7 @@ struct Index {
         if (this.isWorkflowAccessOrOffError(error)) {
           this.workflowSnapshots.delete(localId);
           this.workflowCountsCache.delete(localId);
+          if (this.workflowServerCounts) this.workflowServerCounts.delete(localId);
           this.workflowCountsFetchedKeys.delete(localId);
           if (this.workflowCountUpdatedSeq) {
             this.workflowCountUpdatedSeq.delete(localId);
@@ -8240,6 +8270,7 @@ struct Index {
     for (const id of Array.from(this.workflowCountsCache.keys())) {
       if (!readableKeys.has(id)) {
         this.workflowCountsCache.delete(id);
+        if (this.workflowServerCounts) this.workflowServerCounts.delete(id);
         this.workflowCountsFetchedKeys.delete(id);
         this.workflowCountsLastAt.delete(id);
         if (this.workflowCountUpdatedSeq) {
@@ -8338,6 +8369,7 @@ struct Index {
     } else {
       this.workflowSnapshots.delete(localId);
       this.workflowCountsCache.delete(localId);
+      if (this.workflowServerCounts) this.workflowServerCounts.delete(localId);
       this.workflowCountsFetchedKeys.delete(localId);
       this.workflowCountsLastAt.delete(localId);
       if (this.workflowCountUpdatedSeq) {
@@ -9365,7 +9397,7 @@ struct Index {
                     const failedUrl = this.attachmentPreviewUrl;
                     const att = this.selectedAttachment;
                     if (att && /^https?:\/\//i.test(failedUrl)) {
-                      void this.downloadMediaToLocalCache(client, failedUrl, 'image', att.name).then((localUri: string) => {
+                      void this.downloadMediaToLocalCache(client, failedUrl, 'image', att.name, 't3-attachment://' + att.id).then((localUri: string) => {
                         if (this.attachmentPreviewUrl === failedUrl && localUri) this.attachmentPreviewUrl = localUri;
                       }).catch((err: Error) => { this.attachmentStatus = err.message || '图片加载失败'; });
                     }
@@ -9378,7 +9410,7 @@ struct Index {
                     const failedUrl = this.attachmentPreviewUrl;
                     const att = this.selectedAttachment;
                     if (att && /^https?:\/\//i.test(failedUrl)) {
-                      void this.downloadMediaToLocalCache(client, failedUrl, 'video', att.name).then((localUri: string) => {
+                      void this.downloadMediaToLocalCache(client, failedUrl, 'video', att.name, 't3-attachment://' + att.id).then((localUri: string) => {
                         if (this.attachmentPreviewUrl === failedUrl && localUri) this.attachmentPreviewUrl = localUri;
                       }).catch((err: Error) => { this.attachmentStatus = err.message || '视频加载失败'; });
                     }
@@ -9525,7 +9557,7 @@ struct Index {
                     const failedUrl = this.markdownImageUrl;
                     const owner = this.markdownImageOwner || client;
                     if (/^https?:\/\//i.test(failedUrl)) {
-                      void this.downloadMediaToLocalCache(owner, failedUrl, 'video', this.markdownImagePath).then((localUri: string) => {
+                      void this.downloadMediaToLocalCache(owner, failedUrl, 'video', this.markdownImagePath, this.markdownImageSource).then((localUri: string) => {
                         if (this.markdownImageUrl === failedUrl && localUri) this.markdownImageUrl = localUri;
                       }).catch((err: Error) => { this.markdownImageStatus = err.message || '视频加载失败'; });
                     }
@@ -9542,7 +9574,7 @@ struct Index {
                       const failedUrl = this.markdownImageUrl;
                       const owner = this.markdownImageOwner || client;
                       if (/^https?:\/\//i.test(failedUrl)) {
-                        void this.downloadMediaToLocalCache(owner, failedUrl, 'image', this.markdownImagePath).then((localUri: string) => {
+                        void this.downloadMediaToLocalCache(owner, failedUrl, 'image', this.markdownImagePath, this.markdownImageSource).then((localUri: string) => {
                           if (this.markdownImageUrl === failedUrl && localUri) this.markdownImageUrl = localUri;
                         }).catch((err: Error) => { this.markdownImageStatus = err.message || '图片加载失败'; });
                       }
@@ -10054,10 +10086,10 @@ struct Index {
           const owner = target ? (this.registry().clients.get(target.localId) || client) : client;
           void this.saveInlineMediaToFileFor(owner, target ? target.threadId : '', owner.threadCwd(), source, alt, kind, resolvedUrl, displayPath);
         },
-        downloadLocalMedia: (url: string, kind: string, displayPath: string): Promise<string> => {
+        downloadLocalMedia: (url: string, kind: string, displayPath: string, source?: string): Promise<string> => {
           const target = this.sideThreadTarget;
           const owner = target ? (this.registry().clients.get(target.localId) || client) : client;
-          return this.downloadMediaToLocalCache(owner, url, kind, displayPath);
+          return this.downloadMediaToLocalCache(owner, url, kind, displayPath, source || '');
         }
       })
     } else if (this.panel === 'linked-thread' && this.linkedThreadTarget) {
@@ -10103,8 +10135,8 @@ struct Index {
           const tid = !this.draftMode && client.thread ? client.thread.threadId : '';
           void this.saveInlineMediaToFileFor(client, tid, this.currentWorkspace(), source, alt, kind, resolvedUrl, displayPath);
         },
-        downloadLocalMedia: (url: string, kind: string, displayPath: string): Promise<string> =>
-          this.downloadMediaToLocalCache(client, url, kind, displayPath)
+        downloadLocalMedia: (url: string, kind: string, displayPath: string, source?: string): Promise<string> =>
+          this.downloadMediaToLocalCache(client, url, kind, displayPath, source || '')
       })
     } else if (this.panel === 'peer-link' && this.activeLink && this.linkOwner) {
       PeerLinkForm({ request: this.activeLink, machines: this.linkMachines, connection: this.linkOwner,
@@ -10304,10 +10336,10 @@ struct Index {
             this.panelOpen = false;
             this.fullscreenMcpApp = undefined;
           },
-          onOpenThread: (envId: string, tid: string) => {
+          onOpenThread: (envId: string, tid: string, decodedTid?: string) => {
             this.panelOpen = false;
             this.fullscreenMcpApp = undefined;
-            void this.openThreadLink({ environmentId: envId, threadId: tid, decodedThreadId: tid });
+            void this.openThreadLink({ environmentId: envId, threadId: tid, decodedThreadId: decodedTid || tid });
           },
           onOpenLocalPreview: (url: string) => { void this.openLocalPreviewUrl(url); },
           onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); },
@@ -10411,12 +10443,14 @@ struct Index {
                 label: '会话状态、计划与子 Agent',
                 onTap: () => this.openThreadExtras()
               })
-              if (this.canResumeLatestRun) {
+              if (this.canResumeLatestRun && this.currentThreadReadOnlyReason() === '') {
                 FormRow({
                   label: '恢复最近的运行',
                   chevron: false,
-                  disabled: !(this.ready && !this.busy && !this.unknown && !this.draftMode),
+                  disabled: !(this.ready && !this.busy && !this.unknown && !this.draftMode && this.currentThreadReadOnlyReason() === ''),
                   onTap: () => {
+                    const ro = this.currentThreadReadOnlyReason();
+                    if (ro) { this.status = ro; return; }
                     this.busy = true;
                     void client.resumeLatestRun().catch((error: Error) => { this.status = error.message; })
                       .finally(() => { this.busy = false; });
@@ -10620,8 +10654,8 @@ struct Index {
               mediaReady: this.ready,
               resolveMedia: (source: string, refresh: boolean): Promise<ResolvedMarkdownMedia> =>
                 this.resolveMarkdownMedia(source, refresh),
-              downloadLocalMedia: (url: string, kind: string, displayPath: string): Promise<string> =>
-                this.downloadMediaToLocalCache(client, url, kind, displayPath),
+              downloadLocalMedia: (url: string, kind: string, displayPath: string, source?: string): Promise<string> =>
+                this.downloadMediaToLocalCache(client, url, kind, displayPath, source || ''),
               onOpenImage: () => { void this.openAttachment(att.name); },
               onCopy: (value: string) => { void this.copy(value); },
               onShareMedia: (source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => {
@@ -10708,8 +10742,8 @@ struct Index {
                 },
                 resolveMedia: (source: string, refresh: boolean): Promise<ResolvedMarkdownMedia> =>
                   this.resolveMarkdownMedia(source, refresh),
-                downloadLocalMedia: (url: string, kind: string, displayPath: string): Promise<string> =>
-                  this.downloadMediaToLocalCache(client, url, kind, displayPath) })
+                downloadLocalMedia: (url: string, kind: string, displayPath: string, source?: string): Promise<string> =>
+                  this.downloadMediaToLocalCache(client, url, kind, displayPath, source || '') })
             }
           }.alignItems(HorizontalAlign.Start)
             .width('84%').clip(true)
@@ -10749,8 +10783,8 @@ struct Index {
         },
         resolveMedia: (source: string, refresh: boolean): Promise<ResolvedMarkdownMedia> =>
           this.resolveMarkdownMedia(source, refresh),
-        downloadLocalMedia: (url: string, kind: string, displayPath: string): Promise<string> =>
-          this.downloadMediaToLocalCache(client, url, kind, displayPath) })
+        downloadLocalMedia: (url: string, kind: string, displayPath: string, source?: string): Promise<string> =>
+          this.downloadMediaToLocalCache(client, url, kind, displayPath, source || '') })
     }.width('100%').alignItems(HorizontalAlign.Start)
       .accessibilityText('回复：' + message.text)
   }
@@ -10802,8 +10836,8 @@ struct Index {
       onOpenImage: (url: string) => { void this.openMarkdownImage(url); },
       resolveMedia: (source: string, refresh: boolean): Promise<ResolvedMarkdownMedia> =>
         this.resolveMarkdownMedia(source, refresh),
-      downloadLocalMedia: (url: string, kind: string, displayPath: string): Promise<string> =>
-        this.downloadMediaToLocalCache(client, url, kind, displayPath),
+      downloadLocalMedia: (url: string, kind: string, displayPath: string, source?: string): Promise<string> =>
+        this.downloadMediaToLocalCache(client, url, kind, displayPath, source || ''),
       onShareMedia: (source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => {
         const tid = !this.draftMode && client.thread ? client.thread.threadId : '';
         void this.shareInlineMediaFor(client, this.selectedLocalId, tid, this.currentWorkspace(), source, alt, kind, resolvedUrl, displayPath);
@@ -11010,8 +11044,8 @@ struct Index {
                 onOpenImage: (url: string) => { void this.openMarkdownImage(url); },
                 resolveMedia: (source: string, refresh: boolean): Promise<ResolvedMarkdownMedia> =>
                   this.resolveMarkdownMedia(source, refresh),
-                downloadLocalMedia: (url: string, kind: string, displayPath: string): Promise<string> =>
-                  this.downloadMediaToLocalCache(client, url, kind, displayPath),
+                downloadLocalMedia: (url: string, kind: string, displayPath: string, source?: string): Promise<string> =>
+                  this.downloadMediaToLocalCache(client, url, kind, displayPath, source || ''),
                 onShareMedia: (source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => {
                   const tid = !this.draftMode && client.thread ? client.thread.threadId : '';
                   void this.shareInlineMediaFor(client, this.selectedLocalId, tid, this.currentWorkspace(), source, alt, kind, resolvedUrl, displayPath);
@@ -11069,8 +11103,8 @@ struct Index {
                 onOpenImage: (url: string) => { void this.openMarkdownImage(url); },
                 resolveMedia: (source: string, refresh: boolean): Promise<ResolvedMarkdownMedia> =>
                   this.resolveMarkdownMedia(source, refresh),
-                downloadLocalMedia: (url: string, kind: string, displayPath: string): Promise<string> =>
-                  this.downloadMediaToLocalCache(client, url, kind, displayPath),
+                downloadLocalMedia: (url: string, kind: string, displayPath: string, source?: string): Promise<string> =>
+                  this.downloadMediaToLocalCache(client, url, kind, displayPath, source || ''),
                 onShareMedia: (source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => {
                   const tid = !this.draftMode && client.thread ? client.thread.threadId : '';
                   void this.shareInlineMediaFor(client, this.selectedLocalId, tid, this.currentWorkspace(), source, alt, kind, resolvedUrl, displayPath);
@@ -11101,8 +11135,8 @@ struct Index {
                 onOpenImage: (url: string) => { void this.openMarkdownImage(url); },
                 resolveMedia: (source: string, refresh: boolean): Promise<ResolvedMarkdownMedia> =>
                   this.resolveMarkdownMedia(source, refresh),
-                downloadLocalMedia: (url: string, kind: string, displayPath: string): Promise<string> =>
-                  this.downloadMediaToLocalCache(client, url, kind, displayPath),
+                downloadLocalMedia: (url: string, kind: string, displayPath: string, source?: string): Promise<string> =>
+                  this.downloadMediaToLocalCache(client, url, kind, displayPath, source || ''),
                 onShareMedia: (source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => {
                   const tid = !this.draftMode && client.thread ? client.thread.threadId : '';
                   void this.shareInlineMediaFor(client, this.selectedLocalId, tid, this.currentWorkspace(), source, alt, kind, resolvedUrl, displayPath);
@@ -11217,8 +11251,8 @@ struct Index {
               this.panel = 'mcp-app';
               this.panelOpen = true;
             },
-            onOpenThread: (envId: string, tid: string) => {
-              void this.openThreadLink({ environmentId: envId, threadId: tid, decodedThreadId: tid });
+            onOpenThread: (envId: string, tid: string, decodedTid?: string) => {
+              void this.openThreadLink({ environmentId: envId, threadId: tid, decodedThreadId: decodedTid || tid });
             },
             onOpenLocalPreview: (url: string) => { void this.openLocalPreviewUrl(url); },
             onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); },
@@ -13382,8 +13416,8 @@ struct Index {
                     const tid = !this.draftMode && client.thread ? client.thread.threadId : '';
                     void this.saveInlineMediaToFileFor(client, tid, this.currentWorkspace(), source, alt, kind, resolvedUrl, displayPath);
                   },
-                  downloadLocalMedia: (url: string, kind: string, displayPath: string): Promise<string> =>
-                    this.downloadMediaToLocalCache(client, url, kind, displayPath)
+                  downloadLocalMedia: (url: string, kind: string, displayPath: string, source?: string): Promise<string> =>
+                    this.downloadMediaToLocalCache(client, url, kind, displayPath, source || '')
                 })
               }
             }

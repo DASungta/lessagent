@@ -841,19 +841,20 @@ export class T3Client implements VoiceHttpClient {
       if (
         tag === 'methodnotfound' ||
         tag === 'unknownmethod' ||
-        tag === 'unimplemented' ||
-        tag === 'unsupportedmethod' ||
         tag === 'rpcunsupportedmethod'
       ) {
         return true;
+      }
+      // Reject known non-RPC domain/provider error tags from degrading to legacy server.
+      if (tag && tag !== 'rpcerror' && tag !== 'error' && tag !== 'fail') {
+        return false;
       }
       if (reason.errorMessage) parts.push(reason.errorMessage.toLowerCase());
       if (reason.errorReason) parts.push(reason.errorReason.toLowerCase());
     }
     const combined = parts.join(' ');
-    return combined.includes('unknown method') || combined.includes('not implemented') ||
-      combined.includes('unsupported method') || combined.includes('method not found') ||
-      combined.includes('no handler');
+    return /\b(?:unknown\s+method|method\s+not\s+found|unsupported\s+method|unknown\s+rpc\s+method|no\s+handler\s+for)\b/.test(combined) ||
+      /\brpc\s+method\b[^\n]*\bnot\s+implemented\b/.test(combined);
   }
   async publishRepository(payload: Object): Promise<Object> {
     this.requireRpcPermission('sourceControl.publishRepository', payload, '此连接没有发布仓库的权限');
@@ -1556,6 +1557,25 @@ export class T3Client implements VoiceHttpClient {
     });
   }
 
+  private mutationWriteReadOnlyReason(method: string, payload: Object): string {
+    if (method !== 'orchestration.dispatchCommand') return '';
+    const row = payload && typeof payload === 'object' && !Array.isArray(payload)
+      ? payload as Record<string, Object>
+      : undefined;
+    if (!row) return '';
+    const type = typeof row.type === 'string' ? row.type : '';
+    const isThreadWrite = type === 'message.dispatch' ||
+      type === 'queued-run.edit' ||
+      type === 'queued-run.start' ||
+      type === 'queued-run.resume' ||
+      type === 'queued-run.promote' ||
+      type === 'queued-run.delete' ||
+      type === 'queued-run.reorder';
+    if (!isThreadWrite) return '';
+    const tid = typeof row.threadId === 'string' ? row.threadId.trim() : '';
+    return this.threadReadOnlyReason(tid);
+  }
+
   private async mutate(method: string, payload: Object, id: string, kind: string, launchOwned: boolean = false,
     resendOnSocketLoss: boolean = false): Promise<Record<string, Object>> {
     let rpc: RpcClient;
@@ -1563,6 +1583,14 @@ export class T3Client implements VoiceHttpClient {
       rpc = this.requireRpc();
     } catch (error) {
       throw new PreSendMutationError((error as Error).message);
+    }
+    const permVerdict = this.checkRpcPermission(method, payload);
+    if (permVerdict.status === 'denied') {
+      throw new PreSendMutationError('此连接缺少必需权限：' + permVerdict.missingScopes.join(', '));
+    }
+    const preReadOnly = this.mutationWriteReadOnlyReason(method, payload);
+    if (preReadOnly) {
+      throw new PreSendMutationError(preReadOnly);
     }
     if (this.launching && !launchOwned) throw new PreSendMutationError('新任务正在提交，请稍候');
     if (this.mutating || this.recovery?.pendingId) throw new PreSendMutationError('上次提交结果未知，请同步原会话并核对结果');
@@ -1629,6 +1657,25 @@ export class T3Client implements VoiceHttpClient {
           rpc = replacement;
         }
         try {
+          const liveReadOnly = this.mutationWriteReadOnlyReason(method, payload);
+          if (liveReadOnly) {
+            if (!sent) {
+              this.recovery = previous;
+              try { await this.saveRecovery(); } catch (_) {}
+              throw new PreSendMutationError(liveReadOnly);
+            }
+            throw new Error(liveReadOnly);
+          }
+          const livePerm = this.checkRpcPermission(method, payload);
+          if (livePerm.status === 'denied') {
+            const msg = '此连接缺少必需权限：' + livePerm.missingScopes.join(', ');
+            if (!sent) {
+              this.recovery = previous;
+              try { await this.saveRecovery(); } catch (_) {}
+              throw new PreSendMutationError(msg);
+            }
+            throw new Error(msg);
+          }
           sent = true;
           response = await rpc.request(method, payload, undefined, timeoutMs, false);
           if (rpc !== this.rpc) throw new Error('连接已变更，请核对原会话');
@@ -2498,7 +2545,9 @@ export class T3Client implements VoiceHttpClient {
     const rpc = this.requireRpc();
     const commandId = util.generateRandomUUID();
     const messageId = util.generateRandomUUID();
-    await rpc.request('orchestration.dispatchCommand', sendMessage(commandId, tid, messageId, prompt), undefined, 15000, false);
+    const command = sendMessage(commandId, tid, messageId, prompt);
+    this.requireRpcPermission('orchestration.dispatchCommand', command, '此连接没有发送该会话指令的权限');
+    await rpc.request('orchestration.dispatchCommand', command, undefined, 15000, false);
   }
   stopAuthAccess(): void {
     const rpc = this.rpc;
@@ -4018,10 +4067,13 @@ export class T3Client implements VoiceHttpClient {
   evictMarkdownMediaUrl(url: string): boolean {
     return this.mediaCache.evictUrl(url);
   }
-  async downloadUrlBytes(url: string, maxBytes: number = 100 * 1024 * 1024): Promise<ArrayBuffer> {
+  async downloadUrlBytes(url: string, maxBytes: number = ATTACHMENT_MEMORY_CAP_BYTES): Promise<ArrayBuffer> {
     const request = http.createHttp();
     try {
-      const limit = Math.min(Math.max(maxBytes, 10 * 1024 * 1024), 100 * 1024 * 1024);
+      const effectiveMax = Number.isFinite(maxBytes) && maxBytes > 0
+        ? Math.min(maxBytes, ATTACHMENT_MEMORY_CAP_BYTES)
+        : ATTACHMENT_MEMORY_CAP_BYTES;
+      const limit = Math.min(Math.max(effectiveMax, 1024 * 1024), ATTACHMENT_MEMORY_CAP_BYTES);
       const options: http.HttpRequestOptions = withDirectProxyPolicy(url, {
         method: http.RequestMethod.GET, usingCache: false,
         maxRedirects: 0, connectTimeout: 10000, readTimeout: 120000, maxLimit: limit,
@@ -4036,7 +4088,7 @@ export class T3Client implements VoiceHttpClient {
         throw new Error('媒体下载失败（' + response.responseCode + '）');
       }
       if (!(response.result instanceof ArrayBuffer)) throw new Error('媒体响应不是二进制数据');
-      if (response.result.byteLength === 0 || response.result.byteLength > maxBytes) {
+      if (response.result.byteLength === 0 || response.result.byteLength > effectiveMax) {
         throw new Error('媒体文件大小超出预览限制');
       }
       return response.result;
@@ -5090,6 +5142,9 @@ export class T3Client implements VoiceHttpClient {
   }
   async resumeLatestRun(): Promise<void> {
     if (!this.thread) throw new Error('请先选择会话');
+    const threadId = this.thread.threadId;
+    const readOnly = this.threadReadOnlyReason(threadId);
+    if (readOnly) throw new PreSendMutationError(readOnly);
     const runs = this.thread.runs;
     const latest = latestExecutedRun(runs);
     if (!latest) throw new Error('此会话没有可恢复的运行');
@@ -5100,7 +5155,6 @@ export class T3Client implements VoiceHttpClient {
     }
     const runId = this.resumableRunId();
     if (!runId) throw new Error('当前 Provider 不支持恢复已停止的运行');
-    const threadId = this.thread.threadId;
     const id = util.generateRandomUUID();
     const mode: MessageDispatchMode = { type: 'start_immediately' };
     const command: ResumeMessageCommand = { type: 'message.dispatch', commandId: id, createdBy: 'user',
@@ -5113,6 +5167,8 @@ export class T3Client implements VoiceHttpClient {
     await this.mutate('orchestration.dispatchCommand', command, id, 'message', false, true);
     const held = runs.some((run: Record<string, Object>) => run.status === 'queued' && run.queueHeld === true);
     if (held) {
+      const readOnlyBeforeQueue = this.threadReadOnlyReason(threadId);
+      if (readOnlyBeforeQueue) throw new PreSendMutationError(readOnlyBeforeQueue);
       const queueId = util.generateRandomUUID();
       await this.mutate('orchestration.dispatchCommand',
         queueCommand(queueId, threadId, 'resume', ''), queueId, 'response', false, true);
@@ -5275,7 +5331,6 @@ export class T3Client implements VoiceHttpClient {
     const request = http.createHttp();
     let totalBytes = 0;
     let contentLength: number | undefined = undefined;
-    let encodedTransfer = false;
     const streamErrors: Error[] = [];
     const failStream = (err: Error): void => {
       if (streamErrors.length === 0) streamErrors.push(err);
@@ -5300,7 +5355,10 @@ export class T3Client implements VoiceHttpClient {
               }
             } else if (lower === 'content-encoding') {
               const enc = String(rawVal || '').trim().toLowerCase();
-              if (enc && enc !== 'identity') encodedTransfer = true;
+              if (enc && enc !== 'identity') {
+                failStream(new Error('附件流式下载不支持非 identity 压缩编码，无法校验完整性'));
+                return;
+              }
             }
           }
         }
@@ -5354,7 +5412,7 @@ export class T3Client implements VoiceHttpClient {
       if (contentLength !== undefined && totalBytes !== contentLength) {
         throw new Error('附件流式下载不完整，请重试');
       }
-      if (expectedSize > 0 && !encodedTransfer && totalBytes !== expectedSize) {
+      if (expectedSize > 0 && totalBytes !== expectedSize) {
         throw new Error('附件流式下载字节数与声明不一致，请重试');
       }
       if (totalBytes <= 0 && (expectedSize > 0 || (contentLength !== undefined && contentLength > 0))) {
@@ -5430,7 +5488,10 @@ export class T3Client implements VoiceHttpClient {
     const generation = this.generation;
     clearTimeout(this.shellRetryTimer); this.shellRetryTimer = 0;
     const previous = this.shellChunk;
-    if (previous) rpc.cancelStream(previous);
+    if (previous) {
+      rpc.cancelStream(previous);
+      this.shell.resetForReconnect();
+    }
     const chunk = (value: Object): void => {
       if (rpc !== this.rpc || generation !== this.generation || this.shellChunk !== chunk) return;
       try {
@@ -5470,10 +5531,14 @@ export class T3Client implements VoiceHttpClient {
     void rpc.request('orchestration.subscribeShell', payload, chunk, STREAM_SUBSCRIBE_TIMEOUT_MS, false).then(() => {
       if (this.rpc !== rpc || generation !== this.generation || this.shellChunk !== chunk) return;
       this.shellChunk = undefined;
+      this.shell.resetForReconnect();
+      this.onUpdate();
       this.scheduleShellResubscribe(generation);
     }).catch(() => {
       if (this.rpc !== rpc || generation !== this.generation || this.shellChunk !== chunk) return;
       this.shellChunk = undefined;
+      this.shell.resetForReconnect();
+      this.onUpdate();
       this.scheduleShellResubscribe(generation);
     });
   }

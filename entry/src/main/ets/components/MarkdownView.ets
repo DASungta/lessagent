@@ -28,7 +28,7 @@ export struct MarkdownMediaBlock {
   @Prop @Watch('onSourceChange') mediaReady: boolean = true;
   @Prop maxImageHeight: number = 360;
   resolveMedia: ((source: string, refresh: boolean) => Promise<ResolvedMarkdownMedia>) | undefined = undefined;
-  downloadLocalMedia: ((url: string, kind: string, displayPath: string) => Promise<string>) | undefined = undefined;
+  downloadLocalMedia: ((url: string, kind: string, displayPath: string, source?: string) => Promise<string>) | undefined = undefined;
   onOpenImage: (source: string) => void = () => {};
   onCopy: ((value: string) => void) | undefined = undefined;
   onShareMedia: ((source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => void) | undefined = undefined;
@@ -173,7 +173,7 @@ export struct MarkdownMediaBlock {
     this.errorText = '';
     this.resolvedUrl = '';
     try {
-      const localUri = await this.downloadLocalMedia(remoteUrl, this.resolvedKind, this.displayPath || this.alt || this.source);
+      const localUri = await this.downloadLocalMedia(remoteUrl, this.resolvedKind, this.displayPath || this.alt || this.source, this.source);
       if (seq !== this.loadSeq) return;
       if (localUri) {
         this.resolvedUrl = localUri;
@@ -435,7 +435,7 @@ export struct MarkdownView {
   onSaveMediaToGallery: ((source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => void) | undefined = undefined;
   onSaveMediaToFile: ((source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => void) | undefined = undefined;
   resolveMedia: ((source: string, refresh: boolean) => Promise<ResolvedMarkdownMedia>) | undefined = undefined;
-  downloadLocalMedia: ((url: string, kind: string, displayPath: string) => Promise<string>) | undefined = undefined;
+  downloadLocalMedia: ((url: string, kind: string, displayPath: string, source?: string) => Promise<string>) | undefined = undefined;
   @State expanded: Record<string, boolean> = {};
   @State wrapCode: Record<string, boolean> = {};
 

@@ -1,7 +1,7 @@
 import { FontSize, LineHeight, Radius, Sizes, Space, Weight } from '../common/Theme';
 import { T3Client } from '../services/T3Client';
 import { ChatMessage, ThreadState } from '../protocol/Wire';
-import { ProjectView } from '../protocol/Projects';
+import { parseThreadHandoff, ProjectView, threadComposerReadOnlyReason, threadView } from '../protocol/Projects';
 import { isLinkedThreadWorking } from '../protocol/LinkedThread';
 import { shouldHoldForegroundStream } from '../protocol/PowerPolicy';
 import { sideThreadComposer, sideThreadKindLabel, SideThreadTarget } from '../protocol/SideThread';
@@ -41,7 +41,7 @@ export struct SideThreadPanel {
   onShareMedia: ((source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => void) | undefined = undefined;
   onSaveMediaToGallery: ((source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => void) | undefined = undefined;
   onSaveMediaToFile: ((source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => void) | undefined = undefined;
-  downloadLocalMedia: ((url: string, kind: string, displayPath: string) => Promise<string>) | undefined = undefined;
+  downloadLocalMedia: ((url: string, kind: string, displayPath: string, source?: string) => Promise<string>) | undefined = undefined;
 
   @State private threadTitle: string = '';
   @State private messages: ChatMessage[] = [];
@@ -53,6 +53,7 @@ export struct SideThreadPanel {
   @State private errorText: string = '';
   @State private prompt: string = '';
   @State private sending: boolean = false;
+  @State private readOnlyReason: string = '';
   @State private expandedGroups: Record<string, boolean> = {};
   @State private expandedItems: Record<string, boolean> = {};
   @State private itemBodies: Record<string, string> = {};
@@ -127,6 +128,54 @@ export struct SideThreadPanel {
     return (this.target?.threadId || '') + ':' + (this.ownerClient ? this.ownerClient.generationValue() : 0) + ':' + (this.ownerReady ? '1' : '0');
   }
 
+  private currentReadOnlyReason(): string {
+    const target = this.target;
+    const state = this.state;
+    if (state && Object.keys(state.details).length > 0 && (!target || state.threadId === target.threadId)) {
+      try {
+        const reason = threadComposerReadOnlyReason(threadView(state.details));
+        if (reason) return reason;
+      } catch (_) {
+        const details = state.details;
+        const handoff = parseThreadHandoff(details.handoff);
+        if (handoff !== undefined) {
+          if (handoff.status === 'departing') {
+            return '此会话正在迁移至目标机器，暂不可发送新消息（未发送草稿已保留）';
+          }
+          if (handoff.status === 'departed') {
+            return '此会话已迁移至目标机器，请前往目标会话继续';
+          }
+        }
+        const creationSource = typeof details.creationSource === 'string' ? details.creationSource : '';
+        const lineage = details.lineage !== undefined && details.lineage !== null &&
+          typeof details.lineage === 'object' && !Array.isArray(details.lineage)
+          ? details.lineage as Record<string, Object>
+          : undefined;
+        const relationship = lineage && typeof lineage.relationshipToParent === 'string'
+          ? lineage.relationshipToParent
+          : '';
+        if (details.isProviderNativeSubagent === true ||
+          (creationSource === 'provider' && relationship === 'subagent')) {
+          return '此子智能体由 Provider 原生管理，仅支持只读查看';
+        }
+      }
+    }
+    const owner = this.ownerClient;
+    if (owner && target && typeof owner.threadReadOnlyReason === 'function') {
+      const ownerReason = owner.threadReadOnlyReason(target.threadId);
+      if (ownerReason) return ownerReason;
+    }
+    if (target && sideThreadComposer(target.kind) === 'read-only') {
+      return '由 Provider 创建的子会话仅支持查看，不接受直接发送消息。';
+    }
+    return '';
+  }
+
+  private effectiveReadOnlyReason(): string {
+    const trackedLength = this.readOnlyReason.length;
+    return trackedLength >= 0 ? this.currentReadOnlyReason() : '';
+  }
+
   private syncViewFromState(): void {
     const state = this.state;
     if (!state) return;
@@ -137,6 +186,7 @@ export struct SideThreadPanel {
     this.workMap = groupWorkByMessage(state.items, state.runs, state.checkpoints, state.messages);
     this.hasMoreHistory = state.hasMoreHistory;
     this.working = isLinkedThreadWorking(state.runs);
+    this.readOnlyReason = this.currentReadOnlyReason();
   }
 
   private startSubscription(preserveMessages: boolean = false, allowIncremental: boolean = true): void {
@@ -154,16 +204,19 @@ export struct SideThreadPanel {
       this.itemBodies = {};
       this.itemImages = {};
       this.itemLoading = {};
+      this.readOnlyReason = '';
     }
     this.errorText = '';
     this.working = false;
     if (!this.foreground) {
       this.loading = false;
+      this.readOnlyReason = this.currentReadOnlyReason();
       return;
     }
     if (!target || !owner) {
       this.loading = false;
       this.errorText = '未找到目标会话';
+      this.readOnlyReason = this.currentReadOnlyReason();
       return;
     }
     if (!shouldHoldForegroundStream(this.foreground, this.alive, this.ownerReady && owner.ready)) {
@@ -171,12 +224,14 @@ export struct SideThreadPanel {
       if (!this.ownerReady || !owner.ready) {
         this.errorText = '当前环境未连接，请等待重连后重试';
       }
+      this.readOnlyReason = this.currentReadOnlyReason();
       return;
     }
     this.loading = !preserveMessages || this.messages.length === 0;
     if (!this.state || this.state.threadId !== target.threadId || !preserveMessages) {
       this.state = new ThreadState(target.threadId);
     }
+    this.readOnlyReason = this.currentReadOnlyReason();
     const localState = this.state;
     const afterSequence: number | undefined =
       allowIncremental && preserveMessages && localState.cursor >= 0
@@ -253,13 +308,29 @@ export struct SideThreadPanel {
     const target = this.target;
     const owner = this.ownerClient;
     const text = this.prompt.trim();
-    if (!target || !owner || !text || this.sending || !this.ownerReady) return;
+    if (!target || !owner || !text || this.sending) return;
+    const readOnly = this.currentReadOnlyReason();
+    if (readOnly) {
+      this.readOnlyReason = readOnly;
+      this.errorText = readOnly;
+      return;
+    }
+    if (!this.ownerReady) return;
     this.sending = true;
     this.errorText = '';
     try {
+      const preDispatchReadOnly = this.currentReadOnlyReason();
+      if (preDispatchReadOnly) {
+        this.readOnlyReason = preDispatchReadOnly;
+        this.errorText = preDispatchReadOnly;
+        return;
+      }
       await owner.sendToSideThread(target.threadId, text);
-      this.prompt = '';
+      if (this.target && this.target.threadId === target.threadId) {
+        this.prompt = '';
+      }
     } catch (error) {
+      this.readOnlyReason = this.currentReadOnlyReason();
       this.errorText = (error as Error).message || '发送失败';
     } finally {
       this.sending = false;
@@ -505,7 +576,7 @@ export struct SideThreadPanel {
 
           if (!this.loading && !this.errorText && this.messages.length === 0) {
             Column() {
-              Text('暂无消息，可在下方直接发消息或切到主视图继续。')
+              Text(this.effectiveReadOnlyReason() ? '暂无消息。' : '暂无消息，可在下方直接发消息或切到主视图继续。')
                 .fontSize(FontSize.body)
                 .lineHeight(LineHeight.body)
                 .fontColor($r('app.color.muted'))
@@ -589,11 +660,11 @@ export struct SideThreadPanel {
       .width('100%')
       .align(Alignment.TopStart)
 
-      if (this.target && sideThreadComposer(this.target.kind) === 'read-only') {
+      if (this.effectiveReadOnlyReason()) {
         Row({ space: Space.sm }) {
           Column({ space: 2 }) {
             Row({ space: Space.xs }) {
-              Text('只读 · ' + sideThreadKindLabel(this.target.kind))
+              Text('只读 · ' + (this.target ? sideThreadKindLabel(this.target.kind) : '子会话'))
                 .fontSize(FontSize.callout)
                 .fontWeight(Weight.medium)
                 .fontColor($r('app.color.ink'))
@@ -602,7 +673,7 @@ export struct SideThreadPanel {
                 StatusBadge({ text: '运行中', tone: 'info' })
               }
             }.width('100%').alignItems(VerticalAlign.Center)
-            Text('由 Provider 创建的子会话仅支持查看，不接受直接发送消息。')
+            Text(this.effectiveReadOnlyReason())
               .fontSize(FontSize.caption)
               .fontColor($r('app.color.muted'))
               .width('100%')

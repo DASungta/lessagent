@@ -653,6 +653,247 @@ test('P0-09: WorkflowRunPanel surfaces detail.questions & detail.children (inclu
   panel.syncViewState();
   assert.deepEqual(panel.activeNode.questions, []);
   assert.equal(panel.questionDraftReasons.has(draftKey), false);
+
+  // R2-H4 regression (exact Astra sequence):
+  // Listed run with open question -> user fills draft -> new snapshot evicts the run from the
+  // bounded 500-run list and increases unlisted.questions ->
+  //   1) Immediately (before follow-up detail returns): questions.length === 1 AND draft is preserved!
+  //   2) Follow-up workflows.getRunDetail returns the SAME open question -> questions.length === 1 AND draft is STILL preserved!
+  //   3) Later authoritative workflows.getRunDetail confirms the question is closed (detail.questions = [])
+  //      even while other unlisted runs still have unlisted.questions > 0 -> questions.length === 0 AND draft IS cleanly pruned!
+  const evictRun = makeRun('r-evict', { status: 'waiting', updatedAt: at(2) });
+  const evictQuestion = makeQuestion('r-evict', 'confirm-release', { askedAt: at(1) });
+  const evictDetailOpen = {
+    run: evictRun,
+    steps: [makeStep('confirm-release', 'ask', at(1), null)],
+    references: [],
+    questions: [evictQuestion],
+    children: []
+  };
+  let resolveEvictDetail;
+  let evictDetailImpl = async () => evictDetailOpen;
+  const evictConn = {
+    ready: true,
+    workflowsEnabled: true,
+    generationValue: () => 1,
+    canScope: () => true,
+    workflowRunDetail: () => evictDetailImpl()
+  };
+  const evictPanel = Object.assign(new Panel(), {
+    connection: evictConn,
+    localId: 'loc-a',
+    environmentId: 'env-a',
+    environmentLabel: 'Mac',
+    runId: 'r-evict',
+    snapshot: Workflows.parseWorkflowRunsSnapshot({
+      workflows: [],
+      runs: [evictRun],
+      questions: [evictQuestion],
+      unlisted: { runs: 1, questions: 2 }
+    }),
+    snapshotRevision: 1,
+    canRead: true,
+    workflowsEnabled: true,
+    canOperate: true,
+    onOpenRun: () => {},
+    onSelectRun: () => {},
+    onRefreshList: () => {},
+    onAccessDeniedOrDisabled: () => {},
+    detail: undefined,
+    detailLoading: false,
+    detailError: '',
+    accessRevoked: false,
+    accessRevokedDisabled: false,
+    activeNode: undefined,
+    activeTimeline: undefined,
+    questionDraftReasons: new Map(),
+    questionDraftChoices: new Map(),
+    questionSubmittingChoices: new Map(),
+    questionSubmitErrors: new Map(),
+    questionReasonExpanded: new Map(),
+    draftVersion: 0,
+    nowMs: Date.parse(at(5)),
+    alive: true,
+    detailGeneration: 0,
+    detailInFlight: false,
+    detailInFlightTarget: '',
+    detailInFlightClient: undefined,
+    detailInFlightClientGen: -1,
+    detailRefreshQueued: false,
+    lastDetailRefreshKey: '',
+    lastTargetKey: 'loc-a\0r-evict',
+    actionSeq: 0,
+    acting: false,
+    questionSubmitSeqs: new Map()
+  });
+
+  // Initial listed state: observe snapshot + load detail + user enters draft reason
+  evictPanel.recordSnapshotQuestionTransitions();
+  await evictPanel.loadDetail(true);
+  evictPanel.updateQuestionDraft('env-a', evictQuestion, 'No', 'Wait for canary verification');
+  const evictDraftKey = `env-a\0r-evict\0confirm-release\0${at(1)}`;
+  assert.equal(evictPanel.activeNode.questions.length, 1);
+  assert.equal(evictPanel.questionDraftReasons.get(evictDraftKey), 'Wait for canary verification');
+
+  // Snapshot evicts r-evict from bounded runs (500 cap) and increases unlisted.questions (2 -> 3).
+  // Hold the follow-up getRunDetail call so we can inspect the immediate post-snapshot state!
+  evictDetailImpl = () => new Promise((resolve) => { resolveEvictDetail = resolve; });
+  evictPanel.snapshot = Workflows.parseWorkflowRunsSnapshot({
+    workflows: [],
+    runs: [makeRun('r-newer-501', { startedAt: at(10), updatedAt: at(10) })],
+    questions: [],
+    unlisted: { runs: 2, questions: 3 }
+  });
+  evictPanel.snapshotRevision = 2;
+  evictPanel.onSnapshotChange();
+
+  // Immediate state check BEFORE follow-up detail returns:
+  assert.equal(
+    evictPanel.activeNode.questions.length,
+    1,
+    'R2-H4: evicting run from bounded snapshot MUST NOT drop its open question immediately'
+  );
+  assert.equal(evictPanel.activeNode.questions[0].name, 'confirm-release');
+  assert.equal(
+    evictPanel.questionDraftReasons.get(evictDraftKey),
+    'Wait for canary verification',
+    'R2-H4: evicting run from bounded snapshot MUST NOT prematurely prune user answer draft'
+  );
+
+  // Follow-up authoritative detail returns the SAME open question -> question & draft remain intact!
+  assert.equal(typeof resolveEvictDetail, 'function', 'onSnapshotChange must trigger follow-up getRunDetail');
+  resolveEvictDetail(evictDetailOpen);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(evictPanel.activeNode.questions.length, 1);
+  assert.equal(evictPanel.activeNode.questions[0].name, 'confirm-release');
+  assert.equal(
+    evictPanel.questionDraftReasons.get(evictDraftKey),
+    'Wait for canary verification',
+    'R2-H4: user draft must still be intact after authoritative detail returns same open question'
+  );
+
+  // Now another snapshot triggers a follow-up detail that authoritatively confirms confirm-release CLOSED
+  // (detail.questions = []), while OTHER unlisted runs still keep unlisted.questions = 2.
+  evictDetailImpl = async () => ({
+    run: makeRun('r-evict', { status: 'running', updatedAt: at(6) }),
+    steps: [makeStep('confirm-release', 'ask', at(1), at(6))],
+    references: [],
+    questions: [],
+    children: []
+  });
+  evictPanel.snapshot = Workflows.parseWorkflowRunsSnapshot({
+    workflows: [],
+    runs: [makeRun('r-newer-502', { startedAt: at(11), updatedAt: at(11) })],
+    questions: [],
+    unlisted: { runs: 2, questions: 2 }
+  });
+  evictPanel.snapshotRevision = 3;
+  evictPanel.onSnapshotChange();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(
+    evictPanel.activeNode.questions,
+    [],
+    'R2-H4: authoritative detail confirming closure must clear questions'
+  );
+  assert.equal(
+    evictPanel.questionDraftReasons.has(evictDraftKey),
+    false,
+    'R2-H4: authoritative detail confirming closure must prune the closed question draft'
+  );
+
+  // R2-H4 bonus case: even when prior detail was stale (did NOT yet include q1 when q1 appeared in
+  // snapshot.questions), evicting the run preserves q1 and user draft until fresh post-eviction detail arrives!
+  const staleRun = makeRun('r-stale-evict', { status: 'waiting', updatedAt: at(3) });
+  const staleQ = makeQuestion('r-stale-evict', 'late-q', { askedAt: at(3) });
+  let resolveStaleDetail;
+  const staleConn = {
+    ready: true,
+    workflowsEnabled: true,
+    generationValue: () => 1,
+    canScope: () => true,
+    workflowRunDetail: () => new Promise((resolve) => { resolveStaleDetail = resolve; })
+  };
+  const stalePanel = Object.assign(new Panel(), {
+    connection: staleConn,
+    localId: 'loc-a',
+    environmentId: 'env-a',
+    environmentLabel: 'Mac',
+    runId: 'r-stale-evict',
+    snapshot: Workflows.parseWorkflowRunsSnapshot({
+      workflows: [],
+      runs: [staleRun],
+      questions: [staleQ],
+      unlisted: { runs: 0, questions: 0 }
+    }),
+    snapshotRevision: 1,
+    canRead: true,
+    workflowsEnabled: true,
+    canOperate: true,
+    onOpenRun: () => {},
+    onSelectRun: () => {},
+    onRefreshList: () => {},
+    onAccessDeniedOrDisabled: () => {},
+    // Detail was fetched earlier before late-q existed!
+    detail: Workflows.parseWorkflowRunDetail({
+      run: makeRun('r-stale-evict', { status: 'running', updatedAt: at(1) }),
+      steps: [],
+      references: [],
+      questions: [],
+      children: []
+    }),
+    detailLoading: false,
+    detailError: '',
+    accessRevoked: false,
+    accessRevokedDisabled: false,
+    activeNode: undefined,
+    activeTimeline: undefined,
+    questionDraftReasons: new Map(),
+    questionDraftChoices: new Map(),
+    questionSubmittingChoices: new Map(),
+    questionSubmitErrors: new Map(),
+    questionReasonExpanded: new Map(),
+    draftVersion: 0,
+    nowMs: Date.parse(at(5)),
+    alive: true,
+    detailGeneration: 0,
+    detailInFlight: false,
+    detailInFlightTarget: '',
+    detailInFlightClient: undefined,
+    detailInFlightClientGen: -1,
+    detailRefreshQueued: false,
+    lastDetailRefreshKey: '',
+    lastTargetKey: 'loc-a\0r-stale-evict',
+    actionSeq: 0,
+    acting: false,
+    questionSubmitSeqs: new Map()
+  });
+  stalePanel.recordSnapshotQuestionTransitions();
+  stalePanel.syncViewState();
+  stalePanel.updateQuestionDraft('env-a', staleQ, 'Yes', 'Keep this draft');
+  const staleDraftKey = `env-a\0r-stale-evict\0late-q\0${at(3)}`;
+
+  stalePanel.snapshot = Workflows.parseWorkflowRunsSnapshot({
+    workflows: [],
+    runs: [makeRun('r-newer-cap', { startedAt: at(12), updatedAt: at(12) })],
+    questions: [],
+    unlisted: { runs: 1, questions: 1 }
+  });
+  stalePanel.snapshotRevision = 2;
+  stalePanel.onSnapshotChange();
+  assert.equal(stalePanel.activeNode.questions.length, 1);
+  assert.equal(stalePanel.activeNode.questions[0].name, 'late-q');
+  assert.equal(stalePanel.questionDraftReasons.get(staleDraftKey), 'Keep this draft');
+
+  resolveStaleDetail({
+    run: staleRun,
+    steps: [makeStep('late-q', 'ask', at(3), null)],
+    references: [],
+    questions: [staleQ],
+    children: []
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(stalePanel.activeNode.questions.length, 1);
+  assert.equal(stalePanel.questionDraftReasons.get(staleDraftKey), 'Keep this draft');
 });
 
 test('M5: workflowNeedsYouCount prefers authoritative WorkflowCounts and includes unlisted backlog when falling back to snapshot', () => {

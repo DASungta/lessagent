@@ -43,6 +43,7 @@ export struct ProviderSettingsPanel {
   @State notice: string = '';
   @State mutationUnconfirmed: boolean = false;
   @State callbackInput: string = '';
+  @State callbackInputBlocked: boolean = false;
   @State callbackSubmitting: boolean = false;
   @State callbackError: string = '';
   private callbackFlowKey: string = '';
@@ -64,6 +65,7 @@ export struct ProviderSettingsPanel {
   private resetCallbackState(): void {
     this.bumpFlowRevision();
     this.callbackInput = '';
+    this.callbackInputBlocked = false;
     this.callbackSubmitting = false;
     this.callbackError = '';
     this.callbackFlowKey = '';
@@ -74,6 +76,7 @@ export struct ProviderSettingsPanel {
     if (nextKey !== this.callbackFlowKey || !providerAuthActive(next) || !next.acceptsCallback) {
       this.bumpFlowRevision();
       this.callbackInput = '';
+      this.callbackInputBlocked = false;
       this.callbackError = '';
       this.callbackFlowKey = nextKey;
     }
@@ -234,11 +237,17 @@ export struct ProviderSettingsPanel {
   private onCallbackInputChange(value: string): void {
     if (value.trim().length > PROVIDER_CALLBACK_MAX_LENGTH) {
       this.callbackInput = '';
+      this.callbackInputBlocked = true;
       this.callbackError = this.auth?.callbackKind === 'code'
         ? '一次性验证码超过长度上限（4096 字符），已拒收，请重新复制'
         : '回调链接超过长度上限（4096 字符），已拒收，请重新复制';
       return;
     }
+    if (this.callbackInputBlocked === true && value === '') {
+      this.callbackInput = '';
+      return;
+    }
+    this.callbackInputBlocked = false;
     this.callbackInput = value;
     this.callbackError = '';
   }
@@ -278,11 +287,14 @@ export struct ProviderSettingsPanel {
       }
       const trimmed = plain.trim();
       if (trimmed.length > PROVIDER_CALLBACK_MAX_LENGTH) {
+        this.callbackInput = '';
+        this.callbackInputBlocked = true;
         this.callbackError = callbackKind === 'code'
           ? '剪贴板中的一次性验证码超过长度上限（4096 字符），已拒收，请重新复制'
           : '剪贴板中的回调链接超过长度上限（4096 字符），已拒收，请重新复制';
         return;
       }
+      this.callbackInputBlocked = false;
       this.callbackInput = trimmed;
     } catch (_) {
       if (this.alive && this.matchesCallbackIdentity(identity)) {
@@ -304,8 +316,18 @@ export struct ProviderSettingsPanel {
         : '回调链接已提交，请等待验证或取消后重新发起登录';
       return;
     }
+    if (this.callbackInputBlocked === true) {
+      this.callbackInput = '';
+      if (!this.callbackError) {
+        this.callbackError = state.callbackKind === 'code'
+          ? '一次性验证码超过长度上限（4096 字符），已拒收，请重新复制'
+          : '回调链接超过长度上限（4096 字符），已拒收，请重新复制';
+      }
+      return;
+    }
     if (this.callbackInput.trim().length > PROVIDER_CALLBACK_MAX_LENGTH) {
       this.callbackInput = '';
+      this.callbackInputBlocked = true;
       this.callbackError = state.callbackKind === 'code'
         ? '一次性验证码超过长度上限（4096 字符），已拒收，请重新复制'
         : '回调链接超过长度上限（4096 字符），已拒收，请重新复制';
@@ -530,7 +552,7 @@ export struct ProviderSettingsPanel {
                         kind: 'primary',
                         fill: true,
                         loading: this.callbackSubmitting,
-                        disabled: !this.canSubmitCallback() || !this.callbackInput.trim(),
+                        disabled: !this.canSubmitCallback() || this.callbackInputBlocked || !this.callbackInput.trim(),
                         onTap: () => { void this.submitCallback(); }
                       })
                     }

@@ -340,7 +340,7 @@ export class WorkspaceActions {
       throw new Error('缺少同步游标或线程快照，已阻止无并发保护的强制项目删除，请等待同步完成后重试');
     }
     const live = this.client(project.localId);
-    if (!live.ready || !live.shell || live.shell.cursor < 0 || live.shell.liveSynced === false) {
+    if (!live.ready || !live.shell || live.shell.cursor < 0 || live.shell.liveSynced !== true) {
       throw new Error('目标环境尚未完成实时同步，已阻止无并发保护的强制项目删除');
     }
     const command = projectDeleteCommand(commandId(), project.id, expectedThreadIds, snapshotSequence);
@@ -380,7 +380,7 @@ export class WorkspaceActions {
         ) {
           throw new Error('连接已重连或代次已变化，请刷新后重新确认删除');
         }
-        if (!live.ready || !live.shell || live.shell.cursor < 0 || live.shell.liveSynced === false) {
+        if (!live.ready || !live.shell || live.shell.cursor < 0 || live.shell.liveSynced !== true) {
           throw new Error('目标环境尚未完成实时同步，已阻止无并发保护的强制项目删除');
         }
         await this.deleteProject(

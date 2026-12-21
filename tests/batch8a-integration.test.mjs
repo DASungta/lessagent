@@ -772,3 +772,326 @@ test('H4 + M3: downloadAttachmentToStream rejects 403/truncated transfers and sa
     client.disconnect();
   }
 });
+
+test('R2-H1 + R2-M8: resumeLatestRun, mid-saveRecovery departing transition, and /logout lacking providers:manage emit ZERO frames', async () => {
+  let dispatched = 0;
+  const { client } = await setupClient({
+    sessionState: {
+      authenticated: true,
+      permissions: ['orchestration:read', 'orchestration:operate', 'filesystem:read', 'filesystem:write']
+    },
+    onRequest: (frame, sock) => {
+      if (frame.tag === 'orchestration.dispatchCommand') {
+        dispatched += 1;
+        sock.emit({ _tag: 'Exit', requestId: frame.id, exit: { _tag: 'Success', value: { sequence: 2 } } });
+        return 'handled';
+      }
+      return undefined;
+    }
+  });
+  try {
+    await client.connect('https://env.test', 'code');
+    await new Promise(setImmediate);
+
+    // 1) R2-H1: resumeLatestRun on departed thread emits ZERO frames
+    client.shell.threads = [
+      P.threadView({
+        id: 't-resume-ro',
+        projectId: 'p1',
+        title: 'Departed Resume',
+        handoff: { state: 'departed', handoffId: 'h-9', environmentId: 'env-2', label: 'Mac 2', threadId: 't-remote' }
+      })
+    ];
+    client.thread = {
+      threadId: 't-resume-ro',
+      cursor: 5,
+      details: { id: 't-resume-ro', projectId: 'p1', title: 'Departed Resume' },
+      runs: [
+        { id: 'r-1', status: 'interrupted' },
+        { id: 'r-q1', status: 'queued', queueHeld: true }
+      ],
+      attempts: [{ id: 'a-1', runId: 'r-1', status: 'interrupted' }],
+      providerTurns: [],
+      providerThreads: [{ id: 'pt-1', driver: 'codex', nativeThreadId: 'nt-1' }],
+      providerSessions: [],
+      items: []
+    };
+    client.recovery = { base: 'https://env.test', environmentId: 'env-1', threadId: 't-resume-ro', pendingId: '', pendingKind: '' };
+    await assert.rejects(client.resumeLatestRun(), /已迁移/);
+    assert.equal(dispatched, 0, 'R2-H1: resumeLatestRun must emit 0 frames on departed thread');
+
+    // 2) R2-H1: transition to departing DURING await saveRecovery() aborts before wire send and restores recovery
+    client.shell.threads = [P.threadView({ id: 't-mid-handoff', projectId: 'p1', title: 'Live' })];
+    client.thread = {
+      threadId: 't-mid-handoff',
+      cursor: 6,
+      details: { id: 't-mid-handoff', projectId: 'p1', title: 'Live' },
+      runs: [],
+      items: []
+    };
+    client.recovery = { base: 'https://env.test', environmentId: 'env-1', threadId: 't-mid-handoff', pendingId: '', pendingKind: '' };
+    let savedStates = [];
+    client.recoveryStore = {
+      async load() { return undefined; },
+      async save(state) {
+        savedStates.push({ ...state });
+        if (savedStates.length === 1) {
+          // Concurrent event transitions thread to departing while saveRecovery() is awaiting
+          client.thread.details = {
+            id: 't-mid-handoff',
+            projectId: 'p1',
+            title: 'Live',
+            handoff: { state: 'departing', handoffId: 'h-10', environmentId: 'env-2', label: 'Mac 2' }
+          };
+        }
+      },
+      async clear() {}
+    };
+    await assert.rejects(client.send('hello mid-flight'), /正在迁移/);
+    assert.equal(dispatched, 0, 'R2-H1: send transitioning to departing during saveRecovery must emit 0 frames');
+    assert.equal(client.recovery.pendingId, '', 'R2-H1: pre-send abort must restore previous recovery without leaving pendingId stuck');
+
+    // 3) R2-M8: /logout requires providers:manage — connection with only orchestration:operate must block BEFORE wire send
+    client.shell.threads = [P.threadView({ id: 't-logout', projectId: 'p1', title: 'Logout Test' })];
+    client.thread = {
+      threadId: 't-logout',
+      cursor: 7,
+      details: { id: 't-logout', projectId: 'p1', title: 'Logout Test' },
+      runs: [],
+      items: []
+    };
+    client.recovery = { base: 'https://env.test', environmentId: 'env-1', threadId: 't-logout', pendingId: '', pendingKind: '' };
+    client.recoveryStore = undefined;
+    await assert.rejects(client.send('/logout'), /providers:manage|权限/);
+    await assert.rejects(client.sendToSideThread('t-logout', '/logout'), /providers:manage|权限/);
+    assert.equal(dispatched, 0, 'R2-M8: /logout without providers:manage must emit 0 frames');
+  } finally {
+    client.disconnect();
+  }
+});
+
+test('R2-H3 + R2-L3: saveStreamToDocumentPicker restores original file on ENOSPC chunk-2 failure, fsyncs once per file, and rejects gzip stream bypass', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 't3-r2h3-'));
+  const targetFile = path.join(tmpRoot, 'existing.bin');
+  fs.writeFileSync(targetFile, 'ORIGINAL_SAFE_CONTENT');
+  const cacheDir = path.join(tmpRoot, 'cache');
+  fs.mkdirSync(cacheDir);
+
+  const mediaKey = '__r2h3Media_' + Math.random().toString(36).slice(2);
+  let seq = 0;
+  let targetWriteCount = 0;
+  let failSecondTargetWrite = true;
+  let fsyncCount = 0;
+  const fdPaths = new Map();
+  globalThis[mediaKey] = {
+    util: { generateRandomUUID: () => 'u-' + (++seq), Base64Helper: class {} },
+    uniformTypeDescriptor: { getUniformDataTypeByFilenameExtension: () => '', getUniformDataTypeByMIMEType: () => '' },
+    photoAccessHelper: {},
+    systemShare: {},
+    registerSharedFile: () => {},
+    picker: {
+      DocumentSaveOptions: class {},
+      DocumentViewPicker: class { async save() { return [targetFile]; } }
+    },
+    fileUri: { FileUri: class { constructor(p) { this.path = p; } } },
+    fileIo: {
+      OpenMode: { READ_ONLY: 0o0, READ_WRITE: 0o2, CREATE: 0o100, TRUNC: 0o1000 },
+      openSync: (p, mode) => {
+        const flags = mode === 0 ? 'r' : 'w+';
+        const fd = fs.openSync(p, flags);
+        fdPaths.set(fd, p);
+        return { fd };
+      },
+      writeSync: (fd, buf) => {
+        if (fdPaths.get(fd) === targetFile && failSecondTargetWrite) {
+          targetWriteCount += 1;
+          if (targetWriteCount === 2) {
+            throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+          }
+        }
+        return fs.writeSync(fd, Buffer.from(buf));
+      },
+      readSync: (fd, buf) => fs.readSync(fd, Buffer.from(buf), 0, buf.byteLength, null),
+      fsyncSync: (fd) => {
+        fsyncCount += 1;
+        fs.fsyncSync(fd);
+      },
+      closeSync: (handle) => {
+        const fd = typeof handle === 'number' ? handle : handle.fd;
+        fdPaths.delete(fd);
+        fs.closeSync(fd);
+      },
+      unlinkSync: (p) => fs.unlinkSync(p),
+      statSync: (p) => fs.statSync(p)
+    }
+  };
+  const mediaTransferUrl = new URL('../entry/src/main/ets/protocol/MediaTransfer.ts', import.meta.url).href;
+  const mediaSource = (await readFile(new URL('../entry/src/main/ets/services/MediaActions.ets', import.meta.url), 'utf8'))
+    .replace(/^import \{ common \} from '@kit\.AbilityKit';\n/m, '')
+    .replace(/^import \{ uniformTypeDescriptor \} from '@kit\.ArkData';\n/m, `const { uniformTypeDescriptor } = globalThis[${JSON.stringify(mediaKey)}];\n`)
+    .replace(/^import \{ util \} from '@kit\.ArkTS';\n/m, `const { util } = globalThis[${JSON.stringify(mediaKey)}];\n`)
+    .replace(/^import \{ BusinessError \} from '@kit\.BasicServicesKit';\n/m, '')
+    .replace(/^import \{ fileIo, fileUri, picker \} from '@kit\.CoreFileKit';\n/m, `const { fileIo, fileUri, picker } = globalThis[${JSON.stringify(mediaKey)}];\n`)
+    .replace(/^import \{ photoAccessHelper \} from '@kit\.MediaLibraryKit';\n/m, `const { photoAccessHelper } = globalThis[${JSON.stringify(mediaKey)}];\n`)
+    .replace(/^import \{ systemShare \} from '@kit\.ShareKit';\n/m, `const { systemShare } = globalThis[${JSON.stringify(mediaKey)}];\n`)
+    .replace(/from '\.\.\/protocol\/MediaTransfer';/, 'from ' + JSON.stringify(mediaTransferUrl) + ';')
+    .replace(/^import \{ registerSharedFile \} from '\.\/ShareCache';\n/m, `const { registerSharedFile } = globalThis[${JSON.stringify(mediaKey)}];\n`);
+  const MediaActions = await import(data(compile(mediaSource) + '\n//' + Math.random()));
+  const ctx = { cacheDir };
+
+  try {
+    // 1) ENOSPC on chunk 2 of final copy restores ORIGINAL_SAFE_CONTENT intact and cleans temp+backup!
+    const chunkA = new Uint8Array(256 * 1024).fill(65);
+    const chunkB = new Uint8Array(256 * 1024).fill(66);
+    await assert.rejects(
+      MediaActions.saveStreamToDocumentPicker(ctx, 'big.bin', async (writeChunk) => {
+        writeChunk(chunkA.buffer);
+        writeChunk(chunkB.buffer);
+      }),
+      /ENOSPC/
+    );
+    assert.equal(fs.readFileSync(targetFile, 'utf8'), 'ORIGINAL_SAFE_CONTENT', 'R2-H3: ENOSPC during final copy must restore original destination file intact');
+    assert.deepEqual(fs.readdirSync(cacheDir), [], 'R2-H3: both temp and backup files must be cleaned up');
+
+    // 2) R2-L3: 4 x 256 KiB copy calls fsyncSync at most once per file (temp + backup + dst = 3 total, NOT 12+)
+    failSecondTargetWrite = false;
+    fsyncCount = 0;
+    const outcome = await MediaActions.saveStreamToDocumentPicker(ctx, 'big.bin', async (writeChunk) => {
+      for (let i = 0; i < 4; i += 1) writeChunk(new Uint8Array(256 * 1024).fill(67 + i).buffer);
+    });
+    assert.equal(outcome, 'saved');
+    assert.equal(fs.statSync(targetFile).size, 4 * 256 * 1024);
+    assert.ok(fsyncCount <= 3, `R2-L3: expected <= 3 fsyncSync calls (temp+backup+dst), got ${fsyncCount}`);
+    assert.deepEqual(fs.readdirSync(cacheDir), []);
+  } finally {
+    delete globalThis[mediaKey];
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  // 3) R2-H3: non-identity Content-Encoding (gzip) MUST be rejected instead of skipping expectedSizeBytes check
+  const { client } = await setupClient({
+    onRequest: (frame, sock) => {
+      if (frame.tag === 'assets.createUrl') {
+        sock.emit({
+          _tag: 'Exit',
+          requestId: frame.id,
+          exit: { _tag: 'Success', value: { relativeUrl: '/api/assets/tok/big.bin', expiresAt: Date.now() + 60000 } }
+        });
+        return 'handled';
+      }
+      return undefined;
+    },
+    onRequestInStream: async (_url, _opts, listeners) => {
+      const onHeaders = listeners.get('headersReceive');
+      const onData = listeners.get('dataReceive');
+      if (onHeaders) onHeaders({ 'content-encoding': 'gzip' });
+      if (onData) onData(new TextEncoder().encode('abc').buffer);
+      return 200;
+    }
+  });
+  try {
+    await client.connect('https://env.test', 'code');
+    await new Promise(setImmediate);
+    await assert.rejects(
+      client.downloadAttachmentToStream('a1', 'big.bin', 'application/octet-stream', () => {}, 100 * 1024 * 1024, 60 * 1024 * 1024),
+      /非 identity|压缩编码/
+    );
+  } finally {
+    client.disconnect();
+  }
+});
+
+test('R2-M1 + R2-M4: shell stream end marks liveSynced=false immediately (blocking delete) and ProviderError not implemented does not degrade publishHost', async () => {
+  let shellSubCount = 0;
+  let endShellStream;
+  const { client } = await setupClient({
+    onRequest: (frame, sock) => {
+      if (frame.tag === 'orchestration.subscribeShell') {
+        shellSubCount += 1;
+        if (shellSubCount === 1) {
+          sock.emit({
+            _tag: 'Chunk',
+            requestId: frame.id,
+            values: [{
+              kind: 'snapshot',
+              snapshot: { snapshotSequence: 9, projects: [], threads: [], archivedThreads: [] }
+            }]
+          });
+          endShellStream = () => {
+            sock.emit({ _tag: 'Exit', requestId: frame.id, exit: { _tag: 'Success', value: null } });
+          };
+        } else {
+          sock.emit({
+            _tag: 'Chunk',
+            requestId: frame.id,
+            values: [{ kind: 'synchronized', throughSequence: 45 }]
+          });
+        }
+        return 'handled';
+      }
+      if (frame.tag === 'sourceControl.publishHost') {
+        sock.emit({
+          _tag: 'Exit',
+          requestId: frame.id,
+          exit: { _tag: 'Failure', cause: { _tag: 'Fail', error: { _tag: 'ProviderError', message: 'provider not implemented for this repository' } } }
+        });
+        return 'handled';
+      }
+      return undefined;
+    }
+  });
+  try {
+    await client.connect('https://env.test', 'code');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(client.shell.liveSynced, true);
+    assert.equal(client.shell.cursor, 9);
+
+    // R2-M1: ending the shell stream MUST immediately clear liveSynced and arm waitingForResume
+    endShellStream();
+    await new Promise(setImmediate);
+    assert.equal(client.shell.liveSynced, false, 'R2-M1: shell stream termination must immediately clear liveSynced');
+    assert.equal(client.shell.waitingForResume, true, 'R2-M1: shell stream termination must arm waitingForResume for synchronized.throughSequence');
+
+    // WorkspaceActions must now refuse project delete!
+    const actions = new WorkspaceActions({
+      directory: { entries: [] },
+      clients: new Map([['a', client]]),
+      entryVisible: () => true
+    });
+    const proj = {
+      ...P.projectView({ id: 'p1', title: 'P', workspaceRoot: '/work/p', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }),
+      localId: 'a', environmentId: 'env-1', environmentLabel: 'A', isScratch: false
+    };
+    const outcomes = await actions.deleteProjectsBatch([
+      { project: proj, expectedThreadIds: [], snapshotSequence: 9, activeCount: 0, archivedCount: 0, machineLabel: 'A', liveSynced: true, ownerClient: client, environmentId: 'env-1', generation: client.generationValue() }
+    ]);
+    assert.equal(outcomes[0].ok, false);
+    assert.match(outcomes[0].error, /尚未完成实时同步/);
+
+    // After resubscribe delivers synchronized.throughSequence=45, cursor advances properly to 45!
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(client.shell.liveSynced, true);
+    assert.equal(client.shell.cursor, 45, 'R2-M1: synchronized.throughSequence must advance cursor to 45 after stream end');
+
+    // R2-M4: ProviderError containing "not implemented" MUST throw, NEVER downgrade to {supported:false,host:null}
+    await assert.rejects(client.publishHost('/work/p', 'gitlab'), /拒绝|失败|implemented/i);
+  } finally {
+    client.disconnect();
+  }
+});
+
+test('R2-M3 + R2-M6 + R2-L2: Index.ets wires 50 MiB local cache cap, decodedThreadId fallback, and authoritative WorkflowCounts', async () => {
+  const indexSrc = await readFile(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
+  assert.match(indexSrc, /downloadUrlBytes\(url,\s*ATTACHMENT_MEMORY_CAP_BYTES\)/);
+  assert.match(indexSrc, /resolveLargeAttachmentForSource\(source\)/);
+  assert.equal(
+    (indexSrc.match(/decodedThreadId:\s*decodedTid\s*\|\|\s*tid/g) || []).length,
+    2,
+    'R2-M6: both McpAppView onOpenThread callbacks must forward decodedTid instead of overwriting with raw tid'
+  );
+  assert.match(indexSrc, /workflowNeedsYouCount\(snap,\s*serverCounts\)/);
+  assert.match(indexSrc, /this\.canResumeLatestRun && this\.currentThreadReadOnlyReason\(\) === ''/);
+});

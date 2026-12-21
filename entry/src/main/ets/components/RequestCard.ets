@@ -41,6 +41,7 @@ export struct RequestCard {
       this.fieldVisible = new Map();
       this.answers = new Map();
       this.customAnswers = new Map();
+      this.optionOriginQuestions = new Set();
     }
   }
   @Prop card: ActionCard;
@@ -65,6 +66,7 @@ export struct RequestCard {
   private tailScrolledCardId: string = '';
   private alive: boolean = false;
   private syncedQuestionsSig: string = '';
+  private optionOriginQuestions: Set<string> = new Set();
 
   aboutToDisappear(): void {
     this.alive = false;
@@ -74,6 +76,7 @@ export struct RequestCard {
     this.fieldVisible = new Map();
     this.answers = new Map();
     this.customAnswers = new Map();
+    this.optionOriginQuestions = new Set();
     this.tailScrolledCardId = '';
     this.syncedQuestionsSig = '';
   }
@@ -99,9 +102,10 @@ export struct RequestCard {
   private choose(q: Question, value: string): void {
     this.reconcileQuestionAnswers();
     const allowed = this.allowedOptionValuesOf(q);
-    if (allowed.length > 0 && !allowed.includes(value)) {
+    if (allowed.length === 0 || !allowed.includes(value)) {
       return;
     }
+    this.markOptionOriginQuestion(q.id);
     const combineCustomWithMulti = q.multi && effectiveQuestionMinSelections(q) > 1;
     if (!combineCustomWithMulti) {
       if (q.custom === false) {
@@ -507,12 +511,37 @@ export struct RequestCard {
     return typeof q.initial === 'string' ? q.initial : '';
   }
 
+  private questionDeclaresOptionsSchema(q: Question): boolean {
+    return Array.isArray(q.optionItems) || Array.isArray(q.options) || Array.isArray(q.values);
+  }
+
+  private isOptionOriginQuestion(qId: string): boolean {
+    return this.optionOriginQuestions !== undefined && this.optionOriginQuestions.has(qId);
+  }
+
+  private markOptionOriginQuestion(qId: string): void {
+    if (this.optionOriginQuestions === undefined) {
+      this.optionOriginQuestions = new Set<string>();
+    }
+    this.optionOriginQuestions.add(qId);
+  }
+
   private sanitizedOptionSelectionsOf(q: Question): string[] {
     const rawAnswer = this.answers ? this.answers.get(q.id) : undefined;
     if (rawAnswer === undefined) return [];
     const allowed = this.allowedOptionValuesOf(q);
     const hasOptions = allowed.length > 0;
-    const allowCustom = q.custom !== false;
+    const declaresOptionsSchema = this.questionDeclaresOptionsSchema(q);
+    // Preset option selections in `this.answers` must NEVER be promoted into free-form custom
+    // answers when a question's options are removed (options: []), even if custom input is allowed.
+    // Manual custom answers live exclusively in `this.customAnswers` / `q.initial`.
+    // Only legacy untyped stubs with no options schema at all and no prior option origin keep
+    // free-form `this.answers` values for backward compatibility.
+    const allowLegacyFreeformStub =
+      !declaresOptionsSchema && !this.isOptionOriginQuestion(q.id) && q.custom !== false;
+    if (!hasOptions && !allowLegacyFreeformStub) {
+      return [];
+    }
     const allowedSet = new Set<string>(allowed);
     const candidates: string[] = [];
     if (Array.isArray(rawAnswer)) {
@@ -536,7 +565,7 @@ export struct RequestCard {
           seen.add(entry);
           valid.push(entry);
         }
-      } else if (allowCustom) {
+      } else {
         if (!seen.has(trimmed)) {
           seen.add(trimmed);
           valid.push(entry);
@@ -597,6 +626,9 @@ export struct RequestCard {
     for (let i = 0; i < this.card.questions.length; i += 1) {
       const q = this.card.questions[i];
       currentIds.add(q.id);
+      if (this.allowedOptionValuesOf(q).length > 0) {
+        this.markOptionOriginQuestion(q.id);
+      }
       const prevRaw = prevAnswers.get(q.id);
       const nonBlankPrev = this.hasNonBlankAnswerEntries(prevRaw);
       const validSelections = this.sanitizedOptionSelectionsOf(q);
@@ -650,6 +682,13 @@ export struct RequestCard {
     for (const key of Array.from(prevCustom.keys())) {
       if (!currentIds.has(key)) {
         customChanged = true;
+      }
+    }
+    if (this.optionOriginQuestions !== undefined) {
+      for (const key of Array.from(this.optionOriginQuestions)) {
+        if (!currentIds.has(key)) {
+          this.optionOriginQuestions.delete(key);
+        }
       }
     }
 

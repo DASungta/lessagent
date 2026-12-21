@@ -4,7 +4,7 @@ import { AppButton } from './ui/AppButton';
 import { StatusBadge } from './ui/StatusBadge';
 import { FontSize, LineHeight, Radius, Sizes, Space, Weight } from '../common/Theme';
 import { T3Client } from '../services/T3Client';
-import { FrozenGitActionContext, RefPage, RefView, VcsChange, VcsView, emptyVcs, gitCommitDraftKey, mergeRefPages,
+import { FrozenGitActionContext as BaseFrozenGitActionContext, RefPage, RefView, VcsChange, VcsView, emptyVcs, gitCommitDraftKey, mergeRefPages,
   pullRequestStateLabel, shouldClearCommitMessage } from '../protocol/R5';
 import { ProjectView } from '../protocol/Projects';
 import {
@@ -39,6 +39,15 @@ function saveRetainedCommitMessage(key: string, value: string): void {
     if (oldest === undefined) break;
     retainedCommitMessages.delete(oldest);
   }
+}
+
+interface FrozenGitActionContext extends BaseFrozenGitActionContext {
+  connectionRef: T3Client | undefined;
+  generation: number;
+  threadId: string;
+  projectId: string;
+  propThreadId?: string;
+  propProjectId?: string;
 }
 
 @Component
@@ -348,8 +357,15 @@ export struct GitPanel {
 
   private freezeActionContext(action: string, vcs: VcsView): FrozenGitActionContext {
     const conn = this.connection;
+    const liveProject = conn && typeof conn.threadProject === 'function' ? conn.threadProject() : undefined;
     return {
+      connectionRef: conn,
+      generation: conn && typeof conn.generationValue === 'function' ? conn.generationValue() : -1,
       environmentId: conn ? conn.currentEnvironmentId() : '',
+      threadId: conn && conn.thread ? conn.thread.threadId : '',
+      projectId: liveProject ? liveProject.id : '',
+      propThreadId: this.threadId,
+      propProjectId: this.projectId,
       cwd: this.targetCwd(),
       repoLabel: this.targetName(),
       action,
@@ -416,25 +432,47 @@ export struct GitPanel {
     const ctx: FrozenGitActionContext = isFrozen
       ? target
       : this.freezeActionContext(target, this.targetStatus());
-    const connection = isFrozen && expectedConnection !== undefined ? expectedConnection : this.connection;
+    const connection = isFrozen && ctx.connectionRef !== undefined
+      ? ctx.connectionRef
+      : (isFrozen && expectedConnection !== undefined ? expectedConnection : this.connection);
     if (!connection || !ctx.cwd) return;
 
     if (isFrozen) {
-      const currentEnvId = this.connection ? this.connection.currentEnvironmentId() : '';
+      const liveConn = this.connection;
+      const currentGeneration = liveConn && typeof liveConn.generationValue === 'function' ? liveConn.generationValue() : -1;
+      const currentEnvId = liveConn ? liveConn.currentEnvironmentId() : '';
+      const currentThreadId = liveConn && liveConn.thread ? liveConn.thread.threadId : '';
+      const currentProject = liveConn && typeof liveConn.threadProject === 'function' ? liveConn.threadProject() : undefined;
+      const currentProjectId = currentProject ? currentProject.id : '';
       const currentActiveRepoKey = this.activeRepo ? this.activeRepo.key : '';
-      const connectionChanged = expectedConnection !== undefined
-        ? this.connection !== expectedConnection
-        : !this.connection;
+      const connectionChanged = ctx.connectionRef !== undefined
+        ? liveConn !== ctx.connectionRef
+        : (expectedConnection !== undefined ? liveConn !== expectedConnection : !liveConn);
+      const generationChanged = ctx.generation >= 0 && currentGeneration !== ctx.generation;
       const envChanged = currentEnvId !== ctx.environmentId;
+      const threadChanged = currentThreadId !== ctx.threadId ||
+        (ctx.propThreadId !== undefined && this.threadId !== ctx.propThreadId);
+      const projectChanged = currentProjectId !== ctx.projectId ||
+        (ctx.propProjectId !== undefined && this.projectId !== ctx.propProjectId);
       const rootCwdChanged = expectedRootCwd !== undefined && this.cwd !== expectedRootCwd;
       const targetCwdChanged = this.targetCwd() !== ctx.cwd;
       const activeRepoChanged = expectedActiveRepoKey !== undefined && currentActiveRepoKey !== expectedActiveRepoKey;
-      if (connectionChanged || envChanged || rootCwdChanged || targetCwdChanged || activeRepoChanged) {
-        this.error = '当前环境或工作区已变化，已取消本次 Git 操作，请核对目标仓库后重试。';
+      if (connectionChanged || generationChanged || envChanged || threadChanged || projectChanged ||
+        rootCwdChanged || targetCwdChanged || activeRepoChanged) {
+        this.error = '连接已重连或目标会话/项目已变更，请重新确认';
         this.notice = '';
         return;
       }
     }
+
+    const isSameGeneration = (): boolean => {
+      if (this.connection !== connection) return false;
+      if (ctx.generation >= 0 && typeof connection.generationValue === 'function' &&
+        connection.generationValue() !== ctx.generation) {
+        return false;
+      }
+      return true;
+    };
 
     const submittedKey = gitCommitDraftKey(ctx.environmentId, ctx.cwd);
     const submittedMessage = ctx.commitMessage;
@@ -442,16 +480,16 @@ export struct GitPanel {
     this.busy = true; this.error = ''; this.notice = '正在执行 ' + ctx.action + '…';
     try {
       const value = record(await connection.gitAction(ctx.cwd, ctx.action, submittedMessage, ctx.featureBranch,
-        [], (label: string) => { if (this.connection === connection) { this.notice = label; } },
+        [], (label: string) => { if (isSameGeneration()) { this.notice = label; } },
         ctx.expectedBranch));
-      if (this.connection === connection) {
+      if (isSameGeneration()) {
         this.notice = this.result(value);
       }
       if (shouldClearCommitMessage(ctx.action, value)) {
         if (submittedKey && retainedCommitMessages.get(submittedKey) === submittedMessage) {
           retainedCommitMessages.delete(submittedKey);
         }
-        if (this.connection === connection &&
+        if (isSameGeneration() &&
           this.commitDraftKeyFor(this.targetCwd()) === submittedKey &&
           this.commitMessage === submittedMessage) {
           this.commitMessage = '';
@@ -459,12 +497,12 @@ export struct GitPanel {
       }
       try {
         const refreshed = await connection.refreshVcs(ctx.cwd);
-        if (this.connection === connection) {
+        if (isSameGeneration()) {
           this.applyRefreshedStatus(ctx.cwd, refreshed);
         }
       } catch (_) {}
     } catch (reason) {
-      if (this.connection === connection) {
+      if (isSameGeneration()) {
         this.error = 'Git 操作失败：' + (reason as Error).message + '。不会自动重试，请核对仓库状态。';
         this.notice = '';
       }
@@ -536,14 +574,37 @@ export struct GitPanel {
     } finally { if (showBusy) this.busy = false; }
   }
 
-  private confirmCheckout(ref: RefView, expectedConnection?: T3Client, expectedCwd?: string): void {
+  private confirmCheckout(
+    ref: RefView,
+    expectedConnection?: T3Client,
+    expectedCwd?: string,
+    expectedGeneration?: number,
+    expectedEnvironmentId?: string,
+    expectedThreadId?: string,
+    expectedProjectId?: string,
+    expectedPropThreadId?: string,
+    expectedPropProjectId?: string
+  ): void {
     if (this.busy) return;
     const connection = expectedConnection !== undefined ? expectedConnection : this.connection;
     const cwd = expectedCwd !== undefined ? expectedCwd : this.targetCwd();
     if (!connection || !cwd) return;
-    if ((expectedConnection !== undefined && this.connection !== expectedConnection) ||
-      (expectedCwd !== undefined && this.targetCwd() !== expectedCwd)) {
-      this.error = '当前环境或工作区已变化，已取消切换分支，请核对目标仓库后重试。';
+    const liveConn = this.connection;
+    const currentGeneration = liveConn && typeof liveConn.generationValue === 'function' ? liveConn.generationValue() : -1;
+    const currentEnvId = liveConn ? liveConn.currentEnvironmentId() : '';
+    const currentThreadId = liveConn && liveConn.thread ? liveConn.thread.threadId : '';
+    const currentProject = liveConn && typeof liveConn.threadProject === 'function' ? liveConn.threadProject() : undefined;
+    const currentProjectId = currentProject ? currentProject.id : '';
+    const connectionChanged = expectedConnection !== undefined && liveConn !== expectedConnection;
+    const generationChanged = expectedGeneration !== undefined && expectedGeneration >= 0 && currentGeneration !== expectedGeneration;
+    const envChanged = expectedEnvironmentId !== undefined && currentEnvId !== expectedEnvironmentId;
+    const threadChanged = (expectedThreadId !== undefined && currentThreadId !== expectedThreadId) ||
+      (expectedPropThreadId !== undefined && this.threadId !== expectedPropThreadId);
+    const projectChanged = (expectedProjectId !== undefined && currentProjectId !== expectedProjectId) ||
+      (expectedPropProjectId !== undefined && this.projectId !== expectedPropProjectId);
+    const cwdChanged = expectedCwd !== undefined && this.targetCwd() !== expectedCwd;
+    if (connectionChanged || generationChanged || envChanged || threadChanged || projectChanged || cwdChanged) {
+      this.error = '连接已重连或目标会话/项目已变更，请重新确认';
       this.notice = '';
       return;
     }
@@ -551,6 +612,10 @@ export struct GitPanel {
     void connection.checkoutRef(cwd, ref.name)
       .then(() => {
         if (this.connection !== connection) return;
+        if (expectedGeneration !== undefined && expectedGeneration >= 0 &&
+          typeof connection.generationValue === 'function' && connection.generationValue() !== expectedGeneration) {
+          return;
+        }
         this.notice = '已切换到 ' + ref.name;
         this.view = 'overview';
         void this.loadRefs();
@@ -558,6 +623,10 @@ export struct GitPanel {
       })
       .catch((reason: Error) => {
         if (this.connection !== connection) return;
+        if (expectedGeneration !== undefined && expectedGeneration >= 0 &&
+          typeof connection.generationValue === 'function' && connection.generationValue() !== expectedGeneration) {
+          return;
+        }
         this.error = '切换分支失败：' + reason.message + '。不会自动重试。';
         this.notice = '';
       })
@@ -946,6 +1015,15 @@ export struct GitPanel {
               .onClick(() => {
                 if (ref.current || this.busy) return;
                 const frozenConnection = this.connection;
+                const frozenGeneration = frozenConnection && typeof frozenConnection.generationValue === 'function'
+                  ? frozenConnection.generationValue() : -1;
+                const frozenEnvId = frozenConnection ? frozenConnection.currentEnvironmentId() : '';
+                const frozenThreadId = frozenConnection && frozenConnection.thread ? frozenConnection.thread.threadId : '';
+                const frozenProject = frozenConnection && typeof frozenConnection.threadProject === 'function'
+                  ? frozenConnection.threadProject() : undefined;
+                const frozenProjectId = frozenProject ? frozenProject.id : '';
+                const frozenPropThreadId = this.threadId;
+                const frozenPropProjectId = this.projectId;
                 const frozenCwd = this.targetCwd();
                 const frozenRepoLabel = this.targetName();
                 AlertDialog.show({
@@ -953,7 +1031,22 @@ export struct GitPanel {
                   message: (this.isMultiRepo() ? '仓库：' + frozenRepoLabel + '\n' : '') +
                     ref.name + (ref.worktreePath ? '\n该分支已在其他工作树占用' : ''),
                   primaryButton: { value: '取消', action: () => {} },
-                  secondaryButton: { value: '切换', action: () => { this.confirmCheckout(ref, frozenConnection, frozenCwd); } }
+                  secondaryButton: {
+                    value: '切换',
+                    action: () => {
+                      this.confirmCheckout(
+                        ref,
+                        frozenConnection,
+                        frozenCwd,
+                        frozenGeneration,
+                        frozenEnvId,
+                        frozenThreadId,
+                        frozenProjectId,
+                        frozenPropThreadId,
+                        frozenPropProjectId
+                      );
+                    }
+                  }
                 });
               })
           }

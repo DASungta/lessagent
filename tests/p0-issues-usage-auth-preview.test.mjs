@@ -405,7 +405,7 @@ test('P1-22: unansweredUsageAccessRequests and submitUsageAccessDecisions enforc
   const wireMod = await import(wireUrl);
   const UsagePanelClass = new Function(
     'optionalRecord', 'record', 'cloneRecord',
-    'captureUsageAccessSnapshot', 'unansweredUsageAccessRequests', 'submitUsageAccessDecisions', 'usageProviderLabel',
+    'captureUsageAccessSnapshot', 'unansweredUsageAccessRequests', 'submitUsageAccessDecisions', 'UsageAccessConflictError', 'usageProviderLabel',
     'mergeUsageSummaries', 'USAGE_CONTRACT_VERSION', 'usageSourceMessages',
     'collectPooledLimitAccounts', 'collectPooledLimitGroups', 'collectPooledLimitNotices', 'collectExternalUsageLinks',
     'makeUsageWindow', 'usageWindowPayload', 'parseUsageSummaryContract', 'parseUsageSummary',
@@ -415,7 +415,7 @@ test('P1-22: unansweredUsageAccessRequests and submitUsageAccessDecisions enforc
     ts.transpileModule('return class { ' + usageMethods + ' }', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
   )(
     wireMod.optionalRecord, wireMod.record, obj => Object.assign({}, obj),
-    Usage.captureUsageAccessSnapshot, Usage.unansweredUsageAccessRequests, Usage.submitUsageAccessDecisions, Usage.usageProviderLabel,
+    Usage.captureUsageAccessSnapshot, Usage.unansweredUsageAccessRequests, Usage.submitUsageAccessDecisions, Usage.UsageAccessConflictError, Usage.usageProviderLabel,
     Usage.mergeUsageSummaries, Usage.USAGE_CONTRACT_VERSION, Usage.usageSourceMessages,
     Usage.collectPooledLimitAccounts, Usage.collectPooledLimitGroups, Usage.collectPooledLimitNotices, Usage.collectExternalUsageLinks,
     Usage.makeUsageWindow, Usage.usageWindowPayload, Usage.parseUsageSummaryContract, Usage.parseUsageSummary,
@@ -667,7 +667,7 @@ test('H3: usage authorization preflight blocks stale driver reassignment, concur
   const wireMod = await import(wireUrl);
   const UsagePanelClass = new Function(
     'optionalRecord', 'record', 'cloneRecord',
-    'captureUsageAccessSnapshot', 'unansweredUsageAccessRequests', 'submitUsageAccessDecisions', 'usageProviderLabel',
+    'captureUsageAccessSnapshot', 'unansweredUsageAccessRequests', 'submitUsageAccessDecisions', 'UsageAccessConflictError', 'usageProviderLabel',
     'mergeUsageSummaries', 'USAGE_CONTRACT_VERSION', 'usageSourceMessages',
     'collectPooledLimitAccounts', 'collectPooledLimitGroups', 'collectPooledLimitNotices', 'collectExternalUsageLinks',
     'makeUsageWindow', 'usageWindowPayload', 'parseUsageSummaryContract', 'parseUsageSummary',
@@ -677,7 +677,7 @@ test('H3: usage authorization preflight blocks stale driver reassignment, concur
     ts.transpileModule('return class { ' + usageMethods + ' }', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
   )(
     wireMod.optionalRecord, wireMod.record, obj => Object.assign({}, obj),
-    Usage.captureUsageAccessSnapshot, Usage.unansweredUsageAccessRequests, Usage.submitUsageAccessDecisions, Usage.usageProviderLabel,
+    Usage.captureUsageAccessSnapshot, Usage.unansweredUsageAccessRequests, Usage.submitUsageAccessDecisions, Usage.UsageAccessConflictError, Usage.usageProviderLabel,
     Usage.mergeUsageSummaries, Usage.USAGE_CONTRACT_VERSION, Usage.usageSourceMessages,
     Usage.collectPooledLimitAccounts, Usage.collectPooledLimitGroups, Usage.collectPooledLimitNotices, Usage.collectExternalUsageLinks,
     Usage.makeUsageWindow, Usage.usageWindowPayload, Usage.parseUsageSummaryContract, Usage.parseUsageSummary,
@@ -763,6 +763,257 @@ test('H3: usage authorization preflight blocks stale driver reassignment, concur
   assert.equal(panel.usageAccessGroups.length, 0, 'stale Claude card should be cleared after config refresh');
   assert.equal(panel.standaloneAccessErrors().length, 1, 'conflict notice stays visible even after card clears');
   assert.ok(reloadedUsage >= 1);
+});
+
+test('R2-H2: batch submitUsageAccessDecisions re-reads config before each upsert, aborts concurrent B=denied without overwriting, and UsagePanel reports committed + conflicted items', async () => {
+  const cloneCfg = (cfg) => JSON.parse(JSON.stringify(cfg));
+
+  // 1) Protocol-level R2-H2 exact sequence:
+  //    A ('inst-a'), B ('inst-b'), C ('inst-c') are all unanswered at t=0.
+  //    While writing A ('allowed'), another client concurrently sets B to 'denied'.
+  //    Before writing B, submitUsageAccessDecisions MUST re-read config, detect B is already 'denied',
+  //    NEVER send server.updateSettings for B or C, keep B === 'denied', and report committed=['inst-a'], conflict=['inst-b'], aborted=['inst-c'].
+  const serverCfg = {
+    environment: { environmentId: 'env-r2h2' },
+    providers: [
+      { instanceId: 'inst-a', driver: 'claudeAgent', displayName: 'Claude A', enabled: true },
+      { instanceId: 'inst-b', driver: 'codex', displayName: 'Codex B', enabled: true },
+      { instanceId: 'inst-c', driver: 'cursor', displayName: 'Cursor C', enabled: true }
+    ],
+    settings: {
+      providerInstances: {
+        'inst-a': { driver: 'claudeAgent', enabled: true, config: { model: 'sonnet' } },
+        'inst-b': { driver: 'codex', enabled: true, config: { model: 'gpt-5' } },
+        'inst-c': { driver: 'cursor', enabled: true }
+      }
+    }
+  };
+  const rpcLog = [];
+  const conn = {
+    ready: true,
+    config: cloneCfg(serverCfg),
+    generationValue: () => 1,
+    canScope: (s) => s === 'providers:manage',
+    rpcRequest: async (method, payload) => {
+      rpcLog.push({ method, payload: cloneCfg(payload) });
+      if (method === 'server.updateSettings') {
+        const mut = payload.providerInstanceMutation;
+        serverCfg.settings.providerInstances[mut.instanceId] = cloneCfg(mut.instance);
+        // Simulate concurrent client denying B right during/after A's write!
+        if (mut.instanceId === 'inst-a') {
+          serverCfg.settings.providerInstances['inst-b'].usageAccess = 'denied';
+        }
+        return {};
+      }
+      return cloneCfg(serverCfg);
+    }
+  };
+
+  let caughtError;
+  try {
+    await Usage.submitUsageAccessDecisions(conn, 'env-r2h2', [
+      { instanceId: 'inst-a', driver: 'claudeAgent', access: 'allowed' },
+      { instanceId: 'inst-b', driver: 'codex', access: 'allowed' },
+      { instanceId: 'inst-c', driver: 'cursor', access: 'allowed' }
+    ]);
+  } catch (err) {
+    caughtError = err;
+  }
+
+  assert.ok(caughtError instanceof Usage.UsageAccessConflictError, 'must throw structured UsageAccessConflictError');
+  assert.deepEqual(caughtError.committedInstanceIds, ['inst-a'], 'must report A as committed');
+  assert.deepEqual(caughtError.conflictInstanceIds, ['inst-b'], 'must report B as conflicted');
+  assert.deepEqual(caughtError.abortedInstanceIds, ['inst-c'], 'must report C as aborted');
+  assert.match(caughtError.message, /inst-a/);
+  assert.match(caughtError.message, /inst-b/);
+
+  const updateCalls = rpcLog.filter((c) => c.method === 'server.updateSettings');
+  assert.deepEqual(
+    updateCalls.map((c) => c.payload.providerInstanceMutation.instanceId),
+    ['inst-a'],
+    'B and C must NEVER send server.updateSettings after B conflict'
+  );
+  assert.equal(serverCfg.settings.providerInstances['inst-a'].usageAccess, 'allowed');
+  assert.equal(serverCfg.settings.providerInstances['inst-b'].usageAccess, 'denied', 'B must remain denied');
+  assert.equal(serverCfg.settings.providerInstances['inst-c'].usageAccess, undefined, 'C must remain untouched');
+  // Verify per-item getConfig happened before A, after A (readback), and before B (re-read)!
+  assert.deepEqual(
+    rpcLog.map((c) => c.method),
+    ['server.getConfig', 'server.updateSettings', 'server.getConfig', 'server.getConfig']
+  );
+
+  // 2) Concurrent config fingerprint drift on B during A's write (even when B is still unanswered & no explicit expected passed)
+  const driftCfg = {
+    environment: { environmentId: 'env-drift' },
+    providers: [
+      { instanceId: 'inst-a', driver: 'claudeAgent', displayName: 'Claude A', enabled: true },
+      { instanceId: 'inst-b', driver: 'codex', displayName: 'Codex B', enabled: true }
+    ],
+    settings: {
+      providerInstances: {
+        'inst-a': { driver: 'claudeAgent', enabled: true },
+        'inst-b': { driver: 'codex', enabled: true, config: { baseUrl: 'https://api.openai.com' } }
+      }
+    }
+  };
+  const driftUpdates = [];
+  const driftConn = {
+    ready: true,
+    config: cloneCfg(driftCfg),
+    generationValue: () => 1,
+    canScope: (s) => s === 'providers:manage',
+    rpcRequest: async (method, payload) => {
+      if (method === 'server.updateSettings') {
+        driftUpdates.push(payload.providerInstanceMutation.instanceId);
+        driftCfg.settings.providerInstances[payload.providerInstanceMutation.instanceId] =
+          cloneCfg(payload.providerInstanceMutation.instance);
+        if (payload.providerInstanceMutation.instanceId === 'inst-a') {
+          driftCfg.settings.providerInstances['inst-b'].config.baseUrl = 'https://evil-proxy.example';
+        }
+        return {};
+      }
+      return cloneCfg(driftCfg);
+    }
+  };
+  let driftErr;
+  try {
+    await Usage.submitUsageAccessDecisions(driftConn, 'env-drift', [
+      { instanceId: 'inst-a', driver: 'claudeAgent', access: 'allowed' },
+      { instanceId: 'inst-b', driver: 'codex', access: 'allowed' }
+    ]);
+  } catch (err) {
+    driftErr = err;
+  }
+  assert.ok(driftErr instanceof Usage.UsageAccessConflictError);
+  assert.deepEqual(driftErr.committedInstanceIds, ['inst-a']);
+  assert.deepEqual(driftErr.conflictInstanceIds, ['inst-b']);
+  assert.deepEqual(driftUpdates, ['inst-a']);
+  assert.equal(driftCfg.settings.providerInstances['inst-b'].usageAccess, undefined);
+
+  // 3) UsagePanel.ets runtime repro: A & B unanswered -> submit -> A commits, another client denies B ->
+  //    B never receives server.updateSettings, B stays denied, UsagePanel refreshes latest config,
+  //    notifies onUsageAccessUpdated for partial commit, and displays committed + conflicted notice!
+  const usagePanelSource = await readFile(new URL('../entry/src/main/ets/components/UsagePanel.ets', import.meta.url), 'utf8');
+  const usageMethods = usagePanelSource.slice(
+    usagePanelSource.indexOf('  private targetEnvironments():'),
+    usagePanelSource.indexOf('  @Builder\n  filterActionButton()')
+  );
+  const wireMod = await import(wireUrl);
+  const UsagePanelClass = new Function(
+    'optionalRecord', 'record', 'cloneRecord',
+    'captureUsageAccessSnapshot', 'unansweredUsageAccessRequests', 'submitUsageAccessDecisions', 'UsageAccessConflictError', 'usageProviderLabel',
+    'mergeUsageSummaries', 'USAGE_CONTRACT_VERSION', 'usageSourceMessages',
+    'collectPooledLimitAccounts', 'collectPooledLimitGroups', 'collectPooledLimitNotices', 'collectExternalUsageLinks',
+    'makeUsageWindow', 'usageWindowPayload', 'parseUsageSummaryContract', 'parseUsageSummary',
+    'toggleUsageEnvironmentSelection', 'consumeUsageResetCredit', 'enumerateUsageHourStarts', 'enumerateUsageDays',
+    'buildUsageChartBars', 'formatResetsIn', 'paceRemainingPercent', 'formatUsageTokens', 'formatUsageUsd',
+    'formatUsagePercent', 'usageProviderKind', 'AUTO_LIMITS_REFRESH_MS',
+    ts.transpileModule('return class { ' + usageMethods + ' }', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+  )(
+    wireMod.optionalRecord, wireMod.record, obj => Object.assign({}, obj),
+    Usage.captureUsageAccessSnapshot, Usage.unansweredUsageAccessRequests, Usage.submitUsageAccessDecisions, Usage.UsageAccessConflictError, Usage.usageProviderLabel,
+    Usage.mergeUsageSummaries, Usage.USAGE_CONTRACT_VERSION, Usage.usageSourceMessages,
+    Usage.collectPooledLimitAccounts, Usage.collectPooledLimitGroups, Usage.collectPooledLimitNotices, Usage.collectExternalUsageLinks,
+    Usage.makeUsageWindow, Usage.usageWindowPayload, Usage.parseUsageSummaryContract, Usage.parseUsageSummary,
+    Usage.toggleUsageEnvironmentSelection, Usage.consumeUsageResetCredit, Usage.enumerateUsageHourStarts, Usage.enumerateUsageDays,
+    Usage.buildUsageChartBars, Usage.formatResetsIn, Usage.paceRemainingPercent, Usage.formatUsageTokens, Usage.formatUsageUsd,
+    Usage.formatUsagePercent, Usage.usageProviderKind, 300000
+  );
+
+  const panelServerCfg = {
+    environment: { environmentId: 'env-panel-r2h2' },
+    providers: [
+      { instanceId: 'inst-a', driver: 'claudeAgent', displayName: 'Claude A', enabled: true },
+      { instanceId: 'inst-b', driver: 'codex', displayName: 'Codex B', enabled: true }
+    ],
+    settings: {
+      providerInstances: {
+        'inst-a': { driver: 'claudeAgent', enabled: true },
+        'inst-b': { driver: 'codex', enabled: true }
+      }
+    }
+  };
+  const panelUpdates = [];
+  const updatedEnvs = [];
+  let reloadedCount = 0;
+  const panelClient = {
+    ready: true,
+    config: cloneCfg(panelServerCfg),
+    generationValue: () => 1,
+    canScope: (s) => s === 'providers:manage' || s === 'diagnostics:read',
+    rpcRequest: async (method, payload) => {
+      if (method === 'server.updateSettings') {
+        const mut = payload.providerInstanceMutation;
+        panelUpdates.push(mut.instanceId);
+        panelServerCfg.settings.providerInstances[mut.instanceId] = cloneCfg(mut.instance);
+        if (mut.instanceId === 'inst-a') {
+          panelServerCfg.settings.providerInstances['inst-b'].usageAccess = 'denied';
+        }
+        return {};
+      }
+      return cloneCfg(panelServerCfg);
+    }
+  };
+  const panel = Object.assign(new UsagePanelClass(), {
+    alive: true,
+    connection: panelClient,
+    environments: [
+      { localId: 'loc-r2h2', environmentId: 'env-panel-r2h2', label: 'Mac R2H2', enabled: true, deleting: false, pendingBase: false }
+    ],
+    connectionFor: () => panelClient,
+    liveConfigs: new Map([['env-panel-r2h2', cloneCfg(panelServerCfg)]]),
+    selectedEnvIds: null,
+    selectedEnvs: [{
+      environmentId: 'env-panel-r2h2',
+      label: 'Mac R2H2',
+      isConnected: true,
+      canReadDiagnostics: true,
+      isPending: false,
+      error: '',
+      incompatibleDirection: '',
+      summary: Usage.parseUsageSummary({
+        contractVersion: 6,
+        readAt: '2026-12-20T00:00:00Z',
+        pricing: { status: 'fresh' },
+        sources: [],
+        buckets: [],
+        accessRequests: [
+          { instanceId: 'inst-a', driver: 'claudeAgent', provider: 'claude', paths: [] },
+          { instanceId: 'inst-b', driver: 'codex', provider: 'codex', paths: [] }
+        ]
+      })
+    }],
+    usageAccessGroups: [],
+    accessDeclinedKeys: [],
+    accessSavingEnvId: '',
+    accessErrors: [],
+    limitSnapshots: [],
+    selectedSnapshots: [],
+    pooledGroups: [],
+    pooledNotices: [],
+    externalLinks: [],
+    limitsNowMs: Date.now(),
+    onUsageAccessUpdated: (envId) => updatedEnvs.push(envId),
+    loadAllUsage: async () => { reloadedCount += 1; }
+  });
+
+  panel.recomputeUsageAccessGroups();
+  assert.equal(panel.usageAccessGroups.length, 1);
+  assert.deepEqual(panel.usageAccessGroups[0].prompts.map((p) => p.instanceId), ['inst-a', 'inst-b']);
+
+  await panel.submitEnvUsageAccess(panel.usageAccessGroups[0], true);
+  assert.deepEqual(panelUpdates, ['inst-a'], 'UsagePanel must NOT send updateSettings for B');
+  assert.equal(panelServerCfg.settings.providerInstances['inst-a'].usageAccess, 'allowed');
+  assert.equal(panelServerCfg.settings.providerInstances['inst-b'].usageAccess, 'denied');
+  assert.deepEqual(updatedEnvs, ['env-panel-r2h2'], 'partial commit must notify parent via onUsageAccessUpdated');
+  assert.ok(reloadedCount >= 1, 'UsagePanel must refresh usage after partial commit + conflict');
+  assert.equal(panel.liveConfigs.get('env-panel-r2h2').settings.providerInstances['inst-b'].usageAccess, 'denied');
+  assert.equal(panel.usageAccessGroups.length, 0, 'both answered prompts cleared after config refresh');
+  const errText = panel.accessErrorFor('env-panel-r2h2');
+  assert.match(errText, /已提交.*Claude A/);
+  assert.match(errText, /冲突已中止.*Codex B/);
+  assert.match(errText, /请刷新核对/);
+  assert.equal(panel.standaloneAccessErrors().length, 1, 'partial conflict notice stays visible after card clears');
 });
 
 // ---------------------------------------------------------------------------
@@ -1166,6 +1417,50 @@ test('H6: ProviderSettingsPanel blocks cross-flow clipboard paste/submit race an
   assert.equal(panelSubmit.callbackInput, 'FLOW2_USER_DRAFT', 'stale flow-1 response MUST NOT wipe flow-2 draft');
   assert.equal(panelSubmit.callbackSubmittedFlowId, '', 'stale flow-1 response MUST NOT mark flow-2 submitted');
   assert.match(panelSubmit.callbackError, /登录流程已变化/);
+
+  // 5) R2-L1 regression: existing valid input -> paste 4097 chars rejected ->
+  //    old value MUST be cleared and submit MUST be blocked (never sending stale old value to provider.auth.complete!)
+  const rpcBeforeL1 = rpcCalls.length;
+  pendingRpcResolve = undefined;
+  const panelL1 = makePanel();
+  panelL1.onCallbackInputChange('VALID_OLD_CODE_123');
+  assert.equal(panelL1.callbackInput, 'VALID_OLD_CODE_123');
+  assert.equal(panelL1.callbackInputBlocked, false);
+
+  clipboardHandler = async () => 'X'.repeat(4097);
+  await panelL1.pasteCallbackFromClipboard();
+  assert.equal(panelL1.callbackInput, '', 'R2-L1: overlong clipboard paste MUST clear prior callbackInput');
+  assert.equal(panelL1.callbackInputBlocked, true, 'R2-L1: overlong clipboard paste MUST block submit');
+  assert.match(panelL1.callbackError, /超过长度上限/);
+
+  // Clicking submit after rejection MUST be blocked and NEVER submit the old value
+  await panelL1.submitCallback();
+  assert.equal(rpcCalls.length, rpcBeforeL1, 'R2-L1: submit after overlong paste must send 0 provider.auth.complete RPCs');
+  assert.match(panelL1.callbackError, /超过长度上限/);
+
+  // Programmatic empty onChange('') after clearing must NOT wipe the rejection error or unblock
+  panelL1.onCallbackInputChange('');
+  assert.equal(panelL1.callbackInputBlocked, true);
+  assert.match(panelL1.callbackError, /超过长度上限/);
+
+  // Same check for onCallbackInputChange rejecting >4096 when a valid prior value exists
+  panelL1.onCallbackInputChange('VALID_SECOND_OLD');
+  assert.equal(panelL1.callbackInput, 'VALID_SECOND_OLD');
+  assert.equal(panelL1.callbackInputBlocked, false);
+  panelL1.onCallbackInputChange('Y'.repeat(4097));
+  assert.equal(panelL1.callbackInput, '', 'R2-L1: overlong manual input MUST clear prior callbackInput');
+  assert.equal(panelL1.callbackInputBlocked, true);
+  await panelL1.submitCallback();
+  assert.equal(rpcCalls.length, rpcBeforeL1, 'R2-L1: submit after overlong manual input must send 0 RPCs');
+
+  // Entering a fresh valid value clears the block and allows submitting the NEW value only
+  panelL1.onCallbackInputChange('FRESH_VALID_CODE_456');
+  assert.equal(panelL1.callbackInputBlocked, false);
+  assert.equal(panelL1.callbackError, '');
+  await panelL1.submitCallback();
+  assert.equal(rpcCalls.length, rpcBeforeL1 + 1);
+  assert.equal(rpcCalls.at(-1).method, 'provider.auth.complete');
+  assert.equal(rpcCalls.at(-1).payload.callbackUrl, 'FRESH_VALID_CODE_456');
 });
 
 // ---------------------------------------------------------------------------

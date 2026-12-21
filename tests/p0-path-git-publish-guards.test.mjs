@@ -6,6 +6,7 @@ import {
   data,
   filesUrl,
   projectsUrl,
+  r4Url,
   r5Url,
   threadRepositoriesUrl
 } from './load-core.mjs';
@@ -13,6 +14,7 @@ import {
 const Files = await import(filesUrl);
 const Projects = await import(projectsUrl);
 const TR = await import(threadRepositoriesUrl);
+const R4 = await import(r4Url);
 const R5 = await import(r5Url);
 
 // ---------------------------------------------------------------------------
@@ -560,7 +562,7 @@ test('P0-05 GitPanel.ets: freezes action context before confirm dialog, passes e
   dialogs[0].secondaryButton.action();
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(gitActionCalls.length, 1, 'must NOT call gitAction after connection switch');
-  assert.match(panel.error, /环境或工作区已变化/);
+  assert.equal(panel.error, '连接已重连或目标会话/项目已变更，请重新确认');
 
   // Case 3: Switching cwd while dialog is open MUST refuse execution
   dialogs.length = 0;
@@ -575,7 +577,7 @@ test('P0-05 GitPanel.ets: freezes action context before confirm dialog, passes e
   dialogs[0].secondaryButton.action();
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(gitActionCalls.length, 1, 'must NOT call gitAction after cwd switch');
-  assert.match(panel.error, /环境或工作区已变化/);
+  assert.equal(panel.error, '连接已重连或目标会话/项目已变更，请重新确认');
 
   // Case 4: Multi-repo confirm dialog freezes sub-repo cwd & expectedBranch; switching activeRepo aborts
   dialogs.length = 0;
@@ -595,7 +597,7 @@ test('P0-05 GitPanel.ets: freezes action context before confirm dialog, passes e
   dialogs[0].secondaryButton.action();
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(gitActionCalls.length, 1, 'must NOT call gitAction after activeRepo switch');
-  assert.match(panel.error, /环境或工作区已变化/);
+  assert.equal(panel.error, '连接已重连或目标会话/项目已变更，请重新确认');
 
   // Case 5: Detached HEAD sends expectedBranch === ''
   dialogs.length = 0;
@@ -611,6 +613,304 @@ test('P0-05 GitPanel.ets: freezes action context before confirm dialog, passes e
   assert.equal(gitActionCalls[1].cwd, '/work/detached');
 
   delete globalThis.__gitPanelDialogs;
+});
+
+test('R2-M7 GitPanel.ets: blocks gitAction with zero calls when connection generation reconnects or threadId/projectId drifts during confirm dialog', async () => {
+  const { GitPanelHarness, dialogs } = await createGitPanelHarness();
+
+  let gen = 5;
+  let liveThreadId = 'thr-1';
+  let liveProjectId = 'proj-1';
+  const gitActionCalls = [];
+  const checkoutCalls = [];
+  const conn = {
+    ready: true,
+    generationValue: () => gen,
+    currentEnvironmentId: () => 'env-1',
+    get thread() { return liveThreadId ? { threadId: liveThreadId } : undefined; },
+    threadProject: () => (liveProjectId ? { id: liveProjectId } : undefined),
+    canReadFiles: () => false,
+    watchVcsStatus: () => () => {},
+    stopRpcStream: () => {},
+    refreshVcs: async () => ({ ...R5.emptyVcs(), isRepo: true, refName: 'main', hasPrimaryRemote: true, isDefaultRef: true }),
+    gitAction: async (cwd, action, commitMessage, featureBranch, filePaths, onProgress, expectedBranch) => {
+      gitActionCalls.push({ cwd, action, commitMessage, featureBranch, expectedBranch });
+      return { commit: { status: 'created' }, push: { status: 'pushed' } };
+    },
+    checkoutRef: async (cwd, refName) => {
+      checkoutCalls.push({ cwd, refName });
+    }
+  };
+
+  const makeDefaultBranchPanel = () => {
+    const panel = new GitPanelHarness();
+    panel.connection = conn;
+    panel.cwd = '/work/repo';
+    panel.threadId = 'thr-1';
+    panel.projectId = 'proj-1';
+    panel.status = {
+      ...R5.emptyVcs(),
+      isRepo: true,
+      refName: 'main',
+      hasPrimaryRemote: true,
+      isDefaultRef: true,
+      hasWorkingTreeChanges: true
+    };
+    panel.commitMessage = 'release commit';
+    return panel;
+  };
+
+  // Case 1: Same T3Client instance reconnects (generation 5 -> 6) while default-branch dialog is open -> ZERO gitAction calls
+  {
+    dialogs.length = 0;
+    gen = 5;
+    liveThreadId = 'thr-1';
+    liveProjectId = 'proj-1';
+    const panel = makeDefaultBranchPanel();
+    await panel.run('push');
+    assert.equal(dialogs.length, 1);
+
+    gen = 6;
+    dialogs[0].secondaryButton.action();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(gitActionCalls.length, 0, 'must NOT call gitAction after client reconnect (generation bump)');
+    assert.equal(panel.error, '连接已重连或目标会话/项目已变更，请重新确认');
+  }
+
+  // Case 2: Client threadId drifts (thr-1 -> thr-2) while dialog is open -> ZERO gitAction calls
+  {
+    dialogs.length = 0;
+    gen = 6;
+    liveThreadId = 'thr-1';
+    liveProjectId = 'proj-1';
+    const panel = makeDefaultBranchPanel();
+    await panel.run('commit_push');
+    assert.equal(dialogs.length, 1);
+
+    liveThreadId = 'thr-2';
+    dialogs[0].secondaryButton.action();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(gitActionCalls.length, 0, 'must NOT call gitAction after client threadId drift');
+    assert.equal(panel.error, '连接已重连或目标会话/项目已变更，请重新确认');
+  }
+
+  // Case 3: Client projectId drifts (proj-1 -> proj-2) while dialog is open -> ZERO gitAction calls
+  {
+    dialogs.length = 0;
+    gen = 6;
+    liveThreadId = 'thr-1';
+    liveProjectId = 'proj-1';
+    const panel = makeDefaultBranchPanel();
+    await panel.run('push');
+    assert.equal(dialogs.length, 1);
+
+    liveProjectId = 'proj-2';
+    dialogs[0].secondaryButton.action();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(gitActionCalls.length, 0, 'must NOT call gitAction after client projectId drift');
+    assert.equal(panel.error, '连接已重连或目标会话/项目已变更，请重新确认');
+  }
+
+  // Case 4: Panel prop threadId / projectId drift also blocks execution
+  {
+    dialogs.length = 0;
+    gen = 6;
+    liveThreadId = 'thr-1';
+    liveProjectId = 'proj-1';
+    const panel = makeDefaultBranchPanel();
+    await panel.run('push');
+    assert.equal(dialogs.length, 1);
+
+    panel.threadId = 'thr-prop-2';
+    dialogs[0].secondaryButton.action();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(gitActionCalls.length, 0, 'must NOT call gitAction after panel.threadId drift');
+    assert.equal(panel.error, '连接已重连或目标会话/项目已变更，请重新确认');
+  }
+
+  // Case 5: confirmCheckout blocks on generation reconnect or threadId/projectId drift
+  {
+    gen = 7;
+    liveThreadId = 'thr-1';
+    liveProjectId = 'proj-1';
+    const panel = makeDefaultBranchPanel();
+    const ref = { name: 'feat/next', isRemote: false, current: false, isDefault: false, worktreePath: '' };
+    gen = 8;
+    panel.confirmCheckout(ref, conn, '/work/repo', 7, 'env-1', 'thr-1', 'proj-1', 'thr-1', 'proj-1');
+    assert.equal(checkoutCalls.length, 0, 'confirmCheckout must block after reconnect');
+    assert.equal(panel.error, '连接已重连或目标会话/项目已变更，请重新确认');
+  }
+
+  // Case 6: No drift -> succeeds and executes gitAction once
+  {
+    dialogs.length = 0;
+    gen = 9;
+    liveThreadId = 'thr-1';
+    liveProjectId = 'proj-1';
+    const panel = makeDefaultBranchPanel();
+    await panel.run('push');
+    assert.equal(dialogs.length, 1);
+    dialogs[0].secondaryButton.action();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(gitActionCalls.length, 1);
+    assert.equal(gitActionCalls[0].expectedBranch, 'main');
+  }
+
+  delete globalThis.__gitPanelDialogs;
+});
+
+test('R2-M9 R4.ts: launchWorkspace, createWorktreeInput, and switchBranchInput preserve Unicode-whitespace Git refs without .trim()', () => {
+  const baseDraft = {
+    version: 1,
+    draftId: 'd-r2m9',
+    localId: 'loc-1',
+    environmentId: 'env-1',
+    projectId: 'proj-1',
+    text: '',
+    modelSelection: { instanceId: 'codex', model: 'gpt-5' },
+    runtimeMode: 'approval-required',
+    interactionMode: 'default',
+    attachments: [],
+    context: [],
+    updatedAt: 1
+  };
+  const unicodeRef = '\u00a0release\u3000';
+  const nbspOnlyRef = '\u00a0';
+  const ref4096 = 'r'.repeat(4096);
+  const ref4097 = 'r'.repeat(4097);
+
+  // Worktree launch preserves Unicode whitespace verbatim (no String.prototype.trim() stripping)
+  assert.deepEqual(
+    R4.launchWorkspace({
+      ...baseDraft,
+      workspace: { mode: 'worktree', branch: unicodeRef, worktreePath: '', startFromOrigin: true }
+    }),
+    { type: 'worktree', baseRef: unicodeRef, startFromOrigin: true }
+  );
+  assert.deepEqual(
+    R4.launchWorkspace({
+      ...baseDraft,
+      workspace: { mode: 'worktree', branch: nbspOnlyRef, worktreePath: '', startFromOrigin: false }
+    }),
+    { type: 'worktree', baseRef: nbspOnlyRef, startFromOrigin: false }
+  );
+  assert.equal(
+    R4.launchWorkspace({
+      ...baseDraft,
+      workspace: { mode: 'worktree', branch: ref4096, worktreePath: '', startFromOrigin: true }
+    }).baseRef,
+    ref4096
+  );
+
+  // ASCII-only whitespace stays treated as empty (throws for git repo, falls back to HEAD for non-git repo)
+  assert.throws(() => R4.launchWorkspace({
+    ...baseDraft,
+    workspace: { mode: 'worktree', branch: '   ', worktreePath: '', startFromOrigin: true }
+  }, true));
+  assert.deepEqual(
+    R4.launchWorkspace({
+      ...baseDraft,
+      workspace: { mode: 'worktree', branch: '   ', worktreePath: '', startFromOrigin: true }
+    }, false),
+    { type: 'worktree', baseRef: 'HEAD', startFromOrigin: true }
+  );
+
+  // Control characters and >4096 refs are rejected
+  assert.throws(() => R4.launchWorkspace({
+    ...baseDraft,
+    workspace: { mode: 'worktree', branch: 'release\nbad', worktreePath: '', startFromOrigin: true }
+  }));
+  assert.throws(() => R4.launchWorkspace({
+    ...baseDraft,
+    workspace: { mode: 'worktree', branch: 'release\x7f', worktreePath: '', startFromOrigin: true }
+  }));
+  assert.throws(() => R4.launchWorkspace({
+    ...baseDraft,
+    workspace: { mode: 'worktree', branch: ref4097, worktreePath: '', startFromOrigin: true }
+  }));
+
+  // root and existing_worktree modes also preserve Unicode whitespace refs (including \u00a0-only ref)
+  assert.deepEqual(
+    R4.launchWorkspace({
+      ...baseDraft,
+      workspace: { mode: 'local', branch: unicodeRef, worktreePath: '', startFromOrigin: false }
+    }),
+    { type: 'root', branch: unicodeRef }
+  );
+  assert.deepEqual(
+    R4.launchWorkspace({
+      ...baseDraft,
+      workspace: { mode: 'local', branch: nbspOnlyRef, worktreePath: '/tmp/wt ', startFromOrigin: false }
+    }),
+    { type: 'existing_worktree', worktreePath: '/tmp/wt ', branch: nbspOnlyRef }
+  );
+
+  // createWorktreeInput and switchBranchInput preserve Unicode whitespace refs and reject control chars / >4096
+  assert.deepEqual(R4.createWorktreeInput('/work/repo ', unicodeRef), {
+    cwd: '/work/repo ',
+    refName: unicodeRef,
+    baseRefName: unicodeRef,
+    path: null
+  });
+  assert.deepEqual(R4.switchBranchInput('/work/repo ', unicodeRef), {
+    cwd: '/work/repo ',
+    refName: unicodeRef
+  });
+  assert.deepEqual(R4.switchBranchInput('/work/repo ', nbspOnlyRef), {
+    cwd: '/work/repo ',
+    refName: nbspOnlyRef
+  });
+  assert.throws(() => R4.createWorktreeInput('/work/repo', '   '));
+  assert.throws(() => R4.createWorktreeInput('/work/repo', 'bad\x7f'));
+  assert.throws(() => R4.createWorktreeInput('/work/repo', ref4097));
+  assert.throws(() => R4.switchBranchInput('/work/repo', 'bad\x00'));
+  assert.throws(() => R4.switchBranchInput('/work/repo', ref4097));
+});
+
+test('R2-M3 MarkdownView.ets: tryLocalFallback forwards source as 4th argument to downloadLocalMedia', async () => {
+  const source = await readFile(
+    new URL('../entry/src/main/ets/components/MarkdownView.ets', import.meta.url),
+    'utf8'
+  );
+  assert.match(
+    source,
+    /downloadLocalMedia:\s*\(\(url:\s*string,\s*kind:\s*string,\s*displayPath:\s*string,\s*source\?:\s*string\)\s*=>\s*Promise<string>\)\s*\|\s*undefined/
+  );
+  const start = source.indexOf('private async tryLocalFallback(remoteUrl: string): Promise<void>');
+  const end = source.indexOf('private handleMediaError(): void', start);
+  assert.ok(start > 0 && end > start, 'expected tryLocalFallback in MarkdownView.ets');
+  const methodSrc = source.slice(start, end);
+  const body = methodSrc.slice(methodSrc.indexOf('{') + 1, methodSrc.lastIndexOf('}'));
+  const compiled = compile('async function __fallback(remoteUrl: string) {' + body + '\n}');
+  const jsBody = compiled.slice(compiled.indexOf('{') + 1, compiled.lastIndexOf('}'));
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const runFallback = new AsyncFunction('remoteUrl', jsBody);
+
+  const calls = [];
+  const ctx = {
+    source: 't3-attachment://att-oversized-55mb',
+    alt: 'big.mp4',
+    displayPath: 'uploads/big.mp4',
+    resolvedKind: 'video',
+    resolvedUrl: '',
+    loading: false,
+    loadFailed: false,
+    errorText: '',
+    loadSeq: 0,
+    mediaTypeLabel: () => '视频',
+    downloadLocalMedia: async (url, kind, name, src) => {
+      calls.push({ url, kind, name, src });
+      return 'file:///cache/big.mp4';
+    }
+  };
+  await runFallback.call(ctx, 'https://host.test/api/assets/tok/big.mp4');
+  assert.deepEqual(calls, [{
+    url: 'https://host.test/api/assets/tok/big.mp4',
+    kind: 'video',
+    name: 'uploads/big.mp4',
+    src: 't3-attachment://att-oversized-55mb'
+  }]);
+  assert.equal(ctx.resolvedUrl, 'file:///cache/big.mp4');
 });
 
 // ---------------------------------------------------------------------------

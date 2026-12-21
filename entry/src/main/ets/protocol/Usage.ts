@@ -132,6 +132,31 @@ export interface UsageAccessDecision {
   expected?: UsageAccessPromptConfigSnapshot;
 }
 
+export class UsageAccessConflictError extends Error {
+  committedInstanceIds: string[];
+  conflictInstanceIds: string[];
+  abortedInstanceIds: string[];
+  reason: string;
+  latestConfig: Record<string, Object> | undefined;
+
+  constructor(
+    message: string,
+    committedInstanceIds: string[],
+    conflictInstanceIds: string[],
+    abortedInstanceIds: string[],
+    reason: string,
+    latestConfig?: Record<string, Object>,
+  ) {
+    super(message);
+    this.name = 'UsageAccessConflictError';
+    this.committedInstanceIds = committedInstanceIds;
+    this.conflictInstanceIds = conflictInstanceIds;
+    this.abortedInstanceIds = abortedInstanceIds;
+    this.reason = reason;
+    this.latestConfig = latestConfig;
+  }
+}
+
 export interface UsageSummaryView {
   readAt: string;
   pricing: string;
@@ -849,9 +874,73 @@ export function buildUsageAccessSettingsUpdatePayload(
   };
 }
 
-interface PreparedUsageAccessWrite {
-  decision: UsageAccessDecision;
-  payload: Record<string, Object>;
+function buildLiveProvidersMap(config: Record<string, Object>): Map<string, Record<string, Object>> {
+  const freshProviders = Array.isArray(config.providers) ? (config.providers as Object[]) : [];
+  const liveProvidersById: Map<string, Record<string, Object>> = new Map();
+  for (let i = 0; i < freshProviders.length; i += 1) {
+    const p = optionalRecord(freshProviders[i]);
+    if (p !== undefined && typeof p.instanceId === 'string' && p.instanceId.trim().length > 0) {
+      liveProvidersById.set(p.instanceId, p);
+    }
+  }
+  return liveProvidersById;
+}
+
+function prepareSingleUsageAccessPayload(
+  liveConfig: Record<string, Object>,
+  decision: UsageAccessDecision,
+  fallbackExpected?: UsageAccessPromptConfigSnapshot,
+): Record<string, Object> {
+  const freshSettings = optionalRecord(liveConfig.settings);
+  const providerInstances =
+    freshSettings !== undefined ? optionalRecord(freshSettings.providerInstances) : undefined;
+  const liveProvidersById = buildLiveProvidersMap(liveConfig);
+  const liveProvider = liveProvidersById.get(decision.instanceId);
+  const existing = providerInstances !== undefined ? providerInstances[decision.instanceId] : undefined;
+  const expected = decision.expected !== undefined ? decision.expected : fallbackExpected;
+  const preflight: UsageAccessWritePreflight = {
+    liveProvider,
+    requireProviderPresent: true,
+    expectedDriver: expected !== undefined ? expected.driver : decision.driver,
+    expectedUsageAccess:
+      expected !== undefined && expected.expectedUsageAccess !== undefined ? expected.expectedUsageAccess : null,
+    expectedDisplayName: expected !== undefined ? expected.displayName : undefined,
+    expectedLabel: expected !== undefined ? expected.label : undefined,
+    expectedCommand: expected !== undefined ? expected.command : undefined,
+    expectedBaseUrl: expected !== undefined ? expected.baseUrl : undefined,
+    expectedConfigFingerprint: expected !== undefined ? expected.configFingerprint : undefined,
+  };
+  return buildUsageAccessSettingsUpdatePayload(
+    existing,
+    decision.instanceId,
+    decision.driver,
+    decision.access,
+    preflight,
+  );
+}
+
+function remainingInstanceIds(decisions: UsageAccessDecision[], fromIndex: number): string[] {
+  const out: string[] = [];
+  for (let i = fromIndex; i < decisions.length; i += 1) {
+    out.push(decisions[i].instanceId);
+  }
+  return out;
+}
+
+function formatUsageAccessConflictMessage(
+  committedInstanceIds: string[],
+  conflictInstanceIds: string[],
+  abortedInstanceIds: string[],
+  reason: string,
+): string {
+  if (committedInstanceIds.length === 0) {
+    return reason;
+  }
+  let msg = '已提交 ' + committedInstanceIds.join('、') + '；' + conflictInstanceIds.join('、') + ' 发生并发变更已中止写入';
+  if (abortedInstanceIds.length > 0) {
+    msg += '，后续项 ' + abortedInstanceIds.join('、') + ' 未写入';
+  }
+  return msg + '（' + reason + '）';
 }
 
 export async function submitUsageAccessDecisions(
@@ -873,93 +962,153 @@ export async function submitUsageAccessDecisions(
   }
   const generation = connection.generationValue();
   const emptyParams: Record<string, Object> = {};
-  const freshConfig = record(await connection.rpcRequest('server.getConfig', emptyParams, 15000, false));
-  if (!connection.ready || connection.generationValue() !== generation) {
-    throw new Error('环境连接已变化，请重试');
-  }
-  if (connection.canScope('providers:manage') !== true) {
-    throw new Error('管理 Provider 权限已变化，无法保存用量授权');
-  }
-  const envObj = optionalRecord(freshConfig.environment);
-  const liveEnvId = envObj !== undefined && typeof envObj.environmentId === 'string' ? envObj.environmentId : '';
-  if (expectedEnvironmentId && liveEnvId && liveEnvId !== expectedEnvironmentId) {
-    throw new Error('目标环境身份已变化，请刷新后重试');
-  }
-  const freshSettings = optionalRecord(freshConfig.settings);
-  const providerInstances = freshSettings !== undefined ? optionalRecord(freshSettings.providerInstances) : undefined;
-  const freshProviders = Array.isArray(freshConfig.providers) ? (freshConfig.providers as Object[]) : [];
-  const liveProvidersById: Map<string, Record<string, Object>> = new Map();
-  for (let i = 0; i < freshProviders.length; i += 1) {
-    const p = optionalRecord(freshProviders[i]);
-    if (p !== undefined && typeof p.instanceId === 'string' && p.instanceId.trim().length > 0) {
-      liveProvidersById.set(p.instanceId, p);
-    }
-  }
 
-  // Validate EVERY decision against live config before sending ANY server.updateSettings mutation.
-  const prepared: PreparedUsageAccessWrite[] = [];
+  const readConfig = async (hasCommitted: boolean): Promise<Record<string, Object>> => {
+    if (!connection.ready || connection.generationValue() !== generation) {
+      throw new Error(hasCommitted ? '环境连接已变化，请刷新核对授权状态' : '环境连接已变化，请重试');
+    }
+    if (connection.canScope('providers:manage') !== true) {
+      throw new Error('管理 Provider 权限已变化，无法保存用量授权');
+    }
+    const freshConfig = record(await connection.rpcRequest('server.getConfig', emptyParams, 15000, false));
+    if (!connection.ready || connection.generationValue() !== generation) {
+      throw new Error(hasCommitted ? '环境连接已变化，请刷新核对授权状态' : '环境连接已变化，请重试');
+    }
+    if (connection.canScope('providers:manage') !== true) {
+      throw new Error('管理 Provider 权限已变化，无法保存用量授权');
+    }
+    const envObj = optionalRecord(freshConfig.environment);
+    const liveEnvId = envObj !== undefined && typeof envObj.environmentId === 'string' ? envObj.environmentId : '';
+    if (expectedEnvironmentId && liveEnvId && liveEnvId !== expectedEnvironmentId) {
+      throw new Error('目标环境身份已变化，请刷新后重试');
+    }
+    return freshConfig;
+  };
+
+  // Upfront preflight on initial live config before mutating any instance: if any item is already
+  // stale/conflicted at t=0, abort before sending any server.updateSettings mutation.
+  const initialConfig = await readConfig(false);
+  const baselines: UsageAccessPromptConfigSnapshot[] = [];
+  const upfrontConflicts: string[] = [];
+  let upfrontReason: string = USAGE_ACCESS_CONFLICT_MESSAGE;
   for (let i = 0; i < decisions.length; i += 1) {
     const decision = decisions[i];
-    const liveProvider = liveProvidersById.get(decision.instanceId);
-    const existing = providerInstances !== undefined ? providerInstances[decision.instanceId] : undefined;
-    const expected = decision.expected;
-    const preflight: UsageAccessWritePreflight = {
-      liveProvider,
-      requireProviderPresent: true,
-      expectedDriver: expected !== undefined ? expected.driver : decision.driver,
-      expectedUsageAccess:
-        expected !== undefined && expected.expectedUsageAccess !== undefined ? expected.expectedUsageAccess : null,
-      expectedDisplayName: expected !== undefined ? expected.displayName : undefined,
-      expectedLabel: expected !== undefined ? expected.label : undefined,
-      expectedCommand: expected !== undefined ? expected.command : undefined,
-      expectedBaseUrl: expected !== undefined ? expected.baseUrl : undefined,
-      expectedConfigFingerprint: expected !== undefined ? expected.configFingerprint : undefined,
-    };
-    const payload = buildUsageAccessSettingsUpdatePayload(
-      existing,
-      decision.instanceId,
-      decision.driver,
-      decision.access,
-      preflight,
+    try {
+      prepareSingleUsageAccessPayload(initialConfig, decision, undefined);
+      baselines.push(
+        decision.expected !== undefined
+          ? decision.expected
+          : captureUsageAccessSnapshot(initialConfig, decision.instanceId, decision.driver),
+      );
+    } catch (err) {
+      const msg = err instanceof Error && err.message ? err.message : USAGE_ACCESS_CONFLICT_MESSAGE;
+      if (msg !== USAGE_ACCESS_CONFLICT_MESSAGE) {
+        throw err;
+      }
+      upfrontConflicts.push(decision.instanceId);
+      upfrontReason = msg;
+    }
+  }
+  if (upfrontConflicts.length > 0) {
+    const conflictSet = new Set<string>(upfrontConflicts);
+    const aborted: string[] = [];
+    for (let i = 0; i < decisions.length; i += 1) {
+      if (!conflictSet.has(decisions[i].instanceId)) {
+        aborted.push(decisions[i].instanceId);
+      }
+    }
+    throw new UsageAccessConflictError(
+      formatUsageAccessConflictMessage([], upfrontConflicts, aborted, upfrontReason),
+      [],
+      upfrontConflicts,
+      aborted,
+      upfrontReason,
+      initialConfig,
     );
-    prepared.push({ decision, payload });
   }
 
-  const written: UsageAccessDecision[] = [];
-  for (let i = 0; i < prepared.length; i += 1) {
-    const entry = prepared[i];
+  const committed: string[] = [];
+  let lastVerifiedConfig: Record<string, Object> = initialConfig;
+
+  for (let i = 0; i < decisions.length; i += 1) {
+    const decision = decisions[i];
+    const remaining = remainingInstanceIds(decisions, i + 1);
+
+    // Re-read the latest server config before EVERY single upsert and re-run single-instance
+    // preflight against that fresh config so concurrent writes (e.g. another client denying B
+    // while A was being saved) are detected before issuing server.updateSettings.
+    const preWriteConfig = i === 0 ? initialConfig : await readConfig(committed.length > 0);
+    let payload: Record<string, Object>;
+    try {
+      payload = prepareSingleUsageAccessPayload(preWriteConfig, decision, baselines[i]);
+    } catch (err) {
+      const reason = err instanceof Error && err.message ? err.message : USAGE_ACCESS_CONFLICT_MESSAGE;
+      const conflictIds: string[] = [decision.instanceId];
+      throw new UsageAccessConflictError(
+        formatUsageAccessConflictMessage(committed, conflictIds, remaining, reason),
+        committed.slice(),
+        conflictIds,
+        remaining,
+        reason,
+        preWriteConfig,
+      );
+    }
+
     if (!connection.ready || connection.generationValue() !== generation) {
       throw new Error('环境连接已变化，请刷新核对授权状态');
     }
     if (connection.canScope('providers:manage') !== true) {
       throw new Error('管理 Provider 权限已变化，无法保存用量授权');
     }
-    await connection.rpcRequest('server.updateSettings', entry.payload, 15000, false);
-    written.push(entry.decision);
-  }
-  if (!connection.ready || connection.generationValue() !== generation) {
-    throw new Error('环境连接已变化，请刷新核对授权状态');
-  }
-  const verifiedConfig = record(await connection.rpcRequest('server.getConfig', emptyParams, 15000, false));
-  if (!connection.ready || connection.generationValue() !== generation) {
-    throw new Error('环境连接已变化，请刷新核对授权状态');
-  }
-  const verifiedSettings = optionalRecord(verifiedConfig.settings);
-  const verifiedInstances =
-    verifiedSettings !== undefined ? optionalRecord(verifiedSettings.providerInstances) : undefined;
-  for (let i = 0; i < written.length; i += 1) {
-    const decision = written[i];
-    const saved = verifiedInstances !== undefined ? optionalRecord(verifiedInstances[decision.instanceId]) : undefined;
+
+    try {
+      await connection.rpcRequest('server.updateSettings', payload, 15000, false);
+    } catch (err) {
+      if (committed.length > 0) {
+        const reason = err instanceof Error && err.message ? err.message : '保存用量授权失败';
+        const conflictIds: string[] = [decision.instanceId];
+        throw new UsageAccessConflictError(
+          formatUsageAccessConflictMessage(committed, conflictIds, remaining, reason),
+          committed.slice(),
+          conflictIds,
+          remaining,
+          reason,
+          preWriteConfig,
+        );
+      }
+      throw err;
+    }
+
+    // Immediately read back and verify the single written item before continuing.
+    const readbackConfig = await readConfig(true);
+    const verifiedSettings = optionalRecord(readbackConfig.settings);
+    const verifiedInstances =
+      verifiedSettings !== undefined ? optionalRecord(verifiedSettings.providerInstances) : undefined;
+    const saved =
+      verifiedInstances !== undefined ? optionalRecord(verifiedInstances[decision.instanceId]) : undefined;
     const savedDriver = saved !== undefined ? optionalText(saved.driver).trim() : '';
     if (
       saved === undefined ||
       saved.usageAccess !== decision.access ||
       (savedDriver.length > 0 && savedDriver !== decision.driver)
     ) {
-      throw new Error('服务端回读结果与用量授权设置不一致，请刷新核对');
+      const mismatchReason = '服务端回读结果与用量授权设置不一致，请刷新核对';
+      const conflictIds: string[] = [decision.instanceId];
+      throw new UsageAccessConflictError(
+        formatUsageAccessConflictMessage(committed, conflictIds, remaining, mismatchReason),
+        committed.slice(),
+        conflictIds,
+        remaining,
+        mismatchReason,
+        readbackConfig,
+      );
     }
+
+    committed.push(decision.instanceId);
+    lastVerifiedConfig = readbackConfig;
   }
-  return verifiedConfig;
+
+  return lastVerifiedConfig;
 }
 
 export function parseUsageSummaryContract(value: Object): number {

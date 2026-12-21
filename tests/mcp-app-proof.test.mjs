@@ -276,8 +276,8 @@ async function createNativeBridgeHarness(options = {}) {
     onStatus(msg) {
       statuses.push(msg);
     },
-    onOpenThread: options.omitOpenThread ? undefined : (envId, thrId) => {
-      openedThreads.push({ environmentId: envId, threadId: thrId });
+    onOpenThread: options.omitOpenThread ? undefined : (envId, thrId, decodedThrId) => {
+      openedThreads.push({ environmentId: envId, threadId: thrId, decodedThreadId: decodedThrId });
     },
     onOpenLocalPreview: options.omitOpenLocalPreview ? undefined : (url) => {
       openedLocalPreviews.push(url);
@@ -1173,7 +1173,7 @@ test('McpAppView ui/open-link dispatches thread, loopback_preview, external, and
     }),
     1
   );
-  assert.deepEqual(native.openedThreads, [{ environmentId: 'env-a', threadId: longThreadId }]);
+  assert.deepEqual(native.openedThreads, [{ environmentId: 'env-a', threadId: longThreadId, decodedThreadId: longThreadId }]);
   assert.equal(native.postedToPage[0].id, 'open-thread');
   assert.deepEqual(native.postedToPage[0].result, {});
 
@@ -1266,11 +1266,11 @@ test('McpAppView ui/open-link dispatches thread, loopback_preview, external, and
     }),
     1
   );
-  assert.deepEqual(native.openedThreads[1], { environmentId: 'env-a', threadId: 'thread.v2.abc' });
+  assert.deepEqual(native.openedThreads[1], { environmentId: 'env-a', threadId: 'thread.v2.abc', decodedThreadId: 'thread.v2.abc' });
   assert.equal(native.postedToPage[5].id, 'open-dotted-hosted');
   assert.deepEqual(native.postedToPage[5].result, {});
 
-  // 7. Custom-scheme thread ID with literal `%` -> onOpenThread preserves raw undecoded ID
+  // 7. Custom-scheme thread ID with literal `%` -> onOpenThread receives raw ID AND decoded fallback candidate
   await native.deliver(
     JSON.stringify({
       secret,
@@ -1284,7 +1284,77 @@ test('McpAppView ui/open-link dispatches thread, loopback_preview, external, and
     }),
     1
   );
-  assert.deepEqual(native.openedThreads[2], { environmentId: 'env-a', threadId: 'task%25done' });
+  assert.deepEqual(native.openedThreads[2], {
+    environmentId: 'env-a',
+    threadId: 'task%25done',
+    decodedThreadId: 'task%done'
+  });
   assert.equal(native.postedToPage[6].id, 'open-percent-raw');
   assert.deepEqual(native.postedToPage[6].result, {});
+
+  // 8. R2-M6: Custom-scheme thread link with `%3A` passes BOTH raw and decoded candidates to onOpenThread(envId, rawId, decodedId)
+  await native.deliver(
+    JSON.stringify({
+      secret,
+      active: true,
+      message: {
+        jsonrpc: '2.0',
+        id: 'open-encoded-colon',
+        method: 'ui/open-link',
+        params: { url: 't3-thread://v2/env-a/thread%3Adelegated%2Fsub%3A1' }
+      }
+    }),
+    1
+  );
+  assert.deepEqual(native.openedThreads[3], {
+    environmentId: 'env-a',
+    threadId: 'thread%3Adelegated%2Fsub%3A1',
+    decodedThreadId: 'thread:delegated/sub:1'
+  });
+  assert.equal(native.postedToPage[7].id, 'open-encoded-colon');
+  assert.deepEqual(native.postedToPage[7].result, {});
+
+  // 9. R2-M6: Custom-scheme v1 with `%3A` also passes both raw and decoded candidates using current environmentId
+  await native.deliver(
+    JSON.stringify({
+      secret,
+      active: true,
+      message: {
+        jsonrpc: '2.0',
+        id: 'open-v1-encoded-colon',
+        method: 'ui/open-link',
+        params: { url: 't3-thread://v1/item%3A42' }
+      }
+    }),
+    1
+  );
+  assert.deepEqual(native.openedThreads[4], {
+    environmentId: 'env-a',
+    threadId: 'item%3A42',
+    decodedThreadId: 'item:42'
+  });
+  assert.equal(native.postedToPage[8].id, 'open-v1-encoded-colon');
+  assert.deepEqual(native.postedToPage[8].result, {});
+
+  // 10. Hosted single-decode literal `%253A` never double-decodes on either candidate
+  await native.deliver(
+    JSON.stringify({
+      secret,
+      active: true,
+      message: {
+        jsonrpc: '2.0',
+        id: 'open-hosted-literal-pct',
+        method: 'ui/open-link',
+        params: { url: 'https://app.t3.codes/threads/env-a/task%253A1' }
+      }
+    }),
+    1
+  );
+  assert.deepEqual(native.openedThreads[5], {
+    environmentId: 'env-a',
+    threadId: 'task%3A1',
+    decodedThreadId: 'task%3A1'
+  });
+  assert.equal(native.postedToPage[9].id, 'open-hosted-literal-pct');
+  assert.deepEqual(native.postedToPage[9].result, {});
 });
