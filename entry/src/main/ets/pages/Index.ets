@@ -5234,10 +5234,8 @@ struct Index {
     }
     const fromShell = this.threads.find((item: ThreadView) => item.id === this.threadId);
     if (fromShell) return fromShell;
-    const fromArchived = Array.isArray(this.archived)
-      ? this.archived.find((item: ThreadView) => item.id === this.threadId)
-      : undefined;
-    return fromArchived;
+    const archivedList = client.shell ? client.shell.archived : [];
+    return archivedList.find((item: ThreadView) => item.id === this.threadId);
   }
 
   private currentThreadReadOnlyReason(): string {
@@ -5251,12 +5249,11 @@ struct Index {
       const shellReason = threadComposerReadOnlyReason(fromShell);
       if (shellReason) return shellReason;
     }
-    if (Array.isArray(this.archived)) {
-      const fromArchived = this.archived.find((item: ThreadView) => item.id === this.threadId);
-      if (fromArchived) {
-        const archivedReason = threadComposerReadOnlyReason(fromArchived);
-        if (archivedReason) return archivedReason;
-      }
+    const archivedList = client.shell ? client.shell.archived : [];
+    const fromArchived = archivedList.find((item: ThreadView) => item.id === this.threadId);
+    if (fromArchived) {
+      const archivedReason = threadComposerReadOnlyReason(fromArchived);
+      if (archivedReason) return archivedReason;
     }
     if (client.thread && client.thread.threadId === this.threadId && Object.keys(client.thread.details).length > 0) {
       try {
