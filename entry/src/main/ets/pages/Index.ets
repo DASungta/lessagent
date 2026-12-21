@@ -820,10 +820,6 @@ struct Index {
     return map;
   }
 
-  private rebuildProjectGroups(projects: ScopedProject[], mode: ProjectGroupingMode): ProjectGroup[] {
-    return buildProjectGroups(projects, mode, this.projectPlatformsMap());
-  }
-
   private syncWorkspacePrefsFromStore(rebuild: boolean): void {
     this.environmentFilter = workspacePrefs.environmentFilter;
     this.threadSortOrder = workspacePrefs.threadSortOrder;
@@ -833,7 +829,11 @@ struct Index {
     this.settledExpanded = workspacePrefs.settledShelfExpanded;
     this.localFavorites = localModelFavorites();
     if (rebuild) {
-      this.projectGroups = this.rebuildProjectGroups(this.scopedProjects, workspacePrefs.projectGroupingMode);
+      this.projectGroups = buildProjectGroups(
+        this.scopedProjects,
+        workspacePrefs.projectGroupingMode,
+        typeof this.projectPlatformsMap === 'function' ? this.projectPlatformsMap() : undefined
+      );
       this.syncProjectFilter();
       this.rebuildWorkspace();
     }
@@ -1703,7 +1703,11 @@ struct Index {
     this.offlineCount = offline;
     this.scopedThreads = attachPendingSubagentRequests(threads); this.scopedProjects = projects;
     this.threadCapabilities = capabilities;
-    this.projectGroups = this.rebuildProjectGroups(projects, workspacePrefs.projectGroupingMode);
+    this.projectGroups = buildProjectGroups(
+      projects,
+      workspacePrefs.projectGroupingMode,
+      typeof this.projectPlatformsMap === 'function' ? this.projectPlatformsMap() : undefined
+    );
     this.syncProjectFilter();
     const localId = registry.directory.selectedLocalId;
     const next = registry.clients.get(localId);
@@ -2976,7 +2980,11 @@ struct Index {
   private pickerGroups(): ProjectGroup[] {
     const projects = this.scopedProjects.filter((project: ScopedProject) => !project.archivedAt &&
       (!this.pickerEnvironmentId || project.environmentId === this.pickerEnvironmentId));
-    return pickableProjectGroups(sortProjectGroups(this.rebuildProjectGroups(projects, workspacePrefs.projectGroupingMode),
+    return pickableProjectGroups(sortProjectGroups(buildProjectGroups(
+      projects,
+      workspacePrefs.projectGroupingMode,
+      typeof this.projectPlatformsMap === 'function' ? this.projectPlatformsMap() : undefined
+    ),
       this.scopedThreads));
   }
   private pickerEnvironments() {
@@ -3347,14 +3355,24 @@ struct Index {
   private chooseGrouping(mode: string): void {
     workspacePrefs.projectGroupingMode = mode;
     saveWorkspacePreferences({ projectGroupingMode: mode });
-    this.projectGroups = this.rebuildProjectGroups(this.scopedProjects, mode);
+    this.projectGroups = buildProjectGroups(
+      this.scopedProjects,
+      mode,
+      typeof this.projectPlatformsMap === 'function' ? this.projectPlatformsMap() : undefined
+    );
     this.syncProjectFilter();
     this.rebuildWorkspace();
   }
   private selectedProjectFilter(): ProjectGroup | undefined {
     if (!this.projectFilterKey) return undefined;
     const mode = workspacePrefs.projectFilterGroupingMode || workspacePrefs.projectGroupingMode;
-    const groups = mode === workspacePrefs.projectGroupingMode ? this.projectGroups : this.rebuildProjectGroups(this.scopedProjects, mode);
+    const groups = mode === workspacePrefs.projectGroupingMode
+      ? this.projectGroups
+      : buildProjectGroups(
+        this.scopedProjects,
+        mode,
+        typeof this.projectPlatformsMap === 'function' ? this.projectPlatformsMap() : undefined
+      );
     return groups.find((group: ProjectGroup) => group.key === this.projectFilterKey);
   }
   private syncProjectFilter(): void {
