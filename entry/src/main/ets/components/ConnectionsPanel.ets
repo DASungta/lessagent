@@ -10,6 +10,7 @@ import { PullRequestRoutingSettings } from './PullRequestRoutingSettings';
 import { DirectRoute, EnvironmentEntry, environmentRouteKey, environmentRoutes } from '../protocol/Environment';
 import { ConnectDevicesSection } from './ConnectDevicesSection';
 import { CloudDevice, CloudPairingLink } from '../protocol/Cloud';
+import { DirectEndpointCandidate } from '../protocol/ThreadHandoff';
 import { CloudEnvironmentView } from '../services/CloudManager';
 
 @Component
@@ -29,6 +30,7 @@ export struct ConnectionsPanel {
   @Prop deviceEnvironmentLabel: string = '';
   @Prop pendingDevices: CloudPairingLink[] = [];
   @Prop approvedDevices: CloudDevice[] = [];
+  @Prop directEndpointsMap: Record<string, DirectEndpointCandidate[]> = {};
   @State expanded: string = '';
   @State label: string = '';
   @State address: string = '';
@@ -53,6 +55,7 @@ export struct ConnectionsPanel {
   onRevokeDevice: (id: string) => Promise<void> = async () => {};
   onLinkBatch: (localId: string) => void = () => {};
   onRemoveLink: (sourceLocalId: string, targetEnvironmentId: string, targetLabel: string) => Promise<void> = async () => {};
+  onPairDirectFromConnect: (cloudLocalId: string, endpointUrl: string) => Promise<void> = async () => {};
   onCopy: (value: string) => void = () => {};
   private async perform(action: () => Promise<void>): Promise<void> {
     if (this.busy) return;
@@ -235,6 +238,32 @@ export struct ConnectionsPanel {
                           label: '打开 T3 Connect', kind: 'secondary', compact: true, disabled: this.busy,
                           onTap: () => this.onCloudAccount()
                         })
+                        if ((this.directEndpointsMap[entry.localId] || []).length > 0) {
+                          Column({ space: Space.xxs }) {
+                            Text('发现局域网 / Tailnet 直连地址（DPoP 密钥绑定安全配对）')
+                              .fontSize(FontSize.caption).lineHeight(LineHeight.caption).fontColor($r('app.color.muted')).width('100%')
+                            ForEach(this.directEndpointsMap[entry.localId] || [], (candidate: DirectEndpointCandidate) => {
+                              Row({ space: Space.xs }) {
+                                Column({ space: 1 }) {
+                                  Text(candidate.label || candidate.network || '直连地址')
+                                    .fontSize(FontSize.callout).fontWeight(Weight.medium).fontColor($r('app.color.ink'))
+                                    .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                                  Text(candidate.httpBaseUrl)
+                                    .fontSize(FontSize.caption).fontColor($r('app.color.muted'))
+                                    .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                                }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+                                AppButton({
+                                  label: '直连配对',
+                                  kind: 'secondary',
+                                  compact: true,
+                                  disabled: this.busy || !entry.enabled,
+                                  onTap: () => { void this.perform(() => this.onPairDirectFromConnect(entry.localId, candidate.httpBaseUrl)); }
+                                })
+                              }.width('100%').padding(Space.xs).backgroundColor($r('app.color.group')).borderRadius(Radius.tool)
+                                .alignItems(VerticalAlign.Center)
+                            }, (candidate: DirectEndpointCandidate) => candidate.httpBaseUrl)
+                          }.width('100%').padding({ top: Space.xxs }).alignItems(HorizontalAlign.Start)
+                        }
                       } else {
                         Text('连接路径').fontSize(FontSize.caption).fontColor($r('app.color.muted')).width('100%').padding({ top: Space.xxs })
                         ForEach(environmentRoutes(entry), (route: DirectRoute, index: number) => {

@@ -149,3 +149,23 @@ export const serverConfigWireUrl = data(compile(serverConfigWireSource));
 
 const hostPressureSource = (await readFile(new URL('../entry/src/main/ets/protocol/HostPressure.ts', import.meta.url), 'utf8'));
 export const hostPressureUrl = data(compile(hostPressureSource));
+
+const relayHostRequestsSource = (await readFile(new URL('../entry/src/main/ets/protocol/RelayHostRequests.ts', import.meta.url), 'utf8'))
+  .replace("'./Wire'", JSON.stringify(wireUrl));
+export const relayHostRequestsUrl = data(compile(relayHostRequestsSource));
+
+const threadHandoffSource = (await readFile(new URL('../entry/src/main/ets/protocol/ThreadHandoff.ts', import.meta.url), 'utf8'))
+  .replace("'./Wire'", JSON.stringify(wireUrl));
+export const threadHandoffUrl = data(compile(threadHandoffSource));
+
+const agentToolsSource = (await readFile(new URL('../entry/src/main/ets/protocol/AgentTools.ts', import.meta.url), 'utf8'))
+  .replace("'./Wire'", JSON.stringify(wireUrl));
+export const agentToolsUrl = data(compile(agentToolsSource));
+
+const mcpGatewaySource = (await readFile(new URL('../entry/src/main/ets/protocol/McpGateway.ts', import.meta.url), 'utf8'))
+  .replace("'./Wire'", JSON.stringify(wireUrl));
+export const mcpGatewayUrl = data(compile(mcpGatewaySource));
+
+const pastedSecretsSource = (await readFile(new URL('../entry/src/main/ets/protocol/PastedSecrets.ts', import.meta.url), 'utf8'))
+  .replace("'./Wire'", JSON.stringify(wireUrl));
+export const pastedSecretsUrl = data(compile(pastedSecretsSource));

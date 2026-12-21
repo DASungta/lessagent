@@ -6,7 +6,9 @@ import { StatusBadge } from './ui/StatusBadge';
 import { FontSize, LineHeight, Radius, Sizes, Space, Weight } from '../common/Theme';
 import { ClerkSsoProvider } from '../protocol/Cloud';
 import { EnvironmentEntry } from '../protocol/Environment';
+import { RelayHostRequestView } from '../protocol/RelayHostRequests';
 import { CloudEnvironmentView } from '../services/CloudManager';
+import { HostRequestsPanel } from './HostRequestsPanel';
 
 function ssoLabelFor(strategy: string): string {
   if (strategy === 'oauth_github') return 'GitHub';
@@ -47,6 +49,9 @@ export struct CloudAccountPanel {
   @Prop refreshing: boolean = false;
   @Prop environments: CloudEnvironmentView[] = [];
   @Prop entries: EnvironmentEntry[] = [];
+  @Prop hostRequests: RelayHostRequestView[] = [];
+  @Prop hostRequestsLoading: boolean = false;
+  @Prop hostRequestsError: string = '';
   @Prop approvalCodes: Record<string, string> = {};
   @Prop ssoProviders: ClerkSsoProvider[] = [];
   @Prop emailCodeEnabled: boolean = true;
@@ -71,6 +76,7 @@ export struct CloudAccountPanel {
   @State customPublishableKey: string = '';
   @State customJwtTemplate: string = '';
   @State localError: string = '';
+  @State showHostRequests: boolean = false;
 
   onClose: () => void = () => {};
   onCopy: (value: string) => void = () => {};
@@ -91,6 +97,9 @@ export struct CloudAccountPanel {
   onDismissOnboarding: (dontShowAgain: boolean) => void = () => {};
   onSaveCustomConfig: (publishableKey: string, jwtTemplate: string, relayUrl: string) => Promise<void> = async () => {};
   onResetCustomConfig: () => Promise<void> = async () => {};
+  onRefreshHostRequests: () => Promise<void> = async () => {};
+  onApproveHostRequest: (request: RelayHostRequestView) => Promise<void> = async (_request: RelayHostRequestView) => {};
+  onRejectHostRequest: (requestId: string) => Promise<void> = async (_requestId: string) => {};
 
   aboutToAppear(): void {
     this.syncConfigInputs();
@@ -237,7 +246,28 @@ export struct CloudAccountPanel {
     }
   }
 
+  private pendingHostRequestCount(): number {
+    let count = 0;
+    for (let i = 0; i < this.hostRequests.length; i += 1) {
+      if (this.hostRequests[i].status === 'pending') count += 1;
+    }
+    return count;
+  }
+
   build() {
+    if (this.signedIn && this.showHostRequests) {
+      HostRequestsPanel({
+        requests: this.hostRequests,
+        loading: this.hostRequestsLoading,
+        error: this.hostRequestsError,
+        backLabel: '返回',
+        onClose: () => { this.showHostRequests = false; },
+        onRefresh: () => this.onRefreshHostRequests(),
+        onApprove: (req: RelayHostRequestView) => this.onApproveHostRequest(req),
+        onReject: (requestId: string) => this.onRejectHostRequest(requestId),
+        onCopy: (value: string) => this.onCopy(value)
+      })
+    } else {
     Column({ space: 0 }) {
       TopBar({ title: 'T3 Connect', showBack: true, backLabel: this.backLabel, onBack: () => this.onClose() }) {
         if (this.signedIn) {
@@ -605,6 +635,24 @@ export struct CloudAccountPanel {
               }
             }
 
+            GroupCard({ title: '主机加入请求', footnote: '新主机使用 t3 connect --for 请求加入此账号时，需在本机核对 8 位验证码后批准或拒绝。' }) {
+              FormRow({
+                kind: 'value',
+                label: '查看待审批主机请求',
+                subtitle: this.hostRequests.length > 0
+                  ? ('共 ' + this.hostRequests.length + ' 条记录，待批准 ' + this.pendingHostRequestCount() + ' 台')
+                  : (this.hostRequestsLoading ? '正在检查主机请求…' : '暂无待审批主机'),
+                value: this.pendingHostRequestCount() > 0 ? (this.pendingHostRequestCount() + ' 待处理') : '',
+                valueMuted: this.pendingHostRequestCount() === 0,
+                chevron: true,
+                isFirst: true,
+                onTap: () => {
+                  this.showHostRequests = true;
+                  void this.onRefreshHostRequests().catch(() => {});
+                }
+              })
+            }
+
             if (this.environments.length === 0) {
               GroupCard({ title: '已链接的服务器' }) {
                 FormRow({
@@ -783,5 +831,6 @@ export struct CloudAccountPanel {
         }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: Space.sm, right: Space.sm, bottom: Space.lg })
       }.width('100%').layoutWeight(1).align(Alignment.TopStart).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
     }.width('100%').height('100%').backgroundColor($r('app.color.group')).foregroundColor($r('app.color.ink'))
+    }
   }
 }

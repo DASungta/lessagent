@@ -3,6 +3,7 @@
   "upstreamSha": "73cfeaa6d59afc7fd9d2eb82b65f8df523428893",
   "generatedBy": "scripts/generate-upstream-golden.mjs",
   "upstreamSources": [
+    "packages/contracts/src/agentTools.ts",
     "packages/contracts/src/auth.ts",
     "packages/contracts/src/canonicalDigest.ts",
     "packages/contracts/src/clientRpcPermissions.ts",
@@ -13,15 +14,20 @@
     "packages/contracts/src/resourceTelemetry.ts",
     "packages/contracts/src/rpc.ts",
     "packages/contracts/src/scheduledTask.ts",
+    "packages/contracts/src/secretRequest.ts",
     "packages/contracts/src/server.ts",
     "packages/contracts/src/settings.ts",
     "packages/contracts/src/settingsSecretValue.ts",
     "packages/shared/src/agentAwareness.ts",
+    "packages/shared/src/agentTools.ts",
     "packages/shared/src/changedFileKind.ts",
+    "packages/shared/src/hostRequest.ts",
     "packages/shared/src/orchestrationV2PendingBackgroundWork.ts",
+    "packages/shared/src/projectSettings.ts",
     "packages/shared/src/socketFrameParts.ts"
   ],
   "upstreamSourceDigests": {
+    "packages/contracts/src/agentTools.ts": "3c613273d420ab767db6540d1f10c13e2dac72243d965a5ec0de9fb8c8886d8a",
     "packages/contracts/src/auth.ts": "b2ebe1f951c153440f3387ec35b85ab23d4b06427b058813912f16efd71989c8",
     "packages/contracts/src/canonicalDigest.ts": "1142337a949905e65947046ccc281b83293d6f1b74de745de2b3285286d7c8c6",
     "packages/contracts/src/clientRpcPermissions.ts": "c154cc52e9ce896f1e87d16ea58cfe3dcfdba978b89f8be46c00a9b590feac18",
@@ -32,12 +38,16 @@
     "packages/contracts/src/resourceTelemetry.ts": "238a1ae6db989db5b1ea100855aadbe89f02c33374b18f7d4a67e5cad793126e",
     "packages/contracts/src/rpc.ts": "2dc648378c117adea20dc910ccf0fadba7fd0566208a204da474c5706647d279",
     "packages/contracts/src/scheduledTask.ts": "7968b84d88a5792f58da1eb9677ef4237bc87fafd031711faa37cf954dc7f4b6",
+    "packages/contracts/src/secretRequest.ts": "7106059aabd4536a87b3a0863532741bae299086454d0717fcb91bfeb002afdb",
     "packages/contracts/src/server.ts": "de1ec8a204ad4e7506605f506bec7eaba34b556ff4f4d59dc70d7426af17ae06",
     "packages/contracts/src/settings.ts": "2ea41691c97936acc90c11b3cf999678ff00a788fe5455e88b3586e288019247",
     "packages/contracts/src/settingsSecretValue.ts": "49d52e8fcdee7250e38b2887d87f2fea4d713e5472b29c68b4437bf3b4e8d1fd",
     "packages/shared/src/agentAwareness.ts": "60de0598b41bacd44cc6f29968eb8c3a82f941f3134810cf1c7f0c79a892a4a0",
+    "packages/shared/src/agentTools.ts": "2091be3b28e66913140c88fd93bc9eb2a1aa442cba0cd9e84e5f17dcc1cb6d78",
     "packages/shared/src/changedFileKind.ts": "0f644f27492de309500aee9fef6733be07fa9b4686ab7506b1d72f1e543fce27",
+    "packages/shared/src/hostRequest.ts": "88aa606ee26cd2795dafc14b8a82a3d4e7047b2bc1725875fe59bc984fd68957",
     "packages/shared/src/orchestrationV2PendingBackgroundWork.ts": "b818a83e04fd3d04d81ab1f29d5db9529adb0c3191d03e76269e129b031dcd8c",
+    "packages/shared/src/projectSettings.ts": "36b343ffccd6c4f6bb6eccf25a71accd82756d536af67abd6b4db8e7cc09abf7",
     "packages/shared/src/socketFrameParts.ts": "b71c9dd3fd48edef1fd312a97814f5dd5019092e464e50e7d40f8e42e9fc3368"
   },
   "suites": [
@@ -92,7 +102,28 @@
         "packages/contracts/src/settings.ts",
         "packages/shared/src/socketFrameParts.ts"
       ]
+    },
+    {
+      "id": "phase3",
+      "file": "phase3-vectors.json",
+      "description": "Phase 3 golden vectors for RelayHostRequests crypto/code/mask, AgentTools naming/overrides, missingWorkspacePath, and secretRequestPageUrl",
+      "sha256": "3177e38c3c7d9deee44d1315695a4247c34307042f189b24af9914509b1b4d46",
+      "vectorCount": 54,
+      "countsBySection": {
+        "hostRequest": 17,
+        "agentTools": 22,
+        "missingWorkspacePath": 6,
+        "secretRequestPageUrl": 9
+      },
+      "upstreamSources": [
+        "packages/contracts/src/agentTools.ts",
+        "packages/contracts/src/orchestrationV2.ts",
+        "packages/contracts/src/secretRequest.ts",
+        "packages/shared/src/agentTools.ts",
+        "packages/shared/src/hostRequest.ts",
+        "packages/shared/src/projectSettings.ts"
+      ]
     }
   ],
-  "totalVectorCount": 225
+  "totalVectorCount": 279
 }

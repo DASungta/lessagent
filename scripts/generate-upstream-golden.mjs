@@ -2705,6 +2705,247 @@ async function generatePhase2Vectors(ctx) {
 }
 
 /**
+ * Generates Phase 3 (Batch 10A-1 + 10A-2) Cross-Repo Golden vectors:
+ * - hostRequest: hostKeyThumbprint, hostRequestCode, maskHostRequestAddress, hostRequestAddressDigest
+ * - agentTools: suggestMcpServerName, isSuggestedMcpServerName, mcpServerTransportSummary,
+ *   isSkillDisabled, isT3McpServer, isAgentMcpServerOff, threadToolOverridesEqual, applyThreadToolOverrides
+ * - missingWorkspacePath: exact + legacy suffix + non-matching
+ * - secretRequestPageUrl: valid http(s) vs unsafe schemes
+ */
+async function generatePhase3Vectors(ctx) {
+  const hostRequestMod = await ctx.importUpstream('packages/shared/src/hostRequest.ts');
+  const agentToolsContract = await ctx.importUpstream('packages/contracts/src/agentTools.ts');
+  const agentToolsShared = await ctx.importUpstream('packages/shared/src/agentTools.ts');
+  const orchV2 = await ctx.importUpstream('packages/contracts/src/orchestrationV2.ts');
+  const secretReq = await ctx.importUpstream('packages/contracts/src/secretRequest.ts');
+
+  const ed25519Pem =
+    '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=\n-----END PUBLIC KEY-----';
+  const escapedNewlinePem =
+    '-----BEGIN PUBLIC KEY-----\\nMCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=\\n-----END PUBLIC KEY-----';
+  const paddedPem =
+    '  -----BEGIN PUBLIC KEY-----\n  MCowBQYDK2VwAyEA\n  Gb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=  \n-----END PUBLIC KEY-----  ';
+
+  const thumbprintCases = [
+    { id: 'ed25519-spki', pem: ed25519Pem },
+    { id: 'escaped-newlines', pem: escapedNewlinePem },
+    { id: 'whitespace-padded', pem: paddedPem },
+    { id: 'empty-pem', pem: '' },
+    { id: 'headers-only', pem: '-----BEGIN PUBLIC KEY-----\n-----END PUBLIC KEY-----' },
+    { id: 'invalid-base64', pem: '-----BEGIN PUBLIC KEY-----\nnot*valid*base64!\n-----END PUBLIC KEY-----' },
+  ];
+  const hostKeyThumbprint = thumbprintCases.map((c) => ({
+    id: c.id,
+    pem: c.pem,
+    expected: hostRequestMod.hostKeyThumbprint(c.pem),
+  }));
+
+  const validTp = hostRequestMod.hostKeyThumbprint(ed25519Pem);
+  const codeCases = [
+    { id: 'req-1', requestId: 'hr_0123456789abcdef01', hostKeyThumbprint: validTp },
+    { id: 'req-2', requestId: 'hr_AbCdEfGhIjKlMnOpQr', hostKeyThumbprint: validTp },
+    { id: 'req-3', requestId: 'hr_zzzzzzzzzzzzzzzzzz', hostKeyThumbprint: 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_ab' },
+  ];
+  const hostRequestCode = codeCases.map((c) => ({
+    id: c.id,
+    requestId: c.requestId,
+    hostKeyThumbprint: c.hostKeyThumbprint,
+    expected: hostRequestMod.hostRequestCode({
+      requestId: c.requestId,
+      hostKeyThumbprint: c.hostKeyThumbprint,
+    }),
+  }));
+
+  const maskCases = [
+    { id: 'standard', address: 'alice@example.com' },
+    { id: 'single-char', address: 'x@example.org' },
+    { id: 'sub-at', address: 'a@b@example.com' },
+    { id: 'leading-at', address: '@example.com' },
+    { id: 'no-at', address: 'not-an-email' },
+  ];
+  const maskHostRequestAddress = maskCases.map((c) => ({
+    id: c.id,
+    address: c.address,
+    expected: hostRequestMod.maskHostRequestAddress(c.address),
+  }));
+
+  const digestCases = [
+    { id: 'trimmed-lower', address: '  Alice@Example.COM  ' },
+    { id: 'already-norm', address: 'alice@example.com' },
+    { id: 'unicode', address: 'dev+test@example.org' },
+  ];
+  const hostRequestAddressDigest = digestCases.map((c) => ({
+    id: c.id,
+    address: c.address,
+    expected: hostRequestMod.hostRequestAddressDigest(c.address),
+  }));
+
+  const suggestCases = [
+    { id: 'clean', name: 'GitHub', taken: [] },
+    { id: 'punct-leading-digit', name: '123 My.Server!!', taken: [] },
+    { id: 'collision', name: 'Linear', taken: ['linear', 'linear-2'] },
+    { id: 'reserved-t3-code', name: 't3-code', taken: [] },
+    { id: 'reserved-direct', name: 't3-code-direct', taken: ['t3-code-direct-2'] },
+    { id: 'long-truncated', name: 'a'.repeat(55), taken: ['a'.repeat(48)] },
+    { id: 'only-symbols', name: '---!!!---', taken: ['server'] },
+  ];
+  const suggestName = suggestCases.map((c) => {
+    const suggested = agentToolsContract.suggestMcpServerName(c.name, new Set(c.taken));
+    return {
+      id: c.id,
+      name: c.name,
+      taken: c.taken,
+      expected: suggested,
+      expectedIsSuggested: agentToolsContract.isSuggestedMcpServerName(c.name, suggested),
+      expectedReservedRejected: agentToolsContract.isSuggestedMcpServerName('t3-code', 't3-code'),
+    };
+  });
+
+  const transportCases = [
+    { id: 'stdio-args', transport: { type: 'stdio', command: 'npx', args: ['-y', '@modelcontextprotocol/server-fs'], env: [] } },
+    { id: 'stdio-no-args', transport: { type: 'stdio', command: 'mcp-bin', args: [], env: [] } },
+    { id: 'http', transport: { type: 'http', url: 'https://mcp.example.com/v1', headers: [] } },
+  ];
+  const transportSummary = transportCases.map((c) => ({
+    id: c.id,
+    transport: c.transport,
+    expected: agentToolsContract.mcpServerTransportSummary(c.transport),
+  }));
+
+  const toolSettings = {
+    disabledAgentMcpServers: ['figma', 'github', 'proj-only', 'env-toggled'],
+    mcpServers: {
+      github: { enabled: true, transport: { type: 'http', url: 'https://github.example.com', headers: [] } },
+    },
+    projectSettingsOverrides: {
+      'proj-1': {
+        mcpServers: {
+          'proj-only': { enabled: true, transport: { type: 'stdio', command: 'proj-mcp', args: [], env: [] } },
+          'env-toggled': { enabled: false },
+        },
+      },
+    },
+  };
+  const agentMcpCheck = ['figma', 'github', 'proj-only', 'env-toggled', 'other'].map((name) => ({
+    id: `mcp-${name}`,
+    name,
+    settings: toolSettings,
+    expectedIsT3McpServer: agentToolsShared.isT3McpServer(toolSettings, name),
+    expectedIsAgentMcpServerOff: agentToolsShared.isAgentMcpServerOff(toolSettings, name),
+  }));
+
+  const skillCases = [
+    { id: 'case-insensitive', disabledSkills: ['Code-Review', 'deploy'], name: 'code-review' },
+    { id: 'missing', disabledSkills: ['Code-Review'], name: 'lint' },
+  ];
+  const skillDisabled = skillCases.map((c) => ({
+    id: c.id,
+    disabledSkills: c.disabledSkills,
+    name: c.name,
+    expected: agentToolsShared.isSkillDisabled(c.disabledSkills, c.name),
+  }));
+
+  const overrideEqualCases = [
+    { id: 'undef-empty', left: UNDEFINED_SENTINEL, right: { mcpServers: {}, skills: {} } },
+    { id: 'reordered', left: { mcpServers: { a: true, b: false }, skills: { x: true } }, right: { mcpServers: { b: false, a: true }, skills: { x: true } } },
+    { id: 'diff-val', left: { mcpServers: { a: true } }, right: { mcpServers: { a: false } } },
+  ];
+  const overridesEqual = overrideEqualCases.map((c) => ({
+    id: c.id,
+    left: c.left,
+    right: c.right,
+    expected: agentToolsShared.threadToolOverridesEqual(
+      materializeUndefined(c.left),
+      materializeUndefined(c.right),
+    ),
+  }));
+
+  const effectiveBase = {
+    mcpServers: {
+      github: { enabled: true, transport: { type: 'http', url: 'https://github.example.com', headers: [] } },
+      linear: { enabled: false, transport: { type: 'http', url: 'https://linear.example.com', headers: [] } },
+    },
+    disabledSkills: ['Deploy', 'Audit'],
+  };
+  const applyCases = [
+    {
+      id: 'toggle-both',
+      effective: effectiveBase,
+      overrides: { mcpServers: { github: false, linear: true, unknown: true }, skills: { deploy: true, lint: false } },
+    },
+    {
+      id: 'empty-overrides',
+      effective: effectiveBase,
+      overrides: {},
+    },
+  ];
+  const applyOverrides = applyCases.map((c) => ({
+    id: c.id,
+    effective: c.effective,
+    overrides: c.overrides,
+    expected: agentToolsShared.applyThreadToolOverrides(c.effective, c.overrides),
+  }));
+
+  const missingWorkspaceCases = [
+    { id: 'current', message: orchV2.missingWorkspaceMessage('/workspace/repo') },
+    { id: 'legacy', message: `${orchV2.missingWorkspaceMessage('/workspace/my repo')}. Restore the folder at this path before retrying.` },
+    { id: 'windows-legacy', message: `${orchV2.missingWorkspaceMessage('C:\\work\\app')}. Restore the folder at this path before retrying.` },
+    { id: 'prefix-only', message: orchV2.missingWorkspaceMessage('') },
+    { id: 'unrelated', message: 'ENOENT: no such file' },
+    { id: 'null', message: null },
+  ];
+  const missingWorkspacePath = missingWorkspaceCases.map((c) => {
+    const out = orchV2.missingWorkspacePath(c.message);
+    return {
+      id: c.id,
+      message: c.message,
+      expected: out === undefined ? UNDEFINED_SENTINEL : out,
+    };
+  });
+
+  const pageUrlCases = [
+    { id: 'https-clean', value: 'https://console.example.com/keys?tab=api' },
+    { id: 'http-localhost', value: 'http://localhost:3000/callback' },
+    { id: 'http-ipv6', value: 'http://[::1]:8080/settings' },
+    { id: 'javascript', value: 'javascript:alert(1)' },
+    { id: 'file', value: 'file:///etc/passwd' },
+    { id: 'data', value: 'data:text/html,<script>1</script>' },
+    { id: 'ftp', value: 'ftp://files.example.com/a' },
+    { id: 'relative', value: '/settings/keys' },
+    { id: 'empty', value: '' },
+  ];
+  const secretRequestPageUrl = pageUrlCases.map((c) => {
+    const parsed = secretReq.secretRequestPageUrl(c.value);
+    return {
+      id: c.id,
+      value: c.value,
+      expectedValid: parsed !== null,
+      expectedProtocol: parsed ? parsed.protocol : null,
+      expectedHost: parsed ? parsed.host : null,
+    };
+  });
+
+  return {
+    hostRequest: {
+      hostKeyThumbprint,
+      hostRequestCode,
+      maskHostRequestAddress,
+      hostRequestAddressDigest,
+    },
+    agentTools: {
+      suggestName,
+      transportSummary,
+      agentMcpCheck,
+      skillDisabled,
+      overridesEqual,
+      applyOverrides,
+    },
+    missingWorkspacePath,
+    secretRequestPageUrl,
+  };
+}
+
+/**
  * Extensible suite registry.
  */
 const SUITE_REGISTRY = [
@@ -2746,6 +2987,21 @@ const SUITE_REGISTRY = [
       'packages/shared/src/socketFrameParts.ts',
     ],
     generate: generatePhase2Vectors,
+  },
+  {
+    id: 'phase3',
+    file: 'phase3-vectors.json',
+    description:
+      'Phase 3 golden vectors for RelayHostRequests crypto/code/mask, AgentTools naming/overrides, missingWorkspacePath, and secretRequestPageUrl',
+    upstreamSources: [
+      'packages/contracts/src/agentTools.ts',
+      'packages/contracts/src/orchestrationV2.ts',
+      'packages/contracts/src/secretRequest.ts',
+      'packages/shared/src/agentTools.ts',
+      'packages/shared/src/hostRequest.ts',
+      'packages/shared/src/projectSettings.ts',
+    ],
+    generate: generatePhase3Vectors,
   },
 ];
 

@@ -9,7 +9,8 @@ import {
   linkedThreadUrl, linkBatchUrl, serverClockUrl, agentFeedbackUrl,
   filePreviewUrl, mcpAppUrl, powerPolicyUrl, issuesUrl, voiceProtocolUrl,
   capabilitiesUrl, rpcPermissionsUrl, shellWireUrl, serverConfigWireUrl,
-  hostPressureUrl, threadDeltaUrl
+  hostPressureUrl, threadDeltaUrl, threadHandoffUrl, pastedSecretsUrl,
+  agentToolsUrl, mcpGatewayUrl
 } from './load-core.mjs';
 import { workspaceUrl } from './load-workspace.mjs';
 
@@ -227,7 +228,11 @@ async function setupClient(options = {}) {
     .replace("'../protocol/ShellWire'", JSON.stringify(shellWireUrl))
     .replace("'../protocol/ServerConfigWire'", JSON.stringify(serverConfigWireUrl))
     .replace("'../protocol/HostPressure'", JSON.stringify(hostPressureUrl))
-    .replace("'../protocol/ThreadDelta'", JSON.stringify(threadDeltaUrl));
+    .replace("'../protocol/ThreadDelta'", JSON.stringify(threadDeltaUrl))
+    .replace("'../protocol/ThreadHandoff'", JSON.stringify(threadHandoffUrl))
+    .replace("'../protocol/PastedSecrets'", JSON.stringify(pastedSecretsUrl))
+    .replace("'../protocol/AgentTools'", JSON.stringify(agentToolsUrl))
+    .replace("'../protocol/McpGateway'", JSON.stringify(mcpGatewayUrl));
 
   const compiled = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 }

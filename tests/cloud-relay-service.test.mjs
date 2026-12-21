@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { cloudUrl } from './load-cloud.mjs';
-import { compile, data } from './load-core.mjs';
+import { compile, data, relayHostRequestsUrl } from './load-core.mjs';
 
 const endpoint = { httpBaseUrl: 'https://env.example.test', wsBaseUrl: 'wss://env.example.test/',
   providerKind: 'cloudflare_tunnel' };
@@ -31,6 +31,7 @@ async function load(handler, tokenReader) {
     .replace("import { http } from '@kit.NetworkKit';", 'const { http } = globalThis.__relayService;')
     .replace("from '../protocol/Wire';", 'from ' + JSON.stringify(new URL('../entry/src/main/ets/protocol/Wire.ts', import.meta.url).href) + ';')
     .replace("from '../protocol/Cloud';", 'from ' + JSON.stringify(cloudUrl) + ';')
+    .replace("from '../protocol/RelayHostRequests';", 'from ' + JSON.stringify(relayHostRequestsUrl) + ';')
     .replace("import { CloudHttpFailure, CloudHttpResult, cloudHttp } from './CloudHttp';",
       'const { CloudHttpFailure, cloudHttp } = { CloudHttpFailure: globalThis.__relayService.cloudHttpFailure, cloudHttp: globalThis.__relayService.cloudHttp };')
     .replace("import { DpopSigner } from './Dpop';", 'const DpopSigner = Object;')

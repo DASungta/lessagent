@@ -115,7 +115,8 @@ import { CollapsibleUserMessageBody } from '../components/CollapsibleUserMessage
 import { MessageWorkSlot, ThreadActivity, ThreadThinkingRow } from '../components/ThreadActivity';
 import {
   ActivityLine, buildMessageFooterMap, deriveLiveThinkingRow, emptyLiveThinkingRow, emptyWorkMap,
-  formatMessageTimestamp, groupWorkByMessage, isPlainUserText, LiveThinkingRow,
+  extractHandoffRequests, formatMessageTimestamp, groupWorkByMessage, HandoffRequestView,
+  isPlainUserText, LiveThinkingRow,
   MessageFooterMeta, MessageWorkMap, toggleExpandedUserMessage, TurnWorkGroup, visibleWorkItems
 } from '../protocol/ThreadItems';
 import { HtmlRenderEntry, htmlRenderFileName, HtmlRenderImageItem, HtmlRenderImageRequest } from '../protocol/HtmlRender';
@@ -251,6 +252,15 @@ import {
 import { McpSignInPanel } from '../components/McpSignInPanel';
 import { McpAppView } from '../components/McpAppView';
 import { LinkedThreadPanel } from '../components/LinkedThreadPanel';
+import { RelayHostRequestView } from '../protocol/RelayHostRequests';
+import {
+  DirectEndpointCandidate,
+  missingWorkspacePath,
+  ThreadHandoffProjectChoice
+} from '../protocol/ThreadHandoff';
+import { HandoffRequestCard, WorkspaceRecoveryBanner } from '../components/HandoffRequestCard';
+import { detectSecretPasteKind } from '../protocol/PastedSecrets';
+import { SecretPasteSheet } from '../components/SecretPasteSheet';
 import {
   parseSideThreadOpenTarget,
   popSideThreadReturn,
@@ -512,6 +522,9 @@ struct Index {
   private mcpSignedInAtByScope: Record<string, Record<string, number>> = {};
   private mcpGatewaySignedInByEnv: Record<string, string[]> = {};
   private mcpGatewayProbeKey: string = '';
+  private mcpGatewaySignInServer: string = '';
+  private mcpGatewaySignInProjectId: string = '';
+  private secretPasteDetectedKind: string = '';
   @State mcpAppEntries: McpAppEntry[] = [];
   @State fullscreenMcpApp: McpAppEntry | undefined = undefined;
   @State localFavorites: ModelFavoriteEntry[] = [];
@@ -4803,6 +4816,9 @@ struct Index {
     const scopeKey = this.mcpSignInScopeKey(thread.threadId);
     const signedInMap = this.mcpSignedInAtByScope[scopeKey] || {};
     const gatewaySignedIn = this.mcpGatewaySignedInByEnv[this.selectedLocalId] || [];
+    const dismissedSet = new Set<string>(
+      client.dismissedMcpSignInServers().map((s: string) => s.toLowerCase())
+    );
     const notices = parseMcpSignInNotices(
       thread.items,
       thread.threadId,
@@ -4810,7 +4826,7 @@ struct Index {
       thread.providerThreads,
       signedInMap,
       gatewaySignedIn
-    );
+    ).filter((notice: McpSignInNoticeView) => !dismissedSet.has(notice.server.trim().toLowerCase()));
     this.mcpSignInNotices = notices;
     if (notices.length > 0 && client.ready) {
       const probeKey = this.selectedLocalId + ':' + String(client.generationValue()) + ':' +
@@ -5412,6 +5428,82 @@ struct Index {
     }
   }
 
+  private currentPendingHandoffRequests(): HandoffRequestView[] {
+    // Touch reactive @State `this.actions` so ArkUI tracks thread updates without extra root @State.
+    if (this.actions.length < 0 || this.draftMode || !client.thread || client.thread.threadId !== this.threadId) {
+      return [];
+    }
+    return extractHandoffRequests(client.thread.items).filter(
+      (item: HandoffRequestView) => item.status === 'pending' || item.failed
+    );
+  }
+
+  private currentMissingWorkspacePath(): string {
+    if (this.actions.length < 0 || this.draftMode || !client.thread || client.thread.threadId !== this.threadId) {
+      return '';
+    }
+    const details = client.thread.details;
+    let lastError = '';
+    const runtime = details.runtime;
+    if (runtime !== undefined && runtime !== null && typeof runtime === 'object' && !Array.isArray(runtime)) {
+      const runtimeRow = runtime as Record<string, Object>;
+      if (typeof runtimeRow.lastError === 'string') {
+        lastError = runtimeRow.lastError as string;
+      }
+    }
+    if (!lastError && typeof details.lastError === 'string') {
+      lastError = details.lastError as string;
+    }
+    const found = missingWorkspacePath(lastError);
+    return found !== undefined && found.trim().length > 0 ? found : '';
+  }
+
+  private currentWorkspaceProjectChoices(): ThreadHandoffProjectChoice[] {
+    const out: ThreadHandoffProjectChoice[] = [];
+    for (let i = 0; i < this.projects.length; i += 1) {
+      const p = this.projects[i];
+      if (!p.id || p.id.startsWith('scratch')) continue;
+      out.push({ projectId: p.id, label: p.label, cwd: p.workspaceRoot });
+    }
+    return out;
+  }
+
+  private canAdoptCurrentThread(): boolean {
+    if (this.actions.length < 0 || this.draftMode || !this.threadId) return false;
+    const view = this.currentThreadView();
+    return view !== undefined && view.linkOrigin !== undefined && view.linkOrigin.adopted === false;
+  }
+
+  private currentThreadOriginLabel(): string {
+    const view = this.currentThreadView();
+    return view?.linkOrigin?.label || '';
+  }
+
+  private directEndpointsMap(): Record<string, DirectEndpointCandidate[]> {
+    const _statuses = this.environmentStatuses;
+    const _ready = this.environmentReady;
+    const map: Record<string, DirectEndpointCandidate[]> = {};
+    if (!_statuses || !_ready) return map;
+    for (let i = 0; i < this.environmentEntries.length; i += 1) {
+      const entry = this.environmentEntries[i];
+      if (entry.kind !== 'cloud' || entry.deleting) continue;
+      const conn = this.registry().clients.get(entry.localId);
+      if (conn && conn.canDirectPairFromConnect()) {
+        map[entry.localId] = conn.directEndpointCandidates.slice();
+      }
+    }
+    return map;
+  }
+
+  private async pairDirectFromConnect(cloudLocalId: string, endpointUrl: string): Promise<void> {
+    const addedLocalId = await this.registry().pairDirectFromConnect(cloudLocalId, endpointUrl);
+    this.bindEnvironment();
+    this.status = '已完成安全直连配对（DPoP 密钥绑定）';
+    if (addedLocalId) {
+      this.syncCloudState();
+    }
+  }
+
   private async queueAction(
     action: string,
     id: string,
@@ -5877,6 +5969,12 @@ struct Index {
     items.push({ value: '技能', action: () => { this.openComposerCommand('skill'); } });
     items.push({ value: '语音输入', action: () => { void this.startInlineVoiceInput(); } });
     items.push({ value: '粘贴结构化上下文', action: () => { this.openPanel('paste-context'); } });
+    if (!draftMode && this.ready && client.canStorePastedSecrets()) {
+      items.push({ value: '安全粘贴密钥', action: () => {
+        this.secretPasteDetectedKind = '';
+        this.openPanel('secret-paste');
+      } });
+    }
     if (!draftMode) {
       items.push({ value: queuedCount > 0 ? '队列 (' + queuedCount + ')' : '队列', action: () => { this.openPanel('queue'); } });
       if (sendMode !== 'auto') {
@@ -10148,6 +10246,9 @@ struct Index {
         refreshing: this.cloudRefreshing,
         environments: this.cloudEnvironments,
         entries: this.environmentEntries,
+        hostRequests: this.cloudRevision >= 0 && cloud ? cloud.hostRequests.slice() : [],
+        hostRequestsLoading: this.cloudRevision >= 0 && cloud ? cloud.hostRequestsLoading : false,
+        hostRequestsError: this.cloudRevision >= 0 && cloud ? cloud.hostRequestsError : '',
         approvalCodes: this.environmentApprovalCodes,
         ssoProviders: this.cloudSsoProviders,
         emailCodeEnabled: this.cloudEmailCodeEnabled,
@@ -10177,7 +10278,10 @@ struct Index {
         onResetDeviceKey: () => this.cloudResetDeviceKey(),
         onDismissOnboarding: (dontShowAgain: boolean) => { this.cloudManager().dismissOnboarding(dontShowAgain); this.syncCloudState(); },
         onSaveCustomConfig: (pk: string, tpl: string, relayUrl: string) => this.cloudSaveCustomConfig(pk, tpl, relayUrl),
-        onResetCustomConfig: () => this.cloudResetCustomConfig()
+        onResetCustomConfig: () => this.cloudResetCustomConfig(),
+        onRefreshHostRequests: () => this.cloudManager().refreshHostRequests(),
+        onApproveHostRequest: (req: RelayHostRequestView) => this.cloudManager().approveHostRequest(req),
+        onRejectHostRequest: (requestId: string) => this.cloudManager().rejectHostRequest(requestId)
       })
     } else if (this.panel === 'side-thread' && this.sideThreadTarget) {
       SideThreadPanel({
@@ -10288,6 +10392,9 @@ struct Index {
             cloudConfigured: this.cloudConfigured, cloudSignedIn: this.cloudSignedIn, cloudAccountLabel: this.cloudAccountSummary(), cloudStatus: this.cloudStatus, cloudEnvironments: this.cloudEnvironments,
             deviceEnvironmentLabel: this.deviceEnvironmentLabel, pendingDevices: this.pendingDevices,
             approvedDevices: this.approvedDevices,
+            directEndpointsMap: this.directEndpointsMap(),
+            onPairDirectFromConnect: (cloudLocalId: string, endpointUrl: string) =>
+              this.pairDirectFromConnect(cloudLocalId, endpointUrl),
             onClose: () => { this.panelOpen = false; this.credential = ''; this.credentialBoundOrigin = ''; this.pairingLinkInput = ''; },
             onAdd: () => { this.routeFor = ''; this.linkedConnectTarget = undefined; this.address = ''; this.credential = ''; this.credentialBoundOrigin = ''; this.pairingLinkInput = ''; this.pairingError = false; this.pairingStatus = '填写地址与配对码后确认'; this.panel = 'connection-new'; },
             onAddRoute: (id: string) => { this.routeFor = id; this.linkedConnectTarget = undefined; this.address = ''; this.credential = ''; this.credentialBoundOrigin = ''; this.pairingLinkInput = ''; this.pairingError = false; this.pairingStatus = '为当前环境添加连接路径'; this.panel = 'connection-new'; },
@@ -10425,22 +10532,64 @@ struct Index {
           }.width('100%').padding({ left: Space.sm, right: Space.sm, top: Space.xs, bottom: Space.lg }).alignItems(HorizontalAlign.Start)
         }.width('100%').layoutWeight(1).align(Alignment.TopStart).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
       }.width('100%').height('100%').backgroundColor($r('app.color.group')).foregroundColor($r('app.color.ink'))
-    } else if (this.panel === 'mcp-sign-in' && this.activeMcpSignIn) {
+    } else if (this.panel === 'mcp-sign-in' && (this.activeMcpSignIn !== undefined || this.mcpGatewaySignInServer.length > 0)) {
       McpSignInPanel({
         connection: client,
         target: this.activeMcpSignIn,
+        gatewayServer: this.mcpGatewaySignInServer,
+        gatewayProjectId: this.mcpGatewaySignInProjectId,
+        canDismiss: client.canScope('providers:manage') !== false && client.canScope('settings:write') !== false,
         onOpenExternalUrl: (url: string) => this.openExternalUrl(url),
         onSignedIn: (server: string, signedInAt: string) => {
           const targetThreadId = this.activeMcpSignIn?.threadId || (client.thread ? client.thread.threadId : '');
-          this.recordMcpServerSignedIn(targetThreadId, server, signedInAt);
+          if (targetThreadId) {
+            this.recordMcpServerSignedIn(targetThreadId, server, signedInAt);
+          }
           this.recomputeMcpSignInNotices();
           this.panelOpen = false;
           this.activeMcpSignIn = undefined;
+          this.mcpGatewaySignInServer = '';
+          this.mcpGatewaySignInProjectId = '';
           this.status = '已完成 MCP 服务「' + server + '」登录';
+        },
+        onDismissPermanently: async (server: string) => {
+          await client.dismissMcpSignIn(server);
+          this.recomputeMcpSignInNotices();
+          this.status = '已永久忽略 MCP 服务「' + server + '」的登录提醒';
         },
         onClose: () => {
           this.panelOpen = false;
           this.activeMcpSignIn = undefined;
+          this.mcpGatewaySignInServer = '';
+          this.mcpGatewaySignInProjectId = '';
+        }
+      })
+    } else if (this.panel === 'secret-paste') {
+      SecretPasteSheet({
+        threadId: this.threadId,
+        canStoreValue: client.canStorePastedSecrets(),
+        canUseReferences: client.canUsePastedSecretReferences(),
+        secretProviders: client.configuredSecretProviders(),
+        detectedKind: this.secretPasteDetectedKind,
+        onStoreValue: async (tid: string, val: string): Promise<string> => {
+          const res = await client.storePastedSecretValue(tid, val);
+          return res.file;
+        },
+        onStoreReference: async (tid: string, provider: string, ref: string): Promise<string> => {
+          const res = await client.storePastedSecretReference(tid, provider, ref);
+          return res.file;
+        },
+        onInserted: (_filePath: string, promptSnippet: string) => {
+          const prefix = this.prompt.length > 0 && !this.prompt.endsWith('\n') ? '\n' : '';
+          this.prompt = this.prompt + prefix + promptSnippet;
+          this.scheduleDraftSave();
+          this.secretPasteDetectedKind = '';
+          this.panelOpen = false;
+          this.status = '密钥已安全保存为受保护文件并插入引用';
+        },
+        onClose: () => {
+          this.secretPasteDetectedKind = '';
+          this.panelOpen = false;
         }
       })
     } else if (this.panel === 'mcp-app' && this.fullscreenMcpApp) {
@@ -11354,6 +11503,60 @@ struct Index {
           })
         }
       }, (item: AgentFeedbackRequestView) => this.selectedLocalId + ':' + item.id + ':' + item.status)
+      ForEach(this.currentPendingHandoffRequests(), (req: HandoffRequestView) => {
+        ListItem() {
+          HandoffRequestCard({
+            item: req,
+            canOperate: this.canOperateChat,
+            onLoadOptions: async () => {
+              if (!this.threadId) return [];
+              const res = await client.threadHandoffOptions(this.threadId);
+              return res.options;
+            },
+            onApprove: async (turnItemId: string, environmentId: string, projectId: string) => {
+              if (!this.threadId) return;
+              await client.threadHandoffStart(this.threadId, environmentId, projectId || undefined, turnItemId);
+              this.status = '已同意会话迁移';
+            },
+            onDecline: async (turnItemId: string) => {
+              if (!this.threadId) return;
+              await client.threadHandoffCancel(this.threadId, turnItemId);
+              this.status = '已拒绝会话迁移';
+            }
+          })
+        }
+      }, (req: HandoffRequestView) => this.selectedLocalId + ':handoff:' + req.id + ':' + req.status + ':' + req.failure)
+      if (this.currentMissingWorkspacePath().length > 0 || this.canAdoptCurrentThread()) {
+        ListItem() {
+          WorkspaceRecoveryBanner({
+            missingPath: this.currentMissingWorkspacePath(),
+            projectChoices: this.currentWorkspaceProjectChoices(),
+            originLabel: this.currentThreadOriginLabel(),
+            canAdopt: this.canAdoptCurrentThread(),
+            canOperate: this.canOperateChat,
+            onMoveToProject: async (projectId: string) => {
+              if (!this.threadId) return;
+              await client.moveThreadWorkspace(this.threadId, { type: 'project', projectId });
+              this.status = '已迁移会话至目标项目';
+            },
+            onMoveToScratch: async () => {
+              if (!this.threadId) return;
+              await client.moveThreadWorkspace(this.threadId, { type: 'scratch' });
+              this.status = '已迁移会话至临时工作区';
+            },
+            onMoveToDirectory: async (path: string) => {
+              if (!this.threadId) return;
+              await client.moveThreadWorkspace(this.threadId, { type: 'directory', path });
+              this.status = '已迁移会话至指定目录';
+            },
+            onAdopt: async () => {
+              if (!this.threadId) return;
+              await client.threadHandoffAdopt(this.threadId);
+              this.status = '已转为当前环境的常规会话';
+            }
+          })
+        }
+      }
       ForEach(this.mcpSignInNotices, (notice: McpSignInNoticeView) => {
         ListItem() {
           Column({ space: Space.xs }) {
@@ -11659,6 +11862,31 @@ struct Index {
       }.width('100%').padding({ left: Space.sm, right: Space.sm, top: Space.xxs, bottom: Space.xxs })
     }
     Column({ space: 0 }) {
+      if (!this.draftMode && this.ready && client.canStorePastedSecrets() &&
+        this.prompt.length >= 16 && detectSecretPasteKind(this.prompt).length > 0) {
+        Row({ space: Space.xs }) {
+          Text('检测到疑似「' + detectSecretPasteKind(this.prompt) + '」，建议改用安全密钥存储，避免明文进入对话')
+            .fontSize(FontSize.caption).lineHeight(LineHeight.caption)
+            .fontColor($r('app.color.ink')).layoutWeight(1)
+          AppButton({
+            label: '清空并安全存储',
+            kind: 'primary',
+            compact: true,
+            onTap: () => {
+              const detected = detectSecretPasteKind(this.prompt);
+              this.prompt = '';
+              this.scheduleDraftSave();
+              this.secretPasteDetectedKind = detected;
+              this.openPanel('secret-paste');
+            }
+          })
+        }
+        .width('100%')
+        .padding({ left: Space.sm, right: Space.sm, top: Space.xs, bottom: Space.xs })
+        .backgroundColor($r('app.color.warning_bg'))
+        .border({ width: { bottom: Sizes.hairline }, color: $r('app.color.warning_border') })
+        .alignItems(VerticalAlign.Center)
+      }
       if (!this.draftMode && (this.currentThreadReadOnlyReason() !== '' ||
         (this.currentThreadHandoff()?.status === 'failed' && !!this.currentThreadHandoff()?.failure))) {
         Column({ space: Space.xxs }) {
@@ -12681,6 +12909,12 @@ struct Index {
       onArchive: () => this.openArchive(),
       onGrouping: (mode: string) => this.chooseGrouping(mode),
       onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); },
+      onOpenMcpGatewaySignIn: (server: string, projectId?: string) => {
+        this.activeMcpSignIn = undefined;
+        this.mcpGatewaySignInServer = server;
+        this.mcpGatewaySignInProjectId = projectId || '';
+        this.openPanel('mcp-sign-in');
+      },
       workingShelfEnabled: this.shelves.workingShelfEnabled,
       onWorkingShelf: async (enabled: boolean): Promise<void> => {
         await setWorkingShelfEnabled(enabled);
@@ -13021,6 +13255,12 @@ struct Index {
                   onProjects: () => this.openProjectOverview(), onArchive: () => this.openArchive(),
                   onGrouping: (mode: string) => this.chooseGrouping(mode),
                   onOpenExternalLink: (url: string) => { void this.openExternalUrl(url); },
+                  onOpenMcpGatewaySignIn: (server: string, projectId?: string) => {
+                    this.activeMcpSignIn = undefined;
+                    this.mcpGatewaySignInServer = server;
+                    this.mcpGatewaySignInProjectId = projectId || '';
+                    this.openPanel('mcp-sign-in');
+                  },
                   workingShelfEnabled: this.shelves.workingShelfEnabled,
                   onWorkingShelf: async (enabled: boolean): Promise<void> => {
                     await setWorkingShelfEnabled(enabled);

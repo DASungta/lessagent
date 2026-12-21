@@ -6,6 +6,13 @@ import {
   relayTokenMatches, relayStatus, RelayStatus, relayErrorMessage, RELAY_CONNECT_SCOPE,
   RELAY_MOBILE_SCOPE, RELAY_STATUS_SCOPE
 } from '../protocol/Cloud';
+import {
+  buildApproveHostRequestPayload,
+  parseRelayHostRequest,
+  parseRelayHostRequestsResponse,
+  relayHostRequestErrorMessage,
+  RelayHostRequestView
+} from '../protocol/RelayHostRequests';
 import { CloudHttpFailure, CloudHttpResult, cloudHttp } from './CloudHttp';
 import { DpopSigner } from './Dpop';
 import { RelayTokenStore } from '../storage/CloudStores';
@@ -14,18 +21,25 @@ export class RelayFailure extends Error {
   status: number;
   code: string;
   reason: string;
+  conflictStatus: string;
   constructor(status: number, value: Object) {
-    super(relayErrorMessage(status, value));
-    this.status = status;
     let code = '';
     let reason = '';
+    let conflictStatus = '';
     try {
       const row = record(value);
       code = row.code === undefined ? '' : text(row.code);
       reason = row.reason === undefined ? '' : text(row.reason);
+      conflictStatus = typeof row.status === 'string' ? row.status : '';
     } catch (_) {}
+    const msg = code.startsWith('host_request_')
+      ? relayHostRequestErrorMessage(status, code, reason, conflictStatus)
+      : relayErrorMessage(status, value);
+    super(msg);
+    this.status = status;
     this.code = code;
     this.reason = reason;
+    this.conflictStatus = conflictStatus;
   }
 }
 
@@ -309,6 +323,31 @@ export class CloudRelay {
   async unregisterDevice(deviceId: string): Promise<void> {
     await this.request(http.RequestMethod.DELETE,
       '/v1/mobile/devices/' + encodeURIComponent(deviceId), [RELAY_MOBILE_SCOPE]);
+  }
+
+  async listHostRequests(): Promise<RelayHostRequestView[]> {
+    return parseRelayHostRequestsResponse(await this.bearer(http.RequestMethod.GET, '/v1/client/host-requests'));
+  }
+
+  async approveHostRequest(request: RelayHostRequestView): Promise<RelayHostRequestView | undefined> {
+    const payload = buildApproveHostRequestPayload(request);
+    const result = await this.bearer(
+      http.RequestMethod.POST,
+      '/v1/client/host-requests/' + encodeURIComponent(request.requestId) + '/approve',
+      JSON.stringify(payload),
+      'application/json'
+    );
+    return parseRelayHostRequest(result);
+  }
+
+  async rejectHostRequest(requestId: string): Promise<RelayHostRequestView | undefined> {
+    const trimmed = requestId.trim();
+    if (!trimmed) throw new Error('主机请求标识无效');
+    const result = await this.bearer(
+      http.RequestMethod.POST,
+      '/v1/client/host-requests/' + encodeURIComponent(trimmed) + '/reject'
+    );
+    return parseRelayHostRequest(result);
   }
 
   async resetTokenCache(): Promise<void> {

@@ -1,5 +1,5 @@
 // Execute the actual NetworkKit adapter with a small fake kit; HAP build checks the SDK types.
-import { coreUrl, projectsUrl, composerUrl, r4Url, mentionsUrl, filesUrl, r5Url, floatingStatusUrl, markdownUrl, htmlRenderUrl, threadRepositoriesUrl, linkedThreadUrl, linkBatchUrl, serverClockUrl, agentFeedbackUrl, filePreviewUrl, mcpAppUrl, powerPolicyUrl, issuesUrl, voiceProtocolUrl, capabilitiesUrl, rpcPermissionsUrl, shellWireUrl, serverConfigWireUrl, hostPressureUrl, threadDeltaUrl } from './load-core.mjs';
+import { coreUrl, projectsUrl, composerUrl, r4Url, mentionsUrl, filesUrl, r5Url, floatingStatusUrl, markdownUrl, htmlRenderUrl, threadRepositoriesUrl, linkedThreadUrl, linkBatchUrl, serverClockUrl, agentFeedbackUrl, filePreviewUrl, mcpAppUrl, powerPolicyUrl, issuesUrl, voiceProtocolUrl, capabilitiesUrl, rpcPermissionsUrl, shellWireUrl, serverConfigWireUrl, hostPressureUrl, threadDeltaUrl, threadHandoffUrl, pastedSecretsUrl, agentToolsUrl, mcpGatewayUrl } from './load-core.mjs';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -294,7 +294,11 @@ async function setup(options = {}) {
     .replace("'../protocol/ShellWire'", JSON.stringify(shellWireUrl))
     .replace("'../protocol/ServerConfigWire'", JSON.stringify(serverConfigWireUrl))
     .replace("'../protocol/HostPressure'", JSON.stringify(hostPressureUrl))
-    .replace("'../protocol/ThreadDelta'", JSON.stringify(threadDeltaUrl));
+    .replace("'../protocol/ThreadDelta'", JSON.stringify(threadDeltaUrl))
+    .replace("'../protocol/ThreadHandoff'", JSON.stringify(threadHandoffUrl))
+    .replace("'../protocol/PastedSecrets'", JSON.stringify(pastedSecretsUrl))
+    .replace("'../protocol/AgentTools'", JSON.stringify(agentToolsUrl))
+    .replace("'../protocol/McpGateway'", JSON.stringify(mcpGatewayUrl));
   const compiled = ts.transpileModule(sourceWithR4, { compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 } }).outputText;
   const { T3Client } = await import('data:text/javascript;base64,' + Buffer.from(compiled + '\n// instance ' + ++moduleId).toString('base64'));
   const client = new T3Client();

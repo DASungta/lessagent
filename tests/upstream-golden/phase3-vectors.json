@@ -1,0 +1,716 @@
+{
+  "schemaVersion": 1,
+  "suiteId": "phase3",
+  "upstreamSha": "73cfeaa6d59afc7fd9d2eb82b65f8df523428893",
+  "generatedBy": "scripts/generate-upstream-golden.mjs",
+  "undefinedSentinel": "__GOLDEN_UNDEFINED__",
+  "upstreamSources": [
+    "packages/contracts/src/agentTools.ts",
+    "packages/contracts/src/orchestrationV2.ts",
+    "packages/contracts/src/secretRequest.ts",
+    "packages/shared/src/agentTools.ts",
+    "packages/shared/src/hostRequest.ts",
+    "packages/shared/src/projectSettings.ts"
+  ],
+  "countsBySection": {
+    "hostRequest": 17,
+    "agentTools": 22,
+    "missingWorkspacePath": 6,
+    "secretRequestPageUrl": 9
+  },
+  "vectorCount": 54,
+  "sections": {
+    "hostRequest": {
+      "hostKeyThumbprint": [
+        {
+          "id": "ed25519-spki",
+          "pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=\n-----END PUBLIC KEY-----",
+          "expected": "oekVYFTgT6yJmunydRMs3Ael28TqLCrTof_G4NJTaB8"
+        },
+        {
+          "id": "escaped-newlines",
+          "pem": "-----BEGIN PUBLIC KEY-----\\nMCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=\\n-----END PUBLIC KEY-----",
+          "expected": "oekVYFTgT6yJmunydRMs3Ael28TqLCrTof_G4NJTaB8"
+        },
+        {
+          "id": "whitespace-padded",
+          "pem": "  -----BEGIN PUBLIC KEY-----\n  MCowBQYDK2VwAyEA\n  Gb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=  \n-----END PUBLIC KEY-----  ",
+          "expected": "oekVYFTgT6yJmunydRMs3Ael28TqLCrTof_G4NJTaB8"
+        },
+        {
+          "id": "empty-pem",
+          "pem": "",
+          "expected": null
+        },
+        {
+          "id": "headers-only",
+          "pem": "-----BEGIN PUBLIC KEY-----\n-----END PUBLIC KEY-----",
+          "expected": null
+        },
+        {
+          "id": "invalid-base64",
+          "pem": "-----BEGIN PUBLIC KEY-----\nnot*valid*base64!\n-----END PUBLIC KEY-----",
+          "expected": null
+        }
+      ],
+      "hostRequestCode": [
+        {
+          "id": "req-1",
+          "requestId": "hr_0123456789abcdef01",
+          "hostKeyThumbprint": "oekVYFTgT6yJmunydRMs3Ael28TqLCrTof_G4NJTaB8",
+          "expected": "KE0A-N272"
+        },
+        {
+          "id": "req-2",
+          "requestId": "hr_AbCdEfGhIjKlMnOpQr",
+          "hostKeyThumbprint": "oekVYFTgT6yJmunydRMs3Ael28TqLCrTof_G4NJTaB8",
+          "expected": "VD1W-TBHR"
+        },
+        {
+          "id": "req-3",
+          "requestId": "hr_zzzzzzzzzzzzzzzzzz",
+          "hostKeyThumbprint": "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_ab",
+          "expected": "6CND-2C8W"
+        }
+      ],
+      "maskHostRequestAddress": [
+        {
+          "id": "standard",
+          "address": "alice@example.com",
+          "expected": "a***@example.com"
+        },
+        {
+          "id": "single-char",
+          "address": "x@example.org",
+          "expected": "x***@example.org"
+        },
+        {
+          "id": "sub-at",
+          "address": "a@b@example.com",
+          "expected": "a***@example.com"
+        },
+        {
+          "id": "leading-at",
+          "address": "@example.com",
+          "expected": "***"
+        },
+        {
+          "id": "no-at",
+          "address": "not-an-email",
+          "expected": "***"
+        }
+      ],
+      "hostRequestAddressDigest": [
+        {
+          "id": "trimmed-lower",
+          "address": "  Alice@Example.COM  ",
+          "expected": "fFeF0kiTVWCHK2jixt-9dbgAVg2LUwd6b4ZvvHbPvek"
+        },
+        {
+          "id": "already-norm",
+          "address": "alice@example.com",
+          "expected": "fFeF0kiTVWCHK2jixt-9dbgAVg2LUwd6b4ZvvHbPvek"
+        },
+        {
+          "id": "unicode",
+          "address": "dev+test@example.org",
+          "expected": "k7HuFLdMDNZDqKKVCG68Pm3K-iy61zO8q277S2pWpPk"
+        }
+      ]
+    },
+    "agentTools": {
+      "suggestName": [
+        {
+          "id": "clean",
+          "name": "GitHub",
+          "taken": [],
+          "expected": "github",
+          "expectedIsSuggested": true,
+          "expectedReservedRejected": false
+        },
+        {
+          "id": "punct-leading-digit",
+          "name": "123 My.Server!!",
+          "taken": [],
+          "expected": "my-server",
+          "expectedIsSuggested": true,
+          "expectedReservedRejected": false
+        },
+        {
+          "id": "collision",
+          "name": "Linear",
+          "taken": [
+            "linear",
+            "linear-2"
+          ],
+          "expected": "linear-3",
+          "expectedIsSuggested": true,
+          "expectedReservedRejected": false
+        },
+        {
+          "id": "reserved-t3-code",
+          "name": "t3-code",
+          "taken": [],
+          "expected": "t3-code-2",
+          "expectedIsSuggested": true,
+          "expectedReservedRejected": false
+        },
+        {
+          "id": "reserved-direct",
+          "name": "t3-code-direct",
+          "taken": [
+            "t3-code-direct-2"
+          ],
+          "expected": "t3-code-direct-3",
+          "expectedIsSuggested": true,
+          "expectedReservedRejected": false
+        },
+        {
+          "id": "long-truncated",
+          "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "taken": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-2",
+          "expectedIsSuggested": true,
+          "expectedReservedRejected": false
+        },
+        {
+          "id": "only-symbols",
+          "name": "---!!!---",
+          "taken": [
+            "server"
+          ],
+          "expected": "server-2",
+          "expectedIsSuggested": true,
+          "expectedReservedRejected": false
+        }
+      ],
+      "transportSummary": [
+        {
+          "id": "stdio-args",
+          "transport": {
+            "type": "stdio",
+            "command": "npx",
+            "args": [
+              "-y",
+              "@modelcontextprotocol/server-fs"
+            ],
+            "env": []
+          },
+          "expected": "npx -y @modelcontextprotocol/server-fs"
+        },
+        {
+          "id": "stdio-no-args",
+          "transport": {
+            "type": "stdio",
+            "command": "mcp-bin",
+            "args": [],
+            "env": []
+          },
+          "expected": "mcp-bin"
+        },
+        {
+          "id": "http",
+          "transport": {
+            "type": "http",
+            "url": "https://mcp.example.com/v1",
+            "headers": []
+          },
+          "expected": "https://mcp.example.com/v1"
+        }
+      ],
+      "agentMcpCheck": [
+        {
+          "id": "mcp-figma",
+          "name": "figma",
+          "settings": {
+            "disabledAgentMcpServers": [
+              "figma",
+              "github",
+              "proj-only",
+              "env-toggled"
+            ],
+            "mcpServers": {
+              "github": {
+                "enabled": true,
+                "transport": {
+                  "type": "http",
+                  "url": "https://github.example.com",
+                  "headers": []
+                }
+              }
+            },
+            "projectSettingsOverrides": {
+              "proj-1": {
+                "mcpServers": {
+                  "proj-only": {
+                    "enabled": true,
+                    "transport": {
+                      "type": "stdio",
+                      "command": "proj-mcp",
+                      "args": [],
+                      "env": []
+                    }
+                  },
+                  "env-toggled": {
+                    "enabled": false
+                  }
+                }
+              }
+            }
+          },
+          "expectedIsT3McpServer": false,
+          "expectedIsAgentMcpServerOff": true
+        },
+        {
+          "id": "mcp-github",
+          "name": "github",
+          "settings": {
+            "disabledAgentMcpServers": [
+              "figma",
+              "github",
+              "proj-only",
+              "env-toggled"
+            ],
+            "mcpServers": {
+              "github": {
+                "enabled": true,
+                "transport": {
+                  "type": "http",
+                  "url": "https://github.example.com",
+                  "headers": []
+                }
+              }
+            },
+            "projectSettingsOverrides": {
+              "proj-1": {
+                "mcpServers": {
+                  "proj-only": {
+                    "enabled": true,
+                    "transport": {
+                      "type": "stdio",
+                      "command": "proj-mcp",
+                      "args": [],
+                      "env": []
+                    }
+                  },
+                  "env-toggled": {
+                    "enabled": false
+                  }
+                }
+              }
+            }
+          },
+          "expectedIsT3McpServer": true,
+          "expectedIsAgentMcpServerOff": false
+        },
+        {
+          "id": "mcp-proj-only",
+          "name": "proj-only",
+          "settings": {
+            "disabledAgentMcpServers": [
+              "figma",
+              "github",
+              "proj-only",
+              "env-toggled"
+            ],
+            "mcpServers": {
+              "github": {
+                "enabled": true,
+                "transport": {
+                  "type": "http",
+                  "url": "https://github.example.com",
+                  "headers": []
+                }
+              }
+            },
+            "projectSettingsOverrides": {
+              "proj-1": {
+                "mcpServers": {
+                  "proj-only": {
+                    "enabled": true,
+                    "transport": {
+                      "type": "stdio",
+                      "command": "proj-mcp",
+                      "args": [],
+                      "env": []
+                    }
+                  },
+                  "env-toggled": {
+                    "enabled": false
+                  }
+                }
+              }
+            }
+          },
+          "expectedIsT3McpServer": true,
+          "expectedIsAgentMcpServerOff": false
+        },
+        {
+          "id": "mcp-env-toggled",
+          "name": "env-toggled",
+          "settings": {
+            "disabledAgentMcpServers": [
+              "figma",
+              "github",
+              "proj-only",
+              "env-toggled"
+            ],
+            "mcpServers": {
+              "github": {
+                "enabled": true,
+                "transport": {
+                  "type": "http",
+                  "url": "https://github.example.com",
+                  "headers": []
+                }
+              }
+            },
+            "projectSettingsOverrides": {
+              "proj-1": {
+                "mcpServers": {
+                  "proj-only": {
+                    "enabled": true,
+                    "transport": {
+                      "type": "stdio",
+                      "command": "proj-mcp",
+                      "args": [],
+                      "env": []
+                    }
+                  },
+                  "env-toggled": {
+                    "enabled": false
+                  }
+                }
+              }
+            }
+          },
+          "expectedIsT3McpServer": false,
+          "expectedIsAgentMcpServerOff": true
+        },
+        {
+          "id": "mcp-other",
+          "name": "other",
+          "settings": {
+            "disabledAgentMcpServers": [
+              "figma",
+              "github",
+              "proj-only",
+              "env-toggled"
+            ],
+            "mcpServers": {
+              "github": {
+                "enabled": true,
+                "transport": {
+                  "type": "http",
+                  "url": "https://github.example.com",
+                  "headers": []
+                }
+              }
+            },
+            "projectSettingsOverrides": {
+              "proj-1": {
+                "mcpServers": {
+                  "proj-only": {
+                    "enabled": true,
+                    "transport": {
+                      "type": "stdio",
+                      "command": "proj-mcp",
+                      "args": [],
+                      "env": []
+                    }
+                  },
+                  "env-toggled": {
+                    "enabled": false
+                  }
+                }
+              }
+            }
+          },
+          "expectedIsT3McpServer": false,
+          "expectedIsAgentMcpServerOff": false
+        }
+      ],
+      "skillDisabled": [
+        {
+          "id": "case-insensitive",
+          "disabledSkills": [
+            "Code-Review",
+            "deploy"
+          ],
+          "name": "code-review",
+          "expected": true
+        },
+        {
+          "id": "missing",
+          "disabledSkills": [
+            "Code-Review"
+          ],
+          "name": "lint",
+          "expected": false
+        }
+      ],
+      "overridesEqual": [
+        {
+          "id": "undef-empty",
+          "left": "__GOLDEN_UNDEFINED__",
+          "right": {
+            "mcpServers": {},
+            "skills": {}
+          },
+          "expected": true
+        },
+        {
+          "id": "reordered",
+          "left": {
+            "mcpServers": {
+              "a": true,
+              "b": false
+            },
+            "skills": {
+              "x": true
+            }
+          },
+          "right": {
+            "mcpServers": {
+              "b": false,
+              "a": true
+            },
+            "skills": {
+              "x": true
+            }
+          },
+          "expected": true
+        },
+        {
+          "id": "diff-val",
+          "left": {
+            "mcpServers": {
+              "a": true
+            }
+          },
+          "right": {
+            "mcpServers": {
+              "a": false
+            }
+          },
+          "expected": false
+        }
+      ],
+      "applyOverrides": [
+        {
+          "id": "toggle-both",
+          "effective": {
+            "mcpServers": {
+              "github": {
+                "enabled": true,
+                "transport": {
+                  "type": "http",
+                  "url": "https://github.example.com",
+                  "headers": []
+                }
+              },
+              "linear": {
+                "enabled": false,
+                "transport": {
+                  "type": "http",
+                  "url": "https://linear.example.com",
+                  "headers": []
+                }
+              }
+            },
+            "disabledSkills": [
+              "Deploy",
+              "Audit"
+            ]
+          },
+          "overrides": {
+            "mcpServers": {
+              "github": false,
+              "linear": true,
+              "unknown": true
+            },
+            "skills": {
+              "deploy": true,
+              "lint": false
+            }
+          },
+          "expected": {
+            "mcpServers": {
+              "github": {
+                "enabled": false,
+                "transport": {
+                  "type": "http",
+                  "url": "https://github.example.com",
+                  "headers": []
+                }
+              },
+              "linear": {
+                "enabled": true,
+                "transport": {
+                  "type": "http",
+                  "url": "https://linear.example.com",
+                  "headers": []
+                }
+              }
+            },
+            "disabledSkills": [
+              "Audit",
+              "lint"
+            ]
+          }
+        },
+        {
+          "id": "empty-overrides",
+          "effective": {
+            "mcpServers": {
+              "github": {
+                "enabled": true,
+                "transport": {
+                  "type": "http",
+                  "url": "https://github.example.com",
+                  "headers": []
+                }
+              },
+              "linear": {
+                "enabled": false,
+                "transport": {
+                  "type": "http",
+                  "url": "https://linear.example.com",
+                  "headers": []
+                }
+              }
+            },
+            "disabledSkills": [
+              "Deploy",
+              "Audit"
+            ]
+          },
+          "overrides": {},
+          "expected": {
+            "mcpServers": {
+              "github": {
+                "enabled": true,
+                "transport": {
+                  "type": "http",
+                  "url": "https://github.example.com",
+                  "headers": []
+                }
+              },
+              "linear": {
+                "enabled": false,
+                "transport": {
+                  "type": "http",
+                  "url": "https://linear.example.com",
+                  "headers": []
+                }
+              }
+            },
+            "disabledSkills": [
+              "Deploy",
+              "Audit"
+            ]
+          }
+        }
+      ]
+    },
+    "missingWorkspacePath": [
+      {
+        "id": "current",
+        "message": "This thread's workspace folder no longer exists or is not a directory: /workspace/repo",
+        "expected": "/workspace/repo"
+      },
+      {
+        "id": "legacy",
+        "message": "This thread's workspace folder no longer exists or is not a directory: /workspace/my repo. Restore the folder at this path before retrying.",
+        "expected": "/workspace/my repo"
+      },
+      {
+        "id": "windows-legacy",
+        "message": "This thread's workspace folder no longer exists or is not a directory: C:\\work\\app. Restore the folder at this path before retrying.",
+        "expected": "C:\\work\\app"
+      },
+      {
+        "id": "prefix-only",
+        "message": "This thread's workspace folder no longer exists or is not a directory: ",
+        "expected": ""
+      },
+      {
+        "id": "unrelated",
+        "message": "ENOENT: no such file",
+        "expected": "__GOLDEN_UNDEFINED__"
+      },
+      {
+        "id": "null",
+        "message": null,
+        "expected": "__GOLDEN_UNDEFINED__"
+      }
+    ],
+    "secretRequestPageUrl": [
+      {
+        "id": "https-clean",
+        "value": "https://console.example.com/keys?tab=api",
+        "expectedValid": true,
+        "expectedProtocol": "https:",
+        "expectedHost": "console.example.com"
+      },
+      {
+        "id": "http-localhost",
+        "value": "http://localhost:3000/callback",
+        "expectedValid": true,
+        "expectedProtocol": "http:",
+        "expectedHost": "localhost:3000"
+      },
+      {
+        "id": "http-ipv6",
+        "value": "http://[::1]:8080/settings",
+        "expectedValid": true,
+        "expectedProtocol": "http:",
+        "expectedHost": "[::1]:8080"
+      },
+      {
+        "id": "javascript",
+        "value": "javascript:alert(1)",
+        "expectedValid": false,
+        "expectedProtocol": null,
+        "expectedHost": null
+      },
+      {
+        "id": "file",
+        "value": "file:///etc/passwd",
+        "expectedValid": false,
+        "expectedProtocol": null,
+        "expectedHost": null
+      },
+      {
+        "id": "data",
+        "value": "data:text/html,<script>1</script>",
+        "expectedValid": false,
+        "expectedProtocol": null,
+        "expectedHost": null
+      },
+      {
+        "id": "ftp",
+        "value": "ftp://files.example.com/a",
+        "expectedValid": false,
+        "expectedProtocol": null,
+        "expectedHost": null
+      },
+      {
+        "id": "relative",
+        "value": "/settings/keys",
+        "expectedValid": false,
+        "expectedProtocol": null,
+        "expectedHost": null
+      },
+      {
+        "id": "empty",
+        "value": "",
+        "expectedValid": false,
+        "expectedProtocol": null,
+        "expectedHost": null
+      }
+    ]
+  }
+}

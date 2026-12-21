@@ -37,6 +37,7 @@ const PROTOCOL_DIR_URL = pathToFileURL(PROTOCOL_DIR + path.sep).href;
 const MANIFEST_PATH = path.join(GOLDEN_DIR, 'manifest.json');
 const PHASE1_PATH = path.join(GOLDEN_DIR, 'phase1-vectors.json');
 const PHASE2_PATH = path.join(GOLDEN_DIR, 'phase2-vectors.json');
+const PHASE3_PATH = path.join(GOLDEN_DIR, 'phase3-vectors.json');
 
 function sha256Hex(content) {
   return createHash('sha256').update(content).digest('hex');
@@ -151,6 +152,9 @@ const phase1 = JSON.parse(phase1Raw);
 
 const phase2Raw = readFileSync(PHASE2_PATH, 'utf8');
 const phase2 = JSON.parse(phase2Raw);
+
+const phase3Raw = readFileSync(PHASE3_PATH, 'utf8');
+const phase3 = JSON.parse(phase3Raw);
 
 // ---------------------------------------------------------------------------
 // 1. Manifest & Fixture Integrity (always strict)
@@ -1078,6 +1082,183 @@ test('Harmony parity: Phase 2 socketAckWindow (Wire.ts)', async (t) => {
   assert.equal(consumed, phase2.countsBySection.socketAckWindow);
 });
 
+test('Harmony parity: Phase 3 hostRequest (RelayHostRequests.ts)', async () => {
+  const loaded = await tryLoadHarmonyModule('RelayHostRequests.ts');
+  assert.equal(loaded.status, 'loaded', 'RelayHostRequests.ts must load');
+  const {
+    hostKeyThumbprint,
+    hostRequestCode,
+    maskHostRequestAddress,
+    hostRequestAddressDigest,
+  } = loaded.module;
+  const section = phase3.sections.hostRequest;
+  let consumed = 0;
+
+  for (const v of section.hostKeyThumbprint) {
+    consumed += 1;
+    assert.equal(hostKeyThumbprint(v.pem), v.expected, `hostKeyThumbprint mismatch for ${v.id}`);
+  }
+  for (const v of section.hostRequestCode) {
+    consumed += 1;
+    assert.equal(
+      hostRequestCode(v.requestId, v.hostKeyThumbprint),
+      v.expected,
+      `hostRequestCode mismatch for ${v.id}`,
+    );
+  }
+  for (const v of section.maskHostRequestAddress) {
+    consumed += 1;
+    assert.equal(
+      maskHostRequestAddress(v.address),
+      v.expected,
+      `maskHostRequestAddress mismatch for ${v.id}`,
+    );
+  }
+  for (const v of section.hostRequestAddressDigest) {
+    consumed += 1;
+    assert.equal(
+      hostRequestAddressDigest(v.address),
+      v.expected,
+      `hostRequestAddressDigest mismatch for ${v.id}`,
+    );
+  }
+  consumedBySection['phase3.hostRequest'] = consumed;
+  assert.equal(consumed, phase3.countsBySection.hostRequest);
+});
+
+test('Harmony parity: Phase 3 agentTools (AgentTools.ts)', async () => {
+  const loaded = await tryLoadHarmonyModule('AgentTools.ts');
+  assert.equal(loaded.status, 'loaded', 'AgentTools.ts must load');
+  const {
+    suggestMcpServerName,
+    isSuggestedMcpServerName,
+    mcpServerTransportSummary,
+    isSkillDisabled,
+    isT3McpServer,
+    isAgentMcpServerOff,
+    threadToolOverridesEqual,
+    applyThreadToolOverrides,
+  } = loaded.module;
+  const section = phase3.sections.agentTools;
+  let consumed = 0;
+
+  for (const v of section.suggestName) {
+    consumed += 1;
+    assert.equal(
+      suggestMcpServerName(v.name, new Set(v.taken)),
+      v.expected,
+      `suggestMcpServerName mismatch for ${v.id}`,
+    );
+    assert.equal(
+      isSuggestedMcpServerName(v.name, v.expected),
+      v.expectedIsSuggested,
+      `isSuggestedMcpServerName mismatch for ${v.id}`,
+    );
+    assert.equal(
+      isSuggestedMcpServerName('t3-code', 't3-code'),
+      v.expectedReservedRejected,
+      `reserved rejected mismatch for ${v.id}`,
+    );
+  }
+  for (const v of section.transportSummary) {
+    consumed += 1;
+    assert.equal(
+      mcpServerTransportSummary(v.transport),
+      v.expected,
+      `mcpServerTransportSummary mismatch for ${v.id}`,
+    );
+  }
+  for (const v of section.agentMcpCheck) {
+    consumed += 1;
+    assert.equal(
+      isT3McpServer(v.settings.mcpServers, v.settings.projectSettingsOverrides, v.name),
+      v.expectedIsT3McpServer,
+      `isT3McpServer mismatch for ${v.id}`,
+    );
+    assert.equal(
+      isAgentMcpServerOff(
+        v.settings.disabledAgentMcpServers,
+        v.settings.mcpServers,
+        v.settings.projectSettingsOverrides,
+        v.name,
+      ),
+      v.expectedIsAgentMcpServerOff,
+      `isAgentMcpServerOff mismatch for ${v.id}`,
+    );
+  }
+  for (const v of section.skillDisabled) {
+    consumed += 1;
+    assert.equal(
+      isSkillDisabled(v.disabledSkills, v.name),
+      v.expected,
+      `isSkillDisabled mismatch for ${v.id}`,
+    );
+  }
+  for (const v of section.overridesEqual) {
+    consumed += 1;
+    assert.equal(
+      threadToolOverridesEqual(
+        materializeUndefined(v.left, phase3.undefinedSentinel),
+        materializeUndefined(v.right, phase3.undefinedSentinel),
+      ),
+      v.expected,
+      `threadToolOverridesEqual mismatch for ${v.id}`,
+    );
+  }
+  for (const v of section.applyOverrides) {
+    consumed += 1;
+    assert.deepEqual(
+      applyThreadToolOverrides(
+        structuredClone(v.effective.mcpServers),
+        structuredClone(v.effective.disabledSkills),
+        structuredClone(v.overrides),
+      ),
+      v.expected,
+      `applyThreadToolOverrides mismatch for ${v.id}`,
+    );
+  }
+  consumedBySection['phase3.agentTools'] = consumed;
+  assert.equal(consumed, phase3.countsBySection.agentTools);
+});
+
+test('Harmony parity: Phase 3 missingWorkspacePath (ThreadHandoff.ts)', async () => {
+  const loaded = await tryLoadHarmonyModule('ThreadHandoff.ts');
+  assert.equal(loaded.status, 'loaded', 'ThreadHandoff.ts must load');
+  const { missingWorkspacePath } = loaded.module;
+  const vectors = phase3.sections.missingWorkspacePath;
+  let consumed = 0;
+  for (const v of vectors) {
+    consumed += 1;
+    assert.equal(
+      missingWorkspacePath(v.message),
+      materializeUndefined(v.expected, phase3.undefinedSentinel),
+      `missingWorkspacePath mismatch for ${v.id}`,
+    );
+  }
+  consumedBySection['phase3.missingWorkspacePath'] = consumed;
+  assert.equal(consumed, phase3.countsBySection.missingWorkspacePath);
+});
+
+test('Harmony parity: Phase 3 secretRequestPageUrl (PastedSecrets.ts)', async () => {
+  const loaded = await tryLoadHarmonyModule('PastedSecrets.ts');
+  assert.equal(loaded.status, 'loaded', 'PastedSecrets.ts must load');
+  const { secretRequestPageUrl } = loaded.module;
+  const vectors = phase3.sections.secretRequestPageUrl;
+  let consumed = 0;
+  for (const v of vectors) {
+    consumed += 1;
+    const actual = secretRequestPageUrl(v.value);
+    assert.equal(actual !== null, v.expectedValid, `secretRequestPageUrl validity mismatch for ${v.id}`);
+    if (v.expectedValid && actual !== null) {
+      const parsed = new URL(actual);
+      assert.equal(parsed.protocol, v.expectedProtocol, `protocol mismatch for ${v.id}`);
+      assert.equal(parsed.host, v.expectedHost, `host mismatch for ${v.id}`);
+    }
+  }
+  consumedBySection['phase3.secretRequestPageUrl'] = consumed;
+  assert.equal(consumed, phase3.countsBySection.secretRequestPageUrl);
+});
+
 test('Harmony parity: strict zero-skip vector coverage equals manifest.totalVectorCount', (t) => {
   if (!STRICT_HARMONY_PARITY) {
     t.skip('non-strict mode (HARMONY_GOLDEN_STRICT=0)');
@@ -1097,7 +1278,14 @@ test('Harmony parity: strict zero-skip vector coverage equals manifest.totalVect
       `section phase2.${sectionName} consumed ${consumedBySection[`phase2.${sectionName}`]} !== expected ${expectedCount}`,
     );
   }
+  for (const [sectionName, expectedCount] of Object.entries(phase3.countsBySection)) {
+    assert.equal(
+      consumedBySection[`phase3.${sectionName}`],
+      expectedCount,
+      `section phase3.${sectionName} consumed ${consumedBySection[`phase3.${sectionName}`]} !== expected ${expectedCount}`,
+    );
+  }
   const totalConsumed = Object.values(consumedBySection).reduce((acc, count) => acc + count, 0);
   assert.equal(totalConsumed, manifest.totalVectorCount);
-  assert.ok(totalConsumed > 192, `expected > 192 total vectors after Phase 2, got ${totalConsumed}`);
+  assert.ok(totalConsumed > 225, `expected > 225 total vectors after Phase 3, got ${totalConsumed}`);
 });

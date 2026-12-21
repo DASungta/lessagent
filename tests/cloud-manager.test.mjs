@@ -179,6 +179,7 @@ async function loadManager(options = {}) {
       'const { CloudConfigOverrideStore, CloudOnboardingStore } = globalThis.__cloudMgr;')
     .replace("import { CloudAuth, CloudSignInResult } from './CloudAuth';", 'const { CloudAuth } = globalThis.__cloudMgr;')
     .replace("import { CloudRelay } from './CloudRelay';", 'const { CloudRelay } = globalThis.__cloudMgr;')
+    .replace("import { RelayHostRequestView } from '../protocol/RelayHostRequests';", '')
     .replace("import { CloudEnvironmentTransport } from './CloudConnection';", 'const { CloudEnvironmentTransport } = globalThis.__cloudMgr;')
     .replace("import { DpopSigner, dpopSigner } from './Dpop';", 'const { DpopSigner, dpopSigner } = globalThis.__cloudMgr;');
 

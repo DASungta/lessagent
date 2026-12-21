@@ -22,6 +22,9 @@ import { SideThreadOpenSettingsPanel } from './SideThreadOpenSettingsPanel';
 import { KeyboardHelpPanel } from './KeyboardHelpPanel';
 import { NotificationSettingsPanel } from './NotificationSettingsPanel';
 import { VoiceSettingsPanel } from './VoiceSettingsPanel';
+import { McpToolsPanel } from './McpToolsPanel';
+import { AgentMcpServer, AgentToolsList } from '../protocol/AgentTools';
+import { McpGatewayServersResult } from '../protocol/McpGateway';
 import { T3Client } from '../services/T3Client';
 import { cloudSpeechLabel } from '../protocol/VoiceProtocol';
 import { voicePrefsStore } from '../storage/VoicePrefsStore';
@@ -47,6 +50,7 @@ const WORKTREE_STORAGE_SEARCH = '工作树存储 目录位置 自动清理规则
 const SOURCE_CONTROL_SEARCH = '源码管理 Git 克隆目录 布局 ghq 默认添加项目目录 自动拉取 Agent 署名 合并';
 const ISSUE_TRACKERS_SEARCH = '议题追踪器 议题 Issue Tracker Linear Jira API Token 凭证 项目绑定';
 const VOICE_SEARCH = '语音 听写 转写 麦克风 模型 云端 OpenAI xAI OpenRouter 润色 voice speech';
+const TOOLS_MCP_SEARCH = 'MCP 工具 技能 skills gateway 插件 服务 登录 授权 tools';
 
 @Component
 export struct SettingsPanel {
@@ -60,7 +64,14 @@ export struct SettingsPanel {
   @Prop voiceEnvSignature: string = '';
   connectionFor: (localId: string) => T3Client | undefined = () => undefined;
   @State query: string = '';
-  @Link section: string;
+  @Link @Watch('onSectionChanged') section: string;
+  @State toolsLoading: boolean = false;
+  @State toolsGateway: McpGatewayServersResult | undefined = undefined;
+  @State toolsList: AgentToolsList | undefined = undefined;
+  @State toolsAgentServers: AgentMcpServer[] = [];
+  @State toolsDismissed: string[] = [];
+  private toolsLoadGen: number = 0;
+  private alive: boolean = false;
   @State version: string = 'unknown';
   @State notice: string = '';
   @State sharingDiagnostics: boolean = false;
@@ -84,8 +95,10 @@ export struct SettingsPanel {
   @Prop splitRole: string = 'both';
   @Prop bottomInset: number = 0;
   onWorkingShelf: (enabled: boolean) => Promise<void> = async () => {};
+  onOpenMcpGatewaySignIn: (server: string, projectId?: string) => void = () => {};
 
   aboutToAppear(): void {
+    this.alive = true;
     try { this.version = bundleManager.getBundleInfoForSelfSync(0).versionName; }
     catch (_) { this.notice = '无法读取客户端版本'; }
     if (voicePrefsStore) {
@@ -93,12 +106,56 @@ export struct SettingsPanel {
         this.voicePrefsTick += 1;
       });
     }
+    if (this.section === 'tools') {
+      void this.loadMcpTools();
+    }
   }
 
   aboutToDisappear(): void {
+    this.alive = false;
+    this.toolsLoadGen += 1;
     if (this.unsubscribeVoicePrefs) {
       this.unsubscribeVoicePrefs();
       this.unsubscribeVoicePrefs = undefined;
+    }
+  }
+
+  private onSectionChanged(): void {
+    if (this.section === 'tools') {
+      void this.loadMcpTools();
+    }
+  }
+
+  private async loadMcpTools(): Promise<void> {
+    const conn = this.connection;
+    const gen = ++this.toolsLoadGen;
+    if (!conn || !conn.ready) {
+      this.toolsLoading = false;
+      this.toolsGateway = undefined;
+      this.toolsList = undefined;
+      this.toolsAgentServers = [];
+      this.toolsDismissed = [];
+      return;
+    }
+    this.toolsLoading = true;
+    try {
+      const gatewayPromise = conn.mcpGatewayServers().catch(() => undefined);
+      const listPromise = conn.listAgentTools().catch(() => undefined);
+      const agentServersPromise = conn.canScope('providers:manage') !== false
+        ? conn.listAgentMcpServers().catch(() => [] as AgentMcpServer[])
+        : Promise.resolve([] as AgentMcpServer[]);
+      const gateway = await gatewayPromise;
+      const list = await listPromise;
+      const agentServers = await agentServersPromise;
+      if (!this.alive || gen !== this.toolsLoadGen) return;
+      this.toolsGateway = gateway;
+      this.toolsList = list;
+      this.toolsAgentServers = agentServers;
+      this.toolsDismissed = conn.dismissedMcpSignInServers();
+    } finally {
+      if (this.alive && gen === this.toolsLoadGen) {
+        this.toolsLoading = false;
+      }
     }
   }
 
@@ -267,6 +324,7 @@ export struct SettingsPanel {
     return [
       WORKTREE_SEARCH,
       'Provider 模型 账号 登录',
+      TOOLS_MCP_SEARCH,
       '会话 后续消息 排队 引导',
       '键盘 快捷键',
       VOICE_SEARCH
@@ -436,6 +494,34 @@ export struct SettingsPanel {
         scopedProjects: this.projects, activeLocalId: this.activeLocalId, onBack: () => this.section = '' })
     } else if (this.section === 'providers') {
       ProviderSettingsPanel({ connection: this.connection, onBack: () => this.section = '' })
+    } else if (this.section === 'tools') {
+      McpToolsPanel({
+        title: '工具与 MCP',
+        subtitle: this.connection?.environmentLabel || '',
+        loading: this.toolsLoading,
+        gateway: this.toolsGateway,
+        tools: this.toolsList,
+        agentMcpServers: this.toolsAgentServers,
+        dismissedSignInServers: this.toolsDismissed,
+        canManageProviders: this.connectionReady && this.connection?.canScope('providers:manage') !== false,
+        canWriteSettings: this.settingsWriteAllowed !== false,
+        canOperate: this.connectionReady && this.connection?.canScope('orchestration:operate') !== false,
+        onRefresh: () => this.loadMcpTools(),
+        onSignIn: async (server: string, projectId?: string) => {
+          this.onOpenMcpGatewaySignIn(server, projectId);
+        },
+        onSignOut: async (server: string, projectId?: string) => {
+          if (!this.connection) return;
+          await this.connection.mcpGatewaySignOut(server, projectId);
+          await this.loadMcpTools();
+        },
+        onDismissSignIn: async (server: string) => {
+          if (!this.connection) return;
+          await this.connection.dismissMcpSignIn(server);
+          await this.loadMcpTools();
+        },
+        onClose: () => { this.section = ''; }
+      })
     } else if (this.section === 'followup') {
       FollowUpSettingsPanel({ onBack: () => this.section = '' })
     } else if (this.section === 'side-thread-open') {
@@ -792,15 +878,18 @@ export struct SettingsPanel {
                 if (settingsMatch(this.query, 'Provider 模型 账号 登录')) {
                   this.row('Provider 与模型', '模型目录、状态与登录', '', this.isFirstVisible(this.envSectionKeywords(), 1), () => this.section = 'providers')
                 }
+                if (settingsMatch(this.query, TOOLS_MCP_SEARCH)) {
+                  this.row('工具与 MCP', 'MCP Gateway 登录、技能与服务发现', '', this.isFirstVisible(this.envSectionKeywords(), 2), () => this.section = 'tools')
+                }
                 if (settingsMatch(this.query, '会话 后续消息 排队 引导')) {
-                  this.row('后续消息', '运行中消息的处理方式', '', this.isFirstVisible(this.envSectionKeywords(), 2), () => this.section = 'followup')
+                  this.row('后续消息', '运行中消息的处理方式', '', this.isFirstVisible(this.envSectionKeywords(), 3), () => this.section = 'followup')
                 }
                 if (settingsMatch(this.query, '键盘 快捷键')) {
-                  this.row('键盘快捷键', '查看可用的键盘操作', '', this.isFirstVisible(this.envSectionKeywords(), 3), () => this.section = 'keyboard')
+                  this.row('键盘快捷键', '查看可用的键盘操作', '', this.isFirstVisible(this.envSectionKeywords(), 4), () => this.section = 'keyboard')
                 }
                 if (settingsMatch(this.query, VOICE_SEARCH)) {
                   this.row('语音输入', '端侧离线、宿主机模型、云端转写与文本润色', this.voiceDestinationSummary(),
-                    this.isFirstVisible(this.envSectionKeywords(), 4), () => this.section = 'voice')
+                    this.isFirstVisible(this.envSectionKeywords(), 5), () => this.section = 'voice')
                 }
               }.width('100%').backgroundColor($r('app.color.card')).borderRadius(Radius.card).clip(true)
             }

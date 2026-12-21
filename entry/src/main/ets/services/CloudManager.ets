@@ -15,6 +15,7 @@ import { CloudEnvironmentTokenStore, RelayTokenStore } from '../storage/CloudSto
 import { CloudConfigOverrideStore, CloudOnboardingStore } from '../storage/CloudPrefsStore';
 import { CloudAuth, CloudSignInResult } from './CloudAuth';
 import { CloudRelay } from './CloudRelay';
+import { RelayHostRequestView } from '../protocol/RelayHostRequests';
 import { CloudEnvironmentTransport } from './CloudConnection';
 import { DpopSigner, dpopSigner } from './Dpop';
 
@@ -106,6 +107,9 @@ export class CloudManager {
   auth: CloudAuth;
   environmentTokens: CloudEnvironmentTokenStore = new CloudEnvironmentTokenStore();
   environments: CloudEnvironmentView[] = [];
+  hostRequests: RelayHostRequestView[] = [];
+  hostRequestsLoading: boolean = false;
+  hostRequestsError: string = '';
   environmentInfo: ClerkEnvironmentInfo = defaultClerkEnvironment();
   deviceCode: string = '';
   showOnboarding: boolean = false;
@@ -122,6 +126,7 @@ export class CloudManager {
   private onboardingStore: CloudOnboardingStore;
   private generation: number = 0;
   private refreshGeneration: number = 0;
+  private hostRequestGeneration: number = 0;
   private lastRefreshAt: number = 0;
   private backgroundedAt: number = 0;
 
@@ -486,9 +491,13 @@ export class CloudManager {
   private deactivate(): void {
     this.generation++;
     this.refreshGeneration++;
+    this.hostRequestGeneration++;
     this.sessionValue = undefined;
     this.relayValue = undefined;
     this.environments = [];
+    this.hostRequests = [];
+    this.hostRequestsLoading = false;
+    this.hostRequestsError = '';
     this.showOnboarding = false;
     this.refreshing = false;
     this.lastRefreshAt = 0;
@@ -588,6 +597,7 @@ export class CloudManager {
       }));
       if (isCurrent()) {
         this.lastRefreshAt = Date.now();
+        void this.refreshHostRequests().catch(() => {});
       }
     } catch (error) {
       if (isCurrent()) {
@@ -602,6 +612,66 @@ export class CloudManager {
     } finally {
       if (isCurrent()) { this.refreshing = false; this.notify(); }
     }
+  }
+
+  async refreshHostRequests(): Promise<void> {
+    const session = this.sessionValue;
+    const relay = this.relayValue;
+    if (!session || !relay) throw new Error('请先登录 T3 Connect');
+    const sessionGeneration = this.generation;
+    const reqGen = ++this.hostRequestGeneration;
+    const isCurrent = (): boolean =>
+      reqGen === this.hostRequestGeneration &&
+      sessionGeneration === this.generation &&
+      this.sessionValue?.accountId === session.accountId;
+    this.hostRequestsLoading = true;
+    this.hostRequestsError = '';
+    this.notify();
+    try {
+      const list = await relay.listHostRequests();
+      if (!isCurrent()) return;
+      this.hostRequests = list;
+    } catch (error) {
+      if (isCurrent()) {
+        this.hostRequestsError = errorText(error as Object);
+      }
+    } finally {
+      if (isCurrent()) {
+        this.hostRequestsLoading = false;
+        this.notify();
+      }
+    }
+  }
+
+  async approveHostRequest(request: RelayHostRequestView): Promise<void> {
+    const session = this.sessionValue;
+    const relay = this.relayValue;
+    if (!session || !relay) throw new Error('请先登录 T3 Connect');
+    const sessionGeneration = this.generation;
+    const updated = await relay.approveHostRequest(request);
+    if (sessionGeneration !== this.generation || this.sessionValue?.accountId !== session.accountId) return;
+    if (updated) {
+      this.hostRequests = this.hostRequests.map((row: RelayHostRequestView) =>
+        row.requestId === updated.requestId ? updated : row);
+    }
+    this.hostRequestsError = '';
+    this.notify();
+    void this.refreshHostRequests().catch(() => {});
+  }
+
+  async rejectHostRequest(requestId: string): Promise<void> {
+    const session = this.sessionValue;
+    const relay = this.relayValue;
+    if (!session || !relay) throw new Error('请先登录 T3 Connect');
+    const sessionGeneration = this.generation;
+    const updated = await relay.rejectHostRequest(requestId);
+    if (sessionGeneration !== this.generation || this.sessionValue?.accountId !== session.accountId) return;
+    if (updated && (updated.status === 'rejected' || updated.status === 'cancelled' || updated.status === 'expired')) {
+      this.hostRequests = this.hostRequests.filter((row: RelayHostRequestView) => row.requestId !== requestId);
+    }
+    this.hostRequestsError = '';
+    this.notify();
+    void this.refreshHostRequests().catch(() => {});
   }
 
   registered(environmentId: string): string {

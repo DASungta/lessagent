@@ -10,6 +10,7 @@ import {
   markdownUrl,
   powerPolicyUrl,
   projectsUrl,
+  relayHostRequestsUrl,
   sideThreadUrl,
   threadItemsUrl
 } from './load-core.mjs';
@@ -871,6 +872,7 @@ async function createRealCloudStack(options = {}) {
     .replace("import { http } from '@kit.NetworkKit';", `const { http } = globalThis[${JSON.stringify(relayKey)}];`)
     .replace("from '../protocol/Wire';", 'from ' + JSON.stringify(wireUrl) + ';')
     .replace("from '../protocol/Cloud';", 'from ' + JSON.stringify(cloudUrl) + ';')
+    .replace("from '../protocol/RelayHostRequests';", 'from ' + JSON.stringify(relayHostRequestsUrl) + ';')
     .replace(
       "import { CloudHttpFailure, CloudHttpResult, cloudHttp } from './CloudHttp';",
       `const { CloudHttpFailure, cloudHttp } = globalThis[${JSON.stringify(relayKey)}];`
@@ -969,6 +971,7 @@ async function createRealCloudStack(options = {}) {
     .replace("import { fileIo } from '@kit.CoreFileKit';", `const { fileIo } = globalThis[${JSON.stringify(mgrKey)}];`)
     .replace("import { url, util } from '@kit.ArkTS';", `const { url, util } = globalThis[${JSON.stringify(mgrKey)}];`)
     .replace("from '../protocol/Cloud';", 'from ' + JSON.stringify(cloudUrl) + ';')
+    .replace("from '../protocol/RelayHostRequests';", 'from ' + JSON.stringify(relayHostRequestsUrl) + ';')
     .replace("import { EnvironmentEntry } from '../protocol/Environment';", '')
     .replace("from '../protocol/PowerPolicy';", 'from ' + JSON.stringify(powerPolicyUrl) + ';')
     .replace("import { environments } from './EnvironmentRegistry';", `const { environments } = globalThis[${JSON.stringify(mgrKey)}];`)
@@ -982,6 +985,7 @@ async function createRealCloudStack(options = {}) {
     )
     .replace("import { CloudAuth, CloudSignInResult } from './CloudAuth';", `const { CloudAuth } = globalThis[${JSON.stringify(mgrKey)}];`)
     .replace("import { CloudRelay } from './CloudRelay';", `const { CloudRelay } = globalThis[${JSON.stringify(mgrKey)}];`)
+    .replace("import { RelayHostRequestView } from '../protocol/RelayHostRequests';", '')
     .replace("import { CloudEnvironmentTransport } from './CloudConnection';", `const { CloudEnvironmentTransport } = globalThis[${JSON.stringify(mgrKey)}];`)
     .replace("import { DpopSigner, dpopSigner } from './Dpop';", `const { DpopSigner, dpopSigner } = globalThis[${JSON.stringify(mgrKey)}];`);
   const mgrMod = await import(data(compile(mgrSource) + '\n//' + Math.random()));
@@ -1571,6 +1575,7 @@ test('M2 CloudAuth race: signOut clear() or session switch during persistRotated
       .replace("import { http } from '@kit.NetworkKit';", `const http = globalThis[${JSON.stringify(authKey)}].http;`)
       .replace("from '../protocol/Wire';", 'from ' + JSON.stringify(wireUrl) + ';')
       .replace("from '../protocol/Cloud';", 'from ' + JSON.stringify(cloudUrl) + ';')
+    .replace("from '../protocol/RelayHostRequests';", 'from ' + JSON.stringify(relayHostRequestsUrl) + ';')
       .replace("import { CloudSessionStore, PendingSsoStore } from '../storage/CloudStores';",
         'const CloudSessionStore = Object; const PendingSsoStore = Object;')
       .replace("import { CloudHttpFailure, CloudHttpResult, cloudHttp } from './CloudHttp';",

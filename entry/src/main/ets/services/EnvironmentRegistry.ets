@@ -11,6 +11,7 @@ import { pairingTarget } from '../protocol/Pairing';
 import { NotificationEnvironmentCandidate, NotificationTarget, NOTIFICATION_TARGET_TTL_MS, resolveNotificationEnvironment } from '../protocol/LocalNotifications';
 import { classifyForegroundWakeup, foregroundSettleDelayMs, MAX_CONCURRENT_WAKEUPS, planEnvironmentWakeups, runBoundedWakeups, WakeCandidate } from '../protocol/PowerPolicy';
 import { RouteHealthTracker } from '../protocol/RouteHealth';
+import { supportsDirectPairing } from '../protocol/ThreadHandoff';
 
 const ROUTE_PROBE_TIMEOUT_MS = 2500;
 const ROUTE_HEAD_START_MS = 500;
@@ -499,7 +500,7 @@ export class EnvironmentRegistry {
     });
     const result = routes.slice(); result.splice(index < 0 ? result.length : index, 0, route); return result;
   }
-  async addRoute(localId: string, input: string, code: string): Promise<void> {
+  async addRoute(localId: string, input: string, code: string, requireDpop: boolean = false): Promise<void> {
     await this.write(async () => {
       const entry = this.entry(localId);
       if (entry.kind !== 'bearer') throw new Error('T3 Connect 环境不接受直连路径');
@@ -512,10 +513,11 @@ export class EnvironmentRegistry {
       probe.expectedEnvironmentId = entry.environmentId; probe.store = store;
       let committed = false;
       try {
-        await probe.connect(target.base, target.code);
+        await probe.connect(target.base, target.code, undefined, requireDpop);
         if (!probe.ready) throw new Error(probe.status);
         const saved = savedSession(await store.load() as SavedSession);
         if (saved.base !== target.base || saved.environmentId !== entry.environmentId) throw new Error('路径凭据回读身份不一致');
+        if (requireDpop && saved.kind !== 'dpop') throw new Error('直连配对未返回 DPoP 密钥绑定凭据');
         if (!existing || !entry.enabled) {
           const next = this.copy(); const edited = next.entries.find((e: EnvironmentEntry) => e.localId === localId) as EnvironmentEntry;
           if (!existing) {
@@ -531,6 +533,127 @@ export class EnvironmentRegistry {
       }
     });
     if (!this.clients.get(localId)?.submitting) await this.reconnect(localId);
+  }
+  async pairDirectFromConnect(cloudLocalId: string, endpointUrl: string): Promise<string> {
+    const cloudEntry = this.entry(cloudLocalId);
+    if (cloudEntry.kind !== 'cloud') {
+      throw new Error('仅支持从已连接的 T3 Connect 环境发起直连配对');
+    }
+    const cloudClient = this.clients.get(cloudLocalId);
+    if (!cloudClient || !cloudClient.ready) {
+      throw new Error('请先通过 T3 Connect 连接到此环境后再直连配对');
+    }
+    if (!cloudClient.canDirectPairFromConnect()) {
+      throw new Error('当前环境不支持安全直连配对（需同时具备 sessionKeyPairing 与 accessTokenRenewal 能力）');
+    }
+    const expectedAccountId = this.cloudAccountId;
+    const expectedEnvironmentId = cloudEntry.environmentId;
+    if (!expectedAccountId || cloudEntry.cloudAccountId !== expectedAccountId) {
+      throw new Error('T3 Connect 账号状态已变化，请重试');
+    }
+    const normalizedTarget = pairingTarget(endpointUrl).base;
+    const advertised = cloudClient.directEndpointCandidates.some(
+      (candidate) => candidate.httpBaseUrl === normalizedTarget
+    );
+    if (!advertised) {
+      throw new Error('仅支持对 T3 Connect 发现的直连地址发起自动配对');
+    }
+    // Pre-mint probe: verify the LAN/tailnet address answers as this exact environment and supports DPoP pairing
+    // BEFORE minting any one-time pairing credential.
+    const probeClient = new T3Client();
+    const probe = await probeClient.probeRoute(normalizedTarget, expectedEnvironmentId, 6000);
+    if (!probe.ok || !probe.descriptor) {
+      throw new Error(probe.error || '目标直连地址当前不可达，未签发配对码');
+    }
+    if (!supportsDirectPairing(probe.descriptor)) {
+      throw new Error('目标直连地址不支持 DPoP 密钥绑定配对，未签发配对码');
+    }
+    const issued = await cloudClient.mintSessionKeyPairingCredential(cloudEntry.label);
+    const issuedId = issued['id'];
+    const issuedCode = issued['credential'];
+    const revokeUnused = async (): Promise<void> => {
+      try { await cloudClient.revokePairingCredential(issuedId); } catch (_) {}
+    };
+    try {
+      if (this.cloudAccountId !== expectedAccountId) {
+        throw new Error('配对过程中已退出 T3 Connect 账号');
+      }
+      const existingBearer = this.findEnvironmentOfKind(expectedEnvironmentId, 'bearer');
+      if (existingBearer) {
+        await this.addRoute(existingBearer.localId, normalizedTarget, issuedCode, true);
+        if (this.cloudAccountId !== expectedAccountId) {
+          throw new Error('配对过程中已退出 T3 Connect 账号');
+        }
+        return existingBearer.localId;
+      }
+      let addedLocalId = '';
+      await this.write(async () => {
+        if (this.cloudAccountId !== expectedAccountId) {
+          throw new Error('配对过程中已退出 T3 Connect 账号');
+        }
+        const recheckBearer = this.findEnvironmentOfKind(expectedEnvironmentId, 'bearer');
+        if (recheckBearer) {
+          throw new Error('该环境已存在直连记录，请重试以添加路径');
+        }
+        const localId = util.generateRandomUUID();
+        const client = new T3Client();
+        const credentialRef = 't3-v2-' + localId + '-session';
+        const store = this.assets.session(credentialRef);
+        client.store = store;
+        client.expectedEnvironmentId = expectedEnvironmentId;
+        client.validateIdentity = (envId: string) => {
+          if (envId !== expectedEnvironmentId) {
+            throw new Error('服务器身份与 T3 Connect 环境不一致，未发送配对凭据');
+          }
+        };
+        try {
+          await client.connect(normalizedTarget, issuedCode, undefined, true);
+          if (!client.ready) throw new Error(client.status);
+          const saved = savedSession(await store.load() as SavedSession);
+          if (saved.kind !== 'dpop') {
+            throw new Error('直连配对未返回 DPoP 密钥绑定凭据');
+          }
+          if (this.cloudAccountId !== expectedAccountId) {
+            throw new Error('配对过程中已退出 T3 Connect 账号');
+          }
+          const entry: EnvironmentEntry = {
+            localId,
+            environmentId: saved.environmentId,
+            base: saved.base,
+            label: client.environmentLabel || cloudEntry.label || client.server,
+            enabled: true,
+            kind: 'bearer',
+            credentialRef,
+            recovery: []
+          };
+          const next = this.copy();
+          next.entries.push(entry);
+          next.selectedLocalId = localId;
+          this.clients.set(localId, client);
+          await this.commit(next);
+          client.validateIdentity = () => {};
+          client.expectedEnvironmentId = entry.environmentId;
+          client.recoveryBase = entry.base;
+          client.store = new ScopedSession(this, localId);
+          client.reconnectSavedRoutes = () => this.reconnect(localId, '', false);
+          client.recoveryStore = new ScopedRecovery(this, localId);
+          client.onUpdate = () => this.notify();
+          client.onShellUpdated = () => this.scheduleShellCacheSave();
+          if (client.shellSynced) this.scheduleShellCacheSave();
+          addedLocalId = localId;
+        } catch (error) {
+          client.disconnect();
+          this.clients.delete(localId);
+          await store.clear();
+          throw error as Error;
+        }
+      });
+      this.notify();
+      return addedLocalId;
+    } catch (error) {
+      await revokeUnused();
+      throw error as Error;
+    }
   }
   async reorderRoutes(localId: string, references: string[]): Promise<void> {
     await this.write(async () => {
