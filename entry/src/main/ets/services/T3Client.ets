@@ -2305,21 +2305,75 @@ export class T3Client implements VoiceHttpClient {
     this.requireGrantedScope('orchestration:operate', '此连接没有迁移工作区的权限');
     const payload = buildMoveWorkspacePayload(threadId, target);
     this.requireGrantedRpcPermission('threads.moveWorkspace', payload, '此连接没有迁移工作区的权限');
+    const cleanThreadId = threadId.trim();
+    const threadBefore = this.thread && this.thread.threadId === cleanThreadId ? this.thread : undefined;
+    const projectIdBefore = threadBefore !== undefined ? threadBefore.details['projectId'] : undefined;
+    const worktreePathBefore = threadBefore !== undefined ? threadBefore.details['worktreePath'] : undefined;
+    const workspaceRootBefore = threadBefore !== undefined ? threadBefore.details['workspaceRoot'] : undefined;
     const value = await rpc.request('threads.moveWorkspace', payload, undefined, 20000, false);
     if (rpc !== this.rpc) throw new Error('连接已变更');
     const parsed = parseMoveWorkspaceResult(value);
-    if (this.thread && this.thread.threadId === threadId.trim()) {
-      const nextDetails: Record<string, Object> = {};
-      const clearWorktree = target.type !== 'directory' && target.type !== 'project-directory';
-      const detailKeys = Object.keys(this.thread.details);
-      for (let i = 0; i < detailKeys.length; i += 1) {
-        const key = detailKeys[i];
-        if (clearWorktree && key === 'worktreePath') continue;
-        nextDetails[key] = this.thread.details[key];
+    let projectChanged = false;
+    if (target.type === 'project-directory') {
+      const updatedProjects: ProjectView[] = [];
+      for (let i = 0; i < this.shell.projects.length; i += 1) {
+        const proj = this.shell.projects[i];
+        if (proj.id === parsed.projectId && proj.workspaceRoot !== parsed.cwd) {
+          updatedProjects.push({
+            defaultThreadEnvMode: proj.defaultThreadEnvMode,
+            defaultModelSelection: proj.defaultModelSelection,
+            id: proj.id,
+            label: proj.label,
+            projectId: proj.projectId,
+            workspaceRoot: parsed.cwd,
+            repository: proj.repository,
+            trackedFolders: proj.trackedFolders,
+            projectIcon: proj.projectIcon,
+            pinnedAt: proj.pinnedAt,
+            archivedAt: proj.archivedAt,
+            createdAt: proj.createdAt,
+            updatedAt: proj.updatedAt,
+            hasCustomTitle: proj.hasCustomTitle
+          });
+          projectChanged = true;
+        } else {
+          updatedProjects.push(proj);
+        }
       }
-      nextDetails['projectId'] = parsed.projectId;
-      nextDetails['workspaceRoot'] = parsed.cwd;
-      this.thread.details = nextDetails;
+      if (projectChanged) {
+        this.shell.projects = updatedProjects;
+      }
+    }
+    let notified = false;
+    if (this.thread && this.thread.threadId === cleanThreadId) {
+      // Preserve an authoritative workspace thread update that arrived while the RPC was in flight,
+      // while ignoring unrelated non-workspace events (e.g., heartbeats or title updates).
+      const workspaceUpdatedByEvent =
+        threadBefore !== undefined && (
+          this.thread.details['projectId'] !== projectIdBefore ||
+          this.thread.details['worktreePath'] !== worktreePathBefore ||
+          this.thread.details['workspaceRoot'] !== workspaceRootBefore
+        );
+      if (!workspaceUpdatedByEvent) {
+        const nextDetails: Record<string, Object> = {};
+        const setsWorktreePath = target.type === 'directory' || target.type === 'scratch';
+        const detailKeys = Object.keys(this.thread.details);
+        for (let i = 0; i < detailKeys.length; i += 1) {
+          const key = detailKeys[i];
+          if (!setsWorktreePath && key === 'worktreePath') continue;
+          nextDetails[key] = this.thread.details[key];
+        }
+        nextDetails['projectId'] = parsed.projectId;
+        nextDetails['workspaceRoot'] = parsed.cwd;
+        if (setsWorktreePath) {
+          nextDetails['worktreePath'] = parsed.cwd;
+        }
+        this.thread.details = nextDetails;
+        this.onUpdate();
+        notified = true;
+      }
+    }
+    if (projectChanged && !notified) {
       this.onUpdate();
     }
     return parsed;

@@ -127,7 +127,7 @@ export class EnvironmentRegistry {
   }
   entry(localId: string): EnvironmentEntry {
     const entry = this.directory.entries.find((e: EnvironmentEntry) => e.localId === localId);
-    if (!entry || entry.deleting || entry.pendingBase) throw new Error('环境不存在或正在移除');
+    if (!entry || entry.deleting || entry.pendingBase || entry.credentialCleared === true) throw new Error('环境不存在或正在移除');
     return entry;
   }
   async initialize(): Promise<void> {
@@ -158,7 +158,7 @@ export class EnvironmentRegistry {
       else {
         if (entry.pendingBase) await this.finishEdit(entry.localId);
         if (entry.retiredCredentialRefs?.length) await this.finishRetiredCredentials(entry.localId);
-        if (entry.retiredCredentialRefs?.length) await this.finishRetiredCredentials(entry.localId);
+        if (entry.credentialCleared === true) continue;
         const current = this.entry(entry.localId);
         const client = this.bind(current);
         this.hydrateClientShellCache(current, client);
@@ -204,6 +204,7 @@ export class EnvironmentRegistry {
     this.cloudSessionGeneration += 1;
   }
   entryVisible(entry: EnvironmentEntry): boolean {
+    if (entry.credentialCleared === true) return false;
     if (entry.kind === 'cloud') {
       return !!this.cloudAccountId && entry.cloudAccountId === this.cloudAccountId;
     }
@@ -215,11 +216,52 @@ export class EnvironmentRegistry {
     return true;
   }
   findEnvironment(environmentId: string): EnvironmentEntry | undefined {
-    return this.directory.entries.find((entry: EnvironmentEntry) => entry.environmentId === environmentId && !entry.deleting);
+    return this.directory.entries.find((entry: EnvironmentEntry) =>
+      entry.environmentId === environmentId && !entry.deleting && entry.credentialCleared !== true);
   }
   findEnvironmentOfKind(environmentId: string, kind: string): EnvironmentEntry | undefined {
     return this.directory.entries.find((entry: EnvironmentEntry) =>
-      entry.environmentId === environmentId && entry.kind === kind && !entry.deleting);
+      entry.environmentId === environmentId && entry.kind === kind && !entry.deleting && entry.credentialCleared !== true);
+  }
+  private async hasUnresolvedRecoveryLocked(entry: EnvironmentEntry): Promise<boolean> {
+    for (const ref of entry.recovery) {
+      const state = await this.assets.recovery(ref.alias).load();
+      if (!state || recoveryState(state, entry.recoveryBase || entry.base, entry.environmentId).pendingId) {
+        return true;
+      }
+    }
+    return false;
+  }
+  private async isolateConnectEntryPreservingRecoveryLocked(entry: EnvironmentEntry, reason: string): Promise<void> {
+    this.clients.get(entry.localId)?.disconnect(reason, false, true);
+    this.clients.delete(entry.localId);
+    this.wakeInFlight.delete(entry.localId);
+    this.routeHealth.clearForEnvironment(entry.localId);
+    const failedClearRefs: string[] = [];
+    for (const route of environmentRoutes(entry)) {
+      try { await this.assets.session(route.credentialRef).clear(); } catch (_) {
+        failedClearRefs.push(route.credentialRef);
+      }
+    }
+    for (const ref of entry.retiredCredentialRefs || []) {
+      try { await this.assets.session(ref).clear(); } catch (_) {
+        if (!failedClearRefs.includes(ref)) failedClearRefs.push(ref);
+      }
+    }
+    const next = this.copy();
+    const edited = next.entries.find((e: EnvironmentEntry) => e.localId === entry.localId) as EnvironmentEntry;
+    edited.enabled = false;
+    edited.credentialCleared = true;
+    const activeRouteRefs = environmentRoutes(edited).map((route: DirectRoute) => route.credentialRef);
+    const remainingRetired = failedClearRefs.filter((ref: string) => !activeRouteRefs.includes(ref));
+    edited.retiredCredentialRefs = remainingRetired.length > 0 ? remainingRetired : undefined;
+    edited.prRouting = undefined;
+    if (next.selectedLocalId === entry.localId) {
+      next.selectedLocalId = next.entries.find((e: EnvironmentEntry) =>
+        e.localId !== entry.localId && !e.deleting && e.credentialCleared !== true && this.entryVisible(e))?.localId || '';
+    }
+    await this.commit(next);
+    this.scheduleShellCacheSave();
   }
   private async forceRemoveEntryLocked(localId: string, reason: string): Promise<void> {
     const entry = this.directory.entries.find((e: EnvironmentEntry) => e.localId === localId);
@@ -238,7 +280,8 @@ export class EnvironmentRegistry {
     activeAccountId: string,
     active: boolean,
     targetAccountId: string = ''
-  ): Promise<void> {
+  ): Promise<boolean> {
+    let preservedUnresolvedRecovery = false;
     for (const entry of this.directory.entries.slice()) {
       if (entry.deleting || entry.kind !== 'bearer') continue;
       const routes = environmentRoutes(entry);
@@ -255,6 +298,13 @@ export class EnvironmentRegistry {
       }
       if (removed.length === 0) continue;
       if (kept.length === 0) {
+        if (await this.hasUnresolvedRecoveryLocked(entry)) {
+          if (entry.credentialCleared !== true || entry.enabled || (entry.retiredCredentialRefs?.length || 0) > 0) {
+            await this.isolateConnectEntryPreservingRecoveryLocked(entry, 'T3 Connect 账号已退出（已保留未核对恢复记录）');
+          }
+          preservedUnresolvedRecovery = true;
+          continue;
+        }
         await this.forceRemoveEntryLocked(entry.localId, 'T3 Connect 账号已退出');
         continue;
       }
@@ -273,8 +323,9 @@ export class EnvironmentRegistry {
       edited.retiredCredentialRefs = (edited.retiredCredentialRefs || []).concat(removedRefs);
       edited.prRouting = undefined;
       await this.commit(next);
-      await this.finishRetiredCredentials(entry.localId);
+      try { await this.finishRetiredCredentials(entry.localId); } catch (_) {}
     }
+    return preservedUnresolvedRecovery;
   }
   async setCloudAccount(accountId: string, factory: ((entry: EnvironmentEntry) => CloudTransport) | undefined): Promise<void> {
     // Synchronously invalidate any in-flight Connect direct pairing BEFORE queuing behind `this.write()`.
@@ -350,8 +401,13 @@ export class EnvironmentRegistry {
     const entries = this.directory.entries.filter((entry: EnvironmentEntry) =>
       entry.kind === 'cloud' && entry.cloudAccountId === accountId && !entry.deleting);
     for (const entry of entries) await this.remove(entry.localId);
+    let preservedRecovery = false;
     await this.write(async () => {
-      await this.cleanupConnectPairedRoutesLocked(this.cloudAccountId, !!this.cloudAccountId && !!this.cloudFactory, accountId);
+      preservedRecovery = await this.cleanupConnectPairedRoutesLocked(
+        this.cloudAccountId,
+        !!this.cloudAccountId && !!this.cloudFactory,
+        accountId
+      );
       const selected = this.directory.entries.find((entry: EnvironmentEntry) => entry.localId === this.directory.selectedLocalId);
       if (!selected || selected.deleting || !this.entryVisible(selected)) {
         const next = this.copy();
@@ -359,6 +415,9 @@ export class EnvironmentRegistry {
         await this.commit(next);
       }
     });
+    if (preservedRecovery) {
+      throw new Error('请先同步原会话并核对未知提交，已清理过期直连凭据并保留恢复记录');
+    }
   }
   private bind(entry: EnvironmentEntry): T3Client {
     const client = new T3Client();
@@ -390,12 +449,30 @@ export class EnvironmentRegistry {
       await this.commit(next);
     });
   }
+  private clearConnectPairingOnRoute(entry: EnvironmentEntry, targetBase: string): boolean {
+    const routes = environmentRoutes(entry);
+    let changed = false;
+    const updated = routes.map((route: DirectRoute): DirectRoute => {
+      if (route.base === targetBase && (isConnectPairedRoute(route) || route.pairedAccountId !== undefined)) {
+        changed = true;
+        return { base: route.base, credentialRef: route.credentialRef };
+      }
+      return route;
+    });
+    if (changed) {
+      this.replaceRoutes(entry, updated);
+    }
+    return changed;
+  }
   async add(input: string, code: string, expectedEnvironmentId: string = ''): Promise<string> {
     let added = '';
     const pinnedEnvId = expectedEnvironmentId.trim();
     await this.write(async () => {
       const target = pairingTarget(input, code);
-      const knownEntries = this.directory.entries.filter((e: EnvironmentEntry) => environmentRoutes(e).some((route: DirectRoute) => route.base === target.base));
+      const manualCodeProvided = target.code.trim().length > 0;
+      const knownEntries = this.directory.entries.filter((e: EnvironmentEntry) =>
+        !e.deleting && e.credentialCleared !== true &&
+        environmentRoutes(e).some((route: DirectRoute) => route.base === target.base));
       if (knownEntries.length > 1) throw new Error('此地址对应多个环境，请先核对连接记录');
       const known = knownEntries[0];
       if (known) {
@@ -403,14 +480,19 @@ export class EnvironmentRegistry {
           throw new Error('服务器身份与链接环境不一致，未发送配对凭据');
         }
         const entry = this.entry(known.localId);
-        const client = this.clients.get(entry.localId);
-        if (!client) throw new Error('环境尚未初始化');
+        const client = this.clients.get(entry.localId) || this.bind(entry);
         // A known address may refresh its credential; its pinned identity and recovery aliases stay intact.
+        // Only a real manual pairing code exchange converts Connect-paired provenance into a manual route.
         await client.connect(target.base, target.code);
         if (!client.ready) throw new Error(client.status);
-        if (!entry.enabled || this.directory.selectedLocalId !== entry.localId) {
+        const matchedRoute = environmentRoutes(entry).find((route: DirectRoute) => route.base === target.base);
+        const needsOwnershipUpdate = manualCodeProvided && isConnectPairedRoute(matchedRoute);
+        if (needsOwnershipUpdate || !entry.enabled || this.directory.selectedLocalId !== entry.localId) {
           const next = this.copy();
           const restored = next.entries.find((e: EnvironmentEntry) => e.localId === entry.localId) as EnvironmentEntry;
+          if (manualCodeProvided) {
+            this.clearConnectPairingOnRoute(restored, target.base);
+          }
           restored.enabled = true; next.selectedLocalId = entry.localId;
           try { await this.commit(next); } catch (error) { client.disconnect('连接记录保存失败，请重试'); throw error as Error; }
         }
@@ -425,7 +507,8 @@ export class EnvironmentRegistry {
         if (pinnedEnvId && environmentId !== pinnedEnvId) {
           throw new Error('服务器身份与链接环境不一致，未发送配对凭据');
         }
-        if (this.directory.entries.some((e: EnvironmentEntry) => e.environmentId === environmentId)) {
+        if (this.directory.entries.some((e: EnvironmentEntry) =>
+          !e.deleting && e.credentialCleared !== true && e.environmentId === environmentId)) {
           throw new Error('该环境已添加，请使用已有地址更新配对；更改地址须从已有环境设置操作');
         }
       };
@@ -559,6 +642,18 @@ export class EnvironmentRegistry {
       await client.connect(route.base, code);
       if (client.ready) {
         this.routeHealth.recordSuccess(localId, route.base);
+        if (code.trim().length > 0 && isConnectPairedRoute(route)) {
+          await this.write(async () => {
+            const liveEntry = this.directory.entries.find((e: EnvironmentEntry) =>
+              e.localId === localId && !e.deleting && e.credentialCleared !== true);
+            if (!liveEntry) return;
+            const next = this.copy();
+            const edited = next.entries.find((e: EnvironmentEntry) => e.localId === localId) as EnvironmentEntry;
+            if (this.clearConnectPairingOnRoute(edited, route.base)) {
+              await this.commit(next);
+            }
+          });
+        }
         return;
       }
       this.routeHealth.recordFailure(localId, route.base, client.status || '连接失败');
@@ -595,6 +690,7 @@ export class EnvironmentRegistry {
       const entry = this.entry(localId);
       if (entry.kind !== 'bearer') throw new Error('T3 Connect 环境不接受直连路径');
       const target = pairingTarget(input, code);
+      const manualCodeProvided = target.code.trim().length > 0;
       const owner = this.clients.get(localId);
       if (owner?.connectionPending || owner?.submitting) throw new Error('正在连接或提交，请稍候添加路径');
       const existing = environmentRoutes(entry).find((route: DirectRoute) => route.base === target.base);
@@ -608,11 +704,14 @@ export class EnvironmentRegistry {
         const saved = savedSession(await store.load() as SavedSession);
         if (saved.base !== target.base || saved.environmentId !== entry.environmentId) throw new Error('路径凭据回读身份不一致');
         if (requireDpop && saved.kind !== 'dpop') throw new Error('直连配对未返回 DPoP 密钥绑定凭据');
-        if (!existing || !entry.enabled) {
+        const convertExistingToManual = existing !== undefined && manualCodeProvided && isConnectPairedRoute(existing);
+        if (!existing || convertExistingToManual || !entry.enabled) {
           const next = this.copy(); const edited = next.entries.find((e: EnvironmentEntry) => e.localId === localId) as EnvironmentEntry;
           if (!existing) {
             this.replaceRoutes(edited, this.insertRoute(environmentRoutes(entry), { base: target.base, credentialRef: reference }));
             edited.prRouting = undefined;
+          } else if (convertExistingToManual) {
+            this.clearConnectPairingOnRoute(edited, target.base);
           }
           edited.enabled = true; await this.commit(next);
         }
@@ -626,7 +725,7 @@ export class EnvironmentRegistry {
   }
   private checkDirectRouteConflict(expectedEnvironmentId: string, normalizedTarget: string): void {
     for (const entry of this.directory.entries) {
-      if (entry.deleting || entry.kind !== 'bearer') continue;
+      if (entry.deleting || entry.kind !== 'bearer' || entry.credentialCleared === true) continue;
       const existingRoute = environmentRoutes(entry).find((route: DirectRoute) => route.base === normalizedTarget);
       if (!existingRoute) continue;
       if (entry.environmentId !== expectedEnvironmentId) {
@@ -762,15 +861,15 @@ export class EnvironmentRegistry {
           edited.prRouting = undefined;
           edited.enabled = true;
           await this.commit(next);
-          if (edited.retiredCredentialRefs?.length) {
-            await this.finishRetiredCredentials(existingBearer.localId);
-          }
           committed = true;
           extraStoresToClear.length = 0;
           resultLocalId = existingBearer.localId;
           shouldReconnectExisting = true;
           candidateClient.disconnect('已合并至已有直连环境', false, true);
-          await tempStore.clear();
+          try { await tempStore.clear(); } catch (_) {}
+          if (edited.retiredCredentialRefs?.length) {
+            try { await this.finishRetiredCredentials(existingBearer.localId); } catch (_) {}
+          }
           return;
         }
         const entry: EnvironmentEntry = {
@@ -790,6 +889,8 @@ export class EnvironmentRegistry {
         next.selectedLocalId = tempLocalId;
         this.clients.set(tempLocalId, candidateClient);
         await this.commit(next);
+        committed = true;
+        resultLocalId = tempLocalId;
         candidateClient.validateIdentity = () => {};
         candidateClient.expectedEnvironmentId = entry.environmentId;
         candidateClient.recoveryBase = entry.base;
@@ -799,8 +900,6 @@ export class EnvironmentRegistry {
         candidateClient.onUpdate = () => this.notify();
         candidateClient.onShellUpdated = () => this.scheduleShellCacheSave();
         if (candidateClient.shellSynced) this.scheduleShellCacheSave();
-        committed = true;
-        resultLocalId = tempLocalId;
       });
       this.notify();
       if (shouldReconnectExisting && isPairingStillCurrent() && !this.clients.get(resultLocalId)?.submitting) {
@@ -855,7 +954,8 @@ export class EnvironmentRegistry {
     if (reconnect) await this.reconnect(localId);
   }
   private async finishRetiredCredentials(localId: string): Promise<void> {
-    const entry = this.entry(localId);
+    const entry = this.directory.entries.find((e: EnvironmentEntry) => e.localId === localId);
+    if (!entry || entry.deleting || !entry.retiredCredentialRefs?.length) return;
     for (const reference of entry.retiredCredentialRefs || []) await this.assets.session(reference).clear();
     const next = this.copy(); const edited = next.entries.find((e: EnvironmentEntry) => e.localId === localId) as EnvironmentEntry;
     edited.retiredCredentialRefs = undefined; await this.commit(next);
@@ -962,7 +1062,7 @@ export class EnvironmentRegistry {
     this.wakeInFlight.delete(localId);
     this.routeHealth.clearForEnvironment(localId);
     const next = this.copy(); next.entries = next.entries.filter((e: EnvironmentEntry) => e.localId !== localId);
-    if (next.selectedLocalId === localId) next.selectedLocalId = next.entries.find((e: EnvironmentEntry) => !e.deleting)?.localId || '';
+    if (next.selectedLocalId === localId) next.selectedLocalId = next.entries.find((e: EnvironmentEntry) => !e.deleting && this.entryVisible(e))?.localId || '';
     const remainingLocalIds = next.entries
       .filter((e: EnvironmentEntry) => !e.deleting)
       .map((e: EnvironmentEntry) => e.localId);

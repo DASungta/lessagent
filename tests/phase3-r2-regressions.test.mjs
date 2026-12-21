@@ -787,7 +787,7 @@ test('B-01: Thread tool overrides preserve unrelated overrides, dispatch thread.
     assert.match(settingsSrc, /onToggleMcpServer: \(name: string, enabled: boolean\) => this\.toggleThreadTool\('mcpServer', name, enabled\)/);
     assert.match(settingsSrc, /onToggleSkill: \(name: string, enabled: boolean\) => this\.toggleThreadTool\('skill', name, enabled\)/);
     assert.match(settingsSrc, /await conn\.setThreadToolOverrides\(tid, nextOverrides\)/);
-    assert.match(settingsSrc, /hasActiveThread: this\.resolvedToolsThreadId\(this\.connection\)\.length > 0/);
+    assert.match(settingsSrc, /hasActiveThread: this\.resolvedToolsThreadId\(this\.currentConnection\(\)\)\.length > 0/);
   } finally {
     h.client.disconnect('test-done', false, true);
   }
@@ -1042,4 +1042,434 @@ test('B-03: Handoff preserves handoffId, validates target options, distinguishes
   assert.match(indexSrc, /cancelActiveThreadHandoff\(handoff\)/);
   assert.match(indexSrc, /owner\.threadHandoffCancel\(pinnedThreadId, undefined, handoffId \|\| undefined\)/);
   assert.match(indexSrc, /planHandoffDraftTransfer\(handoff\.status, this\.prompt, this\.attachments\.length\)/);
+});
+
+// ============================================================================
+// Round 3 Adversarial Closure Tests (H-01, B-01, B-02, B-03 exact R2 repros)
+// ============================================================================
+
+test('H-01 R3: Manual re-pair converts Connect route ownership, post-commit cleanup error keeps new cred, and unresolved pendingId recovery survives sign-out', async () => {
+  const { reg, records, mintedCodes } = await setupRegistryHarness();
+  await reg.setCloudAccount('acct-A', () => ({ accountId: 'acct-A', environmentId: 'env-1' }));
+  const cloudId = await reg.addCloud('env-1', 'My Mac', 'https://relay.example.test', 'acct-A');
+  const cloudClient = reg.clients.get(cloudId);
+  cloudClient.ready = true;
+  cloudClient.directEndpointCandidates = [{ httpBaseUrl: 'http://192.168.1.50:3773', network: 'lan', label: 'LAN' }];
+
+  // 1. Pair over Connect, then reconnect with EMPTY code via add() & addRoute() -> MUST preserve Connect provenance!
+  const directId = await reg.pairDirectFromConnect(cloudId, 'http://192.168.1.50:3773');
+  assert.equal(reg.entry(directId).pairedOver, 't3-connect');
+  assert.equal(reg.entry(directId).pairedAccountId, 'acct-A');
+  assert.equal(mintedCodes.length, 1);
+
+  await reg.add('http://192.168.1.50:3773', '', 'env-1');
+  assert.equal(reg.entry(directId).pairedOver, 't3-connect', 'empty-code add() MUST preserve Connect pairedOver');
+  assert.equal(reg.entry(directId).pairedAccountId, 'acct-A', 'empty-code add() MUST preserve pairedAccountId');
+
+  await reg.addRoute(directId, 'http://192.168.1.50:3773', '');
+  assert.equal(reg.entry(directId).pairedOver, 't3-connect', 'empty-code addRoute() MUST preserve Connect pairedOver');
+  assert.equal(reg.entry(directId).pairedAccountId, 'acct-A', 'empty-code addRoute() MUST preserve pairedAccountId');
+
+  // Verify sign-out after empty-code reconnect still removes the Connect route so Account B NEVER inherits it!
+  const emptyCodeCheckRef = reg.entry(directId).credentialRef;
+  await reg.setCloudAccount('', undefined);
+  assert.equal(reg.directory.entries.some((e) => e.localId === directId), false, 'Connect route after empty-code reconnect MUST be removed on sign-out');
+  assert.equal(records.has(emptyCodeCheckRef), false, 'Connect credential after empty-code reconnect MUST be cleared on sign-out');
+
+  // Re-pair over Connect, then manually re-pair the same address with a real non-empty code -> ownership becomes manual
+  await reg.setCloudAccount('acct-A', () => ({ accountId: 'acct-A', environmentId: 'env-1' }));
+  reg.clients.get(cloudId).ready = true;
+  reg.clients.get(cloudId).directEndpointCandidates = [{ httpBaseUrl: 'http://192.168.1.50:3773', network: 'lan', label: 'LAN' }];
+  const directId2 = await reg.pairDirectFromConnect(cloudId, 'http://192.168.1.50:3773');
+  assert.equal(reg.entry(directId2).pairedOver, 't3-connect');
+  assert.equal(mintedCodes.length, 2);
+
+  await reg.add('http://192.168.1.50:3773', 'MANUAL_REFRESH', 'env-1');
+  assert.equal(reg.entry(directId2).pairedOver, undefined, 'manual add() with code clears pairedOver');
+  assert.equal(reg.entry(directId2).pairedAccountId, undefined, 'manual add() with code clears pairedAccountId');
+
+  // Auto Connect pair on the now-manual URL MUST refuse with 0 additional mints
+  await assert.rejects(() => reg.pairDirectFromConnect(cloudId, 'http://192.168.1.50:3773'), /已有手动直连配对/);
+  assert.equal(mintedCodes.length, 2, '0 extra mints after manual ownership takeover');
+
+  // Sign-out preserves the manually re-paired entry & its credential
+  const manualCredRef = reg.entry(directId2).credentialRef;
+  await reg.setCloudAccount('', undefined);
+  assert.equal(reg.entry(directId2).base, 'http://192.168.1.50:3773');
+  assert.ok(records.has(manualCredRef), 'manual re-paired credential survives sign-out');
+
+  // 2. Re-pair existing Connect route on a hybrid entry where clearing the OLD retired ref throws -> NEW active ref remains valid!
+  await reg.setCloudAccount('acct-A', () => ({ accountId: 'acct-A', environmentId: 'env-1' }));
+  const cloudClient2 = reg.clients.get(cloudId);
+  cloudClient2.ready = true;
+  cloudClient2.directEndpointCandidates = [
+    { httpBaseUrl: 'http://192.168.1.50:3773', network: 'lan', label: 'Manual' },
+    { httpBaseUrl: 'http://192.168.1.66:3773', network: 'lan', label: 'Connect Alt' }
+  ];
+  const findRouteRef = (entry, base) => {
+    if (entry.base === base) return entry.credentialRef;
+    return (entry.alternateRoutes || []).find((r) => r.base === base)?.credentialRef;
+  };
+  await reg.pairDirectFromConnect(cloudId, 'http://192.168.1.66:3773');
+  const firstAltRef = findRouteRef(reg.entry(directId2), 'http://192.168.1.66:3773');
+  assert.ok(firstAltRef, 'Connect alt route must be present');
+  const origSession = reg.assets.session.bind(reg.assets);
+  reg.assets.session = (alias) => {
+    const store = origSession(alias);
+    if (alias === firstAltRef) {
+      return {
+        load: () => store.load(),
+        save: (v) => store.save(v),
+        clear: async () => { throw new Error('simulated old-ref clear EIO'); }
+      };
+    }
+    return store;
+  };
+  await reg.pairDirectFromConnect(cloudId, 'http://192.168.1.66:3773');
+  reg.assets.session = origSession;
+  const activeAltRef = findRouteRef(reg.entry(directId2), 'http://192.168.1.66:3773');
+  assert.notEqual(activeAltRef, firstAltRef);
+  assert.ok(records.has(activeAltRef), 'NEW active committed credential MUST NOT be rolled back when old retired ref cleanup fails');
+
+  // 3. Pure Connect-paired entry with unresolved pendingId recovery: sign-out clears DPoP cred, hides from B, preserves recovery!
+  const { reg: reg2, records: rec2 } = await setupRegistryHarness();
+  await reg2.setCloudAccount('acct-A', () => ({ accountId: 'acct-A', environmentId: 'env-1' }));
+  const c2 = await reg2.addCloud('env-1', 'My Mac', 'https://relay.example.test', 'acct-A');
+  reg2.clients.get(c2).ready = true;
+  reg2.clients.get(c2).directEndpointCandidates = [{ httpBaseUrl: 'http://192.168.1.77:3773', network: 'lan', label: 'LAN' }];
+  const d2 = await reg2.pairDirectFromConnect(c2, 'http://192.168.1.77:3773');
+  const d2CredRef = reg2.entry(d2).credentialRef;
+  await reg2.saveRecovery(d2, {
+    base: 'http://192.168.1.77:3773',
+    environmentId: 'env-1',
+    threadId: 'thread-unknown-1',
+    pendingId: 'cmd-pending-1',
+    pendingKind: 'message'
+  });
+  const recoveryAlias = reg2.entry(d2).recovery[0].alias;
+  assert.ok(rec2.has(recoveryAlias));
+
+  await reg2.setCloudAccount('', undefined);
+  assert.equal(rec2.has(d2CredRef), false, 'stale Connect DPoP credential cleared on sign-out');
+  assert.ok(rec2.has(recoveryAlias), 'unresolved pendingId recovery record MUST be preserved on sign-out');
+  assert.equal(reg2.clients.has(d2), false, 'disconnected client removed on sign-out');
+  assert.equal(reg2.entryVisible(reg2.directory.entries.find((e) => e.localId === d2)), false, 'isolated entry hidden after sign-out');
+  assert.equal(reg2.directory.selectedLocalId, '', 'isolated entry not selected');
+
+  // Account B signing in cannot see or select isolated entry, and can still pair or add cleanly
+  await reg2.setCloudAccount('acct-B', () => ({ accountId: 'acct-B', environmentId: 'env-B' }));
+  assert.equal(reg2.entryVisible(reg2.directory.entries.find((e) => e.localId === d2)), false);
+  await assert.rejects(() => reg2.select(d2), /环境不存在/);
+  await assert.rejects(() => reg2.reconnect(d2, ''), /环境不存在/);
+  // Reload passes verifyAssets without losing recovery record
+  await reg2.reload();
+  assert.ok(rec2.has(recoveryAlias), 'recovery record survives reload after sign-out');
+
+  for (const c of reg.clients.values()) c.disconnect();
+  for (const c of reg2.clients.values()) c.disconnect();
+});
+
+test('B-01 R3: Authoritative ThreadState prevents stale toolsList from resurrecting revoked MCP overrides and mounted SettingsPanel resolves live activeLocalId client', async () => {
+  const { ThreadState } = await import(wireUrl);
+  const AT = await import(agentToolsUrl);
+  const envA = await setupT3Client({ environmentId: 'env-A', label: 'Env A' });
+  const envB = await setupT3Client({ environmentId: 'env-B', label: 'Env B' });
+  try {
+    // 1. Seed thread on Env A where private-db WAS enabled via override, then cleared via authoritative event
+    const tsA = new ThreadState('t-a');
+    tsA.apply({
+      kind: 'snapshot',
+      snapshotSequence: 5,
+      projection: {
+        thread: { id: 't-a', projectId: 'proj-1', toolOverrides: { mcpServers: { 'private-db': true } } },
+        messages: []
+      }
+    });
+    envA.client.thread = tsA;
+
+    // Stale toolsList captured BEFORE another client revoked `private-db`
+    const staleToolsList = {
+      mcpServers: [
+        { name: 'private-db', summary: 'Private DB', definedBy: 'project', settingsEnabled: false, enabled: true }
+      ],
+      skills: [
+        { name: 'review', description: 'Review', providers: ['codex'], settingsEnabled: true, enabled: true }
+      ]
+    };
+
+    // Another client clears `private-db` -> authoritative `thread.tool-overrides-updated` arrives
+    tsA.apply({
+      kind: 'event',
+      sequence: 6,
+      event: {
+        threadId: 't-a',
+        type: 'thread.tool-overrides-updated',
+        payload: { id: 't-a', projectId: 'proj-1', toolOverrides: {} }
+      }
+    });
+
+    // Extract & run real SettingsPanel methods (`currentConnection`, `toggleThreadTool`)
+    const settingsSrc = await readFile(new URL('../entry/src/main/ets/components/SettingsPanel.ets', import.meta.url), 'utf8');
+    const classStart = settingsSrc.indexOf('export struct SettingsPanel {');
+    const buildStart = settingsSrc.indexOf('\n  build() {', classStart);
+    assert.ok(classStart > 0 && buildStart > classStart);
+    const methodsSrc = 'export class SettingsPanel {' +
+      settingsSrc.slice(classStart + 'export struct SettingsPanel {'.length, buildStart)
+        .replace(/^\s*@(?:Prop|State|Link|StorageProp|Builder)(?:\([^)]*\))?(?:\s+@Watch\([^)]*\))?\s+/gm, '  ')
+        .replace(/\bprivate\s+/g, '')
+        .replace(/^\s*(?:changeAppearance|changeDisplayOrientation|shareDiagnostics|copyDiagnostic|loadLicense|refreshVoicePrefs)[\s\S]*$/m, '') +
+      '\n}\n';
+    // Compile only the MCP tools methods directly from real SettingsPanel source
+    const startIdx = settingsSrc.indexOf('  private currentConnection():');
+    const endIdx = settingsSrc.indexOf('  private voiceDestinationSummary():');
+    assert.ok(startIdx > 0 && endIdx > startIdx);
+    const extracted =
+      `import { parseThreadToolOverrides, updateThreadToolOverrides } from ${JSON.stringify(agentToolsUrl)};\n` +
+      'export class ToolsHarness {\n' +
+      '  activeLocalId = ""; activeThreadId = ""; activeProjectId = ""; activeProjectLabel = "";\n' +
+      '  connection = undefined; connectionReady = true; scheduledConnectionKey = "k"; section = "tools";\n' +
+      '  connectionFor = () => undefined;\n' +
+      '  toolsLoading = false; toolsGateway = undefined; toolsProjectGateway = undefined;\n' +
+      '  toolsList = undefined; toolsListScopeKey = ""; toolsAgentServers = []; toolsDismissed = []; toolsLoadGen = 0; alive = true;\n' +
+      settingsSrc.slice(startIdx, endIdx).replace(/\bprivate\s+/g, '') +
+      '\n}\n';
+    const harnessMod = await import(data(compile(extracted) + '\n//' + (++moduleSeq)));
+    const panel = new harnessMod.ToolsHarness();
+    panel.connection = envA.client; // stale initial connection prop!
+    panel.activeLocalId = 'loc-A';
+    panel.activeThreadId = 't-a';
+    panel.connectionFor = (id) => (id === 'loc-A' ? envA.client : id === 'loc-B' ? envB.client : undefined);
+    panel.toolsList = staleToolsList;
+
+    // Toggle `review` skill off -> MUST NOT resurrect revoked `private-db`!
+    await panel.toggleThreadTool('skill', 'review', false);
+    const framesA = envA.frames.filter((f) => f.tag === 'orchestration.dispatchCommand');
+    assert.equal(framesA.length, 1);
+    assert.deepEqual(framesA[0].payload.toolOverrides, { skills: { review: false } });
+    assert.equal(framesA[0].payload.toolOverrides.mcpServers, undefined, 'revoked private-db MUST NOT be resurrected');
+
+    // 2. Keep panel mounted (stale `panel.connection === envA.client`), switch @Prop activeLocalId to loc-B & activeThreadId to t-b
+    const tsB = new ThreadState('t-b');
+    tsB.apply({
+      kind: 'snapshot',
+      snapshotSequence: 1,
+      projection: { thread: { id: 't-b', projectId: 'proj-1', toolOverrides: {} }, messages: [] }
+    });
+    envB.client.thread = tsB;
+    panel.activeLocalId = 'loc-B';
+    panel.activeThreadId = 't-b';
+    panel.toolsList = staleToolsList;
+
+    await panel.toggleThreadTool('skill', 'review', false);
+    assert.equal(envA.frames.filter((f) => f.tag === 'orchestration.dispatchCommand').length, 1, 'old Env A receives 0 frames after env switch');
+    const framesB = envB.frames.filter((f) => f.tag === 'orchestration.dispatchCommand');
+    assert.equal(framesB.length, 1, 'live Env B receives the write');
+    assert.equal(framesB[0].payload.threadId, 't-b');
+
+    // 3. Thread belonging to neither thread nor shell on live Env B is rejected with 0 frames
+    panel.activeThreadId = 't-foreign';
+    await assert.rejects(() => panel.toggleThreadTool('skill', 'review', true), /不属于所选环境/);
+    assert.equal(envB.frames.filter((f) => f.tag === 'orchestration.dispatchCommand').length, 1);
+  } finally {
+    envA.client.disconnect('test-done', false, true);
+    envB.client.disconnect('test-done', false, true);
+  }
+});
+
+test('B-02 R3: moveThreadWorkspace updates directory/scratch worktreePath, preserves earlier authoritative events, and ignores unrelated provider session errors', async () => {
+  const { ThreadState } = await import(wireUrl);
+  const TH = await import(threadHandoffUrl);
+
+  // 1. Unrelated provider session error MUST NOT mask active root run's t3_workspace_missing error
+  const tsMismatch = new ThreadState('t-prov-1');
+  tsMismatch.apply({
+    kind: 'snapshot',
+    snapshotSequence: 1,
+    projection: {
+      thread: { id: 't-prov-1', projectId: 'proj-1', providerInstanceId: 'pi-current' },
+      providerSessions: [
+        { id: 'ps-other', providerInstanceId: 'pi-other', lastError: 'Generic rate limit on other provider' }
+      ],
+      runs: [{ id: 'run-1', ordinal: 1, status: 'failed', rootNodeId: 'n1', completedAt: '2026-01-01T00:00:01.000Z' }],
+      turnItems: [{
+        id: 'err-1', type: 'error', status: 'failed', runId: 'run-1', nodeId: 'n1', ordinal: 1,
+        updatedAt: '2026-01-01T00:00:01.000Z',
+        failure: {
+          code: 't3_workspace_missing',
+          message: "This thread's workspace folder no longer exists or is not a directory: /missing"
+        }
+      }],
+      messages: []
+    }
+  });
+  assert.equal(
+    TH.extractThreadMissingWorkspacePath(tsMismatch, '/missing'),
+    '/missing',
+    'other provider ordinary error must not mask current run missing-workspace error'
+  );
+
+  // 2. Directory move (RPC returns before event) updates worktreePath to /fixed -> threadCwd() === '/fixed' & banner clears
+  const hDir = await setupT3Client({
+    projects: [
+      { id: 'proj-1', title: 'Proj 1', workspaceRoot: '/missing', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }
+    ]
+  });
+  const hScratch = await setupT3Client({
+    projects: [
+      { id: 'scratch', title: 'Scratch', workspaceRoot: '/scratch', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }
+    ]
+  });
+  try {
+    // Override threads.moveWorkspace on hDir by patching rpc.request cleanly via wrapper
+    const tsDir = new ThreadState('t-dir');
+    tsDir.apply({
+      kind: 'snapshot',
+      snapshotSequence: 5,
+      projection: {
+        thread: { id: 't-dir', projectId: 'proj-1', providerInstanceId: 'pi-1' },
+        providerSessions: [{ id: 'ps-1', providerInstanceId: 'pi-1', lastError: "This thread's workspace folder no longer exists or is not a directory: /missing" }],
+        runs: [], turnItems: [], messages: []
+      }
+    });
+    hDir.client.thread = tsDir;
+    const origReqDir = hDir.client.rpc.request.bind(hDir.client.rpc);
+    hDir.client.rpc.request = async (method, payload, ...rest) => {
+      if (method === 'threads.moveWorkspace') return { projectId: 'proj-1', cwd: '/fixed' };
+      return origReqDir(method, payload, ...rest);
+    };
+    await hDir.client.moveThreadWorkspace('t-dir', { type: 'directory', path: '/fixed' });
+    assert.equal(hDir.client.threadCwd(), '/fixed', 'directory move must set worktreePath to /fixed');
+    assert.equal(TH.extractThreadMissingWorkspacePath(hDir.client.thread, hDir.client.threadCwd()), '', 'banner clears after directory move');
+
+    // 3. Scratch move where authoritative event arrives BEFORE RPC resolves -> event's worktreePath preserved!
+    const tsScratch = new ThreadState('t-scratch');
+    tsScratch.apply({
+      kind: 'snapshot',
+      snapshotSequence: 10,
+      projection: {
+        thread: { id: 't-scratch', projectId: 'proj-1', providerInstanceId: 'pi-1', title: 'S', status: 'idle', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' },
+        providerSessions: [], runs: [], turnItems: [], messages: []
+      }
+    });
+    hScratch.client.thread = tsScratch;
+    const origReqScratch = hScratch.client.rpc.request.bind(hScratch.client.rpc);
+    hScratch.client.rpc.request = async (method, payload, ...rest) => {
+      if (method === 'threads.moveWorkspace') {
+        // Authoritative thread.updated event lands BEFORE RPC returns
+        tsScratch.apply({
+          kind: 'event',
+          sequence: 11,
+          event: {
+            threadId: 't-scratch',
+            type: 'thread.updated',
+            payload: {
+              id: 't-scratch', projectId: 'scratch', worktreePath: '/scratch/threads/s1',
+              title: 'S', status: 'idle', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:02.000Z'
+            }
+          }
+        });
+        return { projectId: 'scratch', cwd: '/scratch/threads/s1' };
+      }
+      return origReqScratch(method, payload, ...rest);
+    };
+    await hScratch.client.moveThreadWorkspace('t-scratch', { type: 'scratch' });
+    assert.equal(hScratch.client.thread.details.worktreePath, '/scratch/threads/s1', 'authoritative event worktreePath MUST NOT be wiped by RPC response');
+    assert.equal(hScratch.client.threadCwd(), '/scratch/threads/s1');
+  } finally {
+    hDir.client.disconnect('test-done', false, true);
+    hScratch.client.disconnect('test-done', false, true);
+  }
+});
+
+test('B-03 R3: openHandoffTarget writes unified threadDraftKey read by watch() and preserves existing target drafts; pinned card rejects stale callbacks after thread switch', async () => {
+  const indexSrc = await readFile(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
+  const TH = await import(threadHandoffUrl);
+
+  // Extract real threadDraftKey, draftKey, and openHandoffTarget from Index.ets
+  const extractMethod = (signature) => {
+    const start = indexSrc.indexOf(signature);
+    assert.ok(start > 0, 'missing method: ' + signature);
+    let depth = 0;
+    let i = indexSrc.indexOf('{', start);
+    for (; i < indexSrc.length; i += 1) {
+      if (indexSrc[i] === '{') depth += 1;
+      else if (indexSrc[i] === '}') {
+        depth -= 1;
+        if (depth === 0) return indexSrc.slice(start, i + 1);
+      }
+    }
+    throw new Error('unclosed method: ' + signature);
+  };
+
+  const draftHelperSrc =
+    `import { planHandoffDraftTransfer } from ${JSON.stringify(threadHandoffUrl)};\n` +
+    'let client = { currentEnvironmentId: () => "env-A" };\n' +
+    'export function setClient(c) { client = c; }\n' +
+    'export class HandoffNavHarness {\n' +
+    '  selectedLocalId = "loc-A"; threadId = "t-A"; draftMode = false; activeDraftId = "";\n' +
+    '  prompt = ""; attachments = []; status = ""; textDrafts = new Map(); reg = null;\n' +
+    '  watched = []; sideOpened = [];\n' +
+    '  registry() { return this.reg; }\n' +
+    '  bindEnvironment() { this.selectedLocalId = this.reg.directory.selectedLocalId; }\n' +
+    '  async watch(id) {\n' +
+    '    this.textDrafts.set(this.draftKey(), this.prompt);\n' +
+    '    this.threadId = id;\n' +
+    '    this.prompt = this.textDrafts.get(this.draftKey()) || "";\n' +
+    '    this.watched.push({ localId: this.selectedLocalId, id, prompt: this.prompt });\n' +
+    '  }\n' +
+    '  async openSideThread(...args) { this.sideOpened.push(args); }\n' +
+    extractMethod('  private threadDraftKey(').replace(/\bprivate\s+/, '') + '\n' +
+    extractMethod('  private draftKey(').replace(/\bprivate\s+/, '') + '\n' +
+    extractMethod('  private openHandoffTarget(').replace(/\bprivate\s+/, '') + '\n' +
+    '}\n';
+
+  const navMod = await import(data(compile(draftHelperSrc) + '\n//' + (++moduleSeq)));
+  const h = new navMod.HandoffNavHarness();
+  h.reg = {
+    directory: {
+      selectedLocalId: 'loc-A',
+      entries: [
+        { localId: 'loc-A', environmentId: 'env-A', enabled: true, deleting: false },
+        { localId: 'loc-B', environmentId: 'env-B', enabled: true, deleting: false }
+      ]
+    },
+    clients: new Map([['loc-B', { ready: true }]]),
+    entryVisible: () => true,
+    select: async (id) => { h.reg.directory.selectedLocalId = id; }
+  };
+
+  // 1. Cross-machine handoff transfers draft text into unified key read by watch() and reports attachment reupload
+  h.prompt = 'Unsent follow-up for B';
+  h.attachments = [{ id: 'att-1' }];
+  h.openHandoffTarget({
+    handoffId: 'hoff-1', status: 'departed',
+    targetEnvironmentId: 'env-B', targetEnvironmentLabel: 'Box B',
+    targetThreadId: 't-B', failure: '', startedAt: '', updatedAt: ''
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(h.selectedLocalId, 'loc-B');
+  assert.equal(h.threadId, 't-B');
+  assert.equal(h.prompt, 'Unsent follow-up for B', 'target composer receives transferred draft via unified threadDraftKey');
+  assert.match(h.status, /重新上传/);
+
+  // 2. Existing non-empty target draft is NEVER overwritten
+  h.selectedLocalId = 'loc-A';
+  h.reg.directory.selectedLocalId = 'loc-A';
+  h.threadId = 't-A';
+  h.prompt = 'Source draft that should not clobber';
+  h.attachments = [];
+  h.textDrafts.set('loc-B\nT:t-B2', 'Existing target draft');
+  h.openHandoffTarget({
+    handoffId: 'hoff-2', status: 'departed',
+    targetEnvironmentId: 'env-B', targetEnvironmentLabel: 'Box B',
+    targetThreadId: 't-B2', failure: '', startedAt: '', updatedAt: ''
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(h.prompt, 'Existing target draft', 'existing target draft preserved');
+
+  // 3. Pinned HandoffRequestCard freezes (cardOwner, cardOwnerGen, cardLocalId, cardThreadId) at render time
+  assert.match(indexSrc, /pinnedHandoffRequestCard\(\s*req: HandoffRequestView,\s*cardOwner: T3Client,\s*cardOwnerGen: number,\s*cardLocalId: string,\s*cardThreadId: string/);
+  assert.match(indexSrc, /this\.selectedLocalId !== cardLocalId \|\|\s*this\.threadId !== cardThreadId/);
+  assert.match(indexSrc, /this\.pinnedHandoffRequestCard\(req, client, client\.generationValue\(\), this\.selectedLocalId, this\.threadId\)/);
+  assert.equal(TH.planHandoffDraftTransfer('departed', 'x', 1).needsTargetReupload, true);
 });

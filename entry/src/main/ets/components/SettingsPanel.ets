@@ -23,7 +23,7 @@ import { KeyboardHelpPanel } from './KeyboardHelpPanel';
 import { NotificationSettingsPanel } from './NotificationSettingsPanel';
 import { VoiceSettingsPanel } from './VoiceSettingsPanel';
 import { McpToolsPanel } from './McpToolsPanel';
-import { AgentMcpServer, AgentToolsList, parseThreadToolOverrides, updateThreadToolOverrides } from '../protocol/AgentTools';
+import { AgentMcpServer, AgentToolsList, parseThreadToolOverrides, ThreadToolOverrides, updateThreadToolOverrides } from '../protocol/AgentTools';
 import { McpGatewayServersResult } from '../protocol/McpGateway';
 import { T3Client } from '../services/T3Client';
 import { cloudSpeechLabel } from '../protocol/VoiceProtocol';
@@ -75,6 +75,7 @@ export struct SettingsPanel {
   @State toolsAgentServers: AgentMcpServer[] = [];
   @State toolsDismissed: string[] = [];
   private toolsLoadGen: number = 0;
+  private toolsListScopeKey: string = '';
   private alive: boolean = false;
   @State version: string = 'unknown';
   @State notice: string = '';
@@ -136,6 +137,14 @@ export struct SettingsPanel {
     }
   }
 
+  private currentConnection(): T3Client | undefined {
+    if (this.activeLocalId) {
+      const live = this.connectionFor(this.activeLocalId);
+      if (live !== undefined) return live;
+    }
+    return this.connection;
+  }
+
   private resolvedToolsThreadId(conn: T3Client | undefined): string {
     const tid = this.activeThreadId.trim();
     if (!tid || !conn) return '';
@@ -167,26 +176,28 @@ export struct SettingsPanel {
   }
 
   private canManageMcpProviders(): boolean {
-    const conn = this.connection;
+    const conn = this.currentConnection();
     return this.scheduledConnectionKey.length >= 0 && this.connectionReady && conn !== undefined &&
       conn.ready && conn.canScope('providers:manage') === true;
   }
 
   private canOperateThreadTools(): boolean {
-    const conn = this.connection;
+    const conn = this.currentConnection();
     const tid = this.resolvedToolsThreadId(conn);
     return this.scheduledConnectionKey.length >= 0 && tid.length > 0 && this.connectionReady &&
       conn !== undefined && conn.ready && conn.canScope('orchestration:operate') === true;
   }
 
   private async loadMcpTools(): Promise<void> {
-    const conn = this.connection;
+    const conn = this.currentConnection();
+    const targetLocalId = this.activeLocalId;
     const gen = ++this.toolsLoadGen;
     if (!conn || !conn.ready) {
       this.toolsLoading = false;
       this.toolsGateway = undefined;
       this.toolsProjectGateway = undefined;
       this.toolsList = undefined;
+      this.toolsListScopeKey = '';
       this.toolsAgentServers = [];
       this.toolsDismissed = [];
       return;
@@ -212,12 +223,14 @@ export struct SettingsPanel {
       const list = await listPromise;
       const agentServers = await agentServersPromise;
       if (!this.alive || gen !== this.toolsLoadGen || this.section !== 'tools' ||
-        conn !== this.connection || connGen !== conn.generationValue()) {
+        this.activeLocalId !== targetLocalId || conn !== this.currentConnection() ||
+        connGen !== conn.generationValue()) {
         return;
       }
       this.toolsGateway = gateway;
       this.toolsProjectGateway = projectGateway;
       this.toolsList = list;
+      this.toolsListScopeKey = targetLocalId + ':' + String(connGen) + ':' + targetThreadId;
       this.toolsAgentServers = agentServers;
       this.toolsDismissed = conn.dismissedMcpSignInServers();
     } finally {
@@ -228,7 +241,8 @@ export struct SettingsPanel {
   }
 
   private async toggleThreadTool(kind: 'mcpServer' | 'skill', name: string, enabled: boolean): Promise<void> {
-    const conn = this.connection;
+    const conn = this.currentConnection();
+    const targetLocalId = this.activeLocalId;
     const tid = this.resolvedToolsThreadId(conn);
     if (!conn || !conn.ready) {
       throw new Error('请先连接服务器');
@@ -239,15 +253,34 @@ export struct SettingsPanel {
     if (conn.canScope('orchestration:operate') !== true) {
       throw new Error('此连接没有修改会话工具开关的权限');
     }
+    const hasAuthoritativeThread = conn.thread !== undefined && conn.thread.threadId === tid &&
+      (conn.thread.cursor >= 0 || Object.keys(conn.thread.details).length > 0);
+    const threadBelongsToConn = hasAuthoritativeThread ||
+      conn.shell.threads.some((t) => t.id === tid) ||
+      conn.shell.archived.some((t) => t.id === tid);
+    if (!threadBelongsToConn) {
+      throw new Error('当前会话不属于所选环境，请刷新后重试');
+    }
     const connGen = conn.generationValue();
-    const currentRaw = conn.thread && conn.thread.threadId === tid
-      ? conn.thread.details.toolOverrides
+    // When an authoritative ThreadState projection is present, trust it exclusively so revoked overrides
+    // from another client are never resurrected from a stale `toolsList`.
+    const currentOverrides: ThreadToolOverrides = hasAuthoritativeThread
+      ? parseThreadToolOverrides(conn.thread?.details.toolOverrides)
+      : parseThreadToolOverrides(undefined);
+    const currentScopeKey = targetLocalId + ':' + String(connGen) + ':' + tid;
+    const fallbackToolsList = !hasAuthoritativeThread && this.toolsListScopeKey === currentScopeKey
+      ? this.toolsList
       : undefined;
-    const currentOverrides = parseThreadToolOverrides(currentRaw);
-    const nextOverrides = updateThreadToolOverrides(currentOverrides, kind, name, enabled, this.toolsList);
+    const nextOverrides = updateThreadToolOverrides(
+      currentOverrides,
+      kind,
+      name,
+      enabled,
+      fallbackToolsList
+    );
     await conn.setThreadToolOverrides(tid, nextOverrides);
-    if (this.alive && conn === this.connection && connGen === conn.generationValue() &&
-      this.resolvedToolsThreadId(conn) === tid) {
+    if (this.alive && this.activeLocalId === targetLocalId && conn === this.currentConnection() &&
+      connGen === conn.generationValue() && this.resolvedToolsThreadId(conn) === tid) {
       await this.loadMcpTools();
     }
   }
@@ -590,37 +623,41 @@ export struct SettingsPanel {
     } else if (this.section === 'tools') {
       McpToolsPanel({
         title: '工具与 MCP',
-        subtitle: this.connection?.environmentLabel || '',
+        subtitle: this.currentConnection()?.environmentLabel || '',
         loading: this.toolsLoading,
         gateway: this.toolsGateway,
         projectGateway: this.toolsProjectGateway,
-        projectLabel: this.resolvedToolsProjectLabel(this.connection),
+        projectLabel: this.resolvedToolsProjectLabel(this.currentConnection()),
         tools: this.toolsList,
         agentMcpServers: this.toolsAgentServers,
         dismissedSignInServers: this.toolsDismissed,
         canManageProviders: this.canManageMcpProviders(),
         canWriteSettings: this.scheduledConnectionKey.length >= 0 && this.settingsWriteAllowed === true,
         canOperate: this.canOperateThreadTools(),
-        hasActiveThread: this.resolvedToolsThreadId(this.connection).length > 0,
+        hasActiveThread: this.resolvedToolsThreadId(this.currentConnection()).length > 0,
         onRefresh: () => this.loadMcpTools(),
         onSignIn: async (server: string, projectId?: string) => {
           this.onOpenMcpGatewaySignIn(server, projectId);
         },
         onSignOut: async (server: string, projectId?: string) => {
-          const conn = this.connection;
+          const conn = this.currentConnection();
+          const targetLocalId = this.activeLocalId;
           if (!conn || !conn.ready) return;
           const connGen = conn.generationValue();
           await conn.mcpGatewaySignOut(server, projectId);
-          if (this.alive && conn === this.connection && connGen === conn.generationValue()) {
+          if (this.alive && this.activeLocalId === targetLocalId && conn === this.currentConnection() &&
+            connGen === conn.generationValue()) {
             await this.loadMcpTools();
           }
         },
         onDismissSignIn: async (server: string) => {
-          const conn = this.connection;
+          const conn = this.currentConnection();
+          const targetLocalId = this.activeLocalId;
           if (!conn || !conn.ready) return;
           const connGen = conn.generationValue();
           await conn.dismissMcpSignIn(server);
-          if (this.alive && conn === this.connection && connGen === conn.generationValue()) {
+          if (this.alive && this.activeLocalId === targetLocalId && conn === this.currentConnection() &&
+            connGen === conn.generationValue()) {
             await this.loadMcpTools();
           }
         },

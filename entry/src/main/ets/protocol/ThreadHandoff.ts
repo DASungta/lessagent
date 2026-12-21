@@ -232,17 +232,20 @@ function latestProviderSessionError(
   details: Record<string, Object>,
   providerSessions: Record<string, Object>[]
 ): ExtractedErrorDetail {
-  const providerInstanceId = typeof details.providerInstanceId === 'string' ? details.providerInstanceId : '';
+  const providerInstanceId = typeof details.providerInstanceId === 'string'
+    ? details.providerInstanceId.trim()
+    : '';
   let matched: Record<string, Object> | undefined = undefined;
   if (providerInstanceId.length > 0) {
+    // Upstream threadExecution.ts:523-525: match ONLY sessions for the thread's active providerInstanceId;
+    // never fall back to an unrelated provider's session error.
     for (let i = providerSessions.length - 1; i >= 0; i -= 1) {
       if (providerSessions[i].providerInstanceId === providerInstanceId) {
         matched = providerSessions[i];
         break;
       }
     }
-  }
-  if (matched === undefined && providerSessions.length > 0) {
+  } else if (providerSessions.length > 0) {
     matched = providerSessions[providerSessions.length - 1];
   }
   if (matched === undefined) return { message: '', code: '' };

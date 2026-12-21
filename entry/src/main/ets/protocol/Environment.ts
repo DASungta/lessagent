@@ -7,6 +7,7 @@ export interface EnvironmentEntry {
   cloudAccountId?: string;
   pairedOver?: string;
   pairedAccountId?: string;
+  credentialCleared?: boolean;
   recovery: RecoveryReference[];
   alternateRoutes?: DirectRoute[]; recoveryBase?: string; retiredCredentialRefs?: string[];
 }
@@ -112,7 +113,7 @@ async function verifyAssets(directory: EnvironmentDirectory, assets: Environment
   const checks: Promise<void>[] = [];
   for (const entry of directory.entries) {
     if (entry.deleting || entry.pendingBase) continue;
-    if (entry.kind !== 'cloud') {
+    if (entry.kind !== 'cloud' && entry.credentialCleared !== true) {
       for (const route of environmentRoutes(entry)) {
         checks.push((async (): Promise<void> => {
           const value = await assets.session(route.credentialRef).load();
@@ -149,6 +150,7 @@ export function environmentDirectory(value: Object): EnvironmentDirectory {
       Object.keys(entry).includes('cloudAccountId') ? ['cloudAccountId'] : []).concat(
       Object.keys(entry).includes('pairedOver') ? ['pairedOver'] : []).concat(
       Object.keys(entry).includes('pairedAccountId') ? ['pairedAccountId'] : []).concat(
+      Object.keys(entry).includes('credentialCleared') ? ['credentialCleared'] : []).concat(
       Object.keys(entry).includes('alternateRoutes') ? ['alternateRoutes'] : []).concat(
       Object.keys(entry).includes('recoveryBase') ? ['recoveryBase'] : []).concat(
       Object.keys(entry).includes('retiredCredentialRefs') ? ['retiredCredentialRefs'] : []));
@@ -166,14 +168,20 @@ export function environmentDirectory(value: Object): EnvironmentDirectory {
       (entry.deleting === true && entry.enabled !== false) ||
       (kind !== 'bearer' && kind !== 'cloud') || !Array.isArray(entry.recovery) ||
       entries.some((e: EnvironmentEntry) => e.localId === localId ||
-        (e.environmentId === environmentId && e.kind === kind))) throw new Error('环境目录条目无效');
+        (e.environmentId === environmentId && e.kind === kind &&
+          e.credentialCleared !== true && entry.credentialCleared !== true))) throw new Error('环境目录条目无效');
     if (kind === 'cloud' && (!cloudAccountId || !base.startsWith('https://') ||
       entry.alternateRoutes !== undefined || entry.pendingBase !== undefined ||
-      entry.pairedOver !== undefined || entry.pairedAccountId !== undefined)) throw new Error('云环境目录条目无效');
+      entry.pairedOver !== undefined || entry.pairedAccountId !== undefined ||
+      entry.credentialCleared !== undefined)) throw new Error('云环境目录条目无效');
     const pairedOver = entry.pairedOver === undefined ? undefined : text(entry.pairedOver);
     if (pairedOver !== undefined && pairedOver !== 't3-connect') throw new Error('路径配对来源无效');
     const pairedAccountId = entry.pairedAccountId === undefined ? undefined : identity(entry.pairedAccountId);
     if (pairedAccountId !== undefined && pairedOver !== 't3-connect') throw new Error('路径配对账号无效');
+    if (entry.credentialCleared !== undefined && (typeof entry.credentialCleared !== 'boolean' ||
+      (entry.credentialCleared === true && (kind !== 'bearer' || pairedOver !== 't3-connect' || entry.enabled !== false)))) {
+      throw new Error('凭据隔离状态无效');
+    }
     const primaryRef = kind === 'cloud' ? text(entry.credentialRef) : credentialRef(entry.credentialRef, localId);
     if (kind === 'cloud' && primaryRef !== 't3-cloud-' + localId) throw new Error('云环境凭据引用无效');
     if (aliases.includes(primaryRef)) throw new Error('重复的路径凭据引用');
@@ -225,6 +233,7 @@ export function environmentDirectory(value: Object): EnvironmentDirectory {
     if (kind === 'cloud') checked.cloudAccountId = cloudAccountId;
     if (pairedOver !== undefined) checked.pairedOver = pairedOver;
     if (pairedAccountId !== undefined) checked.pairedAccountId = pairedAccountId;
+    if (entry.credentialCleared !== undefined) checked.credentialCleared = entry.credentialCleared as boolean;
     if (entry.deleting !== undefined) checked.deleting = entry.deleting as boolean;
     if (entry.pendingBase !== undefined) checked.pendingBase = text(entry.pendingBase);
     if (entry.prRouting !== undefined) checked.prRouting = text(entry.prRouting);

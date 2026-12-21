@@ -3733,6 +3733,9 @@ struct Index {
       this.linkedConnectTarget = undefined;
     }
   }
+  private threadDraftKey(localId: string, threadId: string): string {
+    return localId + '\nT:' + threadId;
+  }
   private draftKey(): string {
     return this.selectedLocalId + '\n' + (this.draftMode ? 'D:' + this.activeDraftId : 'T:' + this.threadId);
   }
@@ -5522,7 +5525,7 @@ struct Index {
       ? this.selectedLocalId
       : (targetLocalEntry ? targetLocalEntry.localId : '');
     if (transferPlan.preserveDraftText && targetLocalId) {
-      const targetDraftKey = targetLocalId + ':' + handoff.targetThreadId;
+      const targetDraftKey = this.threadDraftKey(targetLocalId, handoff.targetThreadId);
       const existingTargetDraft = this.textDrafts.get(targetDraftKey) || '';
       if (!existingTargetDraft.trim()) {
         this.textDrafts.set(targetDraftKey, transferPlan.keepText);
@@ -11398,6 +11401,117 @@ struct Index {
   }
 
   @Builder
+  pinnedHandoffRequestCard(
+    req: HandoffRequestView,
+    cardOwner: T3Client,
+    cardOwnerGen: number,
+    cardLocalId: string,
+    cardThreadId: string
+  ) {
+    HandoffRequestCard({
+      item: req,
+      scopeKey: this.scheduledConnectionKey + ':' + this.threadId + ':' + req.id,
+      canOperate: this.canOperateChat && client.canScope('orchestration:operate') === true,
+      onLoadOptions: async () => {
+        if (!cardThreadId || cardOwner !== client || cardOwnerGen !== client.generationValue() ||
+          this.selectedLocalId !== cardLocalId || this.threadId !== cardThreadId || !cardOwner.ready) {
+          return [];
+        }
+        const res = await cardOwner.threadHandoffOptions(cardThreadId);
+        if (cardOwner !== client || cardOwnerGen !== client.generationValue() ||
+          this.selectedLocalId !== cardLocalId || this.threadId !== cardThreadId) {
+          return [];
+        }
+        return res.options;
+      },
+      onApprove: async (turnItemId: string, environmentId: string, projectId: string) => {
+        if (!cardThreadId || turnItemId !== req.id || cardOwner !== client ||
+          cardOwnerGen !== client.generationValue() || this.selectedLocalId !== cardLocalId ||
+          this.threadId !== cardThreadId) {
+          throw new Error('会话状态已变更，请重新核对迁移请求');
+        }
+        await cardOwner.threadHandoffStart(cardThreadId, environmentId, projectId || undefined, turnItemId);
+        if (cardOwner === client && cardOwnerGen === client.generationValue() &&
+          this.selectedLocalId === cardLocalId && this.threadId === cardThreadId) {
+          this.status = '已同意会话迁移';
+        }
+      },
+      onDecline: async (turnItemId: string) => {
+        if (!cardThreadId || turnItemId !== req.id || cardOwner !== client ||
+          cardOwnerGen !== client.generationValue() || this.selectedLocalId !== cardLocalId ||
+          this.threadId !== cardThreadId) {
+          throw new Error('会话状态已变更，请重新核对迁移请求');
+        }
+        await cardOwner.threadHandoffCancel(cardThreadId, turnItemId);
+        if (cardOwner === client && cardOwnerGen === client.generationValue() &&
+          this.selectedLocalId === cardLocalId && this.threadId === cardThreadId) {
+          this.status = '已拒绝会话迁移';
+        }
+      }
+    })
+  }
+
+  @Builder
+  pinnedWorkspaceRecoveryBanner(
+    bannerOwner: T3Client,
+    bannerOwnerGen: number,
+    bannerLocalId: string,
+    bannerThreadId: string
+  ) {
+    WorkspaceRecoveryBanner({
+      missingPath: this.currentMissingWorkspacePath(),
+      projectChoices: this.currentWorkspaceProjectChoices(),
+      originLabel: this.currentThreadOriginLabel(),
+      canAdopt: this.canAdoptCurrentThread(),
+      canOperate: this.canOperateChat && client.canScope('orchestration:operate') === true,
+      onMoveToProject: async (projectId: string) => {
+        if (!bannerThreadId || bannerOwner !== client || bannerOwnerGen !== client.generationValue() ||
+          this.selectedLocalId !== bannerLocalId || this.threadId !== bannerThreadId) {
+          throw new Error('会话状态已变更，请重新核对工作区迁移');
+        }
+        await bannerOwner.moveThreadWorkspace(bannerThreadId, { type: 'project', projectId });
+        if (bannerOwner === client && bannerOwnerGen === client.generationValue() &&
+          this.selectedLocalId === bannerLocalId && this.threadId === bannerThreadId) {
+          this.status = '已迁移会话至目标项目';
+        }
+      },
+      onMoveToScratch: async () => {
+        if (!bannerThreadId || bannerOwner !== client || bannerOwnerGen !== client.generationValue() ||
+          this.selectedLocalId !== bannerLocalId || this.threadId !== bannerThreadId) {
+          throw new Error('会话状态已变更，请重新核对工作区迁移');
+        }
+        await bannerOwner.moveThreadWorkspace(bannerThreadId, { type: 'scratch' });
+        if (bannerOwner === client && bannerOwnerGen === client.generationValue() &&
+          this.selectedLocalId === bannerLocalId && this.threadId === bannerThreadId) {
+          this.status = '已迁移会话至临时工作区';
+        }
+      },
+      onMoveToDirectory: async (path: string) => {
+        if (!bannerThreadId || bannerOwner !== client || bannerOwnerGen !== client.generationValue() ||
+          this.selectedLocalId !== bannerLocalId || this.threadId !== bannerThreadId) {
+          throw new Error('会话状态已变更，请重新核对工作区迁移');
+        }
+        await bannerOwner.moveThreadWorkspace(bannerThreadId, { type: 'directory', path });
+        if (bannerOwner === client && bannerOwnerGen === client.generationValue() &&
+          this.selectedLocalId === bannerLocalId && this.threadId === bannerThreadId) {
+          this.status = '已迁移会话至指定目录';
+        }
+      },
+      onAdopt: async () => {
+        if (!bannerThreadId || bannerOwner !== client || bannerOwnerGen !== client.generationValue() ||
+          this.selectedLocalId !== bannerLocalId || this.threadId !== bannerThreadId) {
+          throw new Error('会话状态已变更，请重新核对会话接管');
+        }
+        await bannerOwner.threadHandoffAdopt(bannerThreadId);
+        if (bannerOwner === client && bannerOwnerGen === client.generationValue() &&
+          this.selectedLocalId === bannerLocalId && this.threadId === bannerThreadId) {
+          this.status = '已转为当前环境的常规会话';
+        }
+      }
+    })
+  }
+
+  @Builder
   chatPage() {
     if (this.chatSearchOpen) {
       this.chatSearchBar()
@@ -11675,101 +11789,12 @@ struct Index {
       }, (item: AgentFeedbackRequestView) => this.selectedLocalId + ':' + item.id + ':' + item.status)
       ForEach(this.currentPendingHandoffRequests(), (req: HandoffRequestView) => {
         ListItem() {
-          HandoffRequestCard({
-            item: req,
-            scopeKey: this.scheduledConnectionKey + ':' + this.threadId + ':' + req.id,
-            canOperate: this.canOperateChat && client.canScope('orchestration:operate') === true,
-            onLoadOptions: async () => {
-              const owner = client;
-              const ownerGen = owner.generationValue();
-              const pinnedLocalId = this.selectedLocalId;
-              const pinnedThreadId = this.threadId;
-              if (!pinnedThreadId || !owner.ready) return [];
-              const res = await owner.threadHandoffOptions(pinnedThreadId);
-              if (owner !== client || ownerGen !== client.generationValue() ||
-                this.selectedLocalId !== pinnedLocalId || this.threadId !== pinnedThreadId) {
-                return [];
-              }
-              return res.options;
-            },
-            onApprove: async (turnItemId: string, environmentId: string, projectId: string) => {
-              const owner = client;
-              const ownerGen = owner.generationValue();
-              const pinnedLocalId = this.selectedLocalId;
-              const pinnedThreadId = this.threadId;
-              if (!pinnedThreadId || turnItemId !== req.id || owner !== client ||
-                ownerGen !== client.generationValue() || this.selectedLocalId !== pinnedLocalId) {
-                throw new Error('会话状态已变更，请重新核对迁移请求');
-              }
-              await owner.threadHandoffStart(pinnedThreadId, environmentId, projectId || undefined, turnItemId);
-              if (owner === client && ownerGen === client.generationValue() &&
-                this.selectedLocalId === pinnedLocalId && this.threadId === pinnedThreadId) {
-                this.status = '已同意会话迁移';
-              }
-            },
-            onDecline: async (turnItemId: string) => {
-              const owner = client;
-              const ownerGen = owner.generationValue();
-              const pinnedLocalId = this.selectedLocalId;
-              const pinnedThreadId = this.threadId;
-              if (!pinnedThreadId || turnItemId !== req.id || owner !== client ||
-                ownerGen !== client.generationValue() || this.selectedLocalId !== pinnedLocalId) {
-                throw new Error('会话状态已变更，请重新核对迁移请求');
-              }
-              await owner.threadHandoffCancel(pinnedThreadId, turnItemId);
-              if (owner === client && ownerGen === client.generationValue() &&
-                this.selectedLocalId === pinnedLocalId && this.threadId === pinnedThreadId) {
-                this.status = '已拒绝会话迁移';
-              }
-            }
-          })
+          this.pinnedHandoffRequestCard(req, client, client.generationValue(), this.selectedLocalId, this.threadId)
         }
-      }, (req: HandoffRequestView) => this.selectedLocalId + ':' + this.threadId + ':handoff:' + req.id + ':' + req.status + ':' + req.failure)
+      }, (req: HandoffRequestView) => this.selectedLocalId + ':' + String(client.generationValue()) + ':' + this.threadId + ':handoff:' + req.id + ':' + req.status + ':' + req.failure)
       if (this.currentMissingWorkspacePath().length > 0 || this.canAdoptCurrentThread()) {
         ListItem() {
-          WorkspaceRecoveryBanner({
-            missingPath: this.currentMissingWorkspacePath(),
-            projectChoices: this.currentWorkspaceProjectChoices(),
-            originLabel: this.currentThreadOriginLabel(),
-            canAdopt: this.canAdoptCurrentThread(),
-            canOperate: this.canOperateChat && client.canScope('orchestration:operate') === true,
-            onMoveToProject: async (projectId: string) => {
-              const owner = client;
-              const pinnedThreadId = this.threadId;
-              if (!pinnedThreadId) return;
-              await owner.moveThreadWorkspace(pinnedThreadId, { type: 'project', projectId });
-              if (owner === client && this.threadId === pinnedThreadId) {
-                this.status = '已迁移会话至目标项目';
-              }
-            },
-            onMoveToScratch: async () => {
-              const owner = client;
-              const pinnedThreadId = this.threadId;
-              if (!pinnedThreadId) return;
-              await owner.moveThreadWorkspace(pinnedThreadId, { type: 'scratch' });
-              if (owner === client && this.threadId === pinnedThreadId) {
-                this.status = '已迁移会话至临时工作区';
-              }
-            },
-            onMoveToDirectory: async (path: string) => {
-              const owner = client;
-              const pinnedThreadId = this.threadId;
-              if (!pinnedThreadId) return;
-              await owner.moveThreadWorkspace(pinnedThreadId, { type: 'directory', path });
-              if (owner === client && this.threadId === pinnedThreadId) {
-                this.status = '已迁移会话至指定目录';
-              }
-            },
-            onAdopt: async () => {
-              const owner = client;
-              const pinnedThreadId = this.threadId;
-              if (!pinnedThreadId) return;
-              await owner.threadHandoffAdopt(pinnedThreadId);
-              if (owner === client && this.threadId === pinnedThreadId) {
-                this.status = '已转为当前环境的常规会话';
-              }
-            }
-          })
+          this.pinnedWorkspaceRecoveryBanner(client, client.generationValue(), this.selectedLocalId, this.threadId)
         }
       }
       ForEach(this.mcpSignInNotices, (notice: McpSignInNoticeView) => {
