@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { compile, data } from './load-core.mjs';
+import { compile, data, projectsUrl } from './load-core.mjs';
 
 const powerPolicySource = await readFile(
   new URL('../entry/src/main/ets/protocol/PowerPolicy.ts', import.meta.url),
@@ -475,7 +475,8 @@ test('Finding #13b: SideThreadPanel and LinkedThreadPanel reset loadingOlder whe
     );
     const trimmed = raw.split('  @Builder')[0] + '\n}';
     const js = trimmed
-      .replace(/^import\s+[^;]*?from\s+['"](?:\.\/|\.\.\/common\/Theme|\.\.\/services\/T3Client|\.\.\/protocol\/Projects)[^'"]*['"];\n/gm, '')
+      .replace(/^import\s+[^;]*?from\s+['"](?:\.\/|\.\.\/common\/Theme|\.\.\/services\/T3Client)[^'"]*['"];\n/gm, '')
+      .replace("'../protocol/Projects'", JSON.stringify(projectsUrl))
       .replace("'../protocol/Wire'", JSON.stringify(wireUrl))
       .replace("'../protocol/PowerPolicy'", JSON.stringify(powerPolicyUrl))
       .replace("'../protocol/LinkedThread'", JSON.stringify(linkedThreadUrl))

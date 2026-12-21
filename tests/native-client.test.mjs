@@ -108,7 +108,7 @@ async function setup(options = {}) {
               const custom = await options.onSessionRequest(url, args);
               if (custom) return { responseCode: custom.status ?? 200, result: JSON.stringify(custom.value ?? {}) };
             }
-            const state = options.sessionState ?? {authenticated:true,permissions:['access:read']};
+            const state = options.sessionState ?? {authenticated:true,permissions:['access:read','orchestration:operate']};
             if (options.waitAccess) await (typeof options.waitAccess === 'function' ? options.waitAccess() : options.waitAccess);
             value = state;
           } else if (url.endsWith('/api/auth/pairing-token')) {
@@ -387,7 +387,7 @@ test('cloud transport bypasses bearer exchange and keeps HTTP/RPC authorization 
     async socketUrl() { return 'wss://managed.example.test/ws?wsTicket=SYNTHETIC&dpop=SYNTHETIC'; },
     async requestJson(path, method, body) {
       cloudRequests.push({ path, method, body });
-      if (path === '/api/auth/session') return { authenticated: true, permissions: ['access:read'] };
+      if (path === '/api/auth/session') return { authenticated: true, permissions: ['access:read', 'orchestration:operate'] };
       throw Error('unexpected cloud path ' + path);
     },
     async renew() { return Date.now() + 600000; },
@@ -841,7 +841,7 @@ test('usage-limit recovery uses the projected run and reset time',async()=>{
 
 test('secret references use the configured provider and never send a typed value',async()=>{
  const {client,frames}=await setup({providers:[],secretRequestReferences:true,
-  sessionState:{authenticated:true,permissions:['access:read','providers:manage']},
+  sessionState:{authenticated:true,permissions:['access:read','orchestration:operate','providers:manage']},
   settings:{secretProviders:{vault:{kind:'vault',label:'Vault'}}}});
  try{
   await client.connect('https://test','synthetic');
@@ -896,7 +896,7 @@ test('secretReference enforces fail-closed providers:manage scope and passes thr
  const revoked=await setup({
   providers:[],
   secretRequestReferences:true,
-  sessionState:{authenticated:true,permissions:['access:read','providers:manage']},
+  sessionState:{authenticated:true,permissions:['access:read','orchestration:operate','providers:manage']},
   settings:{secretProviders:{vault:{kind:'vault',label:'Vault'}}},
   onRequest:(frame,sock)=>{
    if(frame.tag==='secrets.answerRequest'){
@@ -3487,7 +3487,7 @@ test('F4-6: known secrets.answerRequest refusal clears recovery.pendingId and re
     providers: [],
     secretRequestReferences: true,
     recoveryStore: store,
-    sessionState: { authenticated: true, permissions: ['access:read', 'providers:manage'] },
+    sessionState: { authenticated: true, permissions: ['access:read', 'orchestration:operate', 'providers:manage'] },
     settings: { secretProviders: { vault: { kind: 'vault', label: 'Vault' } } },
     onRequest: (frame, sock) => {
       if (frame.tag === 'secrets.answerRequest' && rejectSecret) {
@@ -3517,7 +3517,7 @@ test('F4-6: known secrets.answerRequest refusal clears recovery.pendingId and re
     revoked.client.thread.items = [{ id: 'sec-f4', type: 'secret_request', secretStatus: 'pending', label: 'Key', reason: 'Need', visibility: 'local' }];
     const sessionCallsBefore = revoked.requests.filter((r) => new URL(r.url).pathname === '/api/auth/session').length;
     // Simulate server having revoked providers:manage before the refresh call lands
-    options.sessionState = { authenticated: true, permissions: ['access:read'] };
+    options.sessionState = { authenticated: true, permissions: ['access:read', 'orchestration:operate'] };
 
     await assert.rejects(
       () => revoked.client.secretReference('sec-f4', 'vault', 'apps/example'),
@@ -3550,7 +3550,7 @@ test('F4-6: known secrets.answerRequest refusal clears recovery.pendingId and re
     providers: [],
     secretRequestReferences: true,
     recoveryStore: dropStore,
-    sessionState: { authenticated: true, permissions: ['access:read', 'providers:manage'] },
+    sessionState: { authenticated: true, permissions: ['access:read', 'orchestration:operate', 'providers:manage'] },
     settings: { secretProviders: { vault: { kind: 'vault', label: 'Vault' } } },
     onRequest: (frame, sock) => {
       if (frame.tag === 'secrets.answerRequest') {
@@ -3645,7 +3645,7 @@ test('R2 fixes: record_failed retains secret recovery, MCP recovery skips recove
     providers: [],
     secretRequestReferences: true,
     recoveryStore: recStore,
-    sessionState: { authenticated: true, permissions: ['access:read', 'providers:manage'] },
+    sessionState: { authenticated: true, permissions: ['access:read', 'orchestration:operate', 'providers:manage'] },
     settings: { secretProviders: { vault: { kind: 'vault', label: 'Vault' } } },
     onRequest: (frame, sock) => {
       if (frame.tag === 'secrets.answerRequest') {
@@ -3958,7 +3958,7 @@ test('6B-6: providerRuntimeModeLimits, stop unconfirmed auto-queue, queued-run.e
     peerLinks: false,
     capabilities: { peerLinks: true },
     settings: { linkedEnvironmentsEnabled: false, requireConnectDeviceApproval: false },
-    sessionState: { authenticated: true, permissions: ['access:read', 'access:write'] },
+    sessionState: { authenticated: true, permissions: ['access:read', 'access:write', 'orchestration:operate'] },
     onSubscribeThread: (frame, sock) => {
       threadSubRequestId = frame.id;
       threadSubSock = sock;
