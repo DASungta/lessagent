@@ -1,12 +1,18 @@
 import { FontSize, LineHeight, Opacity, Radius, Sizes, Space, Weight } from '../common/Theme';
 import { HandoffRequestView } from '../protocol/ThreadItems';
-import { ThreadHandoffOptionView, ThreadHandoffProjectChoice } from '../protocol/ThreadHandoff';
+import {
+  ThreadHandoffOptionView,
+  ThreadHandoffProjectChoice,
+  isSelectableHandoffOption,
+  selectHandoffTargetOption
+} from '../protocol/ThreadHandoff';
 import { AppButton } from './ui/AppButton';
 import { BadgeTone, StatusBadge } from './ui/StatusBadge';
 
 @Component
 export struct HandoffRequestCard {
   @Prop item: HandoffRequestView;
+  @Prop @Watch('onScopeKeyChanged') scopeKey: string = '';
   @Prop canOperate: boolean = true;
   @Prop @Watch('onOptionsChanged') options: ThreadHandoffOptionView[] = [];
   onLoadOptions: (() => Promise<ThreadHandoffOptionView[]>) | undefined = undefined;
@@ -16,14 +22,19 @@ export struct HandoffRequestCard {
 
   @State busy: boolean = false;
   @State loadingOptions: boolean = false;
+  @State optionsLoaded: boolean = false;
   @State loadedOptions: ThreadHandoffOptionView[] = [];
+  @State selectedEnvironmentId: string = '';
   @State selectedProjectId: string = '';
   @State localError: string = '';
   private alive: boolean = false;
+  private optionsLoadGen: number = 0;
 
   aboutToAppear(): void {
     this.alive = true;
     this.selectedProjectId = this.item.projectId.trim();
+    this.optionsLoaded = this.options.length > 0;
+    this.syncDefaultTargetSelection();
     if (this.item.status === 'pending' && this.options.length === 0 && this.onLoadOptions !== undefined) {
       void this.loadOptionsIfNeeded();
     }
@@ -31,15 +42,35 @@ export struct HandoffRequestCard {
 
   aboutToDisappear(): void {
     this.alive = false;
+    this.optionsLoadGen += 1;
   }
 
-  private onOptionsChanged(): void {
-    if (!this.selectedProjectId && this.item.projectId.trim()) {
-      this.selectedProjectId = this.item.projectId.trim();
+  private onScopeKeyChanged(): void {
+    this.optionsLoadGen += 1;
+    this.busy = false;
+    this.loadingOptions = false;
+    this.loadedOptions = [];
+    this.optionsLoaded = this.options.length > 0;
+    this.selectedEnvironmentId = '';
+    this.selectedProjectId = this.item.projectId.trim();
+    this.localError = '';
+    this.syncDefaultTargetSelection();
+    if (this.item.status === 'pending' && this.options.length === 0 && this.onLoadOptions !== undefined) {
+      void this.loadOptionsIfNeeded();
     }
   }
 
-  private targetEnvironmentId(): string {
+  private onOptionsChanged(): void {
+    if (this.options.length > 0) {
+      this.optionsLoaded = true;
+    }
+    if (!this.selectedProjectId && this.item.projectId.trim()) {
+      this.selectedProjectId = this.item.projectId.trim();
+    }
+    this.syncDefaultTargetSelection();
+  }
+
+  private suggestedEnvironmentId(): string {
     return (this.item.targetEnvironmentId || this.item.environmentId).trim();
   }
 
@@ -47,26 +78,80 @@ export struct HandoffRequestCard {
     return this.options.length > 0 ? this.options : this.loadedOptions;
   }
 
-  private matchedOption(): ThreadHandoffOptionView | undefined {
-    const envId = this.targetEnvironmentId();
-    if (!envId) return undefined;
-    const list = this.activeOptions();
-    for (let i = 0; i < list.length; i += 1) {
-      if (list[i].environmentId === envId) {
-        return list[i];
+  private selectableOptions(): ThreadHandoffOptionView[] {
+    return this.activeOptions().filter((opt: ThreadHandoffOptionView) => isSelectableHandoffOption(opt));
+  }
+
+  private syncDefaultTargetSelection(): void {
+    if (this.selectedEnvironmentId.trim().length > 0) {
+      const stillValid = selectHandoffTargetOption(this.activeOptions(), this.selectedEnvironmentId, '');
+      if (this.activeOptions().length > 0 && stillValid === undefined) {
+        this.selectedEnvironmentId = '';
+        this.selectedProjectId = '';
       }
+      return;
+    }
+    if (this.suggestedEnvironmentId().length === 0) {
+      const selectable = this.selectableOptions();
+      if (selectable.length === 1) {
+        this.selectedEnvironmentId = selectable[0].environmentId;
+      }
+    }
+  }
+
+  private matchedOption(): ThreadHandoffOptionView | undefined {
+    const list = this.activeOptions();
+    if (list.length === 0) return undefined;
+    const exact = selectHandoffTargetOption(list, this.selectedEnvironmentId, this.suggestedEnvironmentId());
+    if (exact !== undefined) return exact;
+    if (this.selectedEnvironmentId.trim().length === 0 && this.suggestedEnvironmentId().length === 0) {
+      const selectable = this.selectableOptions();
+      if (selectable.length === 1) return selectable[0];
     }
     return undefined;
   }
 
+  private rawMatchedOption(): ThreadHandoffOptionView | undefined {
+    const wanted = this.selectedEnvironmentId.trim() || this.suggestedEnvironmentId();
+    if (!wanted) return undefined;
+    const list = this.activeOptions();
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i].environmentId === wanted) return list[i];
+    }
+    return undefined;
+  }
+
+  private targetEnvironmentId(): string {
+    const list = this.activeOptions();
+    if (list.length > 0 || this.optionsLoaded) {
+      const matched = this.matchedOption();
+      return matched !== undefined ? matched.environmentId : '';
+    }
+    if (this.onLoadOptions !== undefined) {
+      return '';
+    }
+    return this.selectedEnvironmentId.trim() || this.suggestedEnvironmentId();
+  }
+
   private targetLabel(): string {
-    const opt = this.matchedOption();
+    const opt = this.matchedOption() || this.rawMatchedOption();
+    if (opt !== undefined) {
+      return opt.label || opt.environmentId;
+    }
+    const suggested = this.suggestedEnvironmentId();
+    if (suggested.length > 0) {
+      return this.item.targetLabel || this.item.label || suggested;
+    }
+    return '请选择目标环境';
+  }
+
+  private shouldShowEnvironmentPicker(): boolean {
+    const list = this.activeOptions();
+    if (list.length === 0) return false;
     return (
-      this.item.targetLabel ||
-      this.item.label ||
-      (opt !== undefined ? opt.label : '') ||
-      this.targetEnvironmentId() ||
-      '目标环境'
+      this.suggestedEnvironmentId().length === 0 ||
+      this.matchedOption() === undefined ||
+      this.selectableOptions().length > 1
     );
   }
 
@@ -81,17 +166,20 @@ export struct HandoffRequestCard {
   }
 
   private optionReason(): string {
-    const opt = this.matchedOption();
+    const opt = this.rawMatchedOption();
     return opt !== undefined ? opt.reason : '';
   }
 
   private effectiveProjectId(): string {
     const selected = this.selectedProjectId.trim();
     if (selected.length > 0) return selected;
-    const itemProjectId = this.item.projectId.trim();
-    if (itemProjectId.length > 0) return itemProjectId;
+    const opt = this.matchedOption();
+    const targetEnvId = this.targetEnvironmentId();
+    if (targetEnvId.length > 0 && targetEnvId === this.suggestedEnvironmentId()) {
+      const itemProjectId = this.item.projectId.trim();
+      if (itemProjectId.length > 0) return itemProjectId;
+    }
     if (!this.isProjectSelectionRequired()) {
-      const opt = this.matchedOption();
       if (opt !== undefined && opt.projectId.trim().length > 0) {
         return opt.projectId.trim();
       }
@@ -122,6 +210,14 @@ export struct HandoffRequestCard {
 
   private canApproveNow(): boolean {
     if (this.busy || !this.canOperate || this.item.status !== 'pending') return false;
+    if (this.loadingOptions) return false;
+    const list = this.activeOptions();
+    if (list.length > 0 || this.optionsLoaded) {
+      const opt = this.matchedOption();
+      if (opt === undefined) return false;
+    } else if (this.onLoadOptions !== undefined) {
+      return false;
+    }
     if (!this.targetEnvironmentId()) return false;
     if (this.isProjectSelectionRequired() && !this.effectiveProjectId()) return false;
     return true;
@@ -130,45 +226,53 @@ export struct HandoffRequestCard {
   private async loadOptionsIfNeeded(): Promise<void> {
     const loader = this.onLoadOptions;
     if (this.loadingOptions || loader === undefined) return;
+    const loadGen = ++this.optionsLoadGen;
+    const capturedScope = this.scopeKey;
     this.loadingOptions = true;
     try {
       const fetched = await loader();
-      if (this.alive) {
+      if (this.alive && loadGen === this.optionsLoadGen && this.scopeKey === capturedScope) {
         this.loadedOptions = Array.isArray(fetched) ? fetched : [];
+        this.optionsLoaded = true;
+        this.syncDefaultTargetSelection();
       }
     } catch (reason) {
-      if (this.alive) {
-        this.localError = reason instanceof Error && reason.message ? reason.message : '加载目标项目列表失败';
+      if (this.alive && loadGen === this.optionsLoadGen && this.scopeKey === capturedScope) {
+        this.optionsLoaded = true;
+        this.localError = reason instanceof Error && reason.message ? reason.message : '加载目标环境列表失败';
       }
     } finally {
-      if (this.alive) {
+      if (this.alive && loadGen === this.optionsLoadGen && this.scopeKey === capturedScope) {
         this.loadingOptions = false;
       }
     }
   }
 
   private async handleApprove(): Promise<void> {
-    if (this.busy || !this.canOperate || this.item.status !== 'pending') return;
+    if (!this.canApproveNow()) {
+      if (this.loadingOptions) {
+        this.localError = '正在加载目标环境列表，请稍候再试';
+      } else if (!this.targetEnvironmentId()) {
+        this.localError = '请先选择有效的目标环境后再同意迁移';
+      } else if (this.isProjectSelectionRequired() && !this.effectiveProjectId()) {
+        this.localError = '请先选择目标项目后再同意迁移';
+      }
+      return;
+    }
     const envId = this.targetEnvironmentId();
-    if (!envId) {
-      this.localError = '缺少目标环境标识，无法同意迁移';
-      return;
-    }
     const projectId = this.effectiveProjectId();
-    if (this.isProjectSelectionRequired() && !projectId) {
-      this.localError = '请先选择目标项目后再同意迁移';
-      return;
-    }
+    const capturedScope = this.scopeKey;
+    const turnItemId = this.item.id;
     this.busy = true;
     this.localError = '';
     try {
-      await this.onApprove(this.item.id, envId, projectId);
+      await this.onApprove(turnItemId, envId, projectId);
     } catch (reason) {
-      if (this.alive) {
+      if (this.alive && this.scopeKey === capturedScope) {
         this.localError = reason instanceof Error && reason.message ? reason.message : '同意迁移失败，请稍后重试';
       }
     } finally {
-      if (this.alive) {
+      if (this.alive && this.scopeKey === capturedScope) {
         this.busy = false;
       }
     }
@@ -176,16 +280,18 @@ export struct HandoffRequestCard {
 
   private async handleDecline(): Promise<void> {
     if (this.busy || !this.canOperate || this.item.status !== 'pending') return;
+    const capturedScope = this.scopeKey;
+    const turnItemId = this.item.id;
     this.busy = true;
     this.localError = '';
     try {
-      await this.onDecline(this.item.id);
+      await this.onDecline(turnItemId);
     } catch (reason) {
-      if (this.alive) {
+      if (this.alive && this.scopeKey === capturedScope) {
         this.localError = reason instanceof Error && reason.message ? reason.message : '拒绝迁移失败，请稍后重试';
       }
     } finally {
-      if (this.alive) {
+      if (this.alive && this.scopeKey === capturedScope) {
         this.busy = false;
       }
     }
@@ -263,11 +369,102 @@ export struct HandoffRequestCard {
 
       if (this.item.status === 'pending') {
         if (this.loadingOptions) {
-          Text('正在加载目标环境可选项目…')
+          Text('正在加载目标环境与可选项目…')
             .fontSize(FontSize.caption)
             .lineHeight(LineHeight.caption)
             .fontColor($r('app.color.muted'))
             .width('100%')
+        } else if (this.optionsLoaded && this.selectableOptions().length === 0) {
+          Text('当前没有可用的迁移目标环境')
+            .fontSize(FontSize.caption)
+            .lineHeight(LineHeight.caption)
+            .fontColor($r('app.color.muted'))
+            .width('100%')
+        }
+
+        if (this.shouldShowEnvironmentPicker()) {
+          Column({ space: Space.xxs }) {
+            Text('选择目标环境')
+              .fontSize(FontSize.caption)
+              .lineHeight(LineHeight.caption)
+              .fontWeight(Weight.medium)
+              .fontColor($r('app.color.muted'))
+              .width('100%')
+
+            ForEach(
+              this.activeOptions(),
+              (opt: ThreadHandoffOptionView) => {
+                Button({ type: ButtonType.Normal, stateEffect: true }) {
+                  Row({ space: Space.xs }) {
+                    Column({ space: 2 }) {
+                      Text(opt.label || opt.environmentId)
+                        .fontSize(FontSize.callout)
+                        .lineHeight(LineHeight.callout)
+                        .fontWeight(
+                          this.targetEnvironmentId() === opt.environmentId ? Weight.semibold : Weight.medium
+                        )
+                        .fontColor(
+                          this.targetEnvironmentId() === opt.environmentId
+                            ? $r('app.color.primary_text')
+                            : $r('app.color.ink')
+                        )
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      if (opt.reason.trim().length > 0) {
+                        Text(opt.reason)
+                          .fontSize(FontSize.badge)
+                          .lineHeight(LineHeight.badge)
+                          .fontColor($r('app.color.muted'))
+                          .maxLines(2)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      }
+                    }
+                    .layoutWeight(1)
+                    .alignItems(HorizontalAlign.Start)
+
+                    if (this.targetEnvironmentId() === opt.environmentId) {
+                      Text('已选')
+                        .fontSize(FontSize.badge)
+                        .lineHeight(LineHeight.badge)
+                        .fontWeight(Weight.medium)
+                        .fontColor($r('app.color.primary_text'))
+                    } else if (!isSelectableHandoffOption(opt)) {
+                      Text('不可用')
+                        .fontSize(FontSize.badge)
+                        .lineHeight(LineHeight.badge)
+                        .fontColor($r('app.color.muted'))
+                    }
+                  }
+                  .width('100%')
+                  .alignItems(VerticalAlign.Center)
+                }
+                .width('100%')
+                .padding({ left: Space.sm, right: Space.sm, top: Space.xs, bottom: Space.xs })
+                .backgroundColor(
+                  this.targetEnvironmentId() === opt.environmentId
+                    ? $r('app.color.info_bg')
+                    : $r('app.color.group')
+                )
+                .borderRadius(Radius.tool)
+                .enabled(!this.busy && this.canOperate && isSelectableHandoffOption(opt))
+                .opacity(this.busy || !this.canOperate || !isSelectableHandoffOption(opt) ? Opacity.disabled : 1)
+                .onClick(() => {
+                  if (!this.busy && this.canOperate && isSelectableHandoffOption(opt)) {
+                    if (this.selectedEnvironmentId !== opt.environmentId) {
+                      this.selectedEnvironmentId = opt.environmentId;
+                      this.selectedProjectId = opt.environmentId === this.suggestedEnvironmentId()
+                        ? this.item.projectId.trim()
+                        : '';
+                    }
+                    this.localError = '';
+                  }
+                })
+              },
+              (opt: ThreadHandoffOptionView) => opt.environmentId
+            )
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
         }
 
         if (this.projectChoices().length > 0) {

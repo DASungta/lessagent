@@ -94,6 +94,232 @@ export function missingWorkspacePath(message: string | null | undefined): string
     : cwd;
 }
 
+export interface ThreadWorkspaceErrorProjectionLike {
+  details?: Record<string, Object>;
+  providerSessions?: Record<string, Object>[];
+  runs?: Record<string, Object>[];
+  items?: Record<string, Object>[];
+}
+
+interface ExtractedErrorDetail {
+  message: string;
+  code: string;
+}
+
+function parseIsoMillis(value: Object | undefined): number {
+  if (typeof value !== 'string' || value.length === 0) return Number.NEGATIVE_INFINITY;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
+}
+
+function parseNumberOrdinal(value: Object | undefined): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+}
+
+function runEndedAfter(
+  candidate: Record<string, Object>,
+  other: Record<string, Object>
+): boolean {
+  const endMs = (run: Record<string, Object>): number => {
+    const completed = run.completedAt;
+    if (completed === null || completed === undefined || completed === '') {
+      return Number.POSITIVE_INFINITY;
+    }
+    return parseIsoMillis(completed);
+  };
+  const aEnd = endMs(candidate);
+  const bEnd = endMs(other);
+  if (aEnd === bEnd) {
+    return parseNumberOrdinal(candidate.ordinal) > parseNumberOrdinal(other.ordinal);
+  }
+  return aEnd > bEnd;
+}
+
+function extractErrorDetailFromValue(value: Object | undefined): ExtractedErrorDetail {
+  if (typeof value === 'string') {
+    return { message: value, code: '' };
+  }
+  const row = optionalRecord(value);
+  if (row === undefined) return { message: '', code: '' };
+  const message = typeof row.message === 'string'
+    ? row.message
+    : (typeof row.lastError === 'string' ? row.lastError : '');
+  const code = typeof row.code === 'string'
+    ? row.code.trim()
+    : (typeof row.lastErrorCode === 'string' ? row.lastErrorCode.trim() : '');
+  return { message, code };
+}
+
+function normalizeWorkspacePathForCompare(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length <= 1) return trimmed;
+  let end = trimmed.length;
+  while (end > 1 && (trimmed.charAt(end - 1) === '/' || trimmed.charAt(end - 1) === '\\')) {
+    end -= 1;
+  }
+  return trimmed.slice(0, end);
+}
+
+function latestExecutedRunRecord(runs: Record<string, Object>[]): Record<string, Object> | undefined {
+  let latest: Record<string, Object> | undefined = undefined;
+  for (let i = 0; i < runs.length; i += 1) {
+    const run = runs[i];
+    const status = typeof run.status === 'string' ? run.status : '';
+    if (status === 'queued' || status === 'held') continue;
+    if (status === 'cancelled' && (run.startedAt === null || run.startedAt === undefined || run.startedAt === '')) {
+      continue;
+    }
+    if (latest === undefined || runEndedAfter(run, latest)) {
+      latest = run;
+    }
+  }
+  return latest;
+}
+
+function latestRootFailureForRun(
+  run: Record<string, Object> | undefined,
+  items: Record<string, Object>[]
+): ExtractedErrorDetail {
+  if (run === undefined || run.status !== 'failed') {
+    return { message: '', code: '' };
+  }
+  const runId = typeof run.id === 'string' ? run.id : '';
+  const rootNodeId = typeof run.rootNodeId === 'string' ? run.rootNodeId : '';
+  let latestItem: Record<string, Object> | undefined = undefined;
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    if (item.type !== 'error' || item.status !== 'failed') continue;
+    if (runId.length > 0 && item.runId !== runId) continue;
+    if (rootNodeId.length > 0 && typeof item.nodeId === 'string' && item.nodeId !== rootNodeId) continue;
+    if (latestItem === undefined) {
+      latestItem = item;
+      continue;
+    }
+    const itemUpdated = parseIsoMillis(item.updatedAt);
+    const latestUpdated = parseIsoMillis(latestItem.updatedAt);
+    if (itemUpdated > latestUpdated) {
+      latestItem = item;
+    } else if (itemUpdated === latestUpdated) {
+      const itemOrd = parseNumberOrdinal(item.ordinal);
+      const latestOrd = parseNumberOrdinal(latestItem.ordinal);
+      const itemId = typeof item.id === 'string' ? item.id : '';
+      const latestId = typeof latestItem.id === 'string' ? latestItem.id : '';
+      if (itemOrd > latestOrd || (itemOrd === latestOrd && itemId > latestId)) {
+        latestItem = item;
+      }
+    }
+  }
+  if (latestItem !== undefined) {
+    const fromFailure = extractErrorDetailFromValue(latestItem.failure);
+    if (fromFailure.message.length > 0 || fromFailure.code.length > 0) return fromFailure;
+    const fromError = extractErrorDetailFromValue(latestItem.error);
+    if (fromError.message.length > 0 || fromError.code.length > 0) return fromError;
+    if (typeof latestItem.message === 'string' && latestItem.message.length > 0) {
+      return {
+        message: latestItem.message,
+        code: typeof latestItem.code === 'string' ? latestItem.code.trim() : ''
+      };
+    }
+  }
+  const fromRunFailure = extractErrorDetailFromValue(run.failure);
+  if (fromRunFailure.message.length > 0 || fromRunFailure.code.length > 0) return fromRunFailure;
+  const fromRunError = extractErrorDetailFromValue(run.error);
+  if (fromRunError.message.length > 0 || fromRunError.code.length > 0) return fromRunError;
+  return extractErrorDetailFromValue(run.lastError);
+}
+
+function latestProviderSessionError(
+  details: Record<string, Object>,
+  providerSessions: Record<string, Object>[]
+): ExtractedErrorDetail {
+  const providerInstanceId = typeof details.providerInstanceId === 'string' ? details.providerInstanceId : '';
+  let matched: Record<string, Object> | undefined = undefined;
+  if (providerInstanceId.length > 0) {
+    for (let i = providerSessions.length - 1; i >= 0; i -= 1) {
+      if (providerSessions[i].providerInstanceId === providerInstanceId) {
+        matched = providerSessions[i];
+        break;
+      }
+    }
+  }
+  if (matched === undefined && providerSessions.length > 0) {
+    matched = providerSessions[providerSessions.length - 1];
+  }
+  if (matched === undefined) return { message: '', code: '' };
+
+  const fromFailure = extractErrorDetailFromValue(matched.failure);
+  const fromLastError = extractErrorDetailFromValue(matched.lastError);
+  const fromError = extractErrorDetailFromValue(matched.error);
+  const explicitCode = typeof matched.lastErrorCode === 'string' ? matched.lastErrorCode.trim() : '';
+
+  const message = fromLastError.message || fromFailure.message || fromError.message;
+  const code = explicitCode || fromLastError.code || fromFailure.code || fromError.code;
+  return { message, code };
+}
+
+/**
+ * Derives the active missing-workspace path from a ThreadState projection matching upstream
+ * `deriveThreadStructureRuntime` + `threadErrorSummary` + `useMissingWorkspace`:
+ * inspects `providerSessions`, latest executed failed `runs` + root `error` turn items,
+ * and falls back to `details.runtime.lastError` / `details.lastError`.
+ * When `currentCwd` is known and differs from the parsed missing path (e.g. after `threads.moveWorkspace`),
+ * returns `''` so the recovery banner clears immediately.
+ */
+export function extractThreadMissingWorkspacePath(
+  projection: ThreadWorkspaceErrorProjectionLike | undefined,
+  currentCwd: string = ''
+): string {
+  if (projection === undefined) return '';
+  const details = projection.details || {};
+  const providerSessions = Array.isArray(projection.providerSessions) ? projection.providerSessions : [];
+  const runs = Array.isArray(projection.runs) ? projection.runs : [];
+  const items = Array.isArray(projection.items) ? projection.items : [];
+
+  const sessionErr = latestProviderSessionError(details, providerSessions);
+  const latestRun = latestExecutedRunRecord(runs);
+  const failureErr = latestRootFailureForRun(latestRun, items);
+
+  let effectiveMessage = '';
+  let effectiveCode = '';
+  if (sessionErr.message.length > 0 || sessionErr.code.length > 0) {
+    effectiveMessage = sessionErr.message;
+    effectiveCode = sessionErr.code ||
+      (failureErr.message.length > 0 && failureErr.message === sessionErr.message ? failureErr.code : '');
+  } else if (failureErr.message.length > 0 || failureErr.code.length > 0) {
+    effectiveMessage = failureErr.message;
+    effectiveCode = failureErr.code;
+  } else if (latestRun === undefined || latestRun.status === 'failed') {
+    const runtimeRow = optionalRecord(details.runtime);
+    const runtimeErr = runtimeRow !== undefined ? extractErrorDetailFromValue(runtimeRow) : { message: '', code: '' };
+    if (runtimeErr.message.length > 0 || runtimeErr.code.length > 0) {
+      effectiveMessage = runtimeErr.message;
+      effectiveCode = runtimeErr.code;
+    } else {
+      const detailErr = extractErrorDetailFromValue(details.lastError);
+      effectiveMessage = detailErr.message;
+      effectiveCode = detailErr.code ||
+        (typeof details.lastErrorCode === 'string' ? details.lastErrorCode.trim() : '');
+    }
+  }
+
+  const parsedPath = missingWorkspacePath(effectiveMessage);
+  const trimmedParsed = parsedPath !== undefined ? parsedPath.trim() : '';
+  const trimmedCurrent = typeof currentCwd === 'string' ? currentCwd.trim() : '';
+
+  if (trimmedParsed.length > 0) {
+    if (trimmedCurrent.length > 0 &&
+      normalizeWorkspacePathForCompare(trimmedParsed) !== normalizeWorkspacePathForCompare(trimmedCurrent)) {
+      return '';
+    }
+    return trimmedParsed;
+  }
+
+  if (effectiveCode === WORKSPACE_MISSING_ERROR_CODE && trimmedCurrent.length > 0) {
+    return trimmedCurrent;
+  }
+  return '';
+}
+
 // ---------------------------------------------------------------------------
 // 2. Move Workspace (`threads.moveWorkspace`)
 // ---------------------------------------------------------------------------
@@ -220,6 +446,31 @@ export function parseThreadHandoffOptions(raw: Object): ThreadHandoffOptionsResu
     options,
     scratch: row.scratch === true
   };
+}
+
+export function isSelectableHandoffOption(option: ThreadHandoffOptionView | undefined): boolean {
+  if (option === undefined || option.environmentId.trim().length === 0) return false;
+  return option.reason.trim().length === 0 || option.projectSelectionRequired === true;
+}
+
+/**
+ * Matches upstream `handoffRequestTarget(options, wanted)`:
+ * returns the matched option only when it is selectable (`reason === ''` or `projectSelectionRequired`).
+ */
+export function selectHandoffTargetOption(
+  options: ThreadHandoffOptionView[],
+  pickedEnvironmentId: string,
+  suggestedEnvironmentId: string
+): ThreadHandoffOptionView | undefined {
+  const wanted = pickedEnvironmentId.trim() || suggestedEnvironmentId.trim();
+  if (!wanted) return undefined;
+  for (let i = 0; i < options.length; i += 1) {
+    const opt = options[i];
+    if (opt.environmentId === wanted && isSelectableHandoffOption(opt)) {
+      return opt;
+    }
+  }
+  return undefined;
 }
 
 export function buildThreadHandoffOptionsPayload(threadId: string): Record<string, Object> {

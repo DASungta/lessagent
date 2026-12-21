@@ -570,6 +570,96 @@ export function parseAgentMcpServers(raw: Object): AgentMcpServer[] {
   return compactArray(root.servers, parseAgentMcpServer);
 }
 
+export function parseThreadToolOverrides(raw: Object | undefined): ThreadToolOverrides {
+  const row = optionalRecord(raw);
+  if (row === undefined) return {};
+  const result: ThreadToolOverrides = {};
+  const rawServers = optionalRecord(row.mcpServers);
+  if (rawServers !== undefined) {
+    const mcpServers: Record<string, boolean> = {};
+    const keys = Object.keys(rawServers);
+    let hasAny = false;
+    for (const key of keys) {
+      const trimmed = key.trim();
+      if (trimmed.length === 0) continue;
+      if (typeof rawServers[key] === 'boolean') {
+        mcpServers[trimmed] = rawServers[key] as boolean;
+        hasAny = true;
+      }
+    }
+    if (hasAny) result.mcpServers = mcpServers;
+  }
+  const rawSkills = optionalRecord(row.skills);
+  if (rawSkills !== undefined) {
+    const skills: Record<string, boolean> = {};
+    const keys = Object.keys(rawSkills);
+    let hasAny = false;
+    for (const key of keys) {
+      const trimmed = key.trim();
+      if (trimmed.length === 0) continue;
+      if (typeof rawSkills[key] === 'boolean') {
+        skills[trimmed] = rawSkills[key] as boolean;
+        hasAny = true;
+      }
+    }
+    if (hasAny) result.skills = skills;
+  }
+  return result;
+}
+
+/**
+ * Updates a single MCP server or skill toggle while preserving all unrelated thread overrides.
+ * When `toolsList` is supplied, any existing override inferred from `enabled !== settingsEnabled`
+ * that is absent from `current` is also preserved before applying the targeted change.
+ */
+export function updateThreadToolOverrides(
+  current: ThreadToolOverrides | undefined,
+  kind: 'mcpServer' | 'skill',
+  name: string,
+  enabled: boolean,
+  toolsList?: AgentToolsList
+): ThreadToolOverrides {
+  const trimmedName = name.trim();
+  if (trimmedName.length === 0) {
+    throw new Error('工具名称无效');
+  }
+  const mcpServers: Record<string, boolean> = {};
+  const skills: Record<string, boolean> = {};
+  if (toolsList !== undefined) {
+    for (const server of toolsList.mcpServers) {
+      if (server.enabled !== server.settingsEnabled) {
+        mcpServers[server.name] = server.enabled;
+      }
+    }
+    for (const skill of toolsList.skills) {
+      if (skill.enabled !== skill.settingsEnabled) {
+        skills[skill.name] = skill.enabled;
+      }
+    }
+  }
+  if (current !== undefined && current.mcpServers !== undefined) {
+    for (const key of Object.keys(current.mcpServers)) {
+      const val = current.mcpServers[key];
+      if (typeof val === 'boolean') mcpServers[key] = val;
+    }
+  }
+  if (current !== undefined && current.skills !== undefined) {
+    for (const key of Object.keys(current.skills)) {
+      const val = current.skills[key];
+      if (typeof val === 'boolean') skills[key] = val;
+    }
+  }
+  if (kind === 'mcpServer') {
+    mcpServers[trimmedName] = enabled;
+  } else {
+    skills[trimmedName] = enabled;
+  }
+  const next: ThreadToolOverrides = {};
+  if (Object.keys(mcpServers).length > 0) next.mcpServers = mcpServers;
+  if (Object.keys(skills).length > 0) next.skills = skills;
+  return next;
+}
+
 export function buildThreadToolOverridesCommand(
   threadId: string,
   overrides: ThreadToolOverrides,

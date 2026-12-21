@@ -8,7 +8,7 @@ import {
   RelayEndpoint, RelayEnvironmentRecord, RelayStatus, relayOfflineMessage,
   resolveEffectiveCloudConfig
 } from '../protocol/Cloud';
-import { EnvironmentEntry } from '../protocol/Environment';
+import { EnvironmentEntry, DirectRoute, environmentRoutes } from '../protocol/Environment';
 import { shouldRefreshCloudOnForeground } from '../protocol/PowerPolicy';
 import { environments } from './EnvironmentRegistry';
 import { CloudEnvironmentTokenStore, RelayTokenStore } from '../storage/CloudStores';
@@ -87,8 +87,16 @@ function deviceIdentity(filesDir: string): string {
 function accountIds(): string[] {
   const result: string[] = [];
   for (const entry of environments?.directory.entries || []) {
-    if (entry.kind === 'cloud' && entry.cloudAccountId && !entry.deleting && !result.includes(entry.cloudAccountId)) {
+    if (entry.deleting) continue;
+    if (entry.kind === 'cloud' && entry.cloudAccountId && !result.includes(entry.cloudAccountId)) {
       result.push(entry.cloudAccountId);
+    }
+    if (entry.kind === 'bearer') {
+      for (const route of environmentRoutes(entry)) {
+        if (route.pairedOver === 't3-connect' && route.pairedAccountId && !result.includes(route.pairedAccountId)) {
+          result.push(route.pairedAccountId);
+        }
+      }
     }
   }
   return result;
@@ -492,6 +500,7 @@ export class CloudManager {
     this.generation++;
     this.refreshGeneration++;
     this.hostRequestGeneration++;
+    environments?.invalidateCloudPairing();
     this.sessionValue = undefined;
     this.relayValue = undefined;
     this.environments = [];

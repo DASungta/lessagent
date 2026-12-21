@@ -40,6 +40,33 @@ export interface StorePastedResult {
   file: string;
 }
 
+export interface SecretPasteScopeSnapshot {
+  localId: string;
+  environmentId: string;
+  generation: number;
+  threadId: string;
+}
+
+export function secretPasteScopeKey(scope: SecretPasteScopeSnapshot): string {
+  return scope.localId + '|' + scope.environmentId + '|' + String(scope.generation) + '|' + scope.threadId;
+}
+
+export function secretPasteScopeMatches(
+  pinned: SecretPasteScopeSnapshot | undefined,
+  current: SecretPasteScopeSnapshot
+): boolean {
+  if (pinned === undefined) return false;
+  return (
+    pinned.localId.length > 0 &&
+    pinned.environmentId.length > 0 &&
+    pinned.threadId.length > 0 &&
+    pinned.localId === current.localId &&
+    pinned.environmentId === current.environmentId &&
+    pinned.generation === current.generation &&
+    pinned.threadId === current.threadId
+  );
+}
+
 export const SECRET_REQUEST_FAILURE_REASONS: string[] = [
   'load_failed',
   'not_found',

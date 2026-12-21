@@ -723,6 +723,17 @@ export class T3Client implements VoiceHttpClient {
       throw new Error(deniedMessage || ('此连接缺少必需权限：' + verdict.missingScopes.join(', ')));
     }
   }
+  private requireGrantedScope(scope: string, deniedMessage: string): void {
+    if (this.canScope(scope) !== true) {
+      throw new Error(deniedMessage);
+    }
+  }
+  private requireGrantedRpcPermission(method: string, input?: Object, deniedMessage: string = ''): void {
+    const verdict = this.checkRpcPermission(method, input);
+    if (verdict.status !== 'allowed') {
+      throw new Error(deniedMessage || ('此连接缺少必需权限或权限状态未确认：' + verdict.missingScopes.join(', ')));
+    }
+  }
   previewTunnelEnabled(): boolean {
     return this.serverSettings.enablePreviewTunnel !== false;
   }
@@ -2233,15 +2244,15 @@ export class T3Client implements VoiceHttpClient {
       this.dpop !== undefined &&
       supportsDirectPairing(this.capabilities) &&
       this.directEndpointCandidates.length > 0 &&
-      this.canScope('access:write') !== false;
+      this.canScope('access:write') === true;
   }
   canStorePastedSecrets(): boolean {
-    return this.ready && this.canScope('orchestration:operate') !== false;
+    return this.ready && this.canScope('orchestration:operate') === true;
   }
   canUsePastedSecretReferences(): boolean {
     return this.ready &&
-      this.canScope('orchestration:operate') !== false &&
-      this.canScope('providers:manage') !== false &&
+      this.canScope('orchestration:operate') === true &&
+      this.canScope('providers:manage') === true &&
       (supportsPastedSecretReferences(this.config) || supportsPastedSecretReferences(this.capabilities));
   }
   async mintSessionKeyPairingCredential(label?: string): Promise<Record<string, string>> {
@@ -2255,9 +2266,7 @@ export class T3Client implements VoiceHttpClient {
     if (!supportsDirectPairing(this.capabilities)) {
       throw new Error('请升级服务端上的 T3 Code 以支持安全直连配对');
     }
-    if (this.canScope('access:write') === false) {
-      throw new Error('此连接没有创建直连配对码的权限');
-    }
+    this.requireGrantedScope('access:write', '此连接没有创建直连配对码的权限');
     const environmentId = this.activeEnvironmentId();
     if (!environmentId) {
       throw new Error('环境身份未就绪');
@@ -2293,19 +2302,31 @@ export class T3Client implements VoiceHttpClient {
   }
   async moveThreadWorkspace(threadId: string, target: ThreadWorkspaceDestination): Promise<MoveWorkspaceResult> {
     const rpc = this.requireRpc();
-    if (this.canScope('orchestration:operate') === false) {
-      throw new Error('此连接没有迁移工作区的权限');
-    }
+    this.requireGrantedScope('orchestration:operate', '此连接没有迁移工作区的权限');
     const payload = buildMoveWorkspacePayload(threadId, target);
+    this.requireGrantedRpcPermission('threads.moveWorkspace', payload, '此连接没有迁移工作区的权限');
     const value = await rpc.request('threads.moveWorkspace', payload, undefined, 20000, false);
     if (rpc !== this.rpc) throw new Error('连接已变更');
-    return parseMoveWorkspaceResult(value);
+    const parsed = parseMoveWorkspaceResult(value);
+    if (this.thread && this.thread.threadId === threadId.trim()) {
+      const nextDetails: Record<string, Object> = {};
+      const clearWorktree = target.type !== 'directory' && target.type !== 'project-directory';
+      const detailKeys = Object.keys(this.thread.details);
+      for (let i = 0; i < detailKeys.length; i += 1) {
+        const key = detailKeys[i];
+        if (clearWorktree && key === 'worktreePath') continue;
+        nextDetails[key] = this.thread.details[key];
+      }
+      nextDetails['projectId'] = parsed.projectId;
+      nextDetails['workspaceRoot'] = parsed.cwd;
+      this.thread.details = nextDetails;
+      this.onUpdate();
+    }
+    return parsed;
   }
   async threadHandoffOptions(threadId: string): Promise<ThreadHandoffOptionsResult> {
     const rpc = this.requireRpc();
-    if (this.canScope('orchestration:read') === false) {
-      throw new Error('此连接没有读取迁移选项的权限');
-    }
+    this.requireGrantedScope('orchestration:read', '此连接没有读取迁移选项的权限');
     const payload = buildThreadHandoffOptionsPayload(threadId);
     const value = await rpc.request('threadHandoff.options', payload, undefined, 20000, false);
     if (rpc !== this.rpc) throw new Error('连接已变更');
@@ -2318,36 +2339,34 @@ export class T3Client implements VoiceHttpClient {
     turnItemId?: string
   ): Promise<Object> {
     const rpc = this.requireRpc();
-    if (this.canScope('orchestration:operate') === false) {
-      throw new Error('此连接没有发起会话迁移的权限');
-    }
+    this.requireGrantedScope('orchestration:operate', '此连接没有发起会话迁移的权限');
     const payload = buildThreadHandoffStartPayload(threadId, environmentId, projectId, turnItemId);
+    this.requireGrantedRpcPermission('threadHandoff.start', payload, '此连接没有发起会话迁移的权限');
     const value = await rpc.request('threadHandoff.start', payload, undefined, 30000, false);
     if (rpc !== this.rpc) throw new Error('连接已变更');
     return value;
   }
   async threadHandoffCancel(threadId: string, turnItemId?: string, handoffId?: string): Promise<void> {
     const rpc = this.requireRpc();
-    if (this.canScope('orchestration:operate') === false) {
-      throw new Error('此连接没有取消会话迁移的权限');
-    }
+    this.requireGrantedScope('orchestration:operate', '此连接没有取消会话迁移的权限');
     const payload = buildThreadHandoffCancelPayload(threadId, turnItemId, handoffId);
+    this.requireGrantedRpcPermission('threadHandoff.cancel', payload, '此连接没有取消会话迁移的权限');
     await rpc.request('threadHandoff.cancel', payload, undefined, 20000, false);
     if (rpc !== this.rpc) throw new Error('连接已变更');
   }
   async threadHandoffAdopt(threadId: string): Promise<void> {
     const rpc = this.requireRpc();
-    if (this.canScope('orchestration:operate') === false) {
-      throw new Error('此连接没有接收迁移会话的权限');
-    }
+    this.requireGrantedScope('orchestration:operate', '此连接没有接收迁移会话的权限');
     const payload = buildThreadHandoffAdoptPayload(threadId);
+    this.requireGrantedRpcPermission('threadHandoff.adopt', payload, '此连接没有接收迁移会话的权限');
     await rpc.request('threadHandoff.adopt', payload, undefined, 20000, false);
     if (rpc !== this.rpc) throw new Error('连接已变更');
   }
   async storePastedSecretValue(threadId: string, value: string): Promise<StorePastedResult> {
     const rpc = this.requireRpc();
+    this.requireGrantedScope('orchestration:operate', '此连接没有保存密钥的权限');
     const payload = buildStorePastedValuePayload(threadId, value);
-    this.requireRpcPermission('secrets.storePasted', payload, '此连接没有保存密钥的权限');
+    this.requireGrantedRpcPermission('secrets.storePasted', payload, '此连接没有保存密钥的权限');
     const result = await rpc.request('secrets.storePasted', payload, undefined, 20000, false);
     if (rpc !== this.rpc) throw new Error('连接已变更');
     return parseStorePastedResult(result);
@@ -2358,9 +2377,11 @@ export class T3Client implements VoiceHttpClient {
     reference: string
   ): Promise<StorePastedResult> {
     const rpc = this.requireRpc();
+    this.requireGrantedScope('orchestration:operate', '此连接没有使用密钥提供方引用的权限');
+    this.requireGrantedScope('providers:manage', '此连接没有使用密钥提供方引用的权限');
     const supportsRefs = supportsPastedSecretReferences(this.config) || supportsPastedSecretReferences(this.capabilities);
     const payload = buildStorePastedReferencePayload(threadId, provider, reference, supportsRefs);
-    this.requireRpcPermission('secrets.storePasted', payload, '此连接没有使用密钥提供方引用的权限');
+    this.requireGrantedRpcPermission('secrets.storePasted', payload, '此连接没有使用密钥提供方引用的权限');
     const result = await rpc.request('secrets.storePasted', payload, undefined, 20000, false);
     if (rpc !== this.rpc) throw new Error('连接已变更');
     return parseStorePastedResult(result);
@@ -5005,8 +5026,9 @@ export class T3Client implements VoiceHttpClient {
   }
   async mcpGatewaySignInStart(server: string, projectId?: string): Promise<McpGatewaySignInStartResult> {
     const rpc = this.requireRpc();
+    this.requireGrantedScope('providers:manage', '此连接没有发起 MCP Gateway 登录的权限');
     const payload = buildMcpGatewaySignInStartPayload(server, projectId);
-    this.requireRpcPermission('mcpGateway.signIn.start', payload, '此连接没有发起 MCP Gateway 登录的权限');
+    this.requireGrantedRpcPermission('mcpGateway.signIn.start', payload, '此连接没有发起 MCP Gateway 登录的权限');
     const value = await rpc.request('mcpGateway.signIn.start', payload, undefined, 20000, false);
     if (rpc !== this.rpc) throw new Error('连接已变更');
     return parseMcpGatewaySignInStartResult(value);
@@ -5017,8 +5039,9 @@ export class T3Client implements VoiceHttpClient {
     projectId?: string
   ): Promise<McpSignInCompleteResult> {
     const rpc = this.requireRpc();
+    this.requireGrantedScope('providers:manage', '此连接没有完成 MCP Gateway 登录的权限');
     const payload = buildMcpGatewaySignInCompletePayload(server, callbackUrl, projectId);
-    this.requireRpcPermission('mcpGateway.signIn.complete', payload, '此连接没有完成 MCP Gateway 登录的权限');
+    this.requireGrantedRpcPermission('mcpGateway.signIn.complete', payload, '此连接没有完成 MCP Gateway 登录的权限');
     const value = await rpc.request('mcpGateway.signIn.complete', payload, undefined, 30000, false);
     if (rpc !== this.rpc) throw new Error('连接已变更');
     return parseMcpSignInCompleteResult(value);
@@ -5029,8 +5052,9 @@ export class T3Client implements VoiceHttpClient {
     removingFrom?: string | null
   ): Promise<void> {
     const rpc = this.requireRpc();
+    this.requireGrantedScope('providers:manage', '此连接没有退出 MCP Gateway 登录的权限');
     const payload = buildMcpGatewaySignOutPayload(server, projectId, removingFrom);
-    this.requireRpcPermission('mcpGateway.signOut', payload as Record<string, Object>, '此连接没有退出 MCP Gateway 登录的权限');
+    this.requireGrantedRpcPermission('mcpGateway.signOut', payload as Record<string, Object>, '此连接没有退出 MCP Gateway 登录的权限');
     await rpc.request('mcpGateway.signOut', payload, undefined, 20000, false);
     if (rpc !== this.rpc) throw new Error('连接已变更');
   }
@@ -5058,10 +5082,12 @@ export class T3Client implements VoiceHttpClient {
   }
   async dismissMcpSignIn(server: string): Promise<void> {
     const rpc = this.requireRpc();
+    this.requireGrantedScope('providers:manage', '此连接没有保存忽略 MCP 登录提醒的权限');
+    this.requireGrantedScope('settings:write', '此连接没有保存忽略 MCP 登录提醒的权限');
     const patch = buildDismissMcpSignInPatch(this.dismissedMcpSignInServers(), server);
     const body: Record<string, Object> = {};
     body['patch'] = patch;
-    this.requireRpcPermission('server.updateSettings', body, '此连接没有保存忽略 MCP 登录提醒的权限');
+    this.requireGrantedRpcPermission('server.updateSettings', body, '此连接没有保存忽略 MCP 登录提醒的权限');
     await rpc.request('server.updateSettings', body, undefined, 15000, false);
     if (rpc !== this.rpc) throw new Error('连接已变更');
     if (this.serverSettings) {
@@ -5078,16 +5104,18 @@ export class T3Client implements VoiceHttpClient {
   }
   async listAgentMcpServers(): Promise<AgentMcpServer[]> {
     const rpc = this.requireRpc();
+    this.requireGrantedScope('providers:manage', '此连接没有查看 Agent MCP 配置的权限');
     const empty: EmptyPayload = {};
-    this.requireRpcPermission('tools.agentMcpServers', empty, '此连接没有查看 Agent MCP 配置的权限');
+    this.requireGrantedRpcPermission('tools.agentMcpServers', empty, '此连接没有查看 Agent MCP 配置的权限');
     const value = await rpc.request('tools.agentMcpServers', empty, undefined, 15000, false);
     if (rpc !== this.rpc) throw new Error('连接已变更');
     return parseAgentMcpServers(value);
   }
   async setThreadToolOverrides(threadId: string, overrides: ThreadToolOverrides): Promise<void> {
     const rpc = this.requireRpc();
+    this.requireGrantedScope('orchestration:operate', '此连接没有修改会话工具开关的权限');
     const command = buildThreadToolOverridesCommand(threadId, overrides, util.generateRandomUUID());
-    this.requireRpcPermission('orchestration.dispatchCommand', command, '此连接没有修改会话工具开关的权限');
+    this.requireGrantedRpcPermission('orchestration.dispatchCommand', command, '此连接没有修改会话工具开关的权限');
     await rpc.request('orchestration.dispatchCommand', command, undefined, 15000, false);
     if (rpc !== this.rpc) throw new Error('连接已变更');
   }

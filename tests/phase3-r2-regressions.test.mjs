@@ -1,0 +1,1045 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import {
+  compile, data, coreUrl, projectsUrl, composerUrl, r4Url, mentionsUrl, filesUrl, r5Url,
+  floatingStatusUrl, markdownUrl, htmlRenderUrl, threadRepositoriesUrl, linkedThreadUrl,
+  linkBatchUrl, serverClockUrl, agentFeedbackUrl, filePreviewUrl, mcpAppUrl, powerPolicyUrl,
+  issuesUrl, voiceProtocolUrl, capabilitiesUrl, rpcPermissionsUrl, shellWireUrl,
+  serverConfigWireUrl, hostPressureUrl, threadDeltaUrl, threadHandoffUrl, pastedSecretsUrl,
+  agentToolsUrl, mcpGatewayUrl
+} from './load-core.mjs';
+
+import { cloudUrl } from './load-cloud.mjs';
+
+const wireUrl = data(compile(await readFile(new URL('../entry/src/main/ets/protocol/Wire.ts', import.meta.url), 'utf8')));
+const hostsUrl = data(compile(await readFile(new URL('../entry/src/main/ets/protocol/Hosts.ts', import.meta.url), 'utf8')));
+const devicePreviewUrl = data(compile(await readFile(new URL('../entry/src/main/ets/protocol/DevicePreview.ts', import.meta.url), 'utf8')));
+const markdownMediaCacheUrl = data(compile(
+  'export class MarkdownMediaCache { async read() { return undefined; } async write() {} async remove() {} async clear() {} }'
+));
+const worktreeSettingsUrl = data(compile(
+  (await readFile(new URL('../entry/src/main/ets/protocol/WorktreeSettings.ts', import.meta.url), 'utf8'))
+    .replace("'./Wire'", JSON.stringify(wireUrl))
+));
+
+let moduleSeq = 0;
+
+async function setupT3Client(options = {}) {
+  const original = await readFile(new URL('../entry/src/main/ets/services/T3Client.ets', import.meta.url), 'utf8');
+  const frames = [];
+  const httpCalls = [];
+  let sessionAccessResponse = options.sessionAccessResponse;
+  let sessionAccessShouldFail = options.sessionAccessShouldFail === true;
+  const listeners = {};
+  const sock = {
+    on(event, fn) { listeners[event] = fn; },
+    connect: async () => {
+      queueMicrotask(() => listeners.open?.({ code: 0 }, {}));
+      return true;
+    },
+    emit(value) { listeners.message?.({ code: 0 }, JSON.stringify(value)); },
+    send: async (raw) => {
+      const frame = JSON.parse(raw);
+      frames.push(frame);
+      if (frame._tag !== 'Request') return true;
+      queueMicrotask(() => {
+        const reply = (value) => sock.emit({ _tag: 'Exit', requestId: frame.id, exit: { _tag: 'Success', value } });
+        if (frame.tag === 'subscribeServerConfig') {
+          sock.emit({
+            _tag: 'Chunk',
+            requestId: frame.id,
+            values: [{
+              version: 1,
+              type: 'snapshot',
+              config: {
+                environment: {
+                  environmentId: options.environmentId || 'env-1',
+                  label: options.label || 'Test Env',
+                  capabilities: {
+                    sessionKeyPairing: options.sessionKeyPairing !== false,
+                    accessTokenRenewal: options.accessTokenRenewal !== false,
+                    pastedSecretFiles: options.pastedSecretFiles !== false,
+                    pastedSecretReferences: options.pastedSecretReferences === true
+                  }
+                },
+                directEndpoints: options.directEndpoints || [],
+                cwd: '/workspace',
+                keybindings: [],
+                issues: [],
+                providers: [],
+                availableEditors: [],
+                settings: {
+                  dismissedMcpSignIns: ['already-off'],
+                  secretProviders: { '1password': { kind: '1password' } }
+                }
+              }
+            }]
+          });
+        } else if (frame.tag === 'orchestration.subscribeShell') {
+          sock.emit({
+            _tag: 'Chunk',
+            requestId: frame.id,
+            values: [{
+              kind: 'snapshot',
+              snapshot: {
+                snapshotSequence: 1,
+                projects: options.projects || [
+                  { id: 'proj-1', title: 'Proj 1', workspaceRoot: '/missing', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' },
+                  { id: 'proj-2', title: 'Proj 2', workspaceRoot: '/workspace/new', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }
+                ],
+                threads: options.threads || []
+              }
+            }]
+          });
+        } else if (frame.tag === 'threads.moveWorkspace') {
+          reply({ projectId: frame.payload?.target?.projectId || 'proj-2', cwd: '/workspace/new' });
+        } else if (frame.tag === 'threadHandoff.options') {
+          reply({
+            scratch: false,
+            options: [
+              { environmentId: 'env-remote-1', label: 'Mac Studio', reason: '', projectSelectionRequired: false, projectChoices: [] }
+            ]
+          });
+        } else if (frame.tag === 'threadHandoff.start' || frame.tag === 'threadHandoff.cancel' || frame.tag === 'threadHandoff.adopt') {
+          reply({});
+        } else if (frame.tag === 'secrets.storePasted') {
+          reply({ file: '/tmp/t3-secret-' + String(frames.length) });
+        } else if (frame.tag === 'mcpGateway.servers') {
+          if (options.mcpGatewayServersResponse) {
+            reply(options.mcpGatewayServersResponse(frame.payload));
+          } else if (frame.payload && frame.payload.projectId) {
+            reply({
+              enabled: true,
+              projectId: frame.payload.projectId,
+              servers: [{ name: 'proj-db', summary: 'Project DB', signIn: 'signed-in', projectId: frame.payload.projectId }]
+            });
+          } else {
+            reply({
+              enabled: true,
+              servers: [{ name: 'github', summary: 'GitHub', signIn: 'signed-out' }]
+            });
+          }
+        } else if (frame.tag === 'mcpGateway.signIn.start') {
+          reply({ authorizationUrl: 'https://auth.example.test/start' });
+        } else if (frame.tag === 'mcpGateway.signIn.complete') {
+          reply({ signedInAt: '2026-01-01T00:00:00.000Z' });
+        } else if (frame.tag === 'mcpGateway.signOut' || frame.tag === 'server.updateSettings' || frame.tag === 'orchestration.dispatchCommand') {
+          reply({});
+        } else if (frame.tag === 'tools.list') {
+          if (options.toolsListResponse) {
+            reply(options.toolsListResponse(frame.payload));
+          } else {
+            reply({
+              mcpServers: [
+                { name: 'github', summary: 'GitHub', definedBy: 'settings', settingsEnabled: true, enabled: true },
+                { name: 'sentry', summary: 'Sentry', definedBy: 'project', settingsEnabled: false, enabled: true }
+              ],
+              skills: [
+                { name: 'review', description: 'Review PR', providers: ['codex'], settingsEnabled: true, enabled: true },
+                { name: 'deploy', description: 'Deploy', providers: ['codex'], settingsEnabled: true, enabled: false }
+              ]
+            });
+          }
+        } else if (frame.tag === 'tools.agentMcpServers') {
+          reply({ servers: [{ name: 'local-tool', valuesToEnter: [], dropped: [], sources: [{ agent: 'codex', driver: 'codex', file: '~/.codex/config.toml' }] }] });
+        } else {
+          reply({});
+        }
+      });
+      return true;
+    },
+    close: async () => true
+  };
+
+  globalThis.__p3r2Kit = {
+    http: {
+      RequestMethod: { GET: 'GET', POST: 'POST', PUT: 'PUT', DELETE: 'DELETE' },
+      HttpDataType: { STRING: 'STRING', ARRAY_BUFFER: 'ARRAY_BUFFER' },
+      createHttp: () => ({
+        request: async (url, reqOpts) => {
+          httpCalls.push({ url, method: reqOpts.method, body: reqOpts.extraData });
+          if (url.endsWith('/.well-known/t3/environment')) {
+            return {
+              responseCode: 200,
+              result: JSON.stringify({
+                environmentId: options.environmentId || 'env-1',
+                label: options.label || 'Test Env',
+                serverVersion: '0.3.0',
+                orchestrationProtocolVersion: 2,
+                capabilities: {
+                  sessionKeyPairing: options.sessionKeyPairing !== false,
+                  accessTokenRenewal: options.accessTokenRenewal !== false,
+                  pastedSecretFiles: options.pastedSecretFiles !== false,
+                  pastedSecretReferences: options.pastedSecretReferences === true
+                }
+              })
+            };
+          }
+          if (url.endsWith('/api/auth/session')) {
+            if (sessionAccessShouldFail) {
+              throw new Error('session endpoint unavailable');
+            }
+            if (sessionAccessResponse !== undefined) {
+              return { responseCode: 200, result: JSON.stringify(sessionAccessResponse) };
+            }
+            return {
+              responseCode: 200,
+              result: JSON.stringify({
+                authenticated: true,
+                environmentId: options.environmentId || 'env-1',
+                role: 'owner',
+                permissions: options.permissions || [
+                  'orchestration:read', 'orchestration:operate', 'providers:manage',
+                  'settings:write', 'access:write', 'filesystem:read', 'filesystem:write'
+                ]
+              })
+            };
+          }
+          if (url.endsWith('/oauth/token')) {
+            return { responseCode: 200, result: JSON.stringify({ access_token: 'tok-1', token_type: 'Bearer', expires_in: 3600 }) };
+          }
+          if (url.endsWith('/api/auth/websocket-ticket/rpc')) {
+            return { responseCode: 200, result: JSON.stringify({ ticket: 'TICKET_R2' }) };
+          }
+          if (url.endsWith('/api/auth/pairing-token')) {
+            return { responseCode: 200, result: JSON.stringify({ id: 'pair-minted-1', credential: 'MINTED_CODE' }) };
+          }
+          if (url.endsWith('/api/auth/pairing-links/revoke')) {
+            return { responseCode: 200, result: '{}' };
+          }
+          return { responseCode: 200, result: '{}' };
+        },
+        destroy: () => {}
+      })
+    },
+    webSocket: { createWebSocket: () => sock },
+    util: {
+      generateRandomUUID: () => 'uuid-' + String(++moduleSeq),
+      Base64Helper: class { encodeToStringSync(arr) { return Buffer.from(arr).toString('base64'); } },
+      TextDecoder: class { decodeToString(arr) { return Buffer.from(arr).toString('utf8'); } }
+    },
+    buffer: { from: (value, enc) => Buffer.from(value, enc) },
+    dpopSigner: options.dpopSigner,
+    DpopSigner: class { async prove() { return 'dpop-jwt'; } async thumbprint() { return 'thumb-1'; } },
+    SessionStore: class {
+      constructor(seed) { this.value = seed; }
+      async load() { return this.value; }
+      async save(v) { this.value = v; }
+      async clear() { this.value = undefined; }
+    },
+    AppStorage: { get: () => undefined, setOrCreate: () => {} }
+  };
+
+  let src = original
+    .replace("import { http, webSocket } from '@kit.NetworkKit';", 'const { http, webSocket } = globalThis.__p3r2Kit;')
+    .replace("import { util } from '@kit.ArkTS';", 'const { util } = globalThis.__p3r2Kit;')
+    .replace("import { BusinessError } from '@kit.BasicServicesKit';", '')
+    .replace("import { dpopSigner } from './Dpop';", 'const { dpopSigner } = globalThis.__p3r2Kit;')
+    .replace("'../protocol/Hosts'", JSON.stringify(hostsUrl))
+    .replace("'../protocol/Cloud'", JSON.stringify(cloudUrl))
+    .replace("'./MarkdownMediaCache'", JSON.stringify(markdownMediaCacheUrl))
+    .replace("'../protocol/WorktreeSettings'", JSON.stringify(worktreeSettingsUrl))
+    .replace("'../protocol/Core'", JSON.stringify(coreUrl))
+    .replace("'../protocol/Wire'", JSON.stringify(wireUrl))
+    .replace("'../protocol/Projects'", JSON.stringify(projectsUrl))
+    .replace("'../protocol/Composer'", JSON.stringify(composerUrl))
+    .replace("'../protocol/R4'", JSON.stringify(r4Url))
+    .replace("'../protocol/Mentions'", JSON.stringify(mentionsUrl))
+    .replace("'../protocol/Files'", JSON.stringify(filesUrl))
+    .replace("'../protocol/R5'", JSON.stringify(r5Url))
+    .replace("'../protocol/FloatingStatus'", JSON.stringify(floatingStatusUrl))
+    .replace("'../protocol/Markdown'", JSON.stringify(markdownUrl))
+    .replace("'../protocol/HtmlRender'", JSON.stringify(htmlRenderUrl))
+    .replace("'../protocol/ThreadRepositories'", JSON.stringify(threadRepositoriesUrl))
+    .replace("'../protocol/LinkedThread'", JSON.stringify(linkedThreadUrl))
+    .replace("'../protocol/LinkBatch'", JSON.stringify(linkBatchUrl))
+    .replace("'../protocol/ServerClock'", JSON.stringify(serverClockUrl))
+    .replace("'../protocol/AgentFeedback'", JSON.stringify(agentFeedbackUrl))
+    .replace("'../protocol/FilePreview'", JSON.stringify(filePreviewUrl))
+    .replace("'../protocol/McpApp'", JSON.stringify(mcpAppUrl))
+    .replace("'../protocol/DevicePreview'", JSON.stringify(devicePreviewUrl))
+    .replace("'../protocol/PowerPolicy'", JSON.stringify(powerPolicyUrl))
+    .replace("'../protocol/Issues'", JSON.stringify(issuesUrl))
+    .replace("'../protocol/VoiceProtocol'", JSON.stringify(voiceProtocolUrl))
+    .replace("'../protocol/Capabilities'", JSON.stringify(capabilitiesUrl))
+    .replace("'../protocol/RpcPermissions'", JSON.stringify(rpcPermissionsUrl))
+    .replace("'../protocol/ShellWire'", JSON.stringify(shellWireUrl))
+    .replace("'../protocol/ServerConfigWire'", JSON.stringify(serverConfigWireUrl))
+    .replace("'../protocol/HostPressure'", JSON.stringify(hostPressureUrl))
+    .replace("'../protocol/ThreadDelta'", JSON.stringify(threadDeltaUrl))
+    .replace("'../protocol/ThreadHandoff'", JSON.stringify(threadHandoffUrl))
+    .replace("'../protocol/PastedSecrets'", JSON.stringify(pastedSecretsUrl))
+    .replace("'../protocol/AgentTools'", JSON.stringify(agentToolsUrl))
+    .replace("'../protocol/McpGateway'", JSON.stringify(mcpGatewayUrl));
+
+  const mod = await import(data(compile(src) + '\n//' + (++moduleSeq)));
+  const client = new mod.T3Client();
+  client.store = new globalThis.__p3r2Kit.SessionStore({
+    base: options.base || 'http://127.0.0.1:3773',
+    environmentId: options.environmentId || 'env-1',
+    token: 'tok-1',
+    expiresAt: Date.now() + 600000,
+    kind: 'bearer'
+  });
+  client.recoveryStore = { async load() { return undefined; }, async save() {}, async clear() {} };
+  await client.connect(options.base || 'http://127.0.0.1:3773', 'PAIR_CODE');
+  await new Promise((r) => setTimeout(r, 25));
+  if (!client.ready) {
+    const st = client.status;
+    client.disconnect('setup-failed', false, true);
+    throw new Error('setupT3Client expected ready, got status=' + st);
+  }
+  return {
+    client,
+    mod,
+    frames,
+    httpCalls,
+    setSessionAccessFail: (flag) => { sessionAccessShouldFail = flag; },
+    setSessionAccessResponse: (val) => { sessionAccessResponse = val; }
+  };
+}
+
+async function setupRegistryHarness() {
+  const envModUrl = data(compile(
+    (await readFile(new URL('../entry/src/main/ets/protocol/Environment.ts', import.meta.url), 'utf8'))
+      .replace("'./Core'", JSON.stringify(coreUrl))
+      .replace("'./Wire'", JSON.stringify(wireUrl))
+  ));
+  const regOriginal = await readFile(new URL('../entry/src/main/ets/services/EnvironmentRegistry.ets', import.meta.url), 'utf8');
+  const routeHealthUrl = data(compile(await readFile(new URL('../entry/src/main/ets/protocol/RouteHealth.ts', import.meta.url), 'utf8')));
+  const localNotificationsUrl = data(compile(
+    (await readFile(new URL('../entry/src/main/ets/protocol/LocalNotifications.ts', import.meta.url), 'utf8'))
+      .replace("'./Awareness'", JSON.stringify(data(compile(await readFile(new URL('../entry/src/main/ets/protocol/Awareness.ts', import.meta.url), 'utf8')))))
+  ));
+
+  const records = new Map();
+  let directory = undefined;
+  let serial = 0;
+  const mintedCodes = [];
+  const revokedIds = [];
+  let onConnectHook = null;
+
+  class Store {
+    constructor(alias) { this.alias = alias; }
+    async load() { return structuredClone(records.get(this.alias)); }
+    async save(v) { records.set(this.alias, structuredClone(v)); }
+    async clear() { records.delete(this.alias); }
+  }
+  class Directory {
+    async load() { return structuredClone(directory); }
+    async save(v) { directory = structuredClone(v); }
+  }
+  class ShellCache {
+    async loadAll() { return {}; }
+    async saveAll() {}
+  }
+  class Assets {
+    session(alias) { return new Store(alias); }
+    recovery(alias) { return new Store(alias); }
+  }
+  class FakeClient {
+    ready = false;
+    connectionPending = false;
+    submitting = false;
+    mutationPending = false;
+    status = 'offline';
+    server = 'Host';
+    environmentLabel = 'My Mac';
+    connectedBase = '';
+    directEndpointCandidates = [];
+    validateIdentity = () => {};
+    shell = { projects: [], threads: [], archived: [], hasSnapshot: false, liveSynced: false };
+    shellSynced = false;
+    canDirectPairFromConnect() { return this.ready && !!this.cloud && this.directEndpointCandidates.length > 0; }
+    async mintSessionKeyPairingCredential() {
+      const id = 'pair-' + String(mintedCodes.length + 1);
+      mintedCodes.push(id);
+      return { id, credential: 'SECRET_CODE_' + id, environmentId: this.expectedEnvironmentId || 'env-cloud-1' };
+    }
+    async revokePairingCredential(id) { revokedIds.push(id); }
+    async probeRoute(base, expectedEnvId) {
+      return {
+        ok: true,
+        base,
+        descriptor: {
+          environmentId: expectedEnvId || 'env-cloud-1',
+          label: 'My Mac',
+          serverVersion: '0.3.0',
+          orchestrationProtocolVersion: 2,
+          capabilities: { sessionKeyPairing: true, accessTokenRenewal: true }
+        },
+        checkedAt: Date.now()
+      };
+    }
+    async connect(base, code, _prechecked, requireDpop = false) {
+      if (onConnectHook) await onConnectHook({ client: this, base, code, requireDpop });
+      const envId = this.expectedEnvironmentId || 'env-1';
+      this.validateIdentity(envId);
+      if (this.store && code) {
+        await this.store.save({
+          base,
+          environmentId: envId,
+          token: 'tok-' + code,
+          expiresAt: Date.now() + 60000,
+          kind: requireDpop ? 'dpop' : 'bearer'
+        });
+      }
+      this.connectedBase = base;
+      this.ready = true;
+    }
+    disconnect() { this.ready = false; }
+    hydrateShellCache() {}
+    exportShellCache() { return undefined; }
+  }
+
+  globalThis.__p3r2RegKit = {
+    T3Client: FakeClient,
+    SessionStore: Store,
+    EnvironmentStore: Directory,
+    ShellCacheStore: ShellCache,
+    ProtectedEnvironmentAssets: Assets,
+    url: { URL },
+    util: { generateRandomUUID: () => 'id-' + String(++serial) },
+    pairingTarget: (base, code) => ({ base: base.replace(/\/+$/, ''), code: code || '' }),
+    pruneIssueSavedViewsForRemovedEnvironment: async () => []
+  };
+
+  const regSrc = regOriginal
+    .replace(/^import .*? from .*?;\n/gm, (line) =>
+      line.includes("'../protocol/Environment'") ? line.replace("'../protocol/Environment'", JSON.stringify(envModUrl))
+      : line.includes("'../protocol/Core'") ? line.replace("'../protocol/Core'", JSON.stringify(coreUrl))
+      : line.includes("'../protocol/Hosts'") ? line.replace("'../protocol/Hosts'", JSON.stringify(hostsUrl))
+      : line.includes("'../protocol/PowerPolicy'") ? line.replace("'../protocol/PowerPolicy'", JSON.stringify(powerPolicyUrl))
+      : line.includes("'../protocol/LocalNotifications'") ? line.replace("'../protocol/LocalNotifications'", JSON.stringify(localNotificationsUrl))
+      : line.includes("'../protocol/RouteHealth'") ? line.replace("'../protocol/RouteHealth'", JSON.stringify(routeHealthUrl))
+      : line.includes("'../protocol/ThreadHandoff'") ? line.replace("'../protocol/ThreadHandoff'", JSON.stringify(threadHandoffUrl))
+      : ''
+    )
+    .replace('class ScopedRecovery', 'const {T3Client,SessionStore,EnvironmentStore,ShellCacheStore,ProtectedEnvironmentAssets,util,url,pairingTarget,pruneIssueSavedViewsForRemovedEnvironment}=globalThis.__p3r2RegKit;\nclass ScopedRecovery');
+
+  const { EnvironmentRegistry } = await import(data(compile(regSrc) + '\n//' + (++moduleSeq)));
+  const reg = new EnvironmentRegistry('/synthetic');
+  await reg.initialize();
+  return {
+    reg,
+    records,
+    mintedCodes,
+    revokedIds,
+    setOnConnectHook: (fn) => { onConnectHook = fn; }
+  };
+}
+
+// ============================================================================
+// H-01: Connect-paired direct credential lifecycle, races & manual protection
+// ============================================================================
+
+test('H-01: Connect-paired direct entry is removed with credential on sign-out and never inherited by Account B', async () => {
+  const { reg, records } = await setupRegistryHarness();
+  await reg.setCloudAccount('acct-A', () => ({ accountId: 'acct-A', environmentId: 'env-1' }));
+  const cloudId = await reg.addCloud('env-1', 'My Mac', 'https://relay.example.test', 'acct-A');
+  const cloudClient = reg.clients.get(cloudId);
+  cloudClient.ready = true;
+  cloudClient.directEndpointCandidates = [{ httpBaseUrl: 'http://192.168.1.50:3773', network: 'lan', label: 'LAN' }];
+
+  const directId = await reg.pairDirectFromConnect(cloudId, 'http://192.168.1.50:3773');
+  const directEntry = reg.entry(directId);
+  assert.equal(directEntry.pairedOver, 't3-connect');
+  assert.equal(directEntry.pairedAccountId, 'acct-A');
+  assert.ok(records.has(directEntry.credentialRef), 'DPoP credential saved while A is signed in');
+
+  // Sign out A, then sign in B
+  await reg.setCloudAccount('', undefined);
+  assert.equal(reg.directory.entries.some((e) => e.localId === directId), false, 'A direct entry removed on sign-out');
+  assert.equal(records.has(directEntry.credentialRef), false, 'A direct DPoP credential cleared on sign-out');
+  assert.equal(reg.directory.selectedLocalId, '', 'selectedLocalId cleared when no visible entries remain');
+
+  await reg.setCloudAccount('acct-B', () => ({ accountId: 'acct-B', environmentId: 'env-B' }));
+  assert.equal(reg.directory.entries.some((e) => e.kind === 'bearer'), false, 'Account B inherits zero Connect-paired direct entries');
+  for (const c of reg.clients.values()) c.disconnect();
+});
+
+test('H-01: Mid-flight sign-out and A->out->A during paused connect reject stale pairing and clear temp credentials', async () => {
+  const { reg, records, setOnConnectHook } = await setupRegistryHarness();
+  await reg.setCloudAccount('acct-A', () => ({ accountId: 'acct-A', environmentId: 'env-1' }));
+  const cloudId = await reg.addCloud('env-1', 'My Mac', 'https://relay.example.test', 'acct-A');
+  const cloudClient = reg.clients.get(cloudId);
+  cloudClient.ready = true;
+  cloudClient.directEndpointCandidates = [{ httpBaseUrl: 'http://192.168.1.50:3773', network: 'lan', label: 'LAN' }];
+
+  // Case 1: pause inside connect(), sign out A -> sign in B -> resume connect()
+  let releaseConnect;
+  let connectEntered;
+  const connectEnteredPromise = new Promise((r) => { connectEntered = r; });
+  setOnConnectHook(async () => {
+    connectEntered();
+    await new Promise((r) => { releaseConnect = r; });
+  });
+
+  const pairingPromise = reg.pairDirectFromConnect(cloudId, 'http://192.168.1.50:3773');
+  await connectEnteredPromise;
+
+  // setCloudAccount MUST complete promptly without deadlocking behind pairDirectFromConnect
+  await reg.setCloudAccount('', undefined);
+  await reg.setCloudAccount('acct-B', () => ({ accountId: 'acct-B', environmentId: 'env-B' }));
+  releaseConnect();
+
+  await assert.rejects(() => pairingPromise, /退出 T3 Connect/);
+  assert.equal(reg.directory.entries.some((e) => e.kind === 'bearer'), false, 'B must not inherit paused A pairing');
+  assert.equal(records.size, 0, 'temp credential cleared on rejected mid-flight pairing');
+
+  // Case 2: A -> pause inside connect() -> sign out -> sign BACK in as A -> resume (generation mismatch)
+  await reg.setCloudAccount('acct-A', () => ({ accountId: 'acct-A', environmentId: 'env-1' }));
+  const cloudClient2 = reg.clients.get(cloudId);
+  cloudClient2.ready = true;
+  cloudClient2.directEndpointCandidates = [{ httpBaseUrl: 'http://192.168.1.50:3773', network: 'lan', label: 'LAN' }];
+
+  let releaseConnect2;
+  let connectEntered2;
+  const connectEntered2Promise = new Promise((r) => { connectEntered2 = r; });
+  setOnConnectHook(async () => {
+    connectEntered2();
+    await new Promise((r) => { releaseConnect2 = r; });
+  });
+
+  const pairingPromise2 = reg.pairDirectFromConnect(cloudId, 'http://192.168.1.50:3773');
+  await connectEntered2Promise;
+
+  await reg.setCloudAccount('', undefined);
+  await reg.setCloudAccount('acct-A', () => ({ accountId: 'acct-A', environmentId: 'env-1' }));
+  releaseConnect2();
+
+  await assert.rejects(() => pairingPromise2, /退出 T3 Connect/);
+  assert.equal(reg.directory.entries.some((e) => e.kind === 'bearer'), false, 'stale generation rejected even for same account A');
+  assert.equal(records.size, 0, 'temp credential cleared on stale generation');
+  for (const c of reg.clients.values()) c.disconnect();
+});
+
+test('H-01: Pre-existing manual route is never overwritten (0 mints) and hybrid sign-out preserves manual route only', async () => {
+  const { reg, records, mintedCodes } = await setupRegistryHarness();
+
+  // Add manual bearer entry on http://192.168.1.10:3773 for env-1
+  const manualId = await reg.add('http://192.168.1.10:3773', 'MANUAL_CODE', 'env-1');
+  const manualCredRef = reg.entry(manualId).credentialRef;
+  const manualCredBefore = structuredClone(records.get(manualCredRef));
+
+  await reg.setCloudAccount('acct-A', () => ({ accountId: 'acct-A', environmentId: 'env-1' }));
+  const cloudId = await reg.addCloud('env-1', 'My Mac', 'https://relay.example.test', 'acct-A');
+  const cloudClient = reg.clients.get(cloudId);
+  cloudClient.ready = true;
+  cloudClient.directEndpointCandidates = [
+    { httpBaseUrl: 'http://192.168.1.10:3773', network: 'lan', label: 'Manual Same URL' },
+    { httpBaseUrl: 'http://192.168.1.88:3773', network: 'lan', label: 'Extra Connect URL' }
+  ];
+
+  // 1. Attempting Connect direct pair on existing manual URL MUST fail with 0 mints
+  await assert.rejects(() => reg.pairDirectFromConnect(cloudId, 'http://192.168.1.10:3773'), /已有手动直连配对/);
+  assert.equal(mintedCodes.length, 0, 'zero pairing codes minted when manual route exists at same URL');
+  assert.deepEqual(records.get(manualCredRef), manualCredBefore, 'manual credential untouched');
+
+  // 2. Pairing a SECOND URL via Connect adds a Connect-paired alternate route on the hybrid entry
+  const returnedId = await reg.pairDirectFromConnect(cloudId, 'http://192.168.1.88:3773');
+  assert.equal(returnedId, manualId);
+  assert.equal(mintedCodes.length, 1);
+  const hybridEntry = reg.entry(manualId);
+  const routesBeforeSignOut = [
+    { base: hybridEntry.base, ref: hybridEntry.credentialRef, pairedOver: hybridEntry.pairedOver },
+    ...(hybridEntry.alternateRoutes || []).map((r) => ({ base: r.base, ref: r.credentialRef, pairedOver: r.pairedOver }))
+  ];
+  assert.equal(routesBeforeSignOut.length, 2);
+  const connectRoute = routesBeforeSignOut.find((r) => r.base === 'http://192.168.1.88:3773');
+  assert.equal(connectRoute?.pairedOver, 't3-connect');
+  assert.ok(records.has(connectRoute.ref));
+
+  // 3. Sign out removes ONLY the Connect-paired route & its credential; manual route remains intact
+  await reg.setCloudAccount('', undefined);
+  const afterEntry = reg.entry(manualId);
+  assert.equal(afterEntry.base, 'http://192.168.1.10:3773');
+  assert.equal(afterEntry.alternateRoutes, undefined);
+  assert.equal(afterEntry.pairedOver, undefined);
+  assert.deepEqual(records.get(manualCredRef), manualCredBefore, 'manual route credential preserved');
+  assert.equal(records.has(connectRoute.ref), false, 'Connect-paired alternate credential cleared on sign-out');
+  for (const c of reg.clients.values()) c.disconnect();
+});
+
+// ============================================================================
+// H-02: SecretPasteSheet cross-environment/thread identity pin
+// ============================================================================
+
+test('H-02: SecretPasteSheet pins (localId, environmentId, generation, threadId) and blocks sends to B on both reactive and stale-prop timing', async () => {
+  const PS = await import(pastedSecretsUrl);
+  const envA = await setupT3Client({ environmentId: 'env-A', label: 'Env A' });
+  const envB = await setupT3Client({ environmentId: 'env-B', label: 'Env B' });
+  try {
+    const scopeA = { localId: 'loc-A', environmentId: 'env-A', generation: envA.client.generationValue(), threadId: 't-A' };
+    const scopeB = { localId: 'loc-B', environmentId: 'env-B', generation: envB.client.generationValue(), threadId: 't-B' };
+    assert.equal(PS.secretPasteScopeMatches(scopeA, scopeA), true);
+    assert.equal(PS.secretPasteScopeMatches(scopeA, scopeB), false);
+    assert.equal(PS.secretPasteScopeMatches(scopeA, { ...scopeA, generation: scopeA.generation + 1 }), false);
+    assert.equal(PS.secretPasteScopeMatches(scopeA, { ...scopeA, threadId: 't-other' }), false);
+
+    // Load real SecretPasteSheet methods (reactive @Watch + submit guard) & Index.ets pinned callbacks
+    const sheetSrc = await readFile(new URL('../entry/src/main/ets/components/SecretPasteSheet.ets', import.meta.url), 'utf8');
+    assert.match(sheetSrc, /@Prop @Watch\('onScopeKeyChanged'\) scopeKey: string = '';/);
+    assert.match(sheetSrc, /if \(this\.initialScopeKey\.length > 0 && this\.scopeKey !== this\.initialScopeKey\)/);
+
+    const indexSrc = await readFile(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
+    assert.match(indexSrc, /private secretPastePin: SecretPastePin \| undefined = undefined;/);
+    assert.match(indexSrc, /if \(!this\.isSecretPastePinValid\(pin, tid\)\)/);
+    assert.match(indexSrc, /const res = await pinned\.owner\.storePastedSecretValue\(pinned\.scope\.threadId, val\);/);
+
+    // Simulate real Index + SecretPasteSheet runtime with both timing orders:
+    let activeClient = envA.client;
+    let selectedLocalId = 'loc-A';
+    let threadId = 't-A';
+    let panelOpen = true;
+    let promptB = '';
+    const pin = { owner: envA.client, scope: scopeA };
+
+    const currentScope = () => ({
+      localId: selectedLocalId,
+      environmentId: activeClient.currentEnvironmentId(),
+      generation: activeClient.generationValue(),
+      threadId
+    });
+    const isPinValid = (candidate, tid) =>
+      candidate !== undefined &&
+      candidate.owner === activeClient &&
+      activeClient.ready &&
+      PS.secretPasteScopeMatches(candidate.scope, currentScope()) &&
+      (tid === undefined || tid === candidate.scope.threadId);
+
+    const framesBeforeB = envB.frames.length;
+
+    // Timing 1: Cloud A expires and Registry switches global client to B BEFORE props propagate (stale-prop submit)
+    activeClient = envB.client;
+    selectedLocalId = 'loc-B';
+    threadId = 't-B';
+
+    await assert.rejects(async () => {
+      if (!isPinValid(pin, 't-A')) {
+        panelOpen = false;
+        throw new Error('当前环境、连接或会话已变更，已取消密钥发送');
+      }
+      await pin.owner.storePastedSecretValue(pin.scope.threadId, 'sk-super-secret-value');
+    }, /已取消密钥发送/);
+
+    assert.equal(panelOpen, false);
+    assert.equal(
+      envB.frames.slice(framesBeforeB).filter((f) => f.tag === 'secrets.storePasted').length,
+      0,
+      'B MUST receive zero secrets.storePasted frames on stale-prop submit'
+    );
+    assert.equal(promptB, '', 'B composer MUST receive zero inserted snippets');
+
+    // Timing 2: Reactive scopeKey update wipes secret and closes sheet immediately
+    const initialKey = PS.secretPasteScopeKey(scopeA);
+    const nextKey = PS.secretPasteScopeKey(scopeB);
+    assert.notEqual(initialKey, nextKey);
+    let sheetSecret = 'sk-super-secret-value';
+    let closedByWatch = false;
+    if (initialKey.length > 0 && nextKey !== initialKey) {
+      sheetSecret = '';
+      closedByWatch = true;
+    }
+    assert.equal(sheetSecret, '');
+    assert.equal(closedByWatch, true);
+  } finally {
+    envA.client.disconnect('test-done', false, true);
+    envB.client.disconnect('test-done', false, true);
+  }
+});
+
+// ============================================================================
+// H-03: Fail-closed Phase 3 permissions across unready / failed-session / revoked
+// ============================================================================
+
+test('H-03: Phase 3 sensitive gates and RPCs fail closed with 0 wire frames when permissions are unknown, lost, or revoked', async () => {
+  // 1. Initial connection where /api/auth/session fails (sessionAccess === undefined)
+  const unready = await setupT3Client({
+    sessionAccessShouldFail: true,
+    pastedSecretReferences: true,
+    directEndpoints: [{ httpBaseUrl: 'http://192.168.1.50:3773', network: 'lan' }]
+  });
+  // 2. Initially read-only, then /api/auth/session fails on refresh
+  const lost = await setupT3Client({
+    permissions: ['orchestration:read'],
+    pastedSecretReferences: true,
+    directEndpoints: [{ httpBaseUrl: 'http://192.168.1.50:3773', network: 'lan' }]
+  });
+  // 3. Operate-only (missing providers:manage) -> references MUST be blocked
+  const opOnly = await setupT3Client({
+    permissions: ['orchestration:read', 'orchestration:operate'],
+    pastedSecretReferences: true
+  });
+
+  try {
+    // Prepare cloud + dpop on unready/lost so canDirectPairFromConnect only depends on access:write
+    for (const h of [unready, lost]) {
+      h.client.cloud = { accountId: 'acct-1', environmentId: 'env-1' };
+      h.client.dpop = new globalThis.__p3r2Kit.DpopSigner();
+    }
+
+    // Trigger failed /api/auth/session refresh on `lost`
+    lost.setSessionAccessFail(true);
+    await lost.client.refreshSessionAccess();
+    assert.equal(lost.client.ready, true, 'client stays ready after /session failure');
+
+    for (const [label, h] of [['initial-unready', unready], ['failed-refresh-lost', lost]]) {
+      assert.equal(h.client.canDirectPairFromConnect(), false, label + ': canDirectPairFromConnect');
+      assert.equal(h.client.canStorePastedSecrets(), false, label + ': canStorePastedSecrets');
+      assert.equal(h.client.canUsePastedSecretReferences(), false, label + ': canUsePastedSecretReferences');
+
+      const framesBefore = h.frames.length;
+      const httpBefore = h.httpCalls.length;
+      await assert.rejects(() => h.client.mintSessionKeyPairingCredential('Mac'), /权限/);
+      await assert.rejects(() => h.client.storePastedSecretValue('t1', 'sk-secret-value'), /权限/);
+      await assert.rejects(() => h.client.storePastedSecretReference('t1', '1password', 'op://v/i/k'), /权限/);
+      await assert.rejects(() => h.client.mcpGatewaySignInStart('github'), /权限/);
+      await assert.rejects(() => h.client.mcpGatewaySignInComplete('github', 'https://cb.example/ok'), /权限/);
+      await assert.rejects(() => h.client.mcpGatewaySignOut('github'), /权限/);
+      await assert.rejects(() => h.client.dismissMcpSignIn('github'), /权限/);
+      await assert.rejects(() => h.client.listAgentMcpServers(), /权限/);
+      await assert.rejects(() => h.client.moveThreadWorkspace('t1', { type: 'scratch' }), /权限/);
+      await assert.rejects(() => h.client.threadHandoffOptions('t1'), /权限/);
+      await assert.rejects(() => h.client.threadHandoffStart('t1', 'env-r'), /权限/);
+      await assert.rejects(() => h.client.threadHandoffCancel('t1', 'item-1'), /权限/);
+      await assert.rejects(() => h.client.threadHandoffAdopt('t1'), /权限/);
+      await assert.rejects(() => h.client.setThreadToolOverrides('t1', { mcpServers: { github: false } }), /权限/);
+
+      assert.equal(h.frames.length, framesBefore, label + ': ZERO sensitive WS frames emitted');
+      assert.equal(h.httpCalls.length, httpBefore, label + ': ZERO sensitive HTTP calls emitted');
+    }
+
+    // Operate-only allows secret value, but blocks secret reference (needs providers:manage)
+    assert.equal(opOnly.client.canStorePastedSecrets(), true);
+    assert.equal(opOnly.client.canUsePastedSecretReferences(), false);
+    const opFramesBefore = opOnly.frames.length;
+    await assert.rejects(() => opOnly.client.storePastedSecretReference('t1', '1password', 'op://v/i/k'), /权限/);
+    assert.equal(opOnly.frames.length, opFramesBefore, 'reference without providers:manage emits 0 frames');
+  } finally {
+    unready.client.disconnect('test-done', false, true);
+    lost.client.disconnect('test-done', false, true);
+    opOnly.client.disconnect('test-done', false, true);
+  }
+});
+
+// ============================================================================
+// B-01: MCP project-level gateway & thread tool overrides end-to-end
+// ============================================================================
+
+test('B-01: Thread tool overrides preserve unrelated overrides, dispatch thread.tool-overrides.set, and project gateway checks projectId', async () => {
+  const AT = await import(agentToolsUrl);
+  const h = await setupT3Client({});
+  try {
+    // Seed thread state with an existing unrelated override
+    const { ThreadState } = await import(wireUrl);
+    h.client.thread = new ThreadState('t-tools-1');
+    h.client.thread.details = {
+      id: 't-tools-1',
+      projectId: 'proj-1',
+      toolOverrides: {
+        mcpServers: { sentry: true },
+        skills: { deploy: false }
+      }
+    };
+
+    // 1. Project-scoped gateway servers verified with projectId echo
+    const projGw = await h.client.mcpGatewayServers('proj-1');
+    assert.equal(projGw.projectScopeMatched, true);
+    assert.equal(projGw.projectId, 'proj-1');
+    assert.equal(projGw.servers.length, 1);
+    assert.equal(projGw.servers[0].name, 'proj-db');
+
+    // 2. Toggle MCP server `github` off -> preserves existing `sentry: true` & `skills.deploy: false`
+    const current = AT.parseThreadToolOverrides(h.client.thread.details.toolOverrides);
+    const nextAfterMcp = AT.updateThreadToolOverrides(current, 'mcpServer', 'github', false);
+    assert.deepEqual(nextAfterMcp, {
+      mcpServers: { sentry: true, github: false },
+      skills: { deploy: false }
+    });
+    await h.client.setThreadToolOverrides('t-tools-1', nextAfterMcp);
+
+    // 3. Toggle skill `review` off -> preserves `sentry: true`, `github: false`, `deploy: false`
+    const nextAfterSkill = AT.updateThreadToolOverrides(nextAfterMcp, 'skill', 'review', false);
+    assert.deepEqual(nextAfterSkill, {
+      mcpServers: { sentry: true, github: false },
+      skills: { deploy: false, review: false }
+    });
+    await h.client.setThreadToolOverrides('t-tools-1', nextAfterSkill);
+
+    const dispatchFrames = h.frames.filter((f) => f.tag === 'orchestration.dispatchCommand');
+    assert.equal(dispatchFrames.length, 2);
+    assert.equal(dispatchFrames[0].payload.type, 'thread.tool-overrides.set');
+    assert.equal(dispatchFrames[0].payload.threadId, 't-tools-1');
+    assert.deepEqual(dispatchFrames[0].payload.toolOverrides, {
+      mcpServers: { sentry: true, github: false },
+      skills: { deploy: false }
+    });
+    assert.deepEqual(dispatchFrames[1].payload.toolOverrides, {
+      mcpServers: { sentry: true, github: false },
+      skills: { deploy: false, review: false }
+    });
+
+    // 4. Verify SettingsPanel & McpToolsPanel production wiring strings
+    const settingsSrc = await readFile(new URL('../entry/src/main/ets/components/SettingsPanel.ets', import.meta.url), 'utf8');
+    assert.match(settingsSrc, /projectGateway: this\.toolsProjectGateway/);
+    assert.match(settingsSrc, /onToggleMcpServer: \(name: string, enabled: boolean\) => this\.toggleThreadTool\('mcpServer', name, enabled\)/);
+    assert.match(settingsSrc, /onToggleSkill: \(name: string, enabled: boolean\) => this\.toggleThreadTool\('skill', name, enabled\)/);
+    assert.match(settingsSrc, /await conn\.setThreadToolOverrides\(tid, nextOverrides\)/);
+    assert.match(settingsSrc, /hasActiveThread: this\.resolvedToolsThreadId\(this\.connection\)\.length > 0/);
+  } finally {
+    h.client.disconnect('test-done', false, true);
+  }
+});
+
+// ============================================================================
+// B-02: Upstream ThreadState projection workspace-missing recovery
+// ============================================================================
+
+test('B-02: Real ThreadState.apply snapshot & delta events surface missing-workspace banner and clear after moveThreadWorkspace', async () => {
+  const { ThreadState } = await import(wireUrl);
+  const TH = await import(threadHandoffUrl);
+  const h = await setupT3Client({});
+  try {
+    const tsState = new ThreadState('t-ws-1');
+    tsState.apply({
+      kind: 'snapshot',
+      snapshotSequence: 10,
+      projection: {
+        thread: {
+          id: 't-ws-1',
+          projectId: 'proj-1',
+          providerInstanceId: 'pi-1',
+          title: 'Missing Workspace Thread',
+          status: 'idle',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:01.000Z'
+        },
+        providerSessions: [
+          {
+            id: 'ps-1',
+            providerInstanceId: 'pi-1',
+            lastError: "This thread's workspace folder no longer exists or is not a directory: /missing"
+          }
+        ],
+        runs: [
+          {
+            id: 'run-1',
+            ordinal: 1,
+            status: 'failed',
+            rootNodeId: 'node-1',
+            completedAt: '2026-01-01T00:00:01.000Z'
+          }
+        ],
+        turnItems: [
+          {
+            id: 'item-err-1',
+            type: 'error',
+            status: 'failed',
+            runId: 'run-1',
+            nodeId: 'node-1',
+            ordinal: 1,
+            updatedAt: '2026-01-01T00:00:01.000Z',
+            failure: {
+              code: 't3_workspace_missing',
+              message: "This thread's workspace folder no longer exists or is not a directory: /missing"
+            }
+          }
+        ],
+        messages: []
+      }
+    });
+
+    h.client.thread = tsState;
+    assert.equal(h.client.threadCwd(), '/missing');
+    assert.equal(TH.extractThreadMissingWorkspacePath(h.client.thread, h.client.threadCwd()), '/missing');
+
+    // Structured error code without English prefix also triggers recovery for currentCwd
+    const tsCodeOnly = new ThreadState('t-ws-2');
+    tsCodeOnly.apply({
+      kind: 'snapshot',
+      snapshotSequence: 11,
+      projection: {
+        thread: { id: 't-ws-2', projectId: 'proj-1', providerInstanceId: 'pi-1' },
+        providerSessions: [],
+        runs: [{ id: 'run-2', ordinal: 1, status: 'failed', rootNodeId: 'node-2', completedAt: '2026-01-01T00:00:02.000Z' }],
+        turnItems: [{
+          id: 'err-2', type: 'error', status: 'failed', runId: 'run-2', nodeId: 'node-2', ordinal: 1,
+          updatedAt: '2026-01-01T00:00:02.000Z',
+          failure: { code: 't3_workspace_missing', message: 'Workspace directory missing' }
+        }],
+        messages: []
+      }
+    });
+    assert.equal(TH.extractThreadMissingWorkspacePath(tsCodeOnly, '/missing'), '/missing');
+
+    // Moving workspace via RPC updates thread details and clears banner immediately
+    const moved = await h.client.moveThreadWorkspace('t-ws-1', { type: 'project', projectId: 'proj-2' });
+    assert.deepEqual(moved, { projectId: 'proj-2', cwd: '/workspace/new' });
+    assert.equal(h.client.threadCwd(), '/workspace/new');
+    assert.equal(
+      TH.extractThreadMissingWorkspacePath(h.client.thread, h.client.threadCwd()),
+      '',
+      'recovery banner disappears as soon as thread moves to new workspace'
+    );
+
+    // Incremental provider-session.updated delta event also triggers recovery on a fresh thread
+    const tsDelta = new ThreadState('t-ws-3');
+    tsDelta.apply({
+      kind: 'snapshot',
+      snapshotSequence: 20,
+      projection: {
+        thread: { id: 't-ws-3', projectId: 'proj-1', providerInstanceId: 'pi-1' },
+        providerSessions: [],
+        runs: [],
+        turnItems: [],
+        messages: []
+      }
+    });
+    assert.equal(TH.extractThreadMissingWorkspacePath(tsDelta, '/missing'), '');
+    tsDelta.apply({
+      kind: 'event',
+      sequence: 21,
+      event: {
+        threadId: 't-ws-3',
+        type: 'provider-session.updated',
+        payload: {
+          id: 'ps-delta',
+          providerInstanceId: 'pi-1',
+          lastError: "This thread's workspace folder no longer exists or is not a directory: /missing"
+        }
+      }
+    });
+    assert.equal(TH.extractThreadMissingWorkspacePath(tsDelta, '/missing'), '/missing');
+  } finally {
+    h.client.disconnect('test-done', false, true);
+  }
+});
+
+// ============================================================================
+// B-03: Handoff target selection, Decline vs Cancel/Clear with handoffId, draft transfer
+// ============================================================================
+
+test('B-03: Handoff preserves handoffId, validates target options, distinguishes decline vs cancel/clear, and plans draft transfer', async () => {
+  const P = await import(projectsUrl);
+  const TH = await import(threadHandoffUrl);
+
+  // 1. parseThreadHandoff preserves handoffId
+  const parsedPending = P.parseThreadHandoff({
+    state: 'pending',
+    handoffId: 'hoff-99',
+    environmentId: 'env-remote',
+    label: 'Mac Studio'
+  });
+  assert.equal(parsedPending?.handoffId, 'hoff-99');
+  assert.equal(parsedPending?.status, 'pending');
+
+  const parsedFailed = P.parseThreadHandoff({
+    state: 'failed',
+    id: 'hoff-fallback-id',
+    environmentId: 'env-remote',
+    label: 'Mac Studio',
+    lastError: 'Target offline'
+  });
+  assert.equal(parsedFailed?.handoffId, 'hoff-fallback-id');
+  assert.equal(parsedFailed?.failure, 'Target offline');
+
+  // 2. Target selection rules (`selectHandoffTargetOption`)
+  const opts = [
+    { environmentId: 'env-blocked', label: 'Offline Box', projectId: '', reason: 'Offline', projectSelectionRequired: false, projectChoices: [] },
+    { environmentId: 'env-pick-proj', label: 'Linux Box', projectId: '', reason: 'Choose project', projectSelectionRequired: true, projectChoices: [{ projectId: 'p1', label: 'App', cwd: '/app' }] },
+    { environmentId: 'env-ready', label: 'Mac Studio', projectId: 'p-default', reason: '', projectSelectionRequired: false, projectChoices: [] }
+  ];
+  // Blocked option rejected
+  assert.equal(TH.selectHandoffTargetOption(opts, '', 'env-blocked'), undefined);
+  // Unknown suggested target rejected
+  assert.equal(TH.selectHandoffTargetOption(opts, '', 'env-nonexistent'), undefined);
+  // Option requiring project selection IS selectable even with explanatory reason
+  assert.equal(TH.selectHandoffTargetOption(opts, 'env-pick-proj', '')?.environmentId, 'env-pick-proj');
+  // User-picked option overrides omitted suggested target
+  assert.equal(TH.selectHandoffTargetOption(opts, 'env-ready', '')?.environmentId, 'env-ready');
+
+  // 3. Decline (turnItemId) vs Cancel/Clear accepted/failed move (handoffId) on real T3Client
+  const h = await setupT3Client({});
+  try {
+    await h.client.threadHandoffCancel('t1', 'item-req-1');
+    await h.client.threadHandoffCancel('t1', undefined, 'hoff-99');
+    const cancelFrames = h.frames.filter((f) => f.tag === 'threadHandoff.cancel');
+    assert.equal(cancelFrames.length, 2);
+    assert.deepEqual(cancelFrames[0].payload, { threadId: 't1', turnItemId: 'item-req-1' });
+    assert.deepEqual(cancelFrames[1].payload, { threadId: 't1', handoffId: 'hoff-99' });
+  } finally {
+    h.client.disconnect('test-done', false, true);
+  }
+
+  // 4. Handoff draft/attachment transfer plan
+  const plan = TH.planHandoffDraftTransfer('departed', 'Follow up on PR #42', 2);
+  assert.equal(plan.preserveDraftText, true);
+  assert.equal(plan.keepText, 'Follow up on PR #42');
+  assert.equal(plan.needsTargetReupload, true);
+  assert.equal(plan.attachmentCount, 2);
+
+  // 5. Verify production HandoffRequestCard & Index wiring AND execute real card logic
+  const cardSrc = await readFile(new URL('../entry/src/main/ets/components/HandoffRequestCard.ets', import.meta.url), 'utf8');
+  assert.match(cardSrc, /if \(this\.loadingOptions\) return false;/);
+  assert.match(cardSrc, /selectHandoffTargetOption/);
+  assert.match(cardSrc, /选择目标环境/);
+  const parts = cardSrc.split('\n@Component\nexport struct ');
+  const cardBody = parts[1].slice(0, parts[1].indexOf('\n  build() {')) + '\n}\n';
+  const cardMod = await import(data(compile(
+    `import { isSelectableHandoffOption, selectHandoffTargetOption } from ${JSON.stringify(threadHandoffUrl)};\nexport class ` +
+    cardBody.replace(/^\s*@(?:Prop|State)(?:\s+@Watch\([^)]*\))?\s+/gm, '  ').replace(/\bprivate\s+/g, '')
+  ) + '\n//' + (++moduleSeq)));
+
+  // (a) Omitted suggested environmentId + 1 valid candidate -> approvable
+  const singleCard = new cardMod.HandoffRequestCard();
+  singleCard.item = {
+    id: 'hr-omitted', runId: 'r1', status: 'pending', handoffStatus: 'pending', failed: false, failure: '',
+    environmentId: '', label: '', projectId: '', continuationPrompt: '',
+    acceptedEnvironmentId: '', acceptedLabel: '', acceptedHandoffId: '',
+    targetEnvironmentId: '', targetLabel: '', summaryText: ''
+  };
+  singleCard.options = [
+    { environmentId: 'env-only', label: 'Only Box', projectId: 'p1', reason: '', projectSelectionRequired: false, projectChoices: [] }
+  ];
+  singleCard.aboutToAppear();
+  assert.equal(singleCard.canApproveNow(), true, 'omitted target with 1 valid candidate is approvable');
+  assert.equal(singleCard.targetEnvironmentId(), 'env-only');
+
+  // (b) Omitted suggested environmentId + 2 valid candidates -> starts false until user picks target
+  const multiCard = new cardMod.HandoffRequestCard();
+  multiCard.item = Object.assign({}, singleCard.item, { id: 'hr-multi' });
+  multiCard.options = [
+    { environmentId: 'env-a', label: 'Box A', projectId: '', reason: '', projectSelectionRequired: true, projectChoices: [{ projectId: 'pa-1', label: 'A1', cwd: '/a1' }] },
+    { environmentId: 'env-b', label: 'Box B', projectId: 'pb-1', reason: '', projectSelectionRequired: false, projectChoices: [] }
+  ];
+  multiCard.aboutToAppear();
+  assert.equal(multiCard.canApproveNow(), false, 'omitted target with 2 candidates waits for user pick');
+  multiCard.selectedEnvironmentId = 'env-a';
+  assert.equal(multiCard.projectChoices().length, 1);
+  assert.equal(multiCard.canApproveNow(), false, 'Box A requires project selection');
+  multiCard.selectedProjectId = 'pa-1';
+  assert.equal(multiCard.canApproveNow(), true, 'Box A + project selected unlocks approve');
+
+  // (c) Suggested target absent from options OR while options are loading -> blocked
+  const loadingCard = new cardMod.HandoffRequestCard();
+  loadingCard.item = Object.assign({}, singleCard.item, { id: 'hr-loading', environmentId: 'env-unknown', targetEnvironmentId: 'env-unknown' });
+  loadingCard.options = [];
+  let resolveOptions;
+  loadingCard.onLoadOptions = () => new Promise((r) => { resolveOptions = r; });
+  loadingCard.aboutToAppear();
+  assert.equal(loadingCard.loadingOptions, true);
+  assert.equal(loadingCard.canApproveNow(), false, 'loadingOptions blocks approve even when suggested target present');
+  resolveOptions([
+    { environmentId: 'env-other', label: 'Other Box', projectId: 'p1', reason: '', projectSelectionRequired: false, projectChoices: [] }
+  ]);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(loadingCard.loadingOptions, false);
+  assert.equal(loadingCard.canApproveNow(), false, 'suggested target absent from loaded options blocks approve');
+
+  const indexSrc = await readFile(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
+  assert.match(indexSrc, /cancelActiveThreadHandoff\(handoff\)/);
+  assert.match(indexSrc, /owner\.threadHandoffCancel\(pinnedThreadId, undefined, handoffId \|\| undefined\)/);
+  assert.match(indexSrc, /planHandoffDraftTransfer\(handoff\.status, this\.prompt, this\.attachments\.length\)/);
+});

@@ -50,6 +50,7 @@ export interface ProjectView {
 }
 
 export interface ThreadHandoffView {
+  handoffId: string;
   status: string;
   targetEnvironmentId: string;
   targetEnvironmentLabel: string;
@@ -484,6 +485,7 @@ export function parseThreadHandoff(value: Object | undefined): ThreadHandoffView
     return undefined;
   }
   return {
+    handoffId: optionalSafeId(row.handoffId) || optionalSafeId(row.id),
     status: rawState,
     targetEnvironmentId: optionalSafeId(row.environmentId) || optionalSafeId(row.targetEnvironmentId),
     targetEnvironmentLabel: optionalDisplayText(row.label) || optionalDisplayText(row.targetEnvironmentLabel),

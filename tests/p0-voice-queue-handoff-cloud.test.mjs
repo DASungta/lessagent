@@ -5,6 +5,7 @@ import { cloudUrl } from './load-cloud.mjs';
 import {
   compile,
   composerUrl,
+  coreUrl,
   data,
   linkedThreadUrl,
   markdownUrl,
@@ -21,6 +22,11 @@ const TI = await import(threadItemsUrl);
 const Composer = await import(composerUrl);
 const cloud = await import(cloudUrl);
 const wireUrl = new URL('../entry/src/main/ets/protocol/Wire.ts', import.meta.url).href;
+const environmentUrl = data(compile(
+  (await readFile(new URL('../entry/src/main/ets/protocol/Environment.ts', import.meta.url), 'utf8'))
+    .replace("'./Core'", JSON.stringify(coreUrl))
+    .replace("'./Wire'", JSON.stringify(wireUrl))
+));
 
 // ---------------------------------------------------------------------------
 // 1. P0-11: Voice #60867 — whole-draft selection appends instead of overwriting
@@ -417,6 +423,7 @@ test('P0-08 Projects.ts: parses ThreadHandoff, ThreadLinkOrigin (adopted), hando
       acceptedAt: '2026-12-20T10:00:00.000Z'
     }),
     {
+      handoffId: 'h-1',
       status: 'pending',
       targetEnvironmentId: 'env-mac',
       targetEnvironmentLabel: 'Mac Studio',
@@ -435,6 +442,7 @@ test('P0-08 Projects.ts: parses ThreadHandoff, ThreadLinkOrigin (adopted), hando
       label: 'Mac Studio'
     }),
     {
+      handoffId: 'h-2',
       status: 'departing',
       targetEnvironmentId: 'env-mac',
       targetEnvironmentLabel: 'Mac Studio',
@@ -454,6 +462,7 @@ test('P0-08 Projects.ts: parses ThreadHandoff, ThreadLinkOrigin (adopted), hando
       threadId: 'thread:import:99'
     }),
     {
+      handoffId: 'h-3',
       status: 'departed',
       targetEnvironmentId: 'env-mac',
       targetEnvironmentLabel: 'Mac Studio',
@@ -473,6 +482,7 @@ test('P0-08 Projects.ts: parses ThreadHandoff, ThreadLinkOrigin (adopted), hando
       lastError: 'Peer connection refused'
     }),
     {
+      handoffId: 'h-4',
       status: 'failed',
       targetEnvironmentId: 'env-mac',
       targetEnvironmentLabel: 'Mac Studio',
@@ -495,6 +505,7 @@ test('P0-08 Projects.ts: parses ThreadHandoff, ThreadLinkOrigin (adopted), hando
       updatedAt: '2026-12-20T10:01:00.000Z'
     }),
     {
+      handoffId: '',
       status: 'departed',
       targetEnvironmentId: 'env-2',
       targetEnvironmentLabel: 'Linux Box',
@@ -887,6 +898,7 @@ async function createRealCloudStack(options = {}) {
   const registry = {
     directory: { entries },
     clients: new Map(),
+    invalidateCloudPairing() {},
     async initialize() {},
     async setCloudAccount(accountId) { activeAccount = accountId; },
     async removeCloudAccount(accountId) {
@@ -972,7 +984,7 @@ async function createRealCloudStack(options = {}) {
     .replace("import { url, util } from '@kit.ArkTS';", `const { url, util } = globalThis[${JSON.stringify(mgrKey)}];`)
     .replace("from '../protocol/Cloud';", 'from ' + JSON.stringify(cloudUrl) + ';')
     .replace("from '../protocol/RelayHostRequests';", 'from ' + JSON.stringify(relayHostRequestsUrl) + ';')
-    .replace("import { EnvironmentEntry } from '../protocol/Environment';", '')
+    .replace("from '../protocol/Environment';", 'from ' + JSON.stringify(environmentUrl) + ';')
     .replace("from '../protocol/PowerPolicy';", 'from ' + JSON.stringify(powerPolicyUrl) + ';')
     .replace("import { environments } from './EnvironmentRegistry';", `const { environments } = globalThis[${JSON.stringify(mgrKey)}];`)
     .replace(

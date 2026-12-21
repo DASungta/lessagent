@@ -35,6 +35,8 @@ export struct McpToolsPanel {
   @Prop canWriteSettings: boolean = true;
   /** Gate for per-thread MCP server & skill toggle switches (`orchestration:operate`). */
   @Prop canOperate: boolean = false;
+  /** Whether an active thread context is bound for per-thread tool override toggles. */
+  @Prop hasActiveThread: boolean = true;
 
   onRefresh: () => Promise<void> = async () => {};
   onSignIn: (server: string, projectId?: string) => Promise<void> = async () => {};
@@ -103,15 +105,29 @@ export struct McpToolsPanel {
     });
   }
 
+  private canToggleThreadTools(): boolean {
+    return this.canOperate && this.hasActiveThread;
+  }
+
+  private threadToolsFootnote(): string {
+    if (this.canToggleThreadTools()) {
+      return '切换当前会话启用的 MCP 服务，变更将在下一轮生效。';
+    }
+    if (!this.hasActiveThread) {
+      return '当前未打开具体会话，请先进入一个会话后再修改会话级工具开关。';
+    }
+    return '当前凭据缺少操作权限（orchestration:operate），无法修改会话工具开关。';
+  }
+
   private handleToggleMcpServer(name: string, enabled: boolean): void {
-    if (!this.canOperate) return;
+    if (!this.canToggleThreadTools()) return;
     void this.runAction('toggle-mcp:' + name, async () => {
       await this.onToggleMcpServer(name, enabled);
     });
   }
 
   private handleToggleSkill(name: string, enabled: boolean): void {
-    if (!this.canOperate) return;
+    if (!this.canToggleThreadTools()) return;
     void this.runAction('toggle-skill:' + name, async () => {
       await this.onToggleSkill(name, enabled);
     });
@@ -522,9 +538,7 @@ export struct McpToolsPanel {
 
           GroupCard({
             title: '会话 MCP 服务',
-            footnote: this.canOperate
-              ? '切换当前会话启用的 MCP 服务，变更将在下一轮生效。'
-              : '当前凭据缺少操作权限，无法修改会话工具开关。'
+            footnote: this.threadToolsFootnote()
           }) {
             if (this.toolMcpServers().length === 0) {
               Text('暂无可切换的 MCP 服务')
@@ -542,7 +556,7 @@ export struct McpToolsPanel {
                     subtitle: this.toolServerSubtitle(server),
                     kind: 'switch',
                     checked: server.enabled,
-                    disabled: !this.canOperate || this.anyBusy(),
+                    disabled: !this.canToggleThreadTools() || this.anyBusy(),
                     isFirst: index === 0,
                     onToggle: (on: boolean) => { this.handleToggleMcpServer(server.name, on); }
                   })
@@ -569,7 +583,7 @@ export struct McpToolsPanel {
                     subtitle: this.toolSkillSubtitle(skill),
                     kind: 'switch',
                     checked: skill.enabled,
-                    disabled: !this.canOperate || this.anyBusy(),
+                    disabled: !this.canToggleThreadTools() || this.anyBusy(),
                     isFirst: index === 0,
                     onToggle: (on: boolean) => { this.handleToggleSkill(skill.name, on); }
                   })

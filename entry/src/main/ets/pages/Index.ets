@@ -255,11 +255,17 @@ import { LinkedThreadPanel } from '../components/LinkedThreadPanel';
 import { RelayHostRequestView } from '../protocol/RelayHostRequests';
 import {
   DirectEndpointCandidate,
-  missingWorkspacePath,
+  extractThreadMissingWorkspacePath,
+  planHandoffDraftTransfer,
   ThreadHandoffProjectChoice
 } from '../protocol/ThreadHandoff';
 import { HandoffRequestCard, WorkspaceRecoveryBanner } from '../components/HandoffRequestCard';
-import { detectSecretPasteKind } from '../protocol/PastedSecrets';
+import {
+  detectSecretPasteKind,
+  secretPasteScopeKey,
+  secretPasteScopeMatches,
+  SecretPasteScopeSnapshot
+} from '../protocol/PastedSecrets';
 import { SecretPasteSheet } from '../components/SecretPasteSheet';
 import {
   parseSideThreadOpenTarget,
@@ -387,6 +393,11 @@ interface WorkflowBadgeCandidate {
   seq: number;
   lastAt: number;
   count: number;
+}
+
+interface SecretPastePin {
+  owner: T3Client;
+  scope: SecretPasteScopeSnapshot;
 }
 
 @Entry
@@ -525,6 +536,7 @@ struct Index {
   private mcpGatewaySignInServer: string = '';
   private mcpGatewaySignInProjectId: string = '';
   private secretPasteDetectedKind: string = '';
+  private secretPastePin: SecretPastePin | undefined = undefined;
   @State mcpAppEntries: McpAppEntry[] = [];
   @State fullscreenMcpApp: McpAppEntry | undefined = undefined;
   @State localFavorites: ModelFavoriteEntry[] = [];
@@ -959,7 +971,9 @@ struct Index {
       this.threadTerminalEnabled = client.ready && !this.draftMode && !!client.threadCwd() && client.canScope('terminal:read') !== false;
       this.settingsWriteAllowed = client.ready ? client.canScope('settings:write') : false;
       this.scheduledConnectionKey = this.selectedLocalId + ':' + client.generationValue() + ':' +
-        String(client.ready) + ':' + String(client.canScope('orchestration:operate') !== false);
+        String(client.ready) + ':' + String(client.canScope('orchestration:operate') === true) + ':' +
+        String(client.canScope('providers:manage') === true);
+      this.invalidateSecretPasteIfStale();
       const currentThreadKey = this.selectedLocalId + ':' + this.threadId;
       const keepRenderedOnSync = !this.draftMode && this.renderedThreadKey === currentThreadKey &&
         (!client.thread || (client.thread.threadId === this.threadId && client.thread.cursor < 0));
@@ -1799,6 +1813,7 @@ struct Index {
       if (this.panel !== 'connection-new') this.address = registry.directory.entries.find((e: EnvironmentEntry) => e.localId === localId)?.base || '';
     }
     bindClient(next);
+    if (typeof this.invalidateSecretPasteIfStale === 'function') this.invalidateSecretPasteIfStale();
     let picker = this.pickers.get(localId);
     if (!picker || !picker.belongsTo(client)) {
       picker = new AttachmentPicker(client, (uploaded: Attachment, bytes: ArrayBuffer) => {
@@ -3924,6 +3939,7 @@ struct Index {
     this.workflowReturnPage = 'workflows';
     this.activeDraftId = existing?.draftId || util.generateRandomUUID();
     this.draftMode = true; this.projectId = projectId; this.threadId = ''; this.modelIndex = 0;
+    if (typeof this.invalidateSecretPasteIfStale === 'function') this.invalidateSecretPasteIfStale();
     this.draftModelCustomized = existing?.modelCustomized === true;
     client.draftScope = 'draft:' + this.activeDraftId;
     this.picker.clear(); this.canRetryAttachment = false; this.attachmentName = ''; client.attachments = []; client.attachment = undefined;
@@ -5418,19 +5434,147 @@ struct Index {
     return this.currentThreadView()?.handoff;
   }
 
+  private currentSecretPasteScope(): SecretPasteScopeSnapshot {
+    // Touch existing reactive @State fields so ArkUI recomputes scopeKey on env/conn/permission/thread changes.
+    const _connKey = this.scheduledConnectionKey;
+    const _ready = this.ready;
+    if (!_ready || _connKey.length < 0 || this.draftMode || !client.ready || !this.threadId) {
+      return { localId: '', environmentId: '', generation: -1, threadId: '' };
+    }
+    return {
+      localId: this.selectedLocalId,
+      environmentId: client.currentEnvironmentId(),
+      generation: client.generationValue(),
+      threadId: this.threadId
+    };
+  }
+
+  private isSecretPastePinValid(pin: SecretPastePin | undefined, requestedThreadId?: string): boolean {
+    if (pin === undefined) return false;
+    if (pin.owner !== client || !client.ready || this.draftMode) return false;
+    const currentScope = this.currentSecretPasteScope();
+    if (!secretPasteScopeMatches(pin.scope, currentScope)) return false;
+    if (requestedThreadId !== undefined && requestedThreadId.trim() !== pin.scope.threadId) return false;
+    return true;
+  }
+
+  private clearSecretPasteState(): void {
+    this.secretPastePin = undefined;
+    this.secretPasteDetectedKind = '';
+    if (this.panel === 'secret-paste') {
+      this.panelOpen = false;
+    }
+  }
+
+  private invalidateSecretPasteIfStale(): void {
+    if (this.panel === 'secret-paste' && this.panelOpen && !this.isSecretPastePinValid(this.secretPastePin)) {
+      this.clearSecretPasteState();
+    }
+  }
+
+  private openSecretPasteSheet(detectedKind: string): void {
+    if (this.draftMode || !this.ready || !this.threadId || !client.canStorePastedSecrets()) {
+      this.status = '当前连接未就绪或缺少保存密钥的操作权限';
+      return;
+    }
+    const scope = this.currentSecretPasteScope();
+    if (!scope.localId || !scope.environmentId || !scope.threadId) {
+      this.status = '当前会话身份未就绪，无法打开安全密钥存储';
+      return;
+    }
+    this.secretPastePin = { owner: client, scope };
+    this.secretPasteDetectedKind = detectedKind;
+    this.openPanel('secret-paste');
+  }
+
+  private activeSettingsProjectId(): string {
+    if (!this.draftMode && this.threadId) {
+      if (client.thread && client.thread.threadId === this.threadId &&
+        typeof client.thread.details.projectId === 'string' &&
+        (client.thread.details.projectId as string).trim().length > 0) {
+        return (client.thread.details.projectId as string).trim();
+      }
+      const view = this.currentThreadView();
+      if (view && view.projectId.trim().length > 0) return view.projectId.trim();
+    }
+    return this.projectId.trim();
+  }
+
+  private activeSettingsProjectLabel(): string {
+    const pid = this.activeSettingsProjectId();
+    if (!pid) return '';
+    const direct = this.projects.find((p: ProjectView) => p.id === pid);
+    if (direct && direct.label) return direct.label;
+    const scoped = this.scopedProjects.find((p: ScopedProject) => p.localId === this.selectedLocalId && p.id === pid);
+    return scoped ? scoped.label : '';
+  }
+
   private openHandoffTarget(handoff: ThreadHandoffView): void {
     if (!handoff.targetThreadId) return;
+    const transferPlan = planHandoffDraftTransfer(handoff.status, this.prompt, this.attachments.length);
     const currentEnvId = client.currentEnvironmentId();
-    if (!handoff.targetEnvironmentId || handoff.targetEnvironmentId === currentEnvId) {
+    const targetEnvId = handoff.targetEnvironmentId;
+    const targetLocalEntry = targetEnvId && targetEnvId !== currentEnvId
+      ? this.registry().directory.entries.find((e: EnvironmentEntry) =>
+        !e.deleting && e.enabled && e.environmentId === targetEnvId && this.registry().entryVisible(e))
+      : undefined;
+    const targetLocalId = !targetEnvId || targetEnvId === currentEnvId
+      ? this.selectedLocalId
+      : (targetLocalEntry ? targetLocalEntry.localId : '');
+    if (transferPlan.preserveDraftText && targetLocalId) {
+      const targetDraftKey = targetLocalId + ':' + handoff.targetThreadId;
+      const existingTargetDraft = this.textDrafts.get(targetDraftKey) || '';
+      if (!existingTargetDraft.trim()) {
+        this.textDrafts.set(targetDraftKey, transferPlan.keepText);
+      }
+    }
+    if (transferPlan.needsTargetReupload) {
+      this.status = transferPlan.preserveDraftText
+        ? ('已保留未发送草稿文本；原会话的 ' + String(transferPlan.attachmentCount) + ' 个附件不会随迁移传输，请在目标会话重新上传')
+        : ('原会话的 ' + String(transferPlan.attachmentCount) + ' 个未发送附件不会随迁移传输，请在目标会话重新上传');
+    } else if (transferPlan.preserveDraftText) {
+      this.status = '已保留未发送草稿文本';
+    }
+    if (!targetEnvId || targetEnvId === currentEnvId) {
       void this.watch(handoff.targetThreadId);
+    } else if (targetLocalEntry && this.registry().clients.get(targetLocalEntry.localId)?.ready) {
+      void this.registry().select(targetLocalEntry.localId).then(() => {
+        this.bindEnvironment();
+        void this.watch(handoff.targetThreadId);
+      }).catch(() => {
+        void this.openSideThread('linked', handoff.targetThreadId, handoff.targetEnvironmentId, handoff.targetEnvironmentLabel);
+      });
     } else {
       void this.openSideThread('linked', handoff.targetThreadId, handoff.targetEnvironmentId, handoff.targetEnvironmentLabel);
     }
   }
 
+  private async cancelActiveThreadHandoff(handoff: ThreadHandoffView): Promise<void> {
+    if (this.draftMode || !this.threadId || this.busy) return;
+    const owner = client;
+    const ownerGen = owner.generationValue();
+    const pinnedLocalId = this.selectedLocalId;
+    const pinnedThreadId = this.threadId;
+    const handoffId = handoff.handoffId.trim();
+    const wasFailed = handoff.status === 'failed';
+    this.busy = true;
+    try {
+      await owner.threadHandoffCancel(pinnedThreadId, undefined, handoffId || undefined);
+      if (owner === client && ownerGen === client.generationValue() &&
+        this.selectedLocalId === pinnedLocalId && this.threadId === pinnedThreadId) {
+        this.status = wasFailed ? '已清除会话迁移失败状态' : '已取消会话迁移，保留在当前环境';
+      }
+    } catch (error) {
+      this.status = (error as Error).message || '取消会话迁移失败';
+    } finally {
+      this.busy = false;
+    }
+  }
+
   private currentPendingHandoffRequests(): HandoffRequestView[] {
-    // Touch reactive @State `this.actions` so ArkUI tracks thread updates without extra root @State.
-    if (this.actions.length < 0 || this.draftMode || !client.thread || client.thread.threadId !== this.threadId) {
+    // Touch existing reactive @State fields so ArkUI tracks thread/connection updates without extra root @State.
+    if (this.actions.length < 0 || this.threads.length < 0 || this.scheduledConnectionKey.length < 0 ||
+      this.draftMode || !client.thread || client.thread.threadId !== this.threadId) {
       return [];
     }
     return extractHandoffRequests(client.thread.items).filter(
@@ -5439,23 +5583,11 @@ struct Index {
   }
 
   private currentMissingWorkspacePath(): string {
-    if (this.actions.length < 0 || this.draftMode || !client.thread || client.thread.threadId !== this.threadId) {
+    if (this.actions.length < 0 || this.threads.length < 0 || this.scheduledConnectionKey.length < 0 ||
+      this.draftMode || !client.thread || client.thread.threadId !== this.threadId) {
       return '';
     }
-    const details = client.thread.details;
-    let lastError = '';
-    const runtime = details.runtime;
-    if (runtime !== undefined && runtime !== null && typeof runtime === 'object' && !Array.isArray(runtime)) {
-      const runtimeRow = runtime as Record<string, Object>;
-      if (typeof runtimeRow.lastError === 'string') {
-        lastError = runtimeRow.lastError as string;
-      }
-    }
-    if (!lastError && typeof details.lastError === 'string') {
-      lastError = details.lastError as string;
-    }
-    const found = missingWorkspacePath(lastError);
-    return found !== undefined && found.trim().length > 0 ? found : '';
+    return extractThreadMissingWorkspacePath(client.thread, client.threadCwd());
   }
 
   private currentWorkspaceProjectChoices(): ThreadHandoffProjectChoice[] {
@@ -5592,6 +5724,7 @@ struct Index {
       if (this.panel === 'mcp-app') this.panelOpen = false;
     }
     this.threadId = id;
+    if (typeof this.invalidateSecretPasteIfStale === 'function') this.invalidateSecretPasteIfStale();
     this.prompt = this.textDrafts.get(this.draftKey()) || '';
     this.draftContext = (this.contextDrafts.get(this.draftKey()) || []).slice();
     this.page = 'chat'; this.showTools = false; this.panelOpen = false;
@@ -5971,8 +6104,13 @@ struct Index {
     items.push({ value: '粘贴结构化上下文', action: () => { this.openPanel('paste-context'); } });
     if (!draftMode && this.ready && client.canStorePastedSecrets()) {
       items.push({ value: '安全粘贴密钥', action: () => {
-        this.secretPasteDetectedKind = '';
-        this.openPanel('secret-paste');
+        this.openSecretPasteSheet('');
+      } });
+    }
+    if (!draftMode && this.ready && this.threadId) {
+      items.push({ value: '会话工具与 MCP', action: () => {
+        this.settingsSection = 'tools';
+        this.page = 'settings';
       } });
     }
     if (!draftMode) {
@@ -7452,6 +7590,15 @@ struct Index {
         if (this.panel === 'snooze') this.snoozeThread = undefined;
         if (this.panel === 'rename') this.renameThread = undefined;
         if (this.panel === 'mcp-app') this.fullscreenMcpApp = undefined;
+        if (this.panel === 'secret-paste') {
+          this.secretPastePin = undefined;
+          this.secretPasteDetectedKind = '';
+        }
+        if (this.panel === 'mcp-sign-in') {
+          this.activeMcpSignIn = undefined;
+          this.mcpGatewaySignInServer = '';
+          this.mcpGatewaySignInProjectId = '';
+        }
         this.panelOpen = false;
       }
       return true;
@@ -10538,7 +10685,7 @@ struct Index {
         target: this.activeMcpSignIn,
         gatewayServer: this.mcpGatewaySignInServer,
         gatewayProjectId: this.mcpGatewaySignInProjectId,
-        canDismiss: client.canScope('providers:manage') !== false && client.canScope('settings:write') !== false,
+        canDismiss: this.ready && client.canScope('providers:manage') === true && client.canScope('settings:write') === true,
         onOpenExternalUrl: (url: string) => this.openExternalUrl(url),
         onSignedIn: (server: string, signedInAt: string) => {
           const targetThreadId = this.activeMcpSignIn?.threadId || (client.thread ? client.thread.threadId : '');
@@ -10566,30 +10713,53 @@ struct Index {
       })
     } else if (this.panel === 'secret-paste') {
       SecretPasteSheet({
-        threadId: this.threadId,
-        canStoreValue: client.canStorePastedSecrets(),
-        canUseReferences: client.canUsePastedSecretReferences(),
+        threadId: this.secretPastePin !== undefined ? this.secretPastePin.scope.threadId : this.threadId,
+        scopeKey: secretPasteScopeKey(this.currentSecretPasteScope()),
+        canStoreValue: this.isSecretPastePinValid(this.secretPastePin) && client.canStorePastedSecrets(),
+        canUseReferences: this.isSecretPastePinValid(this.secretPastePin) && client.canUsePastedSecretReferences(),
         secretProviders: client.configuredSecretProviders(),
         detectedKind: this.secretPasteDetectedKind,
         onStoreValue: async (tid: string, val: string): Promise<string> => {
-          const res = await client.storePastedSecretValue(tid, val);
+          const pin = this.secretPastePin;
+          if (!this.isSecretPastePinValid(pin, tid)) {
+            this.clearSecretPasteState();
+            throw new Error('当前环境、连接或会话已变更，已取消密钥发送');
+          }
+          const pinned = pin as SecretPastePin;
+          const res = await pinned.owner.storePastedSecretValue(pinned.scope.threadId, val);
+          if (!this.isSecretPastePinValid(pinned, tid)) {
+            this.clearSecretPasteState();
+            throw new Error('保存返回时环境或会话已变更，未插入引用');
+          }
           return res.file;
         },
         onStoreReference: async (tid: string, provider: string, ref: string): Promise<string> => {
-          const res = await client.storePastedSecretReference(tid, provider, ref);
+          const pin = this.secretPastePin;
+          if (!this.isSecretPastePinValid(pin, tid)) {
+            this.clearSecretPasteState();
+            throw new Error('当前环境、连接或会话已变更，已取消密钥发送');
+          }
+          const pinned = pin as SecretPastePin;
+          const res = await pinned.owner.storePastedSecretReference(pinned.scope.threadId, provider, ref);
+          if (!this.isSecretPastePinValid(pinned, tid)) {
+            this.clearSecretPasteState();
+            throw new Error('保存返回时环境或会话已变更，未插入引用');
+          }
           return res.file;
         },
         onInserted: (_filePath: string, promptSnippet: string) => {
+          if (!this.isSecretPastePinValid(this.secretPastePin)) {
+            this.clearSecretPasteState();
+            return;
+          }
           const prefix = this.prompt.length > 0 && !this.prompt.endsWith('\n') ? '\n' : '';
           this.prompt = this.prompt + prefix + promptSnippet;
           this.scheduleDraftSave();
-          this.secretPasteDetectedKind = '';
-          this.panelOpen = false;
+          this.clearSecretPasteState();
           this.status = '密钥已安全保存为受保护文件并插入引用';
         },
         onClose: () => {
-          this.secretPasteDetectedKind = '';
-          this.panelOpen = false;
+          this.clearSecretPasteState();
         }
       })
     } else if (this.panel === 'mcp-app' && this.fullscreenMcpApp) {
@@ -11507,25 +11677,54 @@ struct Index {
         ListItem() {
           HandoffRequestCard({
             item: req,
-            canOperate: this.canOperateChat,
+            scopeKey: this.scheduledConnectionKey + ':' + this.threadId + ':' + req.id,
+            canOperate: this.canOperateChat && client.canScope('orchestration:operate') === true,
             onLoadOptions: async () => {
-              if (!this.threadId) return [];
-              const res = await client.threadHandoffOptions(this.threadId);
+              const owner = client;
+              const ownerGen = owner.generationValue();
+              const pinnedLocalId = this.selectedLocalId;
+              const pinnedThreadId = this.threadId;
+              if (!pinnedThreadId || !owner.ready) return [];
+              const res = await owner.threadHandoffOptions(pinnedThreadId);
+              if (owner !== client || ownerGen !== client.generationValue() ||
+                this.selectedLocalId !== pinnedLocalId || this.threadId !== pinnedThreadId) {
+                return [];
+              }
               return res.options;
             },
             onApprove: async (turnItemId: string, environmentId: string, projectId: string) => {
-              if (!this.threadId) return;
-              await client.threadHandoffStart(this.threadId, environmentId, projectId || undefined, turnItemId);
-              this.status = '已同意会话迁移';
+              const owner = client;
+              const ownerGen = owner.generationValue();
+              const pinnedLocalId = this.selectedLocalId;
+              const pinnedThreadId = this.threadId;
+              if (!pinnedThreadId || turnItemId !== req.id || owner !== client ||
+                ownerGen !== client.generationValue() || this.selectedLocalId !== pinnedLocalId) {
+                throw new Error('会话状态已变更，请重新核对迁移请求');
+              }
+              await owner.threadHandoffStart(pinnedThreadId, environmentId, projectId || undefined, turnItemId);
+              if (owner === client && ownerGen === client.generationValue() &&
+                this.selectedLocalId === pinnedLocalId && this.threadId === pinnedThreadId) {
+                this.status = '已同意会话迁移';
+              }
             },
             onDecline: async (turnItemId: string) => {
-              if (!this.threadId) return;
-              await client.threadHandoffCancel(this.threadId, turnItemId);
-              this.status = '已拒绝会话迁移';
+              const owner = client;
+              const ownerGen = owner.generationValue();
+              const pinnedLocalId = this.selectedLocalId;
+              const pinnedThreadId = this.threadId;
+              if (!pinnedThreadId || turnItemId !== req.id || owner !== client ||
+                ownerGen !== client.generationValue() || this.selectedLocalId !== pinnedLocalId) {
+                throw new Error('会话状态已变更，请重新核对迁移请求');
+              }
+              await owner.threadHandoffCancel(pinnedThreadId, turnItemId);
+              if (owner === client && ownerGen === client.generationValue() &&
+                this.selectedLocalId === pinnedLocalId && this.threadId === pinnedThreadId) {
+                this.status = '已拒绝会话迁移';
+              }
             }
           })
         }
-      }, (req: HandoffRequestView) => this.selectedLocalId + ':handoff:' + req.id + ':' + req.status + ':' + req.failure)
+      }, (req: HandoffRequestView) => this.selectedLocalId + ':' + this.threadId + ':handoff:' + req.id + ':' + req.status + ':' + req.failure)
       if (this.currentMissingWorkspacePath().length > 0 || this.canAdoptCurrentThread()) {
         ListItem() {
           WorkspaceRecoveryBanner({
@@ -11533,26 +11732,42 @@ struct Index {
             projectChoices: this.currentWorkspaceProjectChoices(),
             originLabel: this.currentThreadOriginLabel(),
             canAdopt: this.canAdoptCurrentThread(),
-            canOperate: this.canOperateChat,
+            canOperate: this.canOperateChat && client.canScope('orchestration:operate') === true,
             onMoveToProject: async (projectId: string) => {
-              if (!this.threadId) return;
-              await client.moveThreadWorkspace(this.threadId, { type: 'project', projectId });
-              this.status = '已迁移会话至目标项目';
+              const owner = client;
+              const pinnedThreadId = this.threadId;
+              if (!pinnedThreadId) return;
+              await owner.moveThreadWorkspace(pinnedThreadId, { type: 'project', projectId });
+              if (owner === client && this.threadId === pinnedThreadId) {
+                this.status = '已迁移会话至目标项目';
+              }
             },
             onMoveToScratch: async () => {
-              if (!this.threadId) return;
-              await client.moveThreadWorkspace(this.threadId, { type: 'scratch' });
-              this.status = '已迁移会话至临时工作区';
+              const owner = client;
+              const pinnedThreadId = this.threadId;
+              if (!pinnedThreadId) return;
+              await owner.moveThreadWorkspace(pinnedThreadId, { type: 'scratch' });
+              if (owner === client && this.threadId === pinnedThreadId) {
+                this.status = '已迁移会话至临时工作区';
+              }
             },
             onMoveToDirectory: async (path: string) => {
-              if (!this.threadId) return;
-              await client.moveThreadWorkspace(this.threadId, { type: 'directory', path });
-              this.status = '已迁移会话至指定目录';
+              const owner = client;
+              const pinnedThreadId = this.threadId;
+              if (!pinnedThreadId) return;
+              await owner.moveThreadWorkspace(pinnedThreadId, { type: 'directory', path });
+              if (owner === client && this.threadId === pinnedThreadId) {
+                this.status = '已迁移会话至指定目录';
+              }
             },
             onAdopt: async () => {
-              if (!this.threadId) return;
-              await client.threadHandoffAdopt(this.threadId);
-              this.status = '已转为当前环境的常规会话';
+              const owner = client;
+              const pinnedThreadId = this.threadId;
+              if (!pinnedThreadId) return;
+              await owner.threadHandoffAdopt(pinnedThreadId);
+              if (owner === client && this.threadId === pinnedThreadId) {
+                this.status = '已转为当前环境的常规会话';
+              }
             }
           })
         }
@@ -11571,9 +11786,11 @@ struct Index {
               kind: 'primary',
               compact: true,
               fill: true,
-              disabled: !this.ready || this.busy || this.unknown || client.canScope('providers:manage') === false,
+              disabled: !this.ready || this.busy || this.unknown || client.canScope('providers:manage') !== true,
               onTap: () => {
                 this.activeMcpSignIn = notice;
+                this.mcpGatewaySignInServer = '';
+                this.mcpGatewaySignInProjectId = '';
                 this.panel = 'mcp-sign-in';
                 this.panelOpen = true;
               }
@@ -11876,8 +12093,7 @@ struct Index {
               const detected = detectSecretPasteKind(this.prompt);
               this.prompt = '';
               this.scheduleDraftSave();
-              this.secretPasteDetectedKind = detected;
-              this.openPanel('secret-paste');
+              this.openSecretPasteSheet(detected);
             }
           })
         }
@@ -11887,25 +12103,70 @@ struct Index {
         .border({ width: { bottom: Sizes.hairline }, color: $r('app.color.warning_border') })
         .alignItems(VerticalAlign.Center)
       }
-      if (!this.draftMode && (this.currentThreadReadOnlyReason() !== '' ||
-        (this.currentThreadHandoff()?.status === 'failed' && !!this.currentThreadHandoff()?.failure))) {
+      if (!this.draftMode && (this.currentThreadReadOnlyReason() !== '' || this.currentThreadHandoff() !== undefined)) {
         Column({ space: Space.xxs }) {
-          Text(this.currentThreadReadOnlyReason() ||
-            ('会话迁移失败：' + (this.currentThreadHandoff()?.failure || '')))
-            .fontSize(FontSize.caption).lineHeight(LineHeight.caption)
-            .fontColor(this.currentThreadHandoff()?.status === 'failed' ? $r('app.color.danger') : $r('app.color.muted'))
-            .width('100%')
-          if (this.currentThreadHandoff()?.targetThreadId) {
-            AppButton({
-              label: '前往目标会话',
-              kind: 'secondary',
-              compact: true,
-              onTap: () => {
-                const handoff = this.currentThreadHandoff();
-                if (handoff) this.openHandoffTarget(handoff);
-              }
-            })
+          if (this.currentThreadHandoff()?.status === 'pending') {
+            Text('本轮结束后将迁移至 ' + (this.currentThreadHandoff()?.targetEnvironmentLabel ||
+              this.currentThreadHandoff()?.targetEnvironmentId || '目标环境') + '；发送新消息或取消迁移可保留在此。')
+              .fontSize(FontSize.caption).lineHeight(LineHeight.caption)
+              .fontColor($r('app.color.ink'))
+              .width('100%')
+          } else if (this.currentThreadHandoff()?.status === 'failed') {
+            Text('会话迁移失败' + (this.currentThreadHandoff()?.failure ? ('：' + this.currentThreadHandoff()?.failure) : ''))
+              .fontSize(FontSize.caption).lineHeight(LineHeight.caption)
+              .fontColor($r('app.color.danger'))
+              .width('100%')
+          } else {
+            Text(this.currentThreadReadOnlyReason())
+              .fontSize(FontSize.caption).lineHeight(LineHeight.caption)
+              .fontColor($r('app.color.muted'))
+              .width('100%')
           }
+          if (this.currentThreadHandoff()?.status === 'departed' &&
+            planHandoffDraftTransfer('departed', this.prompt, this.attachments.length).needsTargetReupload) {
+            Text('当前有 ' + String(this.attachments.length) + ' 个未发送附件不会随迁移传输，前往目标会话后需重新上传；未发送草稿文本将保留。')
+              .fontSize(FontSize.caption).lineHeight(LineHeight.caption)
+              .fontColor($r('app.color.warning'))
+              .width('100%')
+          }
+          Row({ space: Space.xs }) {
+            if (this.currentThreadHandoff()?.status === 'pending') {
+              AppButton({
+                label: '取消迁移',
+                kind: 'secondary',
+                compact: true,
+                disabled: this.busy || !this.canOperateChat || client.canScope('orchestration:operate') !== true,
+                onTap: () => {
+                  const handoff = this.currentThreadHandoff();
+                  if (handoff) void this.cancelActiveThreadHandoff(handoff);
+                }
+              })
+            }
+            if (this.currentThreadHandoff()?.status === 'failed') {
+              AppButton({
+                label: '清除失败状态',
+                kind: 'secondary',
+                compact: true,
+                disabled: this.busy || !this.canOperateChat || client.canScope('orchestration:operate') !== true,
+                onTap: () => {
+                  const handoff = this.currentThreadHandoff();
+                  if (handoff) void this.cancelActiveThreadHandoff(handoff);
+                }
+              })
+            }
+            if (this.currentThreadHandoff()?.targetThreadId) {
+              AppButton({
+                label: '前往目标会话',
+                kind: 'secondary',
+                compact: true,
+                onTap: () => {
+                  const handoff = this.currentThreadHandoff();
+                  if (handoff) this.openHandoffTarget(handoff);
+                }
+              })
+            }
+          }
+          .width('100%')
         }
         .width('100%')
         .padding({ left: Space.sm, right: Space.sm, top: Space.xs, bottom: Space.xs })
@@ -12886,6 +13147,9 @@ struct Index {
       connection: client,
       connectionReady: this.ready,
       activeLocalId: this.selectedLocalId,
+      activeThreadId: this.draftMode ? '' : this.threadId,
+      activeProjectId: this.activeSettingsProjectId(),
+      activeProjectLabel: this.activeSettingsProjectLabel(),
       scheduledConnectionKey: this.scheduledConnectionKey,
       settingsWriteAllowed: this.settingsWriteAllowed,
       voiceEnvSignature: this.voiceEnvSignature,
@@ -13242,6 +13506,9 @@ struct Index {
               } else if (this.page === 'settings') {
                 SettingsPanel({ environments: this.environmentEntries, projects: this.scopedProjects, connection: client, connectionReady: this.ready,
                   activeLocalId: this.selectedLocalId,
+                  activeThreadId: this.draftMode ? '' : this.threadId,
+                  activeProjectId: this.activeSettingsProjectId(),
+                  activeProjectLabel: this.activeSettingsProjectLabel(),
                   scheduledConnectionKey: this.scheduledConnectionKey,
                   settingsWriteAllowed: this.settingsWriteAllowed,
                   voiceEnvSignature: this.voiceEnvSignature,

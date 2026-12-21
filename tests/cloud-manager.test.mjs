@@ -2,8 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { cloudUrl } from './load-cloud.mjs';
-import { compile, data } from './load-core.mjs';
+import { compile, data, coreUrl } from './load-core.mjs';
 const cloud = await import(cloudUrl);
+const wireUrl = data(compile(await readFile(new URL('../entry/src/main/ets/protocol/Wire.ts', import.meta.url), 'utf8')));
+const environmentUrl = data(compile(
+  (await readFile(new URL('../entry/src/main/ets/protocol/Environment.ts', import.meta.url), 'utf8'))
+    .replace("'./Core'", JSON.stringify(coreUrl))
+    .replace("'./Wire'", JSON.stringify(wireUrl))
+));
 const powerPolicyUrl = data(compile(await readFile(new URL('../entry/src/main/ets/protocol/PowerPolicy.ts', import.meta.url), 'utf8')));
 
 const officialKey = 'pk_live_Y2xlcmsudDMuY29kZXMk';
@@ -33,6 +39,7 @@ async function loadManager(options = {}) {
   const registry = {
     directory: { entries },
     clients: new Map(),
+    invalidateCloudPairing() {},
     async initialize() {},
     async setCloudAccount(accountId, factory) {
       activeAccount = accountId;
@@ -170,7 +177,7 @@ async function loadManager(options = {}) {
     .replace("import { fileIo } from '@kit.CoreFileKit';", 'const { fileIo } = globalThis.__cloudMgr;')
     .replace("import { url, util } from '@kit.ArkTS';", 'const { url, util } = globalThis.__cloudMgr;')
     .replace("from '../protocol/Cloud';", 'from ' + JSON.stringify(cloudUrl) + ';')
-    .replace("import { EnvironmentEntry } from '../protocol/Environment';", '')
+    .replace("from '../protocol/Environment';", 'from ' + JSON.stringify(environmentUrl) + ';')
     .replace("from '../protocol/PowerPolicy';", 'from ' + JSON.stringify(powerPolicyUrl) + ';')
     .replace("import { environments } from './EnvironmentRegistry';", 'const { environments } = globalThis.__cloudMgr;')
     .replace("import { CloudEnvironmentTokenStore, RelayTokenStore } from '../storage/CloudStores';",

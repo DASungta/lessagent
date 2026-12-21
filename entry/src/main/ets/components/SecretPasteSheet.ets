@@ -17,6 +17,7 @@ import { TopBar } from './ui/TopBar';
 @Component
 export struct SecretPasteSheet {
   @Prop threadId: string = '';
+  @Prop @Watch('onScopeKeyChanged') scopeKey: string = '';
   @Prop canStoreValue: boolean = true;
   @Prop @Watch('onCanUseReferencesChanged') canUseReferences: boolean = false;
   @Prop secretProviders: string[] = [];
@@ -37,9 +38,11 @@ export struct SecretPasteSheet {
   @State busy: boolean = false;
   @State error: string = '';
   private alive: boolean = false;
+  private initialScopeKey: string = '';
 
   aboutToAppear(): void {
     this.alive = true;
+    this.initialScopeKey = this.scopeKey;
     if (!this.canUseReferences) {
       this.referenceMode = false;
     }
@@ -57,6 +60,19 @@ export struct SecretPasteSheet {
     this.secretValue = '';
     this.secretVisible = false;
     this.referencePath = '';
+  }
+
+  private isScopePinned(): boolean {
+    if (this.initialScopeKey.length === 0) return true;
+    return this.scopeKey.length > 0 && this.scopeKey === this.initialScopeKey;
+  }
+
+  private onScopeKeyChanged(): void {
+    if (this.initialScopeKey.length > 0 && this.scopeKey !== this.initialScopeKey) {
+      this.wipeSecrets();
+      this.error = '';
+      this.onClose();
+    }
   }
 
   private onForegroundChanged(): void {
@@ -97,7 +113,7 @@ export struct SecretPasteSheet {
   }
 
   private canSubmit(): boolean {
-    if (!this.canStoreValue || this.busy) return false;
+    if (!this.canStoreValue || this.busy || !this.isScopePinned()) return false;
     if (this.threadId.trim().length === 0) return false;
     if (this.isReferenceModeActive()) {
       return (
@@ -112,9 +128,17 @@ export struct SecretPasteSheet {
   }
 
   private async submit(): Promise<void> {
-    if (this.busy || !this.canSubmit()) return;
+    if (this.busy) return;
+    if (!this.isScopePinned()) {
+      this.wipeSecrets();
+      this.error = '';
+      this.onClose();
+      return;
+    }
+    if (!this.canSubmit()) return;
     this.error = '';
 
+    const submitScopeKey = this.scopeKey;
     const tid = this.threadId.trim();
     const useReference = this.isReferenceModeActive();
     let validatedValue = '';
@@ -153,11 +177,11 @@ export struct SecretPasteSheet {
       const promptSnippet = formatStoredSecretPromptReference(parsed.file);
       this.wipeSecrets();
       this.error = '';
-      if (!this.alive) return;
+      if (!this.alive || this.scopeKey !== submitScopeKey || !this.isScopePinned()) return;
       this.onInserted(parsed.file, promptSnippet);
     } catch (err) {
       validatedValue = '';
-      if (!this.alive) return;
+      if (!this.alive || this.scopeKey !== submitScopeKey || !this.isScopePinned()) return;
       this.error = safePastedSecretSubmitError(err as Object, useReference ? validatedProvider : undefined);
     } finally {
       validatedValue = '';

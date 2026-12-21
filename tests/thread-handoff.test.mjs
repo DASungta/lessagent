@@ -31,6 +31,7 @@ async function loadHandoffCardHarness() {
   const bannerLogic = 'export class ' + stripBuild(parts[2]);
 
   const combined =
+    `import { isSelectableHandoffOption, selectHandoffTargetOption } from ${JSON.stringify(threadHandoffUrl)};\n` +
     cardLogic
       .replace(/^\s*@(?:Prop|State)(?:\s+@Watch\([^)]*\))?\s+/gm, '  ')
       .replace(/\bprivate\s+/g, '') +

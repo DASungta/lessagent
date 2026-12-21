@@ -5,7 +5,7 @@ import { pruneIssueSavedViewsForRemovedEnvironment } from './WorkspacePrefs';
 import { SessionStore } from '../storage/SessionStore';
 import { EnvironmentStore, ProtectedEnvironmentAssets } from '../storage/EnvironmentStore';
 import { ShellCacheStore, ShellCacheStorage } from '../storage/ShellCacheStore';
-import { EnvironmentDirectory, EnvironmentEntry, EnvironmentAssets, RecoveryReference, DirectRoute, canRemoveRoute, environmentRoutes, environmentDirectory, migrateLegacy, savedSession, pullRequestRoutingAllowed } from '../protocol/Environment';
+import { EnvironmentDirectory, EnvironmentEntry, EnvironmentAssets, RecoveryReference, DirectRoute, ValueStore, canRemoveRoute, environmentRoutes, environmentDirectory, isConnectPairedRoute, migrateLegacy, routeMatchesConnectAccount, savedSession, pullRequestRoutingAllowed } from '../protocol/Environment';
 import { CachedShellEntry, RecoveryState, RecoveryStorage, SessionStorage, recoveryState, SavedSession } from '../protocol/Core';
 import { pairingTarget } from '../protocol/Pairing';
 import { NotificationEnvironmentCandidate, NotificationTarget, NOTIFICATION_TARGET_TTL_MS, resolveNotificationEnvironment } from '../protocol/LocalNotifications';
@@ -78,6 +78,7 @@ export class EnvironmentRegistry {
   clients: Map<string, T3Client> = new Map();
   assets: EnvironmentAssets;
   cloudAccountId: string = '';
+  private cloudSessionGeneration: number = 0;
   private cloudFactory: ((entry: EnvironmentEntry) => CloudTransport) | undefined = undefined;
   private legacySession: SessionStorage;
   private legacyRecovery: RecoveryStorage;
@@ -199,8 +200,19 @@ export class EnvironmentRegistry {
     this.cachedShells = next;
     try { await this.shellCache.saveAll(next); } catch (_) {}
   }
+  invalidateCloudPairing(): void {
+    this.cloudSessionGeneration += 1;
+  }
   entryVisible(entry: EnvironmentEntry): boolean {
-    return entry.kind !== 'cloud' || (!!this.cloudAccountId && entry.cloudAccountId === this.cloudAccountId);
+    if (entry.kind === 'cloud') {
+      return !!this.cloudAccountId && entry.cloudAccountId === this.cloudAccountId;
+    }
+    const routes = environmentRoutes(entry);
+    if (routes.length > 0 && routes.every((route: DirectRoute) => isConnectPairedRoute(route))) {
+      return !!this.cloudAccountId &&
+        routes.some((route: DirectRoute) => !route.pairedAccountId || route.pairedAccountId === this.cloudAccountId);
+    }
+    return true;
   }
   findEnvironment(environmentId: string): EnvironmentEntry | undefined {
     return this.directory.entries.find((entry: EnvironmentEntry) => entry.environmentId === environmentId && !entry.deleting);
@@ -209,12 +221,70 @@ export class EnvironmentRegistry {
     return this.directory.entries.find((entry: EnvironmentEntry) =>
       entry.environmentId === environmentId && entry.kind === kind && !entry.deleting);
   }
+  private async forceRemoveEntryLocked(localId: string, reason: string): Promise<void> {
+    const entry = this.directory.entries.find((e: EnvironmentEntry) => e.localId === localId);
+    if (!entry) return;
+    this.clients.get(localId)?.disconnect(reason, false, true);
+    if (!entry.deleting) {
+      const next = this.copy();
+      const target = next.entries.find((e: EnvironmentEntry) => e.localId === localId) as EnvironmentEntry;
+      target.enabled = false;
+      target.deleting = true;
+      await this.commit(next);
+    }
+    await this.finishRemoval(localId);
+  }
+  private async cleanupConnectPairedRoutesLocked(
+    activeAccountId: string,
+    active: boolean,
+    targetAccountId: string = ''
+  ): Promise<void> {
+    for (const entry of this.directory.entries.slice()) {
+      if (entry.deleting || entry.kind !== 'bearer') continue;
+      const routes = environmentRoutes(entry);
+      const removed: DirectRoute[] = [];
+      const kept: DirectRoute[] = [];
+      for (const route of routes) {
+        const shouldRemove = isConnectPairedRoute(route) && (
+          targetAccountId
+            ? routeMatchesConnectAccount(route, targetAccountId)
+            : (!active || !activeAccountId || !route.pairedAccountId || route.pairedAccountId !== activeAccountId)
+        );
+        if (shouldRemove) removed.push(route);
+        else kept.push(route);
+      }
+      if (removed.length === 0) continue;
+      if (kept.length === 0) {
+        await this.forceRemoveEntryLocked(entry.localId, 'T3 Connect 账号已退出');
+        continue;
+      }
+      const client = this.clients.get(entry.localId);
+      const removedBases = removed.map((route: DirectRoute) => route.base);
+      const removedRefs = removed.map((route: DirectRoute) => route.credentialRef);
+      for (const base of removedBases) {
+        this.routeHealth.clearRoute(entry.localId, base);
+      }
+      if (client && removedBases.includes(client.connectedBase)) {
+        client.disconnect('T3 Connect 配对路径已移除', false, false);
+      }
+      const next = this.copy();
+      const edited = next.entries.find((e: EnvironmentEntry) => e.localId === entry.localId) as EnvironmentEntry;
+      this.replaceRoutes(edited, kept);
+      edited.retiredCredentialRefs = (edited.retiredCredentialRefs || []).concat(removedRefs);
+      edited.prRouting = undefined;
+      await this.commit(next);
+      await this.finishRetiredCredentials(entry.localId);
+    }
+  }
   async setCloudAccount(accountId: string, factory: ((entry: EnvironmentEntry) => CloudTransport) | undefined): Promise<void> {
+    // Synchronously invalidate any in-flight Connect direct pairing BEFORE queuing behind `this.write()`.
+    this.cloudSessionGeneration += 1;
     await this.write(async () => {
       this.cloudAccountId = accountId;
       this.cloudFactory = factory;
+      const cloudActive = !!accountId && !!factory;
       for (const entry of this.directory.entries.filter((row: EnvironmentEntry) => row.kind === 'cloud')) {
-        const active = !!accountId && entry.cloudAccountId === accountId && !!factory;
+        const active = cloudActive && entry.cloudAccountId === accountId;
         const existing = this.clients.get(entry.localId);
         if (!active) {
           existing?.disconnect('T3 Connect 账号已退出', false, true);
@@ -229,6 +299,7 @@ export class EnvironmentRegistry {
           this.hydrateClientShellCache(entry, bound);
         }
       }
+      await this.cleanupConnectPairedRoutesLocked(accountId, cloudActive);
       const selected = this.directory.entries.find((entry: EnvironmentEntry) => entry.localId === this.directory.selectedLocalId);
       if (selected && !selected.deleting && this.entryVisible(selected)) return;
       const next = this.copy();
@@ -275,9 +346,19 @@ export class EnvironmentRegistry {
     });
   }
   async removeCloudAccount(accountId: string): Promise<void> {
+    this.cloudSessionGeneration += 1;
     const entries = this.directory.entries.filter((entry: EnvironmentEntry) =>
       entry.kind === 'cloud' && entry.cloudAccountId === accountId && !entry.deleting);
     for (const entry of entries) await this.remove(entry.localId);
+    await this.write(async () => {
+      await this.cleanupConnectPairedRoutesLocked(this.cloudAccountId, !!this.cloudAccountId && !!this.cloudFactory, accountId);
+      const selected = this.directory.entries.find((entry: EnvironmentEntry) => entry.localId === this.directory.selectedLocalId);
+      if (!selected || selected.deleting || !this.entryVisible(selected)) {
+        const next = this.copy();
+        next.selectedLocalId = next.entries.find((entry: EnvironmentEntry) => !entry.deleting && this.entryVisible(entry))?.localId || '';
+        await this.commit(next);
+      }
+    });
   }
   private bind(entry: EnvironmentEntry): T3Client {
     const client = new T3Client();
@@ -488,7 +569,16 @@ export class EnvironmentRegistry {
     if (!routes.length) throw new Error('环境至少需要一条连接路径');
     const anchor = entry.recoveryBase || entry.base;
     entry.base = routes[0].base; entry.credentialRef = routes[0].credentialRef;
-    entry.alternateRoutes = routes.length > 1 ? routes.slice(1) : undefined;
+    entry.pairedOver = routes[0].pairedOver;
+    entry.pairedAccountId = routes[0].pairedAccountId;
+    entry.alternateRoutes = routes.length > 1
+      ? routes.slice(1).map((route: DirectRoute): DirectRoute => {
+        const copy: DirectRoute = { base: route.base, credentialRef: route.credentialRef };
+        if (route.pairedOver !== undefined) copy.pairedOver = route.pairedOver;
+        if (route.pairedAccountId !== undefined) copy.pairedAccountId = route.pairedAccountId;
+        return copy;
+      })
+      : undefined;
     entry.recoveryBase = anchor === entry.base ? undefined : anchor;
   }
   private insertRoute(routes: DirectRoute[], route: DirectRoute): DirectRoute[] {
@@ -534,7 +624,27 @@ export class EnvironmentRegistry {
     });
     if (!this.clients.get(localId)?.submitting) await this.reconnect(localId);
   }
+  private checkDirectRouteConflict(expectedEnvironmentId: string, normalizedTarget: string): void {
+    for (const entry of this.directory.entries) {
+      if (entry.deleting || entry.kind !== 'bearer') continue;
+      const existingRoute = environmentRoutes(entry).find((route: DirectRoute) => route.base === normalizedTarget);
+      if (!existingRoute) continue;
+      if (entry.environmentId !== expectedEnvironmentId) {
+        throw new Error('此地址已关联其他环境，未自动配对');
+      }
+      if (!isConnectPairedRoute(existingRoute)) {
+        throw new Error('此地址已有手动直连配对，未自动覆盖');
+      }
+    }
+  }
   async pairDirectFromConnect(cloudLocalId: string, endpointUrl: string): Promise<string> {
+    const pairGen = this.cloudSessionGeneration;
+    const expectedAccountId = this.cloudAccountId;
+    const isPairingStillCurrent = (): boolean =>
+      this.cloudSessionGeneration === pairGen &&
+      this.cloudAccountId === expectedAccountId &&
+      !!expectedAccountId &&
+      !!this.cloudFactory;
     const cloudEntry = this.entry(cloudLocalId);
     if (cloudEntry.kind !== 'cloud') {
       throw new Error('仅支持从已连接的 T3 Connect 环境发起直连配对');
@@ -546,9 +656,8 @@ export class EnvironmentRegistry {
     if (!cloudClient.canDirectPairFromConnect()) {
       throw new Error('当前环境不支持安全直连配对（需同时具备 sessionKeyPairing 与 accessTokenRenewal 能力）');
     }
-    const expectedAccountId = this.cloudAccountId;
     const expectedEnvironmentId = cloudEntry.environmentId;
-    if (!expectedAccountId || cloudEntry.cloudAccountId !== expectedAccountId) {
+    if (!isPairingStillCurrent() || cloudEntry.cloudAccountId !== expectedAccountId) {
       throw new Error('T3 Connect 账号状态已变化，请重试');
     }
     const normalizedTarget = pairingTarget(endpointUrl).base;
@@ -558,100 +667,156 @@ export class EnvironmentRegistry {
     if (!advertised) {
       throw new Error('仅支持对 T3 Connect 发现的直连地址发起自动配对');
     }
+    // Pre-mint manual route collision check: refuse BEFORE minting any one-time pairing credential.
+    this.checkDirectRouteConflict(expectedEnvironmentId, normalizedTarget);
     // Pre-mint probe: verify the LAN/tailnet address answers as this exact environment and supports DPoP pairing
     // BEFORE minting any one-time pairing credential.
     const probeClient = new T3Client();
     const probe = await probeClient.probeRoute(normalizedTarget, expectedEnvironmentId, 6000);
+    if (!isPairingStillCurrent()) {
+      throw new Error('配对过程中已退出 T3 Connect 账号');
+    }
     if (!probe.ok || !probe.descriptor) {
       throw new Error(probe.error || '目标直连地址当前不可达，未签发配对码');
     }
     if (!supportsDirectPairing(probe.descriptor)) {
       throw new Error('目标直连地址不支持 DPoP 密钥绑定配对，未签发配对码');
     }
+    this.checkDirectRouteConflict(expectedEnvironmentId, normalizedTarget);
     const issued = await cloudClient.mintSessionKeyPairingCredential(cloudEntry.label);
     const issuedId = issued['id'];
     const issuedCode = issued['credential'];
     const revokeUnused = async (): Promise<void> => {
       try { await cloudClient.revokePairingCredential(issuedId); } catch (_) {}
     };
+    const tempLocalId = util.generateRandomUUID();
+    const tempCredentialRef = 't3-v2-' + tempLocalId + '-session';
+    const tempStore = this.assets.session(tempCredentialRef);
+    const extraStoresToClear: ValueStore<SavedSession>[] = [];
+    const candidateClient = new T3Client();
+    candidateClient.store = tempStore;
+    candidateClient.expectedEnvironmentId = expectedEnvironmentId;
+    candidateClient.validateIdentity = (envId: string) => {
+      if (envId !== expectedEnvironmentId) {
+        throw new Error('服务器身份与 T3 Connect 环境不一致，未发送配对凭据');
+      }
+    };
+    let committed = false;
+    let resultLocalId = '';
+    let shouldReconnectExisting = false;
     try {
-      if (this.cloudAccountId !== expectedAccountId) {
+      if (!isPairingStillCurrent()) {
         throw new Error('配对过程中已退出 T3 Connect 账号');
       }
-      const existingBearer = this.findEnvironmentOfKind(expectedEnvironmentId, 'bearer');
-      if (existingBearer) {
-        await this.addRoute(existingBearer.localId, normalizedTarget, issuedCode, true);
-        if (this.cloudAccountId !== expectedAccountId) {
-          throw new Error('配对过程中已退出 T3 Connect 账号');
-        }
-        return existingBearer.localId;
+      // Perform redemption network I/O OUTSIDE `this.write()` so sign-out / account switches
+      // immediately advance `cloudSessionGeneration` and are never blocked behind pairing I/O.
+      await candidateClient.connect(normalizedTarget, issuedCode, undefined, true);
+      if (!candidateClient.ready) throw new Error(candidateClient.status);
+      const saved = savedSession(await tempStore.load() as SavedSession);
+      if (saved.base !== normalizedTarget || saved.environmentId !== expectedEnvironmentId) {
+        throw new Error('直连配对凭据回读身份不一致');
       }
-      let addedLocalId = '';
+      if (saved.kind !== 'dpop') {
+        throw new Error('直连配对未返回 DPoP 密钥绑定凭据');
+      }
+      if (!isPairingStillCurrent()) {
+        throw new Error('配对过程中已退出 T3 Connect 账号');
+      }
       await this.write(async () => {
-        if (this.cloudAccountId !== expectedAccountId) {
+        if (!isPairingStillCurrent()) {
           throw new Error('配对过程中已退出 T3 Connect 账号');
         }
-        const recheckBearer = this.findEnvironmentOfKind(expectedEnvironmentId, 'bearer');
-        if (recheckBearer) {
-          throw new Error('该环境已存在直连记录，请重试以添加路径');
+        const liveCloud = this.directory.entries.find(
+          (row: EnvironmentEntry) => row.localId === cloudLocalId && !row.deleting &&
+            row.kind === 'cloud' && row.cloudAccountId === expectedAccountId
+        );
+        if (!liveCloud) {
+          throw new Error('配对过程中已退出 T3 Connect 账号');
         }
-        const localId = util.generateRandomUUID();
-        const client = new T3Client();
-        const credentialRef = 't3-v2-' + localId + '-session';
-        const store = this.assets.session(credentialRef);
-        client.store = store;
-        client.expectedEnvironmentId = expectedEnvironmentId;
-        client.validateIdentity = (envId: string) => {
-          if (envId !== expectedEnvironmentId) {
-            throw new Error('服务器身份与 T3 Connect 环境不一致，未发送配对凭据');
+        this.checkDirectRouteConflict(expectedEnvironmentId, normalizedTarget);
+        const existingBearer = this.findEnvironmentOfKind(expectedEnvironmentId, 'bearer');
+        if (existingBearer) {
+          const finalRef = 't3-v2-' + existingBearer.localId + '-route-' + util.generateRandomUUID() + '-session';
+          const finalStore = this.assets.session(finalRef);
+          extraStoresToClear.push(finalStore);
+          await finalStore.save(saved);
+          const readBack = savedSession(await finalStore.load() as SavedSession);
+          if (readBack.base !== saved.base || readBack.environmentId !== saved.environmentId || readBack.kind !== 'dpop') {
+            throw new Error('路径凭据回读身份不一致');
           }
-        };
-        try {
-          await client.connect(normalizedTarget, issuedCode, undefined, true);
-          if (!client.ready) throw new Error(client.status);
-          const saved = savedSession(await store.load() as SavedSession);
-          if (saved.kind !== 'dpop') {
-            throw new Error('直连配对未返回 DPoP 密钥绑定凭据');
-          }
-          if (this.cloudAccountId !== expectedAccountId) {
-            throw new Error('配对过程中已退出 T3 Connect 账号');
-          }
-          const entry: EnvironmentEntry = {
-            localId,
-            environmentId: saved.environmentId,
-            base: saved.base,
-            label: client.environmentLabel || cloudEntry.label || client.server,
-            enabled: true,
-            kind: 'bearer',
-            credentialRef,
-            recovery: []
-          };
           const next = this.copy();
-          next.entries.push(entry);
-          next.selectedLocalId = localId;
-          this.clients.set(localId, client);
+          const edited = next.entries.find((e: EnvironmentEntry) => e.localId === existingBearer.localId) as EnvironmentEntry;
+          const priorRoutes = environmentRoutes(edited);
+          const replacedConnectRoute = priorRoutes.find((r: DirectRoute) => r.base === normalizedTarget);
+          const remaining = priorRoutes.filter((r: DirectRoute) => r.base !== normalizedTarget);
+          const newRoute: DirectRoute = {
+            base: saved.base,
+            credentialRef: finalRef,
+            pairedOver: 't3-connect',
+            pairedAccountId: expectedAccountId
+          };
+          this.replaceRoutes(edited, this.insertRoute(remaining, newRoute));
+          if (replacedConnectRoute) {
+            edited.retiredCredentialRefs = (edited.retiredCredentialRefs || []).concat([replacedConnectRoute.credentialRef]);
+          }
+          edited.prRouting = undefined;
+          edited.enabled = true;
           await this.commit(next);
-          client.validateIdentity = () => {};
-          client.expectedEnvironmentId = entry.environmentId;
-          client.recoveryBase = entry.base;
-          client.store = new ScopedSession(this, localId);
-          client.reconnectSavedRoutes = () => this.reconnect(localId, '', false);
-          client.recoveryStore = new ScopedRecovery(this, localId);
-          client.onUpdate = () => this.notify();
-          client.onShellUpdated = () => this.scheduleShellCacheSave();
-          if (client.shellSynced) this.scheduleShellCacheSave();
-          addedLocalId = localId;
-        } catch (error) {
-          client.disconnect();
-          this.clients.delete(localId);
-          await store.clear();
-          throw error as Error;
+          if (edited.retiredCredentialRefs?.length) {
+            await this.finishRetiredCredentials(existingBearer.localId);
+          }
+          committed = true;
+          extraStoresToClear.length = 0;
+          resultLocalId = existingBearer.localId;
+          shouldReconnectExisting = true;
+          candidateClient.disconnect('已合并至已有直连环境', false, true);
+          await tempStore.clear();
+          return;
         }
+        const entry: EnvironmentEntry = {
+          localId: tempLocalId,
+          environmentId: saved.environmentId,
+          base: saved.base,
+          label: candidateClient.environmentLabel || cloudEntry.label || candidateClient.server,
+          enabled: true,
+          kind: 'bearer',
+          credentialRef: tempCredentialRef,
+          pairedOver: 't3-connect',
+          pairedAccountId: expectedAccountId,
+          recovery: []
+        };
+        const next = this.copy();
+        next.entries.push(entry);
+        next.selectedLocalId = tempLocalId;
+        this.clients.set(tempLocalId, candidateClient);
+        await this.commit(next);
+        candidateClient.validateIdentity = () => {};
+        candidateClient.expectedEnvironmentId = entry.environmentId;
+        candidateClient.recoveryBase = entry.base;
+        candidateClient.store = new ScopedSession(this, tempLocalId);
+        candidateClient.reconnectSavedRoutes = () => this.reconnect(tempLocalId, '', false);
+        candidateClient.recoveryStore = new ScopedRecovery(this, tempLocalId);
+        candidateClient.onUpdate = () => this.notify();
+        candidateClient.onShellUpdated = () => this.scheduleShellCacheSave();
+        if (candidateClient.shellSynced) this.scheduleShellCacheSave();
+        committed = true;
+        resultLocalId = tempLocalId;
       });
       this.notify();
-      return addedLocalId;
+      if (shouldReconnectExisting && isPairingStillCurrent() && !this.clients.get(resultLocalId)?.submitting) {
+        await this.reconnect(resultLocalId);
+      }
+      return resultLocalId;
     } catch (error) {
-      await revokeUnused();
+      if (!committed) {
+        candidateClient.disconnect('直连配对已中止', false, true);
+        this.clients.delete(tempLocalId);
+        try { await tempStore.clear(); } catch (_) {}
+        for (const extraStore of extraStoresToClear) {
+          try { await extraStore.clear(); } catch (_) {}
+        }
+        await revokeUnused();
+      }
       throw error as Error;
     }
   }

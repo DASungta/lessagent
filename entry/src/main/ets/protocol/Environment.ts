@@ -5,14 +5,37 @@ export interface EnvironmentEntry {
   localId: string; environmentId: string; base: string; label: string;
   enabled: boolean; kind: string; credentialRef: string; deleting?: boolean; pendingBase?: string; prRouting?: string;
   cloudAccountId?: string;
+  pairedOver?: string;
+  pairedAccountId?: string;
   recovery: RecoveryReference[];
   alternateRoutes?: DirectRoute[]; recoveryBase?: string; retiredCredentialRefs?: string[];
 }
-export interface DirectRoute { base: string; credentialRef: string; }
+export interface DirectRoute {
+  base: string;
+  credentialRef: string;
+  pairedOver?: string;
+  pairedAccountId?: string;
+}
+export function isConnectPairedRoute(route: DirectRoute | undefined): boolean {
+  return route !== undefined && route.pairedOver === 't3-connect';
+}
+export function routeMatchesConnectAccount(route: DirectRoute, accountId: string): boolean {
+  if (!isConnectPairedRoute(route)) return false;
+  if (!accountId) return true;
+  return !route.pairedAccountId || route.pairedAccountId === accountId;
+}
 export function environmentRoutes(entry: EnvironmentEntry): DirectRoute[] {
   if (entry.kind === 'cloud') return [];
-  return [{ base: entry.base, credentialRef: entry.credentialRef }].concat(entry.alternateRoutes || [])
-    .map((route: DirectRoute): DirectRoute => ({ base: route.base, credentialRef: route.credentialRef }));
+  const primary: DirectRoute = { base: entry.base, credentialRef: entry.credentialRef };
+  if (entry.pairedOver !== undefined) primary.pairedOver = entry.pairedOver;
+  if (entry.pairedAccountId !== undefined) primary.pairedAccountId = entry.pairedAccountId;
+  return [primary].concat(entry.alternateRoutes || [])
+    .map((route: DirectRoute): DirectRoute => {
+      const copy: DirectRoute = { base: route.base, credentialRef: route.credentialRef };
+      if (route.pairedOver !== undefined) copy.pairedOver = route.pairedOver;
+      if (route.pairedAccountId !== undefined) copy.pairedAccountId = route.pairedAccountId;
+      return copy;
+    });
 }
 export function canRemoveRoute(routes: DirectRoute[], reference?: string): boolean {
   return routes.length > 1 && (!reference || routes.some((route: DirectRoute) => route.credentialRef === reference));
@@ -124,6 +147,8 @@ export function environmentDirectory(value: Object): EnvironmentDirectory {
       Object.keys(entry).includes('pendingBase') ? ['pendingBase'] : []).concat(
       Object.keys(entry).includes('prRouting') ? ['prRouting'] : []).concat(
       Object.keys(entry).includes('cloudAccountId') ? ['cloudAccountId'] : []).concat(
+      Object.keys(entry).includes('pairedOver') ? ['pairedOver'] : []).concat(
+      Object.keys(entry).includes('pairedAccountId') ? ['pairedAccountId'] : []).concat(
       Object.keys(entry).includes('alternateRoutes') ? ['alternateRoutes'] : []).concat(
       Object.keys(entry).includes('recoveryBase') ? ['recoveryBase'] : []).concat(
       Object.keys(entry).includes('retiredCredentialRefs') ? ['retiredCredentialRefs'] : []));
@@ -143,7 +168,12 @@ export function environmentDirectory(value: Object): EnvironmentDirectory {
       entries.some((e: EnvironmentEntry) => e.localId === localId ||
         (e.environmentId === environmentId && e.kind === kind))) throw new Error('环境目录条目无效');
     if (kind === 'cloud' && (!cloudAccountId || !base.startsWith('https://') ||
-      entry.alternateRoutes !== undefined || entry.pendingBase !== undefined)) throw new Error('云环境目录条目无效');
+      entry.alternateRoutes !== undefined || entry.pendingBase !== undefined ||
+      entry.pairedOver !== undefined || entry.pairedAccountId !== undefined)) throw new Error('云环境目录条目无效');
+    const pairedOver = entry.pairedOver === undefined ? undefined : text(entry.pairedOver);
+    if (pairedOver !== undefined && pairedOver !== 't3-connect') throw new Error('路径配对来源无效');
+    const pairedAccountId = entry.pairedAccountId === undefined ? undefined : identity(entry.pairedAccountId);
+    if (pairedAccountId !== undefined && pairedOver !== 't3-connect') throw new Error('路径配对账号无效');
     const primaryRef = kind === 'cloud' ? text(entry.credentialRef) : credentialRef(entry.credentialRef, localId);
     if (kind === 'cloud' && primaryRef !== 't3-cloud-' + localId) throw new Error('云环境凭据引用无效');
     if (aliases.includes(primaryRef)) throw new Error('重复的路径凭据引用');
@@ -152,10 +182,21 @@ export function environmentDirectory(value: Object): EnvironmentDirectory {
     if (entry.alternateRoutes !== undefined) {
       if (!Array.isArray(entry.alternateRoutes)) throw new Error('路径目录无效');
       for (const item of entry.alternateRoutes as Object[]) {
-        const route = record(item); keys(route, ['base', 'credentialRef']);
+        const route = record(item);
+        keys(route, ['base', 'credentialRef'].concat(
+          Object.keys(route).includes('pairedOver') ? ['pairedOver'] : []).concat(
+          Object.keys(route).includes('pairedAccountId') ? ['pairedAccountId'] : []));
         const routeBase = text(route.base); const ref = credentialRef(route.credentialRef, localId);
+        const routePairedOver = route.pairedOver === undefined ? undefined : text(route.pairedOver);
+        if (routePairedOver !== undefined && routePairedOver !== 't3-connect') throw new Error('路径配对来源无效');
+        const routePairedAccountId = route.pairedAccountId === undefined ? undefined : identity(route.pairedAccountId);
+        if (routePairedAccountId !== undefined && routePairedOver !== 't3-connect') throw new Error('路径配对账号无效');
         if (serverBase(routeBase) !== routeBase || routeBase === base || alternateRoutes.some((r: DirectRoute) => r.base === routeBase) || aliases.includes(ref)) throw new Error('路径地址或引用重复');
-        aliases.push(ref); alternateRoutes.push({ base: routeBase, credentialRef: ref });
+        aliases.push(ref);
+        const checkedRoute: DirectRoute = { base: routeBase, credentialRef: ref };
+        if (routePairedOver !== undefined) checkedRoute.pairedOver = routePairedOver;
+        if (routePairedAccountId !== undefined) checkedRoute.pairedAccountId = routePairedAccountId;
+        alternateRoutes.push(checkedRoute);
       }
     }
     if (entry.recoveryBase !== undefined && serverBase(text(entry.recoveryBase)) !== entry.recoveryBase) throw new Error('恢复身份锚点无效');
@@ -182,6 +223,8 @@ export function environmentDirectory(value: Object): EnvironmentDirectory {
     const checked: EnvironmentEntry = { localId, environmentId, base, label: text(entry.label), enabled: entry.enabled as boolean,
       kind, credentialRef: primaryRef, recovery };
     if (kind === 'cloud') checked.cloudAccountId = cloudAccountId;
+    if (pairedOver !== undefined) checked.pairedOver = pairedOver;
+    if (pairedAccountId !== undefined) checked.pairedAccountId = pairedAccountId;
     if (entry.deleting !== undefined) checked.deleting = entry.deleting as boolean;
     if (entry.pendingBase !== undefined) checked.pendingBase = text(entry.pendingBase);
     if (entry.prRouting !== undefined) checked.prRouting = text(entry.prRouting);
