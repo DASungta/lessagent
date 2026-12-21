@@ -8,14 +8,18 @@
     "packages/contracts/src/clientRpcPermissions.ts",
     "packages/contracts/src/git.ts",
     "packages/contracts/src/orchestrationV2.ts",
+    "packages/contracts/src/orchestrationV2ShellWire.ts",
     "packages/contracts/src/peerLink.ts",
+    "packages/contracts/src/resourceTelemetry.ts",
     "packages/contracts/src/rpc.ts",
     "packages/contracts/src/scheduledTask.ts",
+    "packages/contracts/src/server.ts",
     "packages/contracts/src/settings.ts",
     "packages/contracts/src/settingsSecretValue.ts",
     "packages/shared/src/agentAwareness.ts",
     "packages/shared/src/changedFileKind.ts",
-    "packages/shared/src/orchestrationV2PendingBackgroundWork.ts"
+    "packages/shared/src/orchestrationV2PendingBackgroundWork.ts",
+    "packages/shared/src/socketFrameParts.ts"
   ],
   "upstreamSourceDigests": {
     "packages/contracts/src/auth.ts": "b2ebe1f951c153440f3387ec35b85ab23d4b06427b058813912f16efd71989c8",
@@ -23,14 +27,18 @@
     "packages/contracts/src/clientRpcPermissions.ts": "c154cc52e9ce896f1e87d16ea58cfe3dcfdba978b89f8be46c00a9b590feac18",
     "packages/contracts/src/git.ts": "f884ecf2f981bc280962ab6ffadee4de06b18118e50cf51956c0976055c55005",
     "packages/contracts/src/orchestrationV2.ts": "ed64f23d87334adf240b1a40c00d0f16a37c197fa9ae4148e28e2295b0096aaf",
+    "packages/contracts/src/orchestrationV2ShellWire.ts": "d7958597f125a4c9608e97932efddc204042b3d53a1e5cf197397894c20a0790",
     "packages/contracts/src/peerLink.ts": "cb554556f73cbe4a742ac9bd5fd607a6da3277df25d84e6e0e08e6346d36fffe",
+    "packages/contracts/src/resourceTelemetry.ts": "238a1ae6db989db5b1ea100855aadbe89f02c33374b18f7d4a67e5cad793126e",
     "packages/contracts/src/rpc.ts": "2dc648378c117adea20dc910ccf0fadba7fd0566208a204da474c5706647d279",
     "packages/contracts/src/scheduledTask.ts": "7968b84d88a5792f58da1eb9677ef4237bc87fafd031711faa37cf954dc7f4b6",
+    "packages/contracts/src/server.ts": "de1ec8a204ad4e7506605f506bec7eaba34b556ff4f4d59dc70d7426af17ae06",
     "packages/contracts/src/settings.ts": "2ea41691c97936acc90c11b3cf999678ff00a788fe5455e88b3586e288019247",
     "packages/contracts/src/settingsSecretValue.ts": "49d52e8fcdee7250e38b2887d87f2fea4d713e5472b29c68b4437bf3b4e8d1fd",
     "packages/shared/src/agentAwareness.ts": "60de0598b41bacd44cc6f29968eb8c3a82f941f3134810cf1c7f0c79a892a4a0",
     "packages/shared/src/changedFileKind.ts": "0f644f27492de309500aee9fef6733be07fa9b4686ab7506b1d72f1e543fce27",
-    "packages/shared/src/orchestrationV2PendingBackgroundWork.ts": "b818a83e04fd3d04d81ab1f29d5db9529adb0c3191d03e76269e129b031dcd8c"
+    "packages/shared/src/orchestrationV2PendingBackgroundWork.ts": "b818a83e04fd3d04d81ab1f29d5db9529adb0c3191d03e76269e129b031dcd8c",
+    "packages/shared/src/socketFrameParts.ts": "b71c9dd3fd48edef1fd312a97814f5dd5019092e464e50e7d40f8e42e9fc3368"
   },
   "suites": [
     {
@@ -61,7 +69,30 @@
         "packages/shared/src/changedFileKind.ts",
         "packages/shared/src/orchestrationV2PendingBackgroundWork.ts"
       ]
+    },
+    {
+      "id": "phase2",
+      "file": "phase2-vectors.json",
+      "description": "Phase 2 golden vectors for compact shell wire codecs, ServerConfig digest/compact/unchanged/settings-patch, HostPressure telemetry, and WS ackWindow rules",
+      "sha256": "97a25ee9b2df08bbcd74f67736bb1ddb60f1ab9330b02bc41b957b5848cd3b47",
+      "vectorCount": 33,
+      "countsBySection": {
+        "shellWire": 3,
+        "serverConfigWire": 8,
+        "hostPressure": 7,
+        "socketAckWindow": 15
+      },
+      "upstreamSources": [
+        "packages/contracts/src/canonicalDigest.ts",
+        "packages/contracts/src/orchestrationV2.ts",
+        "packages/contracts/src/orchestrationV2ShellWire.ts",
+        "packages/contracts/src/resourceTelemetry.ts",
+        "packages/contracts/src/rpc.ts",
+        "packages/contracts/src/server.ts",
+        "packages/contracts/src/settings.ts",
+        "packages/shared/src/socketFrameParts.ts"
+      ]
     }
   ],
-  "totalVectorCount": 192
+  "totalVectorCount": 225
 }

@@ -8,9 +8,12 @@ const wireUrl = new URL('../entry/src/main/ets/protocol/Wire.ts', import.meta.ur
 const projectsSource = (await readFile(new URL('../entry/src/main/ets/protocol/Projects.ts', import.meta.url), 'utf8'))
   .replace("'./Wire'", JSON.stringify(wireUrl));
 export const projectsUrl = data(compile(projectsSource));
+const shellWireSource = (await readFile(new URL('../entry/src/main/ets/protocol/ShellWire.ts', import.meta.url), 'utf8'));
+export const shellWireUrl = data(compile(shellWireSource));
 const source = (await readFile(new URL('../entry/src/main/ets/protocol/Core.ts', import.meta.url), 'utf8'))
   .replace("'./Wire'", JSON.stringify(wireUrl))
-  .replace("'./Projects'", JSON.stringify(projectsUrl));
+  .replace("'./Projects'", JSON.stringify(projectsUrl))
+  .replace("'./ShellWire'", JSON.stringify(shellWireUrl));
 export const coreUrl = data(compile(source));
 
 const composerSource = (await readFile(new URL('../entry/src/main/ets/protocol/Composer.ts', import.meta.url), 'utf8'))
@@ -131,3 +134,18 @@ const rpcPermissionsSource = (await readFile(new URL('../entry/src/main/ets/prot
   .replace("'./Wire'", JSON.stringify(wireUrl))
   .replace("'./Capabilities'", JSON.stringify(capabilitiesUrl));
 export const rpcPermissionsUrl = data(compile(rpcPermissionsSource));
+
+const threadDeltaSource = (await readFile(new URL('../entry/src/main/ets/protocol/ThreadDelta.ts', import.meta.url), 'utf8'));
+export const threadDeltaUrl = data(compile(threadDeltaSource));
+
+const routeHealthSource = (await readFile(new URL('../entry/src/main/ets/protocol/RouteHealth.ts', import.meta.url), 'utf8'));
+export const routeHealthUrl = data(compile(routeHealthSource));
+
+const threadListPerfSource = (await readFile(new URL('../entry/src/main/ets/protocol/ThreadListPerf.ts', import.meta.url), 'utf8'));
+export const threadListPerfUrl = data(compile(threadListPerfSource));
+
+const serverConfigWireSource = (await readFile(new URL('../entry/src/main/ets/protocol/ServerConfigWire.ts', import.meta.url), 'utf8'));
+export const serverConfigWireUrl = data(compile(serverConfigWireSource));
+
+const hostPressureSource = (await readFile(new URL('../entry/src/main/ets/protocol/HostPressure.ts', import.meta.url), 'utf8'));
+export const hostPressureUrl = data(compile(hostPressureSource));

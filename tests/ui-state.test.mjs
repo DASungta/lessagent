@@ -7,7 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
-import { compile, composerUrl, data, floatingStatusUrl, r4Url, r5Url, threadItemsUrl } from './load-core.mjs';
+import { compile, composerUrl, data, floatingStatusUrl, hostPressureUrl, r4Url, r5Url, threadItemsUrl, threadListPerfUrl } from './load-core.mjs';
 const { emptyLiveThinkingRow, emptyWorkMap } = await import(threadItemsUrl);
 const { runStopRequested } = await import(floatingStatusUrl);
 globalThis.__uiRunStopRequested = runStopRequested;
@@ -16877,6 +16877,7 @@ test('Batch 7B Round 25 P2: Mounted home screen refreshes recovered environmentF
   .replace("'../protocol/Composer'", JSON.stringify(composerUrl))
   .replace("'../protocol/Issues'", JSON.stringify(issuesUrlLocal))
   .replace("'../protocol/R5'", JSON.stringify(r5Url))
+  .replace("'../protocol/HostPressure'", JSON.stringify(hostPressureUrl))
   .replace("'../protocol/Terminal'", JSON.stringify(new URL('../entry/src/main/ets/protocol/Terminal.ts', import.meta.url).href));
  const prefsUrl = data(compile(prefsSrc));
  const prefs = await import(prefsUrl);
@@ -16887,6 +16888,7 @@ test('Batch 7B Round 25 P2: Mounted home screen refreshes recovered environmentF
  const filterHelpers = methodRange('  private selectedProjectFilter(', '  private setThreadQuery(');
  const { HomePage } = await import(data(compile(`
   import { buildProjectGroups, projectGroupRefs, buildThreadShelves } from ${JSON.stringify(projectsUrl)};
+  import { buildProjectLookupMap, computeNextSnoozeBoundaryMs, computeSearchHitsSignature, computeTurnableThreads, computeWorkspaceRebuildSignature, equalBooleanRecord } from ${JSON.stringify(threadListPerfUrl)};
   import { localModelFavorites, saveWorkspacePreferences, subscribeWorkspacePrefs, workspacePrefs } from ${JSON.stringify(prefsUrl)};
   export class HomePage {
    ${syncMethod}
@@ -16956,6 +16958,9 @@ test('Batch 7B Round 25 P2: Mounted home screen refreshes recovered environmentF
    { localId: 'B', id: 'thread-b', projectId: 'proj-b', title: 'Thread B', updatedAt: '2026-01-02T00:00:00Z', createdAt: '2026-01-02T00:00:00Z', status: 'idle', archived: false, snoozedUntil: '' }
   ],
   threadCapabilities: {},
+  environmentEntries: [],
+  turnableThreads: {},
+  lastWorkspaceSignature: '',
   shelves: { working: [], active: [], snoozed: [], settled: [] },
   registry: () => ({ clients: new Map() })
  });
@@ -17001,6 +17006,7 @@ test('Batch 7B Round 26 P2: Mounted IssuesPanel refreshes savedViews on preferen
   .replace("'../protocol/Composer'", JSON.stringify(composerUrl))
   .replace("'../protocol/Issues'", JSON.stringify(issuesUrlLocal))
   .replace("'../protocol/R5'", JSON.stringify(r5Url))
+  .replace("'../protocol/HostPressure'", JSON.stringify(hostPressureUrl))
   .replace("'../protocol/Terminal'", JSON.stringify(new URL('../entry/src/main/ets/protocol/Terminal.ts', import.meta.url).href));
  const prefs = await import(data(compile(prefsSrc)));
 

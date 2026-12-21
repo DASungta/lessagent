@@ -1,5 +1,13 @@
 import { compactArray, compactObjects, parseModelSelection, record, RpcFailure, text, objects, sequence, serverBase } from './Wire';
 import { MAX_ENTITY_ID_LENGTH, ProjectView, ThreadView, RepositoryIdentityView, projectView, threadView, parseProjectIcon, parseProjectTrackedFolders, samePath, sessionAllows } from './Projects';
+import {
+  applyThreadShellPatch,
+  cloneShellRecord,
+  expandCompactShellStreamItem,
+  isCompactShellWireFrame,
+  ShellPatchBaseMissingError,
+  ShellWireDecodeError
+} from './ShellWire';
 
 export interface Choice { id: string; label: string; projectId: string; }
 export interface ModelChoice {
@@ -216,6 +224,7 @@ export class ShellState {
   private waitingForResume: boolean = false;
   private receivedAuthoritativeSnapshot: boolean = false;
   private changeLog: ShellThreadChange[] = [];
+  private rawThreads: Map<string, Record<string, Object>> = new Map();
   private recordThreadChange(threadId: string): void {
     this.changeSeq += 1;
     this.changeLog.push({ seq: this.changeSeq, threadId });
@@ -244,6 +253,7 @@ export class ShellState {
     this.projects = projects.slice();
     this.threads = threads.slice();
     this.archived = [];
+    this.rawThreads.clear();
     this.cursor = -1;
     this.resumeCursor = -1;
     this.hasSnapshot = true;
@@ -262,6 +272,7 @@ export class ShellState {
     this.projects = [];
     this.threads = [];
     this.archived = [];
+    this.rawThreads.clear();
     this.cursor = -1;
     this.resumeCursor = -1;
     this.hasSnapshot = false;
@@ -273,7 +284,8 @@ export class ShellState {
     this.changeLog = [];
   }
   apply(value: Object): void {
-    const item = record(value);
+    const strictCompact = isCompactShellWireFrame(value);
+    const item = expandCompactShellStreamItem(value);
     if (item.kind === 'synchronized') {
       const wasWaiting = this.waitingForResume;
       this.waitingForResume = false;
@@ -297,11 +309,23 @@ export class ShellState {
       }
       return;
     }
+    if (item.kind === 'cursor') {
+      const seq = sequence(item.sequence);
+      const floor = this.cursor >= 0 ? this.cursor : this.resumeCursor;
+      if (seq > floor) {
+        this.cursor = seq;
+        this.resumeCursor = seq;
+      }
+      return;
+    }
     if (item.kind === 'snapshot') {
       if (item.resolvedRepositoryIdentityRoots !== undefined) {
         const snapshot = record(item.snapshot);
         if (snapshot.projects === undefined) return;
-        for (const next of compactArray(objects(snapshot.projects), (p: Object) => projectView(p))) {
+        const nextProjects = strictCompact
+          ? objects(snapshot.projects).map((p: Object) => projectView(p))
+          : compactArray(objects(snapshot.projects), (p: Object) => projectView(p));
+        for (const next of nextProjects) {
           const current = this.projects.find((row: ProjectView) => row.id === next.id && samePath(row.workspaceRoot, next.workspaceRoot));
           if (current !== undefined && next.repository !== undefined) current.repository = next.repository;
         }
@@ -310,10 +334,48 @@ export class ShellState {
       const snapshot = record(item.snapshot);
       const cursor = sequence(snapshot.snapshotSequence);
       if (cursor < this.cursor) return;
-      this.projects = compactArray(objects(snapshot.projects), (p: Object) => projectView(p));
-      this.threads = compactArray(objects(snapshot.threads), (t: Object) => threadView(t));
-      this.archived = snapshot.archivedThreads === undefined ? [] :
-        compactArray(objects(snapshot.archivedThreads), (t: Object) => threadView(t));
+      const nextProjects: ProjectView[] = strictCompact
+        ? objects(snapshot.projects).map((p: Object) => projectView(p))
+        : compactArray(objects(snapshot.projects), (p: Object) => projectView(p));
+      const nextThreads: ThreadView[] = [];
+      const nextArchived: ThreadView[] = [];
+      const nextRawThreads = new Map<string, Record<string, Object>>();
+      for (const rawThread of objects(snapshot.threads)) {
+        if (strictCompact) {
+          const row = cloneShellRecord(record(rawThread));
+          const view = threadView(row);
+          nextThreads.push(view);
+          nextRawThreads.set(view.id, row);
+        } else {
+          try {
+            const row = cloneShellRecord(record(rawThread));
+            const view = threadView(row);
+            nextThreads.push(view);
+            nextRawThreads.set(view.id, row);
+          } catch (_) {}
+        }
+      }
+      if (snapshot.archivedThreads !== undefined) {
+        for (const rawThread of objects(snapshot.archivedThreads)) {
+          if (strictCompact) {
+            const row = cloneShellRecord(record(rawThread));
+            const view = threadView(row);
+            nextArchived.push(view);
+            nextRawThreads.set(view.id, row);
+          } else {
+            try {
+              const row = cloneShellRecord(record(rawThread));
+              const view = threadView(row);
+              nextArchived.push(view);
+              nextRawThreads.set(view.id, row);
+            } catch (_) {}
+          }
+        }
+      }
+      this.projects = nextProjects;
+      this.threads = nextThreads;
+      this.archived = nextArchived;
+      this.rawThreads = nextRawThreads;
       this.cursor = cursor;
       this.resumeCursor = cursor;
       this.waitingForResume = false;
@@ -326,7 +388,8 @@ export class ShellState {
       return;
     }
     if (item.kind !== 'project.updated' && item.kind !== 'project.removed' &&
-      item.kind !== 'thread.updated' && item.kind !== 'thread.removed') {
+      item.kind !== 'thread.updated' && item.kind !== 'thread.patched' &&
+      item.kind !== 'thread.removed') {
       return;
     }
     const cursor = sequence(item.sequence);
@@ -339,7 +402,27 @@ export class ShellState {
     } else if (item.kind === 'project.removed') {
       this.projects = this.projects.filter((p: ProjectView) => p.id !== text(item.projectId));
     } else if (item.kind === 'thread.updated') {
-      const next = threadView(item.thread);
+      const rawThread = cloneShellRecord(record(item.thread));
+      const next = threadView(rawThread);
+      this.rawThreads.set(next.id, rawThread);
+      this.threads = this.threads.filter((t: ThreadView) => t.id !== next.id);
+      this.archived = this.archived.filter((t: ThreadView) => t.id !== next.id);
+      if (item.location === 'active') this.threads.push(next); else this.archived.push(next);
+      this.recordThreadChange(next.id);
+    } else if (item.kind === 'thread.patched') {
+      const threadId = text(item.threadId);
+      if (!threadId) throw new ShellWireDecodeError('会话补丁缺少会话标识');
+      if (item.location !== 'active' && item.location !== 'archive') {
+        throw new ShellWireDecodeError('会话补丁位置无效');
+      }
+      const patch = record(item.patch);
+      const rawBase = this.rawThreads.get(threadId);
+      if (rawBase === undefined) {
+        throw new ShellPatchBaseMissingError('缺少会话基准，需重新全量同步', threadId);
+      }
+      const nextRaw = applyThreadShellPatch(rawBase, patch, threadId);
+      const next = threadView(nextRaw);
+      this.rawThreads.set(next.id, nextRaw);
       this.threads = this.threads.filter((t: ThreadView) => t.id !== next.id);
       this.archived = this.archived.filter((t: ThreadView) => t.id !== next.id);
       if (item.location === 'active') this.threads.push(next); else this.archived.push(next);
@@ -349,6 +432,12 @@ export class ShellState {
       // The shell names the list the removal came from; keep the other list intact.
       if (item.location === 'active') this.threads = this.threads.filter((t: ThreadView) => t.id !== removedId);
       else this.archived = this.archived.filter((t: ThreadView) => t.id !== removedId);
+      const stillPresent =
+        this.threads.some((t: ThreadView) => t.id === removedId) ||
+        this.archived.some((t: ThreadView) => t.id === removedId);
+      if (!stillPresent) {
+        this.rawThreads.delete(removedId);
+      }
       this.recordThreadChange(removedId);
     }
     this.cursor = cursor;

@@ -6,12 +6,18 @@ import {
   threadIsSettled, threadStatus
 } from '../protocol/Projects';
 import { compactTime, threadSubline, threadTone } from '../protocol/ThreadRow';
-import { projectIconSignature } from '../protocol/Monogram';
+import { stableThreadRowKey } from '../protocol/ThreadListPerf';
 import { FontSize, LineHeight, Radius, Sizes, Space, Weight } from '../common/Theme';
 import { ProjectMonogram } from './ui/ProjectMonogram';
 import { ProviderLogo } from './ui/ProviderLogo';
 import { SectionHeader } from './ui/SectionHeader';
 import { AppButton } from './ui/AppButton';
+
+const EMPTY_THREAD_CAPABILITIES: ThreadCapabilities = {
+  settlement: false, snooze: false, pinning: false, pinReorder: false,
+  activeReorder: false, autoSettleOptOut: false, titleRegeneration: false
+};
+const EMPTY_SCOPED_THREADS: ScopedThread[] = [];
 
 @Component
 export struct ThreadList {
@@ -74,10 +80,7 @@ export struct ThreadList {
     return this.keyboardListActive && this.keyboardFocusedKey === thread.localId + ':' + thread.id;
   }
   private caps(thread: ScopedThread): ThreadCapabilities {
-    return this.capabilities[thread.localId] || {
-      settlement: false, snooze: false, pinning: false, pinReorder: false,
-      activeReorder: false, autoSettleOptOut: false, titleRegeneration: false
-    };
+    return this.capabilities[thread.localId] || EMPTY_THREAD_CAPABILITIES;
   }
   private shift(thread: ScopedThread, up: boolean): void {
     const ordered = thread.pinnedAt ? this.shelves.pinned : this.shelves.active;
@@ -100,9 +103,8 @@ export struct ThreadList {
   private isSlimRow(thread: ScopedThread): boolean {
     return this.isSnoozed(thread) || this.isSettled(thread);
   }
-  private cardOpacity(thread: ScopedThread): number {
-    const status = threadStatus(thread, this.nowMs);
-    return (!this.isSelected(thread) && (status === '运行中' || status === '等待')) ? 0.72 : 1;
+  private cardOpacityForStatus(status: string, selected: boolean): number {
+    return (!selected && (status === '运行中' || status === '等待')) ? 0.72 : 1;
   }
   private settledMeta(thread: ScopedThread): string {
     const time = this.rowTime(thread);
@@ -110,24 +112,35 @@ export struct ThreadList {
     return time || '已完成';
   }
   private rowKey(thread: ScopedThread): string {
-    return [
-      thread.localId, thread.id,
-      this.isSlimRow(thread) ? 'slim' : 'card',
-      this.isSelected(thread) ? '1' : '0',
-      this.isKeyboardFocused(thread) ? 'kf' : '',
-      this.query.trim() ? 'q' : '',
-      threadStatus(thread, this.nowMs),
-      thread.settledOverride,
-      thread.lastVisitedAt,
-      thread.latestRunCompletedAt,
-      thread.snoozedUntil,
-      thread.pinnedAt,
-      thread.label,
-      thread.projectLabel,
-      projectIconSignature(thread.projectIcon),
-      thread.lastError,
-      this.searchSnippet(thread)
-    ].join('|');
+    const caps = this.caps(thread);
+    const settled = threadIsSettled(thread, caps);
+    const snoozed = caps.snooze && effectiveSnoozed(thread, this.nowMs);
+    const selected = this.isSelected(thread);
+    return stableThreadRowKey(thread, {
+      slim: snoozed || settled,
+      selected,
+      keyboardFocused: this.isKeyboardFocused(thread),
+      hasQuery: this.query.trim().length > 0,
+      status: threadStatus(thread, this.nowMs),
+      snippet: this.searchSnippet(thread),
+      snoozed,
+      settled,
+      splitMode: this.splitMode
+    });
+  }
+  private selectedOnly(items: ScopedThread[]): ScopedThread[] {
+    if (!this.selectedKey || items.length === 0) return EMPTY_SCOPED_THREADS;
+    for (let i = 0; i < items.length; i++) {
+      const thread = items[i];
+      if (this.selectedKey === thread.localId + ':' + thread.id) {
+        return [thread];
+      }
+    }
+    return EMPTY_SCOPED_THREADS;
+  }
+  private hasErrorSubline(status: string, lastError: string): boolean {
+    if (!lastError || (status !== '失败' && status !== '用量受限')) return false;
+    return lastError.trim().length > 0;
   }
   private rowTime(thread: ScopedThread): string {
     if (this.isSettled(thread)) return compactTime(thread.settledAt || thread.updatedAt, this.nowMs);
@@ -217,19 +230,18 @@ export struct ThreadList {
     }.padding({ left: Space.sm, right: Space.sm, top: Space.xxs })
   }
 
-  private rowA11y(thread: ScopedThread): string {
+  private rowA11y(thread: ScopedThread, status: string): string {
     if (this.isSettled(thread)) {
       return [thread.label, thread.projectLabel, '已完成', this.rowTime(thread), thread.pinnedAt ? '已固定' : '']
         .filter((part: string) => !!part).join('，') + '。长按查看操作';
     }
-    const status = threadStatus(thread, this.nowMs);
     const sub = threadSubline(status, thread.lastError, thread.environmentLabel);
     return [thread.label, thread.projectLabel, status || this.rowTime(thread), sub.text, thread.pinnedAt ? '已固定' : '']
       .filter((part: string) => !!part).join('，') + '。长按查看操作';
   }
 
   @Builder
-  threadRow(thread: ScopedThread) {
+  threadRow(thread: ScopedThread, status: string, selected: boolean, focused: boolean, snippet: string) {
     if (this.isSlimRow(thread)) {
       Column({ space: 3 }) {
         Row({ space: Space.xs }) {
@@ -238,7 +250,7 @@ export struct ThreadList {
           }.constraintSize({ minHeight: LineHeight.body }).justifyContent(FlexAlign.Center).opacity(0.4)
           Text(thread.label).fontSize(FontSize.body).lineHeight(LineHeight.body)
             .fontWeight(Weight.regular)
-            .fontColor(this.isSelected(thread) ? $r('app.color.ink') : $r('app.color.muted'))
+            .fontColor(selected ? $r('app.color.ink') : $r('app.color.muted'))
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
           Row({ space: 4 }) {
             if (thread.pinnedAt) {
@@ -253,18 +265,18 @@ export struct ThreadList {
             }
           }.constraintSize({ minHeight: LineHeight.body }).alignItems(VerticalAlign.Center)
         }.width('100%').alignItems(VerticalAlign.Center)
-        if (this.searchSnippet(thread)) {
-          Text(this.searchSnippet(thread)).fontSize(FontSize.caption).lineHeight(LineHeight.caption).fontColor($r('app.color.muted'))
+        if (snippet) {
+          Text(snippet).fontSize(FontSize.caption).lineHeight(LineHeight.caption).fontColor($r('app.color.muted'))
             .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
             .padding({ left: Sizes.monogram + Space.xs })
         }
       }.width('100%').constraintSize({ minHeight: 44 }).padding({ left: Space.sm, right: Space.sm, top: 8, bottom: 8 }).borderRadius(16)
-        .backgroundColor(this.isSelected(thread)
+        .backgroundColor(selected
           ? (this.splitMode ? $r('app.color.tab_bar_active') : $r('app.color.card'))
-          : (this.isKeyboardFocused(thread) ? $r('app.color.info_bg') : Color.Transparent))
-        .border(this.isKeyboardFocused(thread) ? { width: 2, color: $r('app.color.primary') } : { width: 0 })
+          : (focused ? $r('app.color.info_bg') : Color.Transparent))
+        .border(focused ? { width: 2, color: $r('app.color.primary') } : { width: 0 })
         .focusable(false)
-        .accessibilityGroup(true).accessibilityText(this.rowA11y(thread))
+        .accessibilityGroup(true).accessibilityText(this.rowA11y(thread, status))
         .onClick(() => this.onSelect(thread))
         .bindContextMenu(this.rowMenu(thread), ResponseType.LongPress)
     } else {
@@ -280,18 +292,18 @@ export struct ThreadList {
             if (thread.pinnedAt) {
               Image($r('app.media.ui_pin')).width(12).height(12).accessibilityLevel('no')
             }
-            if (threadStatus(thread, this.nowMs)) {
-              Image(this.statusIcon(threadStatus(thread, this.nowMs))).width(13).height(13).accessibilityLevel('no')
-              Text(threadStatus(thread, this.nowMs)).fontSize(FontSize.caption).fontWeight(Weight.bold)
-                .fontColor(this.statusColor(threadStatus(thread, this.nowMs))).maxLines(1)
+            if (status) {
+              Image(this.statusIcon(status)).width(13).height(13).accessibilityLevel('no')
+              Text(status).fontSize(FontSize.caption).fontWeight(Weight.bold)
+                .fontColor(this.statusColor(status)).maxLines(1)
             } else {
               Text(this.rowTime(thread)).fontSize(FontSize.caption).fontColor($r('app.color.muted')).maxLines(1)
             }
           }.constraintSize({ minHeight: LineHeight.body }).alignItems(VerticalAlign.Center)
         }.width('100%').alignItems(VerticalAlign.Top)
         Row({ space: 4 }) {
-          if (threadSubline(threadStatus(thread, this.nowMs), thread.lastError, thread.environmentLabel).error) {
-            Text(threadSubline(threadStatus(thread, this.nowMs), thread.lastError, thread.environmentLabel).text)
+          if (this.hasErrorSubline(status, thread.lastError)) {
+            Text(threadSubline(status, thread.lastError, thread.environmentLabel).text)
               .fontSize(FontSize.caption).fontColor($r('app.color.danger')).maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
           } else {
@@ -301,19 +313,19 @@ export struct ThreadList {
           }
           ProviderLogo({ driver: thread.providerInstanceId, model: thread.model, logoSize: 15 })
         }.width('100%').padding({ left: Sizes.monogram + Space.xs }).alignItems(VerticalAlign.Center)
-        if (this.searchSnippet(thread)) {
-          Text(this.searchSnippet(thread)).fontSize(FontSize.caption).lineHeight(LineHeight.caption).fontColor($r('app.color.ink'))
+        if (snippet) {
+          Text(snippet).fontSize(FontSize.caption).lineHeight(LineHeight.caption).fontColor($r('app.color.ink'))
             .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
             .padding({ left: Sizes.monogram + Space.xs })
         }
       }.width('100%').padding({ left: Space.sm, right: Space.sm, top: 10, bottom: 10 }).borderRadius(20)
-        .backgroundColor(this.isSelected(thread)
+        .backgroundColor(selected
           ? (this.splitMode ? $r('app.color.tab_bar_active') : $r('app.color.card'))
-          : (this.isKeyboardFocused(thread) ? $r('app.color.info_bg') : Color.Transparent))
-        .border(this.isKeyboardFocused(thread) ? { width: 2, color: $r('app.color.primary') } : { width: 0 })
-        .opacity(this.isKeyboardFocused(thread) ? 1 : this.cardOpacity(thread))
+          : (focused ? $r('app.color.info_bg') : Color.Transparent))
+        .border(focused ? { width: 2, color: $r('app.color.primary') } : { width: 0 })
+        .opacity(focused ? 1 : this.cardOpacityForStatus(status, selected))
         .focusable(false)
-        .accessibilityGroup(true).accessibilityText(this.rowA11y(thread))
+        .accessibilityGroup(true).accessibilityText(this.rowA11y(thread, status))
         .onClick(() => this.onSelect(thread))
         .bindContextMenu(this.rowMenu(thread), ResponseType.LongPress)
     }
@@ -397,7 +409,13 @@ export struct ThreadList {
   @Builder
   rowItem(thread: ScopedThread) {
     ListItem() {
-      this.threadRow(thread)
+      this.threadRow(
+        thread,
+        threadStatus(thread, this.nowMs),
+        this.isSelected(thread),
+        this.isKeyboardFocused(thread),
+        this.searchSnippet(thread)
+      )
     }.focusable(false).padding({ left: Space.xs, right: Space.xs }).swipeAction({ end: this.swipeEnd(thread), edgeEffect: SwipeEdgeEffect.Spring })
   }
 
@@ -456,7 +474,7 @@ export struct ThreadList {
             ForEach(this.shelves.working, (thread: ScopedThread) => { this.rowItem(thread) },
               (thread: ScopedThread) => this.rowKey(thread))
           } else {
-            ForEach(this.shelves.working.filter((thread: ScopedThread) => this.isSelected(thread)),
+            ForEach(this.selectedOnly(this.shelves.working),
               (thread: ScopedThread) => { this.rowItem(thread) },
               (thread: ScopedThread) => this.rowKey(thread))
           }
@@ -467,7 +485,7 @@ export struct ThreadList {
             ForEach(this.shelves.snoozed, (thread: ScopedThread) => { this.rowItem(thread) },
               (thread: ScopedThread) => this.rowKey(thread))
           } else {
-            ForEach(this.shelves.snoozed.filter((thread: ScopedThread) => this.isSelected(thread)),
+            ForEach(this.selectedOnly(this.shelves.snoozed),
               (thread: ScopedThread) => { this.rowItem(thread) },
               (thread: ScopedThread) => this.rowKey(thread))
           }

@@ -3,7 +3,8 @@ import {
   floatingStatusUrl, markdownUrl, htmlRenderUrl, threadRepositoriesUrl,
   linkedThreadUrl, linkBatchUrl, serverClockUrl, agentFeedbackUrl,
   filePreviewUrl, mcpAppUrl, powerPolicyUrl, issuesUrl, voiceProtocolUrl,
-  capabilitiesUrl, rpcPermissionsUrl
+  capabilitiesUrl, rpcPermissionsUrl, shellWireUrl, serverConfigWireUrl,
+  hostPressureUrl, threadDeltaUrl
 } from './load-core.mjs';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -258,7 +259,11 @@ async function setup(options = {}) {
     .replace("'../protocol/Issues'", JSON.stringify(issuesUrl))
     .replace("'../protocol/VoiceProtocol'", JSON.stringify(voiceProtocolUrl))
     .replace("'../protocol/Capabilities'", JSON.stringify(capabilitiesUrl))
-    .replace("'../protocol/RpcPermissions'", JSON.stringify(rpcPermissionsUrl));
+    .replace("'../protocol/RpcPermissions'", JSON.stringify(rpcPermissionsUrl))
+    .replace("'../protocol/ShellWire'", JSON.stringify(shellWireUrl))
+    .replace("'../protocol/ServerConfigWire'", JSON.stringify(serverConfigWireUrl))
+    .replace("'../protocol/HostPressure'", JSON.stringify(hostPressureUrl))
+    .replace("'../protocol/ThreadDelta'", JSON.stringify(threadDeltaUrl));
 
   const compiled = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 }

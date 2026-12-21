@@ -2061,9 +2061,651 @@ async function generatePhase1Vectors(ctx) {
 }
 
 /**
+ * Generates Phase 2 Golden Vectors from real upstream 73cfeaa6d59 modules:
+ * - orchestrationV2ShellWire (compactShell + idTable snapshot/thread/project codecs)
+ * - server + settings (serverConfigSnapshotDigest, expandCompactServerConfig,
+ *   expandSnapshotUnchangedConfig, applyServerSettingsWirePatch)
+ * - resourceTelemetry (HostPressure level/warning/ranking/culprit)
+ * - socketFrameParts (parseSocketAckWindow + SOCKET_BYTE_WINDOWED_STREAMS)
+ */
+async function generatePhase2Vectors(ctx) {
+  const [
+    orchestrationV2Mod,
+    serverMod,
+    settingsMod,
+    resourceTelemetryMod,
+    socketFramePartsMod,
+    schemaMod,
+    dateTimeMod,
+  ] = await Promise.all([
+    ctx.importUpstream('packages/contracts/src/orchestrationV2.ts'),
+    ctx.importUpstream('packages/contracts/src/server.ts'),
+    ctx.importUpstream('packages/contracts/src/settings.ts'),
+    ctx.importUpstream('packages/contracts/src/resourceTelemetry.ts'),
+    ctx.importUpstream('packages/shared/src/socketFrameParts.ts'),
+    import(
+      pathToFileURL(
+        path.resolve(
+          ctx.upstreamRepo,
+          'packages',
+          'contracts',
+          'node_modules',
+          'effect',
+          'dist',
+          'Schema.js',
+        ),
+      ).href
+    ),
+    import(
+      pathToFileURL(
+        path.resolve(
+          ctx.upstreamRepo,
+          'packages',
+          'contracts',
+          'node_modules',
+          'effect',
+          'dist',
+          'DateTime.js',
+        ),
+      ).href
+    ),
+  ]);
+
+  const Schema = schemaMod;
+  const DateTime = dateTimeMod;
+
+  // -------------------------------------------------------------------------
+  // 1. shellWire (OrchestrationV2ShellStreamItem + withCompactShellWire)
+  // -------------------------------------------------------------------------
+  const shellStreamCodec = Schema.toCodecJson(orchestrationV2Mod.OrchestrationV2ShellStreamItem);
+  const encodeShellItem = Schema.encodeSync(shellStreamCodec);
+  const decodeShellItem = Schema.decodeUnknownSync(shellStreamCodec);
+  const t0 = DateTime.makeUnsafe('2026-10-01T00:00:00.000Z');
+  const t1 = DateTime.makeUnsafe('2026-10-02T12:30:00.000Z');
+
+  const makeUpstreamProject = (id, title, workspaceRoot, extra = {}) => ({
+    id,
+    title,
+    workspaceRoot,
+    repositoryIdentity: null,
+    defaultModelSelection: null,
+    scripts: [],
+    createdAt: '2026-10-01T00:00:00.000Z',
+    updatedAt: '2026-10-01T00:00:00.000Z',
+    ...extra,
+  });
+
+  const makeUpstreamThread = (id, projectId, providerInstanceId, model, extra = {}) => ({
+    createdBy: 'user',
+    creationSource: 'web',
+    id,
+    projectId,
+    title: `Thread ${id}`,
+    providerInstanceId,
+    modelSelection: { instanceId: providerInstanceId, model },
+    runtimeMode: 'full-access',
+    interactionMode: 'default',
+    branch: null,
+    worktreePath: null,
+    pullRequests: [],
+    lineage: {
+      parentThreadId: null,
+      relationshipToParent: null,
+      rootThreadId: id,
+    },
+    forkedFrom: null,
+    activeProviderThreadId: null,
+    latestRunId: null,
+    latestRunRequestedAt: null,
+    latestRunStartedAt: null,
+    latestRunCompletedAt: null,
+    latestRunStopRequested: false,
+    latestRunBackgroundWake: false,
+    latestRunQuiet: false,
+    activeRunId: null,
+    activityRunStartedAt: null,
+    activityRunStatus: null,
+    blockedOnThreadWait: false,
+    status: 'idle',
+    lastError: null,
+    lastErrorClass: null,
+    lastErrorCode: null,
+    usageLimitResetAt: null,
+    pendingRuntimeRequest: null,
+    pendingGuestMessageCount: 0,
+    latestVisibleMessage: null,
+    latestUserMessageAt: null,
+    latestUserAuthoredMessageAt: null,
+    hasActionableProposedPlan: false,
+    pendingBackgroundTasks: [],
+    providerInstanceHistory: [],
+    goal: null,
+    itemCount: 0,
+    visibleItemCount: 0,
+    createdAt: t0,
+    updatedAt: t0,
+    archivedAt: null,
+    settledOverride: null,
+    settledAt: null,
+    unsettledAt: null,
+    snoozedUntil: null,
+    snoozedAt: null,
+    limitRecovery: null,
+    pinnedAt: null,
+    autoSettleDisabledAt: null,
+    pinOrderKey: null,
+    lastVisitedAt: null,
+    opens: null,
+    titleRegeneration: null,
+    lastTitleRegeneration: null,
+    deletedAt: null,
+    ...extra,
+  });
+
+  const snapshotDomainItem = {
+    kind: 'snapshot',
+    compactShell: true,
+    idTable: true,
+    snapshot: {
+      schemaVersion: 1,
+      snapshotSequence: 42,
+      projects: [
+        makeUpstreamProject('project:alpha', 'Alpha', '/srv/workspaces/alpha'),
+        makeUpstreamProject('project:beta', 'Beta', '/srv/workspaces/beta', {
+          scripts: [{ id: 's1', name: 'Test', command: 'npm test', icon: 'play', runOnWorktreeCreate: false }],
+        }),
+      ],
+      threads: [
+        makeUpstreamThread('thread:1', 'project:alpha', 'codex-main', 'gpt-5.4-codex', {
+          branch: 'feat/sync',
+          worktreePath: '/srv/workspaces/alpha',
+          status: 'running',
+          activeRunId: 'run:active-1',
+          latestRunId: 'run:active-1',
+          itemCount: 4,
+          visibleItemCount: 4,
+        }),
+        makeUpstreamThread('thread:2', 'project:alpha', 'codex-main', 'gpt-5.4-codex', {
+          branch: 'feat/sync',
+          lineage: {
+            parentThreadId: 'thread:1',
+            relationshipToParent: 'subagent',
+            rootThreadId: 'thread:1',
+          },
+          itemCount: 2,
+          visibleItemCount: 1,
+          updatedAt: t1,
+        }),
+        makeUpstreamThread('thread:3', 'project:beta', 'claude-main', 'claude-sonnet-4-6', {
+          creationSource: 'mobile',
+          settledOverride: 'settled',
+          pinnedAt: t1,
+          pinOrderKey: '0001',
+        }),
+      ],
+      archivedThreads: [
+        makeUpstreamThread('thread:arch-1', 'project:alpha', 'codex-main', 'gpt-5.4-codex', {
+          archivedAt: t1,
+          updatedAt: t1,
+        }),
+      ],
+      olderSettled: {
+        before: '2026-10-01T00:01:00.000Z',
+        asOfSequence: 42,
+        counts: [
+          { projectId: 'project:alpha', count: 5 },
+          { projectId: 'project:beta', count: 2 },
+        ],
+      },
+    },
+  };
+  const threadUpdatedDomainItem = {
+    kind: 'thread.updated',
+    sequence: 43,
+    location: 'active',
+    compactShell: true,
+    thread: makeUpstreamThread('thread:4', 'project:alpha', 'codex-main', 'gpt-5.4-codex', {
+      branch: 'main',
+      itemCount: 3,
+      visibleItemCount: 3,
+    }),
+  };
+  const projectUpdatedDomainItem = {
+    kind: 'project.updated',
+    sequence: 44,
+    compactShell: true,
+    project: makeUpstreamProject('project:gamma', 'Gamma', '/srv/workspaces/gamma'),
+  };
+
+  const makeShellWireVector = (id, domainItem) => {
+    const wire = JSON.parse(JSON.stringify(encodeShellItem(domainItem)));
+    // Canonical expanded JSON: re-encode decoded domain item with compactShell/idTable omitted
+    const decoded = decodeShellItem(JSON.parse(JSON.stringify(wire)));
+    const plain = { ...decoded };
+    delete plain.compactShell;
+    delete plain.idTable;
+    const canonicalWire = JSON.parse(JSON.stringify(encodeShellItem(plain)));
+    delete canonicalWire.compactShell;
+    delete canonicalWire.idTable;
+    delete canonicalWire.ids;
+    return { id, wire, expected: canonicalWire };
+  };
+
+  const shellWire = [
+    makeShellWireVector('compact_snapshot_with_ids', snapshotDomainItem),
+    makeShellWireVector('compact_thread_updated', threadUpdatedDomainItem),
+    makeShellWireVector('compact_project_updated', projectUpdatedDomainItem),
+  ];
+
+  // -------------------------------------------------------------------------
+  // 2. serverConfigWire (server.ts + settings.ts)
+  // -------------------------------------------------------------------------
+  const {
+    serverConfigSnapshotDigest,
+    compactProviderModelCapabilities,
+    expandCompactServerConfig,
+    serverConfigSnapshotUnchangedEvent,
+    expandSnapshotUnchangedConfig,
+    ServerProvider,
+  } = serverMod;
+  const {
+    DEFAULT_SERVER_SETTINGS,
+    ServerSettings,
+    diffServerSettingsWire,
+    applyServerSettingsWirePatch,
+  } = settingsMod;
+
+  const decodeProvider = Schema.decodeUnknownSync(ServerProvider);
+  const encodeSettingsJson = Schema.encodeSync(Schema.toCodecJson(ServerSettings));
+
+  const sharedOptionCapabilities = {
+    reasoningEffortLevels: [
+      { value: 'low', label: 'Low' },
+      { value: 'high', label: 'High', isDefault: true },
+    ],
+    supportsFastMode: true,
+    supportsThinkingToggle: false,
+    contextWindowOptions: [],
+    promptInjectedEffortLevels: [],
+  };
+
+  const providerA = decodeProvider({
+    instanceId: 'codex-main',
+    driver: 'codex',
+    enabled: true,
+    installed: true,
+    version: '1.2.3',
+    status: 'ready',
+    auth: { status: 'authenticated' },
+    checkedAt: '2026-10-01T00:00:00.000Z',
+    models: [
+      { slug: 'gpt-5.4', name: 'GPT-5.4', isCustom: false, capabilities: sharedOptionCapabilities },
+      { slug: 'gpt-5.4-mini', name: 'GPT-5.4 Mini', isCustom: false, capabilities: sharedOptionCapabilities },
+    ],
+    workspaceSnapshots: [
+      {
+        cwd: '/srv/workspaces/alpha',
+        checkedAt: '2026-10-01T00:00:00.000Z',
+        slashCommands: [],
+        skills: [],
+        models: [
+          { slug: 'gpt-5.4', name: 'GPT-5.4', isCustom: false, capabilities: sharedOptionCapabilities },
+        ],
+      },
+    ],
+  });
+
+  const baseServerConfig = {
+    environment: {
+      environmentId: 'env-golden-1',
+      label: 'Golden Host',
+      platform: { os: 'darwin', arch: 'arm64' },
+      serverVersion: '0.2.0',
+      capabilities: { orchestrationProtocolVersion: 2 },
+    },
+    auth: { policy: 'loopback-browser' },
+    cwd: '/srv/workspaces',
+    keybindingsConfigPath: '/srv/config/keybindings.json',
+    keybindings: [],
+    issues: [],
+    providers: [providerA],
+    availableEditors: ['vscode'],
+    settings: DEFAULT_SERVER_SETTINGS,
+  };
+  const baseServerConfigJson = JSON.parse(
+    JSON.stringify({
+      ...baseServerConfig,
+      settings: encodeSettingsJson(baseServerConfig.settings),
+    }),
+  );
+
+  const configWithVolatiles = {
+    ...baseServerConfig,
+    serverTime: '2026-10-01T01:02:03.000Z',
+    lastEventLoopStall: { durationMs: 320, occurredAt: '2026-10-01T01:00:00.000Z' },
+    hostPressure: {
+      memory: 'severe',
+      cpu: 'none',
+      io: 'none',
+      disk: 'none',
+      diskFreeBytes: 1024,
+      heaviestAgents: [],
+    },
+    environmentThemes: [{ id: 'theme-1', name: 'Dark', appearance: 'dark', colors: {} }],
+    usageLimitSources: [],
+  };
+  const configWithVolatilesJson = JSON.parse(
+    JSON.stringify({
+      ...configWithVolatiles,
+      settings: encodeSettingsJson(configWithVolatiles.settings),
+    }),
+  );
+
+  const configWithUpdatedCheckedAt = {
+    ...baseServerConfig,
+    providers: [
+      decodeProvider({
+        ...providerA,
+        checkedAt: '2026-10-02T09:00:00.000Z',
+      }),
+    ],
+  };
+  const configWithUpdatedCheckedAtJson = JSON.parse(
+    JSON.stringify({
+      ...configWithUpdatedCheckedAt,
+      settings: encodeSettingsJson(configWithUpdatedCheckedAt.settings),
+    }),
+  );
+
+  const configWithDifferentSettings = {
+    ...baseServerConfig,
+    settings: {
+      ...DEFAULT_SERVER_SETTINGS,
+      addProjectBaseDirectory: '/srv/other-dir',
+      ghqCloneLayout: true,
+    },
+  };
+  const configWithDifferentSettingsJson = JSON.parse(
+    JSON.stringify({
+      ...configWithDifferentSettings,
+      settings: encodeSettingsJson(configWithDifferentSettings.settings),
+    }),
+  );
+
+  const snapshotDigestVectors = [
+    {
+      id: 'base_config',
+      input: baseServerConfigJson,
+      expected: serverConfigSnapshotDigest(baseServerConfig),
+    },
+    {
+      id: 'volatiles_ignored_same_digest',
+      input: configWithVolatilesJson,
+      expected: serverConfigSnapshotDigest(configWithVolatiles),
+    },
+    {
+      id: 'provider_checked_at_ignored_same_digest',
+      input: configWithUpdatedCheckedAtJson,
+      expected: serverConfigSnapshotDigest(configWithUpdatedCheckedAt),
+    },
+    {
+      id: 'settings_change_alters_digest',
+      input: configWithDifferentSettingsJson,
+      expected: serverConfigSnapshotDigest(configWithDifferentSettings),
+    },
+  ];
+
+  // compactModelCapabilities -> expandCompactServerConfig
+  const compacted = compactProviderModelCapabilities([providerA]);
+  const compactConfigWire = JSON.parse(
+    JSON.stringify({
+      ...baseServerConfigJson,
+      providers: compacted.providers,
+      modelCapabilityProfiles: compacted.modelCapabilityProfiles,
+    }),
+  );
+  const expandedCompact = JSON.parse(
+    JSON.stringify(
+      expandCompactServerConfig({
+        ...baseServerConfig,
+        providers: compacted.providers,
+        modelCapabilityProfiles: compacted.modelCapabilityProfiles,
+      }),
+    ),
+  );
+  expandedCompact.settings = encodeSettingsJson(baseServerConfig.settings);
+
+  // snapshotUnchanged -> expandSnapshotUnchangedConfig
+  const freshConfigForUnchanged = {
+    ...configWithUpdatedCheckedAt,
+    serverTime: '2026-10-02T09:00:01.000Z',
+    lastEventLoopStall: { durationMs: 180, occurredAt: '2026-10-02T08:59:00.000Z' },
+  };
+  const unchangedEvent = JSON.parse(
+    JSON.stringify(serverConfigSnapshotUnchangedEvent(freshConfigForUnchanged)),
+  );
+  const rebuiltFromUnchanged = JSON.parse(
+    JSON.stringify(expandSnapshotUnchangedConfig(configWithVolatiles, unchangedEvent)),
+  );
+  rebuiltFromUnchanged.settings = encodeSettingsJson(baseServerConfig.settings);
+
+  // settingsWirePatch -> diffServerSettingsWire + applyServerSettingsWirePatch
+  const settingsBaseJson = JSON.parse(JSON.stringify(encodeSettingsJson(DEFAULT_SERVER_SETTINGS)));
+  const settingsNext = {
+    ...DEFAULT_SERVER_SETTINGS,
+    addProjectBaseDirectory: '/srv/new-projects',
+    ghqCloneLayout: true,
+    observability: {
+      ...DEFAULT_SERVER_SETTINGS.observability,
+      otlpTracesUrl: 'https://otlp.example.test/v1/traces',
+    },
+  };
+  const settingsNextJson = JSON.parse(JSON.stringify(encodeSettingsJson(settingsNext)));
+  const patch1 = JSON.parse(JSON.stringify(diffServerSettingsWire(DEFAULT_SERVER_SETTINGS, settingsNext)));
+  const applied1 = JSON.parse(
+    JSON.stringify(
+      encodeSettingsJson(applyServerSettingsWirePatch(DEFAULT_SERVER_SETTINGS, patch1)),
+    ),
+  );
+  const settingsRevert = {
+    ...settingsNext,
+    addProjectBaseDirectory: DEFAULT_SERVER_SETTINGS.addProjectBaseDirectory,
+    observability: {
+      ...settingsNext.observability,
+      otlpTracesUrl: DEFAULT_SERVER_SETTINGS.observability.otlpTracesUrl,
+    },
+  };
+  const patch2 = JSON.parse(JSON.stringify(diffServerSettingsWire(settingsNext, settingsRevert)));
+  const applied2 = JSON.parse(
+    JSON.stringify(encodeSettingsJson(applyServerSettingsWirePatch(settingsNext, patch2))),
+  );
+
+  const serverConfigWire = {
+    snapshotDigest: snapshotDigestVectors,
+    compactServerConfig: [
+      {
+        id: 'shared_model_capability_profiles_and_workspace_snapshots',
+        wire: compactConfigWire,
+        expected: expandedCompact,
+      },
+    ],
+    snapshotUnchanged: [
+      {
+        id: 'strips_volatiles_and_applies_check_stamps_and_server_time',
+        cached: configWithVolatilesJson,
+        event: unchangedEvent,
+        expected: rebuiltFromUnchanged,
+      },
+    ],
+    settingsWirePatch: [
+      {
+        id: 'set_scalars_and_nested_observability',
+        base: settingsBaseJson,
+        defaults: settingsBaseJson,
+        patch: patch1,
+        expected: applied1,
+      },
+      {
+        id: 'unset_scalar_and_nested_key_via_null_or_unset',
+        base: settingsNextJson,
+        defaults: settingsBaseJson,
+        patch: patch2,
+        expected: applied2,
+      },
+    ],
+  };
+
+  // -------------------------------------------------------------------------
+  // 3. hostPressure (packages/contracts/src/resourceTelemetry.ts)
+  // -------------------------------------------------------------------------
+  const {
+    worstHostPressureLevel,
+    severeHostPressureKinds,
+    hostPressureRanking,
+    hostPressureWarningKinds,
+    hostPressureCulprit,
+  } = resourceTelemetryMod;
+
+  const pressureCases = [
+    {
+      id: 'all_none',
+      pressure: { memory: 'none', cpu: 'none', io: 'none', disk: 'none', diskFreeBytes: 999999999, heaviestAgents: [] },
+      threadId: 'th-1',
+    },
+    {
+      id: 'elevated_cpu_only',
+      pressure: { memory: 'none', cpu: 'elevated', io: 'none', disk: 'none', diskFreeBytes: null, heaviestAgents: [] },
+      threadId: 'th-1',
+    },
+    {
+      id: 'severe_memory_and_disk_actionable_order',
+      pressure: {
+        memory: 'severe',
+        cpu: 'severe',
+        io: 'elevated',
+        disk: 'severe',
+        diskFreeBytes: 50000000,
+        heaviestAgents: [
+          { threadId: 'th-heavy', agent: 'codex', memoryBytes: 4294967296, cpuCores: 3.5 },
+        ],
+      },
+      threadId: 'th-heavy',
+    },
+    {
+      id: 'severe_cpu_outranks_elevated_memory',
+      pressure: {
+        memory: 'elevated',
+        cpu: 'severe',
+        io: 'none',
+        disk: 'none',
+        diskFreeBytes: null,
+        heaviestAgents: [
+          { threadId: 'th-cpu', agent: 'claudeAgent', memoryBytes: 512000000, cpuCores: 7.2 },
+        ],
+      },
+      threadId: 'th-cpu',
+    },
+    {
+      id: 'macos_elevated_memory_warns_early',
+      pressure: {
+        memory: 'elevated',
+        cpu: 'severe',
+        io: 'none',
+        disk: 'none',
+        diskFreeBytes: null,
+        macOSMemory: { since: 1700000000000, agentBytes: 3200000000 },
+        heaviestAgents: [
+          { threadId: 'th-mac', agent: 'codex', memoryBytes: 3200000000, cpuCores: null },
+        ],
+      },
+      threadId: 'th-mac',
+    },
+    {
+      id: 'macos_memory_null_suppresses_memory_warning',
+      pressure: {
+        memory: 'severe',
+        cpu: 'none',
+        io: 'none',
+        disk: 'severe',
+        diskFreeBytes: 12000000,
+        macOSMemory: null,
+        heaviestAgents: [
+          { threadId: 'th-mac-null', agent: 'codex', memoryBytes: 1024, cpuCores: null },
+        ],
+      },
+      threadId: 'th-mac-null',
+    },
+    {
+      id: 'culprit_not_found_for_other_thread',
+      pressure: {
+        memory: 'severe',
+        cpu: 'none',
+        io: 'none',
+        disk: 'none',
+        diskFreeBytes: null,
+        heaviestAgents: [
+          { threadId: 'th-other', agent: 'codex', memoryBytes: 2048, cpuCores: 1.0 },
+        ],
+      },
+      threadId: 'th-1',
+    },
+  ];
+
+  const hostPressure = pressureCases.map((entry) => ({
+    id: entry.id,
+    pressure: entry.pressure,
+    threadId: entry.threadId,
+    expected: {
+      worstLevel: worstHostPressureLevel(entry.pressure),
+      severeKinds: [...severeHostPressureKinds(entry.pressure)],
+      ranking: hostPressureRanking(entry.pressure),
+      warningKinds: [...hostPressureWarningKinds(entry.pressure)],
+      culprit: hostPressureCulprit(entry.pressure, entry.threadId),
+    },
+  }));
+
+  // -------------------------------------------------------------------------
+  // 4. socketAckWindow (packages/shared/src/socketFrameParts.ts)
+  // -------------------------------------------------------------------------
+  const { parseSocketAckWindow, SOCKET_BYTE_WINDOWED_STREAMS } = socketFramePartsMod;
+  const ackWindowInputs = [
+    { id: 'null_input', input: null },
+    { id: 'undefined_input', input: UNDEFINED_SENTINEL },
+    { id: 'empty_string', input: '' },
+    { id: 'zero_clamped_to_one', input: '0' },
+    { id: 'one', input: '1' },
+    { id: 'two', input: '2' },
+    { id: 'four_max', input: '4' },
+    { id: 'oversized_clamped_to_four', input: '12' },
+    { id: 'negative_rejected', input: '-2' },
+    { id: 'float_rejected', input: '2.5' },
+    { id: 'trailing_garbage_rejected', input: '4x' },
+  ];
+
+  const socketAckWindow = {
+    parseSocketAckWindow: ackWindowInputs.map((entry) => ({
+      id: entry.id,
+      input: entry.input,
+      expected: parseSocketAckWindow(materializeUndefined(entry.input)),
+    })),
+    byteWindowedMethods: [
+      { method: 'terminal.attach', expected: SOCKET_BYTE_WINDOWED_STREAMS.has('terminal.attach') },
+      { method: 'terminal.observe', expected: SOCKET_BYTE_WINDOWED_STREAMS.has('terminal.observe') },
+      { method: 'orchestration.subscribeThread', expected: SOCKET_BYTE_WINDOWED_STREAMS.has('orchestration.subscribeThread') },
+      { method: 'orchestration.subscribeShell', expected: SOCKET_BYTE_WINDOWED_STREAMS.has('orchestration.subscribeShell') },
+    ],
+  };
+
+  return {
+    shellWire,
+    serverConfigWire,
+    hostPressure,
+    socketAckWindow,
+  };
+}
+
+/**
  * Extensible suite registry.
- * Phase 2 can append `shell-wire`, `server-config`, and `thread-delta` suites here
- * without changing manifest generation, L-02 verification, or `--check` drift checks.
  */
 const SUITE_REGISTRY = [
   {
@@ -2087,6 +2729,23 @@ const SUITE_REGISTRY = [
       'packages/shared/src/orchestrationV2PendingBackgroundWork.ts',
     ],
     generate: generatePhase1Vectors,
+  },
+  {
+    id: 'phase2',
+    file: 'phase2-vectors.json',
+    description:
+      'Phase 2 golden vectors for compact shell wire codecs, ServerConfig digest/compact/unchanged/settings-patch, HostPressure telemetry, and WS ackWindow rules',
+    upstreamSources: [
+      'packages/contracts/src/canonicalDigest.ts',
+      'packages/contracts/src/orchestrationV2.ts',
+      'packages/contracts/src/orchestrationV2ShellWire.ts',
+      'packages/contracts/src/resourceTelemetry.ts',
+      'packages/contracts/src/rpc.ts',
+      'packages/contracts/src/server.ts',
+      'packages/contracts/src/settings.ts',
+      'packages/shared/src/socketFrameParts.ts',
+    ],
+    generate: generatePhase2Vectors,
   },
 ];
 

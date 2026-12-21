@@ -11,6 +11,7 @@ import {
   parseIssueSavedViews
 } from '../protocol/Issues';
 import { parsePullRequestSavedViews, PullRequestSavedView } from '../protocol/R5';
+import { HostPressureDismissal, parseHostPressureDismissals } from '../protocol/HostPressure';
 import { DEFAULT_TERMINAL_FONT_SIZE, validTerminalFontSize } from '../protocol/Terminal';
 
 export const DEFAULT_CODE_FONT_SIZE = 13;
@@ -43,6 +44,7 @@ export interface WorkspacePreferences {
   homeReviewSubTab?: string;
   displayOrientation?: string;
   splitSidebarCollapsed?: boolean;
+  hostPressureDismissals?: HostPressureDismissal[];
 }
 
 export function defaultWorkspacePreferences(): WorkspacePreferences {
@@ -50,7 +52,7 @@ export function defaultWorkspacePreferences(): WorkspacePreferences {
     schemaVersion: 1, projectGroupingMode: 'repository', environmentFilter: '', projectFilterKey: '',
     threadSortOrder: 'updated_at', archivedSortOrder: 'newest', workingShelfEnabled: true,
     useLastProjectForNewThreads: true,
-    workingShelfExpanded: false, snoozedShelfExpanded: false, settledShelfExpanded: true, followUpBehavior: 'steer', terminalFontSize: DEFAULT_TERMINAL_FONT_SIZE, codeFontSize: null, codeWordBreak: false, pullRequestHideTestFiles: false, sideThreadOpenTarget: 'panel', modelFavorites: [], pullRequestSavedViews: [], issueSavedViews: [], homeReviewSubTab: 'pulls', displayOrientation: 'auto', splitSidebarCollapsed: false
+    workingShelfExpanded: false, snoozedShelfExpanded: false, settledShelfExpanded: true, followUpBehavior: 'steer', terminalFontSize: DEFAULT_TERMINAL_FONT_SIZE, codeFontSize: null, codeWordBreak: false, pullRequestHideTestFiles: false, sideThreadOpenTarget: 'panel', modelFavorites: [], pullRequestSavedViews: [], issueSavedViews: [], homeReviewSubTab: 'pulls', displayOrientation: 'auto', splitSidebarCollapsed: false, hostPressureDismissals: []
   };
 }
 
@@ -129,7 +131,8 @@ export function workspacePreferences(value: Object): WorkspacePreferences {
     issueSavedViews: parseIssueSavedViews(row.issueSavedViews),
     homeReviewSubTab: reviewSubTab,
     displayOrientation: displayOrientation as string,
-    splitSidebarCollapsed: row.splitSidebarCollapsed === true
+    splitSidebarCollapsed: row.splitSidebarCollapsed === true,
+    hostPressureDismissals: parseHostPressureDismissals(row.hostPressureDismissals)
   };
 }
 
@@ -757,5 +760,27 @@ export async function setSplitSidebarCollapsed(collapsed: boolean): Promise<void
     await workspacePrefsStore.save(snapshot);
     workspacePrefs.splitSidebarCollapsed = collapsed;
     AppStorage.setOrCreate('t3SplitSidebarCollapsed', collapsed);
+  });
+}
+
+export function localHostPressureDismissals(): HostPressureDismissal[] {
+  return workspacePrefs.hostPressureDismissals ? workspacePrefs.hostPressureDismissals.slice() : [];
+}
+
+export async function saveHostPressureDismissals(dismissals: HostPressureDismissal[]): Promise<HostPressureDismissal[]> {
+  const sanitized = parseHostPressureDismissals(dismissals);
+  return await runSerializedPrefsWrite(async (): Promise<HostPressureDismissal[]> => {
+    await ensureWorkspacePrefsLoadedForWrite();
+    if (!workspacePrefsStore) {
+      workspacePrefs.hostPressureDismissals = sanitized;
+      notifyWorkspacePrefsListeners();
+      return sanitized.slice();
+    }
+    const snapshot = workspacePreferences(JSON.parse(JSON.stringify(workspacePrefs)) as Object);
+    snapshot.hostPressureDismissals = sanitized;
+    await workspacePrefsStore.save(snapshot);
+    workspacePrefs.hostPressureDismissals = sanitized;
+    notifyWorkspacePrefsListeners();
+    return sanitized.slice();
   });
 }

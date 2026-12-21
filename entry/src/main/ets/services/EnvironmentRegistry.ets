@@ -10,6 +10,7 @@ import { CachedShellEntry, RecoveryState, RecoveryStorage, SessionStorage, recov
 import { pairingTarget } from '../protocol/Pairing';
 import { NotificationEnvironmentCandidate, NotificationTarget, NOTIFICATION_TARGET_TTL_MS, resolveNotificationEnvironment } from '../protocol/LocalNotifications';
 import { classifyForegroundWakeup, foregroundSettleDelayMs, MAX_CONCURRENT_WAKEUPS, planEnvironmentWakeups, runBoundedWakeups, WakeCandidate } from '../protocol/PowerPolicy';
+import { RouteHealthTracker } from '../protocol/RouteHealth';
 
 const ROUTE_PROBE_TIMEOUT_MS = 2500;
 const ROUTE_HEAD_START_MS = 500;
@@ -94,6 +95,7 @@ export class EnvironmentRegistry {
   private wakeInFlight: Map<string, WakeInFlightEntry> = new Map();
   private priorityTarget: NotificationTarget | undefined = undefined;
   private priorityTargetAt: number = 0;
+  private routeHealth: RouteHealthTracker = new RouteHealthTracker();
   private filesDir: string;
   private writes: Promise<void> = Promise.resolve();
   constructor(filesDir: string, assets: EnvironmentAssets = new ProtectedEnvironmentAssets(),
@@ -280,7 +282,7 @@ export class EnvironmentRegistry {
     const client = new T3Client();
     client.expectedEnvironmentId = entry.environmentId;
     client.recoveryBase = entry.recoveryBase || entry.base;
-    client.reconnectSavedRoutes = () => this.reconnect(entry.localId);
+    client.reconnectSavedRoutes = () => this.reconnect(entry.localId, '', false);
     client.recoveryStore = new ScopedRecovery(this, entry.localId);
     client.onUpdate = () => this.notify();
     client.onShellUpdated = () => this.scheduleShellCacheSave();
@@ -358,7 +360,7 @@ export class EnvironmentRegistry {
         client.expectedEnvironmentId = entry.environmentId;
         client.recoveryBase = entry.base;
         client.store = new ScopedSession(this, localId);
-        client.reconnectSavedRoutes = () => this.reconnect(localId);
+        client.reconnectSavedRoutes = () => this.reconnect(localId, '', false);
         client.recoveryStore = new ScopedRecovery(this, localId);
         client.onUpdate = () => this.notify();
         client.onShellUpdated = () => this.scheduleShellCacheSave();
@@ -405,18 +407,24 @@ export class EnvironmentRegistry {
     });
     if (enabled) await this.reconnect(localId);
   }
-  async reconnect(localId: string, code: string = ''): Promise<void> {
+  async reconnect(localId: string, code: string = '', manualRetry: boolean = true): Promise<void> {
     const entry = this.entry(localId);
     if (!entry.enabled) throw new Error('请先启用环境');
     const client = this.clients.get(localId);
     if (!client) throw new Error('环境尚未初始化');
+    if (manualRetry || !!code) {
+      this.routeHealth.clearForEnvironment(localId);
+    }
     if (entry.kind === 'cloud') {
       if (!client.cloud) throw new Error('T3 Connect 未登录或账号不匹配');
       await client.connect(entry.base);
       if (client.ready) return;
       throw new Error(client.status);
     }
-    const routes = code ? environmentRoutes(entry).slice(0, 1) : environmentRoutes(entry);
+    const rawRoutes = code ? environmentRoutes(entry).slice(0, 1) : environmentRoutes(entry);
+    const routes = !code && rawRoutes.length > 1
+      ? this.routeHealth.orderRoutesForReconnect(localId, rawRoutes, Date.now(), manualRetry)
+      : rawRoutes;
     if (!code && routes.length > 1) {
       const handles: ProbeHandle[] = routes.map((route: DirectRoute) =>
         new ProbeHandle(route, client.probeRoute(route.base, entry.environmentId, ROUTE_PROBE_TIMEOUT_MS)));
@@ -430,21 +438,33 @@ export class EnvironmentRegistry {
           continue;
         }
         if (!result.ok) {
+          this.routeHealth.recordFailure(localId, handle.route.base, result.error || '路径探测失败');
           if (result.error && !lastError) lastError = result.error;
           continue;
         }
+        this.routeHealth.recordProbeSuccess(localId, handle.route.base);
         await client.connect(handle.route.base, '', result);
-        if (client.ready) return;
+        if (client.ready) {
+          this.routeHealth.recordSuccess(localId, handle.route.base);
+          return;
+        }
+        this.routeHealth.recordFailure(localId, handle.route.base, client.status || '连接失败');
         if (client.status) lastError = client.status;
       }
       for (const handle of deferred) {
         const result = await handle.promise;
         if (!result.ok) {
+          this.routeHealth.recordFailure(localId, handle.route.base, result.error || '路径探测失败');
           if (result.error && !lastError) lastError = result.error;
           continue;
         }
+        this.routeHealth.recordProbeSuccess(localId, handle.route.base);
         await client.connect(handle.route.base, '', result);
-        if (client.ready) return;
+        if (client.ready) {
+          this.routeHealth.recordSuccess(localId, handle.route.base);
+          return;
+        }
+        this.routeHealth.recordFailure(localId, handle.route.base, client.status || '连接失败');
         if (client.status) lastError = client.status;
       }
       const message = lastError || '所有已保存的连接路径当前均不可达';
@@ -455,7 +475,11 @@ export class EnvironmentRegistry {
     }
     for (const route of routes) {
       await client.connect(route.base, code);
-      if (client.ready) return;
+      if (client.ready) {
+        this.routeHealth.recordSuccess(localId, route.base);
+        return;
+      }
+      this.routeHealth.recordFailure(localId, route.base, client.status || '连接失败');
     }
     throw new Error(client.status);
   }
@@ -536,6 +560,7 @@ export class EnvironmentRegistry {
       this.replaceRoutes(edited, routes.filter((route: DirectRoute) => route.credentialRef !== reference));
       edited.retiredCredentialRefs = (edited.retiredCredentialRefs || []).concat([reference]); edited.prRouting = undefined;
       reconnect = !!client?.ready && client.connectedBase === removed.base && entry.enabled;
+      this.routeHealth.clearRoute(localId, removed.base);
       if (reconnect) client?.disconnect('正在切换已保存的连接路径');
       await this.commit(next); await this.finishRetiredCredentials(localId);
     });
@@ -647,6 +672,7 @@ export class EnvironmentRegistry {
     }
     this.clients.delete(localId);
     this.wakeInFlight.delete(localId);
+    this.routeHealth.clearForEnvironment(localId);
     const next = this.copy(); next.entries = next.entries.filter((e: EnvironmentEntry) => e.localId !== localId);
     if (next.selectedLocalId === localId) next.selectedLocalId = next.entries.find((e: EnvironmentEntry) => !e.deleting)?.localId || '';
     const remainingLocalIds = next.entries

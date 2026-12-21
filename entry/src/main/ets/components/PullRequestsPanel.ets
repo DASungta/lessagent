@@ -44,6 +44,13 @@ import { buildStackMergeHeads, canEnableStackAutoMerge, collectPullRequestStackN
   PullRequestThreadView, PullRequestCheckView, singlePullRequestMergeAllowed, tagPullRequestRows,
   updateConfirmedPullRequestStackCache } from '../protocol/R5';
 import { configEnvironmentId, optionalRecord, record, text } from '../protocol/Wire';
+import {
+  parsePullRequestRefreshEvent,
+  pullRequestRefreshAffectsList,
+  pullRequestRefreshMatchesTarget,
+  PullRequestRefreshTarget,
+  PullRequestRefreshTracker
+} from '../protocol/PullRequestRefresh';
 import { MarkdownView } from './MarkdownView';
 
 interface PullRequestListTarget {
@@ -77,6 +84,8 @@ export interface PullRequestOpenTarget {
 export struct PullRequestsPanel {
   @StorageProp('t3CodeFontSize') codeFontSize: number = 13;
   @StorageProp('t3HideTestFiles') hideTestFiles: boolean = false;
+  @StorageLink('t3Foreground') @Watch('foregroundChanged') foreground: boolean = true;
+  @Prop @Watch('visibilityChanged') panelVisible: boolean = true;
   connection: T3Client | undefined = undefined;
   @Prop @Watch('scopeChanged') environments: EnvironmentEntry[] = [];
   @Prop @Watch('scopeChanged') projects: ScopedProject[] = [];
@@ -177,10 +186,18 @@ export struct PullRequestsPanel {
   private confirmedStacks: Map<string, PullRequestStackInfo> = new Map<string, PullRequestStackInfo>();
   private conflictedStacks: Set<string> = new Set<string>();
   private stackIncompleteReply: boolean = false;
+  private prRefreshUnsubs: Map<string, () => void> = new Map<string, () => void>();
+  private prRefreshClients: Map<string, T3Client> = new Map<string, T3Client>();
+  private prRefreshTrackers: Map<string, PullRequestRefreshTracker> = new Map<string, PullRequestRefreshTracker>();
+  private prListRefreshTimer: number = 0;
+  private prDetailRefreshTimer: number = 0;
+  private prDetailRefreshChecksOnly: boolean = false;
+  private prRefreshDebounceMs: number = 250;
 
   aboutToAppear(): void {
     this.alive = true;
     this.savedViews = localPullRequestSavedViews();
+    this.syncPullRequestRefreshSubscriptions();
     if (this.consumePendingOpenTarget()) {
       return;
     }
@@ -188,11 +205,201 @@ export struct PullRequestsPanel {
   }
   aboutToDisappear(): void {
     this.alive = false;
+    this.stopPullRequestRefreshSubscriptions();
     this.readRevision++;
     this.invalidateAboutWorkflowRuns();
     this.detailConnection = undefined;
     this.detailExpectedEnvId = '';
     this.finishDetailRead();
+  }
+
+  private isRefreshActive(): boolean {
+    return this.alive && this.foreground !== false && this.panelVisible !== false;
+  }
+
+  private foregroundChanged(): void {
+    if (!this.isRefreshActive()) {
+      this.stopPullRequestRefreshSubscriptions();
+      return;
+    }
+    this.syncPullRequestRefreshSubscriptions();
+  }
+
+  private visibilityChanged(): void {
+    if (!this.isRefreshActive()) {
+      this.stopPullRequestRefreshSubscriptions();
+      return;
+    }
+    this.syncPullRequestRefreshSubscriptions();
+  }
+
+  private clearPullRequestRefreshTimers(): void {
+    if (this.prListRefreshTimer) {
+      clearTimeout(this.prListRefreshTimer);
+      this.prListRefreshTimer = 0;
+    }
+    if (this.prDetailRefreshTimer) {
+      clearTimeout(this.prDetailRefreshTimer);
+      this.prDetailRefreshTimer = 0;
+    }
+    this.prDetailRefreshChecksOnly = false;
+  }
+
+  private stopPullRequestRefreshSubscriptions(): void {
+    this.clearPullRequestRefreshTimers();
+    this.prRefreshUnsubs.forEach((unsub: () => void) => {
+      try { unsub(); } catch (_) {}
+    });
+    this.prRefreshUnsubs.clear();
+    this.prRefreshClients.clear();
+    this.prRefreshTrackers.clear();
+  }
+
+  private desiredRefreshClients(): Map<string, T3Client> {
+    const desired: Map<string, T3Client> = new Map<string, T3Client>();
+    if (!this.isRefreshActive()) return desired;
+    if (this.selected) {
+      const detailClient = this.activeDetailClient();
+      if (detailClient && detailClient.ready !== false && typeof detailClient.watchPullRequestRefreshes === 'function') {
+        const key = this.selected.localId || this.activeLocalId || 'default';
+        desired.set(key, detailClient);
+      }
+      return desired;
+    }
+    const targets = this.listTargets();
+    for (const target of targets) {
+      if (target.client && target.client.ready !== false && typeof target.client.watchPullRequestRefreshes === 'function') {
+        desired.set(target.key, target.client);
+      }
+    }
+    return desired;
+  }
+
+  private syncPullRequestRefreshSubscriptions(): void {
+    if (!this.isRefreshActive()) {
+      this.stopPullRequestRefreshSubscriptions();
+      return;
+    }
+    const desired = this.desiredRefreshClients();
+    const toRemove: string[] = [];
+    this.prRefreshUnsubs.forEach((_unsub: () => void, key: string) => {
+      const nextClient = desired.get(key);
+      if (!nextClient || this.prRefreshClients.get(key) !== nextClient) {
+        toRemove.push(key);
+      }
+    });
+    for (const key of toRemove) {
+      const unsub = this.prRefreshUnsubs.get(key);
+      this.prRefreshUnsubs.delete(key);
+      this.prRefreshClients.delete(key);
+      this.prRefreshTrackers.delete(key);
+      if (unsub) {
+        try { unsub(); } catch (_) {}
+      }
+    }
+    desired.forEach((client: T3Client, key: string) => {
+      if (this.prRefreshUnsubs.has(key)) return;
+      const tracker = new PullRequestRefreshTracker();
+      this.prRefreshClients.set(key, client);
+      this.prRefreshTrackers.set(key, tracker);
+      const unsub = client.watchPullRequestRefreshes((raw: Object): void => {
+        this.handlePullRequestRefreshEvent(key, client, raw);
+      }, true);
+      if (!this.isRefreshActive() || this.prRefreshClients.get(key) !== client) {
+        this.prRefreshClients.delete(key);
+        this.prRefreshTrackers.delete(key);
+        try { unsub(); } catch (_) {}
+      } else {
+        this.prRefreshUnsubs.set(key, unsub);
+      }
+    });
+  }
+
+  private handlePullRequestRefreshEvent(key: string, sourceClient: T3Client, raw: Object): void {
+    if (!this.isRefreshActive() || this.prRefreshClients.get(key) !== sourceClient) return;
+    const parsed = parsePullRequestRefreshEvent(raw);
+    if (!parsed) return;
+    const tracker = this.prRefreshTrackers.get(key);
+    const event = tracker ? tracker.accept(parsed) : parsed;
+    if (!event) return;
+    if (this.selected) {
+      if (this.activeDetailClient() !== sourceClient) return;
+      const target: PullRequestRefreshTarget = {
+        host: this.selected.host || undefined,
+        repository: this.selected.repository,
+        number: this.selected.number,
+        projectId: this.selected.projectId || this.projectId || undefined
+      };
+      if (pullRequestRefreshMatchesTarget(event, target)) {
+        this.scheduleDetailRefresh(event.reason === 'checks-rerun');
+      }
+      return;
+    }
+    const filterProjectId = this.projectId || this.selectedProjectChoice()?.projectId || '';
+    if (pullRequestRefreshAffectsList(event, filterProjectId || undefined)) {
+      this.scheduleListRefresh();
+    }
+  }
+
+  private scheduleListRefresh(): void {
+    if (!this.isRefreshActive() || this.selected) return;
+    if (this.prListRefreshTimer) {
+      clearTimeout(this.prListRefreshTimer);
+      this.prListRefreshTimer = 0;
+    }
+    this.prListRefreshTimer = setTimeout(() => {
+      this.prListRefreshTimer = 0;
+      if (!this.isRefreshActive() || this.selected || this.loading) return;
+      void this.loadList();
+    }, this.prRefreshDebounceMs) as number;
+  }
+
+  private scheduleDetailRefresh(checksOnly: boolean): void {
+    if (!this.isRefreshActive() || !this.selected) return;
+    if (this.prDetailRefreshTimer) {
+      this.prDetailRefreshChecksOnly = this.prDetailRefreshChecksOnly && checksOnly;
+      clearTimeout(this.prDetailRefreshTimer);
+      this.prDetailRefreshTimer = 0;
+    } else {
+      this.prDetailRefreshChecksOnly = checksOnly;
+    }
+    this.prDetailRefreshTimer = setTimeout(() => {
+      const onlyChecks = this.prDetailRefreshChecksOnly;
+      this.prDetailRefreshTimer = 0;
+      this.prDetailRefreshChecksOnly = false;
+      if (!this.isRefreshActive() || !this.selected) return;
+      if (onlyChecks && this.detail && !this.readingDetail) {
+        void this.refreshDetailChecks();
+        return;
+      }
+      if (!this.busy && !this.readingDetail) {
+        void this.open(this.selected, this.detailConnection, this.detailExpectedEnvId || undefined);
+      }
+    }, this.prRefreshDebounceMs) as number;
+  }
+
+  private async refreshDetailChecks(): Promise<void> {
+    const connection = this.activeDetailClient();
+    const row = this.selected;
+    if (!this.isRefreshActive() || !connection || !row || this.readingDetail) return;
+    const revision = this.readRevision;
+    const generation = connection.generationValue();
+    const projectId = this.projectId;
+    const rowProjectId = row.projectId || projectId;
+    const repository = row.repository;
+    const number = row.number;
+    const current = (): boolean => this.readCurrent(connection, generation, revision, projectId) &&
+      !!this.selected && (this.selected.projectId || this.projectId) === rowProjectId &&
+      this.selected.repository === repository && this.selected.number === number;
+    try {
+      const ref = pullRequestRef(rowProjectId, repository, number, row.host || '');
+      const checks = await connection.pullRequestChecks(ref);
+      if (!current()) return;
+      if (checks) {
+        this.liveChecks = checks.checks;
+        this.liveChecksState = checks.state;
+      }
+    } catch (_) {}
   }
 
   private openTargetChanged(): void {
@@ -440,6 +647,7 @@ export struct PullRequestsPanel {
     if (!this.alive) return;
     if (this.selected) {
       this.syncAboutWorkflowAccess();
+      this.syncPullRequestRefreshSubscriptions();
       return;
     }
     this.invalidateAboutWorkflowRuns();
@@ -449,6 +657,7 @@ export struct PullRequestsPanel {
     if (this.selectedProjectKey && !this.selectedProjectChoice()) {
       this.selectedProjectKey = '';
     }
+    this.syncPullRequestRefreshSubscriptions();
     const sig = this.targetsSignature(this.listTargets());
     if (sig !== this.lastTargetsSignature) {
       void this.loadList();
@@ -486,6 +695,7 @@ export struct PullRequestsPanel {
 
   private async readListPage(append: boolean): Promise<void> {
     if (!this.alive || this.selected) return;
+    if (!append) this.syncPullRequestRefreshSubscriptions();
     const targets = this.listTargets();
     const signature = this.targetsSignature(targets);
     this.lastTargetsSignature = signature;
@@ -784,6 +994,7 @@ export struct PullRequestsPanel {
       !!this.selected && (this.selected.projectId || this.projectId) === rowProjectId &&
       this.selected.repository === repository && this.selected.number === number;
     this.selected = row;
+    this.syncPullRequestRefreshSubscriptions();
     if (isDifferentPr) {
       this.clearReviewDrafts();
       this.tab = 'overview';
@@ -952,6 +1163,7 @@ export struct PullRequestsPanel {
         this.stackIncompleteReply = false;
         this.stackError = '';
         if (isDifferentPr) this.reviewedHeadSha = '';
+        this.syncPullRequestRefreshSubscriptions();
       }
     } finally { if (this.readRevision === revision) this.finishDetailRead(); }
   }
@@ -1113,6 +1325,7 @@ export struct PullRequestsPanel {
   private onRefreshTick(): void {
     if (!this.alive) return;
     this.syncAboutWorkflowAccess();
+    this.syncPullRequestRefreshSubscriptions();
   }
 
   private async loadAboutWorkflowRuns(
@@ -1199,6 +1412,7 @@ export struct PullRequestsPanel {
   }
 
   private closeDetail(): void {
+    this.clearPullRequestRefreshTimers();
     this.readRevision++;
     this.invalidateAboutWorkflowRuns();
     this.detailConnection = undefined;
@@ -1219,6 +1433,7 @@ export struct PullRequestsPanel {
     this.stackIncompleteReply = false;
     this.stackError = '';
     this.hunkWordDiffCache.clear();
+    this.syncPullRequestRefreshSubscriptions();
     void this.loadList();
   }
 
@@ -1250,6 +1465,7 @@ export struct PullRequestsPanel {
 
   private selectedChanged(): void {
     this.onDetailChange(!!this.selected);
+    this.syncPullRequestRefreshSubscriptions();
   }
 
   private shortSha(sha: string): string {

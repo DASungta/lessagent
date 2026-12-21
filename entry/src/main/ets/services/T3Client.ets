@@ -42,9 +42,22 @@ import {
 import { http, webSocket } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { bootstrapForm, createThread, DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS, objects, parseModelSelection, record, RpcClient,
+import { appendAckWindowParam, bootstrapForm, createThread, DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS, objects, parseModelSelection, record, resolveAckWindow, RpcClient,
   RpcFailure, RpcSender, sendMessage, serverBase, socketUrl, text, ThreadState, tokenRenewalForm,
   validateDescriptor, validateServerConfig } from '../protocol/Wire';
+import { isShellPatchBaseMissingError, isShellWireDecodeError } from '../protocol/ShellWire';
+import {
+  applyServerConfigCheckStampsUpdate,
+  applyServerConfigDiscoveryUpdate,
+  applyServerSettingsWirePatch,
+  buildSubscribeServerConfigPayload,
+  expandCompactServerConfig,
+  expandProviderModelCapabilities,
+  expandSnapshotUnchangedConfig,
+  serverConfigSnapshotDigest
+} from '../protocol/ServerConfigWire';
+import { HostPressure, parseHostPressure } from '../protocol/HostPressure';
+import { applyThreadStreamItem, MAX_TEXT_DELTA_RESYNCS, ThreadTextDeltaMismatchError } from '../protocol/ThreadDelta';
 import { dpopSigner } from './Dpop';
 import { directHostKind, shouldBypassSystemProxy, urlHostname } from '../protocol/Hosts';
 
@@ -299,12 +312,19 @@ interface SubscribeThreadPayload {
   acceptBoundedSnapshot: boolean;
   requestCompletionMarker: boolean;
   acceptDedupedBodies: boolean;
+  acceptTextDeltas?: boolean;
   afterSequence?: number;
 }
 interface SubscribeShellPayload {
   requestCompletionMarker: boolean;
   omitIdleSubagents: boolean;
+  compactShell?: boolean;
+  compactIds?: boolean;
+  acceptShellDeltas?: boolean;
   afterSequence?: number;
+}
+interface PullRequestRefreshSubscribePayload {
+  scoped?: boolean;
 }
 interface PathPayload { partialPath: string; }
 interface WorkspaceScanPayload { workspaceRoot: string; }
@@ -352,10 +372,6 @@ interface AttachmentResource { _tag: string; attachmentId: string; fileName?: st
 interface AssetUrlInput { resource: AttachmentResource; }
 interface ParsedSignedAssetUrl { url: string; expiresAt: number; }
 
-interface ServerConfigSubscribePayload {
-  workspaceSnapshotsOnDemand: boolean;
-  providerStatusDeltas: boolean;
-}
 export interface RouteProbeResult {
   ok: boolean;
   base: string;
@@ -542,6 +558,14 @@ export class T3Client implements VoiceHttpClient {
   private worktreeChunk: ((value: Object) => void) | undefined = undefined;
   private workflowSubscriptions: Set<(sendInterrupt: boolean, error?: Error) => void> = new Set();
   private linkedThreadRefreshSubscriptions: Set<(sendInterrupt: boolean, notifyError?: Error) => void> = new Set();
+  private prRefreshSubscriptions: Set<(sendInterrupt: boolean) => void> = new Set();
+  hostPressure: HostPressure | undefined = undefined;
+  private lastConfigSnapshot: Record<string, Object> | undefined = undefined;
+  private lastConfigDigest: string = '';
+  private lastConfigEnvironmentId: string = '';
+  private shellCompactDegraded: boolean = false;
+  private shellDecodeErrors: number = 0;
+  private textDeltaResyncs: Map<string, number> = new Map();
   worktreeSetupThreadId: string = '';
   private shellRetryTimer: number = 0;
   private shellRetryDelay: number = 250;
@@ -2711,11 +2735,12 @@ export class T3Client implements VoiceHttpClient {
         (saved.kind !== 'dpop' && saved.expiresAt <= Date.now())) {
         throw new Error('没有此服务器的有效会话，请输入新配对凭据');
       }
+      const descriptorAckWindow = this.descriptorAckWindow(descriptor);
       let targetUrl = '';
       if (saved.kind === 'dpop') {
         const resolved = await this.resolveDirectDpopSocketUrl(saved, !credentialsChanged, generation);
         if (generation !== this.generation) return;
-        targetUrl = resolved.url;
+        targetUrl = appendAckWindowParam(resolved.url, descriptorAckWindow);
         saved = resolved.session;
       } else {
         const token = saved.token;
@@ -2728,9 +2753,9 @@ export class T3Client implements VoiceHttpClient {
           ticket = await this.rawHttpJson(base, '/api/auth/websocket-ticket', http.RequestMethod.POST, '', 'Bearer ' + token);
         }
         if (generation !== this.generation) return;
-        targetUrl = socketUrl(base, text(record(ticket).ticket));
+        targetUrl = socketUrl(base, text(record(ticket).ticket), undefined, descriptorAckWindow);
       }
-      await this.finishConnection(targetUrl, environmentId, base, saved, generation, credentialsChanged);
+      await this.finishConnection(targetUrl, environmentId, base, saved, generation, credentialsChanged, descriptorAckWindow);
     } catch (error) {
       if (generation === this.generation) {
         const errMsg = (error as Error).message || '连接意外失败，正在重试';
@@ -2799,9 +2824,11 @@ export class T3Client implements VoiceHttpClient {
       this.server = text(descriptor.label) + ' · ' + text(descriptor.serverVersion);
       this.status = '正在连接中继环境';
       this.onUpdate();
-      const target = await transport.socketUrl();
+      const descriptorAckWindow = this.descriptorAckWindow(descriptor);
+      const rawTarget = await transport.socketUrl();
       if (generation !== this.generation) return;
-      await this.finishConnection(target, environmentId, base, undefined, generation, false);
+      const target = appendAckWindowParam(rawTarget, descriptorAckWindow);
+      await this.finishConnection(target, environmentId, base, undefined, generation, false, descriptorAckWindow);
       if (generation === this.generation && this.ready) {
         this.cloudWsBase = wsBase || target;
       }
@@ -2825,7 +2852,21 @@ export class T3Client implements VoiceHttpClient {
     }
   }
 
-  private mergeProviderDeltas(previous: Object | undefined, deltas: Object): Object[] {
+  private descriptorAckWindow(descriptor: Record<string, Object>): number {
+    const rawCaps = descriptor.capabilities;
+    if (rawCaps === undefined || rawCaps === null || typeof rawCaps !== 'object' || Array.isArray(rawCaps)) {
+      return 1;
+    }
+    const caps = rawCaps as Record<string, Object>;
+    const rawWindow = caps.wsAckWindow;
+    return typeof rawWindow === 'number' ? resolveAckWindow(rawWindow) : 1;
+  }
+
+  private mergeProviderDeltas(previous: Object | undefined, deltas: Object,
+    profiles?: Record<string, Object>): Object[] {
+    const expandedDeltas: Object[] = profiles !== undefined
+      ? expandProviderModelCapabilities(objects(deltas), profiles)
+      : objects(deltas);
     const held: Map<string, Record<string, Object>> = new Map();
     if (Array.isArray(previous)) {
       for (const entry of previous as Object[]) {
@@ -2836,7 +2877,7 @@ export class T3Client implements VoiceHttpClient {
       }
     }
     const mergedList: Object[] = [];
-    for (const raw of objects(deltas)) {
+    for (const raw of expandedDeltas) {
       const delta = record(raw);
       const instanceId = typeof delta.instanceId === 'string' ? delta.instanceId : '';
       const base = instanceId ? held.get(instanceId) : undefined;
@@ -2895,6 +2936,30 @@ export class T3Client implements VoiceHttpClient {
       }
       return this.decodeServerConfig(event.config, environmentId, established);
     }
+    if (type === 'compactSnapshot') {
+      if (event.config === undefined || event.config === null) {
+        throw this.configDecodeError(established);
+      }
+      let expanded: Record<string, Object>;
+      try {
+        expanded = expandCompactServerConfig(record(event.config));
+      } catch (_) {
+        throw this.configDecodeError(established);
+      }
+      return this.decodeServerConfig(expanded, environmentId, established);
+    }
+    if (type === 'snapshotUnchanged') {
+      if (!this.lastConfigSnapshot || this.lastConfigEnvironmentId !== environmentId) {
+        throw this.configDecodeError(established);
+      }
+      let rebuilt: Record<string, Object>;
+      try {
+        rebuilt = expandSnapshotUnchangedConfig(this.lastConfigSnapshot, event);
+      } catch (_) {
+        throw this.configDecodeError(established);
+      }
+      return this.decodeServerConfig(rebuilt, environmentId, established);
+    }
     if (type === 'settingsUpdated') {
       let payload: Record<string, Object>;
       try {
@@ -2912,18 +2977,46 @@ export class T3Client implements VoiceHttpClient {
       }
       return undefined;
     }
-    if (type === 'providerStatuses') {
+    if (type === 'settingsPatched') {
       let payload: Record<string, Object>;
       try {
         payload = record(event.payload);
+      } catch (_) {
+        throw this.configDecodeError(established);
+      }
+      if (Object.keys(this.config).length > 0) {
+        let patchedSettings: Record<string, Object>;
+        try {
+          patchedSettings = applyServerSettingsWirePatch(this.serverSettings, payload);
+        } catch (_) {
+          throw this.configDecodeError(established);
+        }
+        const next: Record<string, Object> = {};
+        for (const key of Object.keys(this.config)) next[key] = this.config[key];
+        next.settings = patchedSettings;
+        this.applyConfig(next);
+        this.notify();
+      }
+      return undefined;
+    }
+    if (type === 'providerStatuses') {
+      let payload: Record<string, Object>;
+      let profiles: Record<string, Object> | undefined = undefined;
+      try {
+        payload = record(event.payload);
         if (payload.providers !== undefined && payload.providers !== null) objects(payload.providers);
+        if (payload.modelCapabilityProfiles !== undefined && payload.modelCapabilityProfiles !== null) {
+          profiles = record(payload.modelCapabilityProfiles);
+        }
       } catch (_) {
         throw this.configDecodeError(established);
       }
       if (payload.providers !== undefined && payload.providers !== null && Object.keys(this.config).length > 0) {
         const next: Record<string, Object> = {};
         for (const key of Object.keys(this.config)) next[key] = this.config[key];
-        next.providers = payload.providers;
+        next.providers = profiles !== undefined
+          ? expandProviderModelCapabilities(objects(payload.providers), profiles)
+          : payload.providers;
         this.applyConfig(next);
         this.notify();
       }
@@ -2931,19 +3024,73 @@ export class T3Client implements VoiceHttpClient {
     }
     if (type === 'providerStatusDeltas') {
       let payload: Record<string, Object>;
+      let profiles: Record<string, Object> | undefined = undefined;
       try {
         payload = record(event.payload);
         if (payload.providers !== undefined && payload.providers !== null) objects(payload.providers);
+        if (payload.modelCapabilityProfiles !== undefined && payload.modelCapabilityProfiles !== null) {
+          profiles = record(payload.modelCapabilityProfiles);
+        }
       } catch (_) {
         throw this.configDecodeError(established);
       }
       if (payload.providers !== undefined && payload.providers !== null && Object.keys(this.config).length > 0) {
         const next: Record<string, Object> = {};
         for (const key of Object.keys(this.config)) next[key] = this.config[key];
-        next.providers = this.mergeProviderDeltas(this.config.providers, payload.providers);
+        next.providers = this.mergeProviderDeltas(this.config.providers, payload.providers, profiles);
         this.applyConfig(next);
         this.notify();
       }
+      return undefined;
+    }
+    if (type === 'discoveryUpdated') {
+      let payload: Record<string, Object>;
+      try {
+        payload = record(event.payload);
+      } catch (_) {
+        throw this.configDecodeError(established);
+      }
+      if (Object.keys(this.config).length > 0) {
+        const next = applyServerConfigDiscoveryUpdate(this.config, payload);
+        if (next !== this.config) {
+          this.applyConfig(next);
+          this.notify();
+        }
+      }
+      return undefined;
+    }
+    if (type === 'checkStampsUpdated') {
+      let payload: Record<string, Object>;
+      try {
+        payload = record(event.payload);
+      } catch (_) {
+        throw this.configDecodeError(established);
+      }
+      if (Object.keys(this.config).length > 0) {
+        const next = applyServerConfigCheckStampsUpdate(this.config, payload);
+        if (next !== this.config) {
+          this.applyConfig(next);
+          this.notify();
+        }
+      }
+      return undefined;
+    }
+    if (type === 'hostPressureUpdated') {
+      let payload: Record<string, Object>;
+      try {
+        payload = record(event.payload);
+      } catch (_) {
+        throw this.configDecodeError(established);
+      }
+      const parsedPressure = parseHostPressure(payload);
+      this.hostPressure = parsedPressure;
+      if (Object.keys(this.config).length > 0) {
+        const next: Record<string, Object> = {};
+        for (const key of Object.keys(this.config)) next[key] = this.config[key];
+        next.hostPressure = payload;
+        this.config = next;
+      }
+      this.notify();
       return undefined;
     }
     return undefined;
@@ -2951,10 +3098,11 @@ export class T3Client implements VoiceHttpClient {
 
   private async loadInitialConfig(rpc: RpcClient, generation: number,
     environmentId: string): Promise<Record<string, Object>> {
-    const payload: ServerConfigSubscribePayload = {
-      workspaceSnapshotsOnDemand: true,
-      providerStatusDeltas: true
-    };
+    const knownDigest = this.lastConfigSnapshot !== undefined && this.lastConfigEnvironmentId === environmentId
+      ? this.lastConfigDigest : '';
+    const payload = buildSubscribeServerConfigPayload({
+      knownConfigDigest: knownDigest || undefined
+    });
     let locallyCancelled = false;
     try {
       return await new Promise<Record<string, Object>>((resolve, reject) => {
@@ -3040,9 +3188,10 @@ export class T3Client implements VoiceHttpClient {
   }
 
   private async finishConnection(target: string, environmentId: string, base: string,
-    saved: SavedSession | undefined, generation: number, credentialsChanged: boolean = false): Promise<void> {
+    saved: SavedSession | undefined, generation: number, credentialsChanged: boolean = false,
+    ackWindow: number = 1): Promise<void> {
     const socket = webSocket.createWebSocket();
-    const rpc = new RpcClient(new NativeSender(socket));
+    const rpc = new RpcClient(new NativeSender(socket), ackWindow);
     this.socket = socket;
     this.rpc = rpc;
     this.heartbeat = createHeartbeatState(Date.now());
@@ -3220,6 +3369,21 @@ export class T3Client implements VoiceHttpClient {
     this.captureDirectAddresses(nextConfig);
     this.requireDeviceApproval = !!nextConfig.settings && record(nextConfig.settings).requireConnectDeviceApproval === true;
     this.offersPeerLinks = offersPeerLinksFromConfig(nextConfig);
+    this.hostPressure = parseHostPressure(nextConfig.hostPressure);
+    const configEnvId = typeof environment.environmentId === 'string' ? (environment.environmentId as string) : '';
+    if (configEnvId) {
+      this.lastConfigSnapshot = nextConfig;
+      this.lastConfigEnvironmentId = configEnvId;
+      try {
+        this.lastConfigDigest = serverConfigSnapshotDigest(nextConfig);
+      } catch (_) {
+        this.lastConfigDigest = '';
+      }
+    } else {
+      this.lastConfigSnapshot = undefined;
+      this.lastConfigEnvironmentId = '';
+      this.lastConfigDigest = '';
+    }
   }
 
   private scheduleDirectDpopRenewal(generation: number): void {
@@ -3322,6 +3486,8 @@ export class T3Client implements VoiceHttpClient {
     this.generation++;
     this.stopWorkflowSubscriptions(false, recover ? new Error(message) : undefined);
     this.stopLinkedThreadRefreshSubscriptions(false, recover ? new Error(message) : undefined);
+    this.stopPullRequestRefreshSubscriptions(false);
+    this.hostPressure = undefined;
     this.heartbeat = createHeartbeatState(0);
     this.mediaCache.clear();
     this.turnItemDetailCache.clear();
@@ -3350,6 +3516,12 @@ export class T3Client implements VoiceHttpClient {
       this.shell.clear();
       this.cachedCapabilities = {};
       this.lastShellEnvironmentId = '';
+      this.lastConfigSnapshot = undefined;
+      this.lastConfigDigest = '';
+      this.lastConfigEnvironmentId = '';
+      this.shellCompactDegraded = false;
+      this.shellDecodeErrors = 0;
+      this.textDeltaResyncs.clear();
     } else {
       this.shell.resetForReconnect();
     }
@@ -3677,13 +3849,20 @@ export class T3Client implements VoiceHttpClient {
     const chunk = (value: Object): void => {
       if (rpc !== this.rpc || generation !== this.generation || this.threadChunk !== chunk) return;
       try {
-        state.apply(value);
+        applyThreadStreamItem(state, value);
         this.notifyThreadSequenceWaiters();
-      } catch (_) {
+      } catch (applyErr) {
         this.threadChunk = undefined;
         rpc.cancelStream(chunk);
         this.preservedThread = undefined;
         this.forceThreadSnapshotId = state.threadId;
+        if (applyErr instanceof ThreadTextDeltaMismatchError) {
+          const nextResyncs = (this.textDeltaResyncs.get(state.threadId) || 0) + 1;
+          this.textDeltaResyncs.set(state.threadId, nextResyncs);
+          resuming = false;
+          reloadFullSnapshotNow();
+          return;
+        }
         if (resuming) {
           resuming = false;
           reloadFullSnapshotNow();
@@ -3725,12 +3904,16 @@ export class T3Client implements VoiceHttpClient {
       this.notify();
     };
     this.threadChunk = chunk;
+    const textDeltaResyncCount = this.textDeltaResyncs.get(state.threadId) || 0;
     const subscribePayload: SubscribeThreadPayload = {
       threadId: state.threadId,
       acceptBoundedSnapshot: true,
       requestCompletionMarker: true,
       acceptDedupedBodies: true
     };
+    if (textDeltaResyncCount < MAX_TEXT_DELTA_RESYNCS) {
+      subscribePayload.acceptTextDeltas = true;
+    }
     if (afterSequence !== undefined) subscribePayload.afterSequence = afterSequence;
     void rpc.request('orchestration.subscribeThread', subscribePayload, chunk, STREAM_SUBSCRIBE_TIMEOUT_MS, false).then(() => {
       if (this.rpc !== rpc || generation !== this.generation || this.threadChunk !== chunk) return;
@@ -4352,10 +4535,13 @@ export class T3Client implements VoiceHttpClient {
     }
   }
   async reviewDiffPreview(cwd: string, baseRef: string = '', sourceKind: string = '',
-    trackedOnly: boolean = false, ignoreWhitespace: boolean = false): Promise<ReviewPreview> {
+    trackedOnly: boolean = false, ignoreWhitespace: boolean = false,
+    includeFileFingerprints: boolean = false, completionToken: string = '',
+    completionDelta: boolean = false): Promise<ReviewPreview> {
     const rpc = this.requireRpc();
     const value = await rpc.request('review.getDiffPreview',
-      reviewPreviewInput(cwd, baseRef, sourceKind, trackedOnly, ignoreWhitespace), undefined, 30000, false);
+      reviewPreviewInput(cwd, baseRef, sourceKind, trackedOnly, ignoreWhitespace,
+        includeFileFingerprints, completionToken, completionDelta), undefined, 30000, false);
     if (rpc !== this.rpc) throw new Error('连接已变更，请重新加载 Diff');
     return reviewPreview(value);
   }
@@ -4365,6 +4551,57 @@ export class T3Client implements VoiceHttpClient {
       current = applyVcsStatus(current, value);
       onUpdate(current);
     });
+  }
+  watchVcsSummary(cwd: string, onUpdate: (value: VcsView) => void): (() => void) {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    let current = emptyVcs();
+    let active = true;
+    const chunk = (value: Object): void => {
+      if (!active || rpc !== this.rpc || generation !== this.generation) return;
+      current = applyVcsStatus(current, value);
+      onUpdate(current);
+    };
+    void rpc.request('subscribeVcsStatus', vcsWatchInput(cwd, false, true), chunk, 600000, false)
+      .then(() => {}).catch(() => {});
+    return (): void => {
+      if (!active) return;
+      active = false;
+      if (this.rpc === rpc && generation === this.generation) {
+        rpc.cancelStream(chunk);
+      }
+    };
+  }
+  private stopPullRequestRefreshSubscriptions(sendInterrupt: boolean): void {
+    const stops = Array.from(this.prRefreshSubscriptions);
+    this.prRefreshSubscriptions.clear();
+    for (const stop of stops) {
+      try { stop(sendInterrupt); } catch (_) {}
+    }
+  }
+  watchPullRequestRefreshes(onEvent: (event: Object) => void, scoped: boolean = true): (() => void) {
+    if (!this.ready || !this.rpc) return (): void => {};
+    const rpc = this.rpc;
+    const generation = this.generation;
+    let active = true;
+    const chunk = (value: Object): void => {
+      if (!active || rpc !== this.rpc || generation !== this.generation) return;
+      try { onEvent(value); } catch (_) {}
+    };
+    const stop = (sendInterrupt: boolean): void => {
+      if (!active) return;
+      active = false;
+      this.prRefreshSubscriptions.delete(stop);
+      if (sendInterrupt && this.rpc === rpc && generation === this.generation) {
+        rpc.cancelStream(chunk);
+      }
+    };
+    this.prRefreshSubscriptions.add(stop);
+    const payload: PullRequestRefreshSubscribePayload = scoped ? { scoped: true } : {};
+    void rpc.request('pullRequests.subscribeRefreshes', payload, chunk, STREAM_SUBSCRIBE_TIMEOUT_MS, false)
+      .then(() => { stop(false); })
+      .catch(() => { stop(false); });
+    return (): void => { stop(true); };
   }
   async gitAction(cwd: string, action: string, commitMessage: string = '', featureBranch: boolean = false,
     filePaths: string[] = [], onProgress: (label: string) => void = () => {},
@@ -5044,10 +5281,14 @@ export class T3Client implements VoiceHttpClient {
   }
   async forceStop(runId: string): Promise<void> {
     if (!this.thread) throw new Error('请先选择会话');
+    await this.forceStopThread(this.thread.threadId, runId);
+  }
+  async forceStopThread(threadId: string, runId: string = ''): Promise<void> {
+    if (!threadId || !threadId.trim()) throw new Error('请先选择会话');
     if (!this.supports('threadForceStop')) throw new Error('服务端不支持强制停止');
-    const id = util.generateRandomUUID();
-    await this.rpcRequest('orchestration.forceStopThread',
-      forceStopCommand(id, this.thread.threadId, runId));
+    const payload = forceStopCommand(util.generateRandomUUID(), threadId.trim(), runId);
+    this.requireRpcPermission('orchestration.forceStopThread', payload, '此连接没有强制停止会话的权限');
+    await this.rpcRequest('orchestration.forceStopThread', payload);
   }
   async stopSubagent(subagentId: string): Promise<void> {
     if (!this.thread) throw new Error('请先选择会话');
@@ -5506,11 +5747,17 @@ export class T3Client implements VoiceHttpClient {
             if (typeof ev.occurredAt === 'string') observeServerIsoTime(envId, ev.occurredAt);
           }
         }
-      } catch (_) {
+      } catch (shellErr) {
         this.shellChunk = undefined;
         rpc.cancelStream(chunk);
         this.shell.resetForReconnect();
         this.shell.resumeCursor = -1;
+        if (isShellWireDecodeError(shellErr as Object) && !isShellPatchBaseMissingError(shellErr as Object)) {
+          this.shellDecodeErrors += 1;
+          if (this.shellDecodeErrors >= 2) {
+            this.shellCompactDegraded = true;
+          }
+        }
         this.scheduleShellResubscribe(generation);
         return;
       }
@@ -5525,6 +5772,11 @@ export class T3Client implements VoiceHttpClient {
       requestCompletionMarker: true,
       omitIdleSubagents: true
     };
+    if (!this.shellCompactDegraded) {
+      payload.compactShell = true;
+      payload.compactIds = true;
+      payload.acceptShellDeltas = true;
+    }
     if (this.shell.hasSnapshot && this.shell.resumeCursor >= 0) {
       payload.afterSequence = this.shell.resumeCursor;
     }

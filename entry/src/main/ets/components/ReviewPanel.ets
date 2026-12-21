@@ -23,7 +23,10 @@ import {
   DiffHunk,
   DiffRow,
   DiffSelection,
+  ReviewPreview,
   ReviewSource,
+  VcsChange,
+  VcsView,
   computeHunkWordDiffs,
   filterDiffTestFiles,
   orderParsedDiffFilesForReview,
@@ -31,6 +34,7 @@ import {
   reviewCommentContext,
   selectedDiff
 } from '../protocol/R5';
+import { ReviewDiffCache } from '../protocol/ReviewDiffCache';
 import { detectCodeLanguage, WordDiffSegment } from '../protocol/FilePreview';
 
 interface RepoReviewGroup {
@@ -55,6 +59,8 @@ interface IndexedReviewFile {
 export struct ReviewPanel {
   @StorageProp('t3CodeFontSize') codeFontSize: number = 13;
   @StorageProp('t3HideTestFiles') hideTestFiles: boolean = false;
+  @StorageLink('t3Foreground') @Watch('foregroundChanged') foreground: boolean = true;
+  private diffCache: ReviewDiffCache | undefined = new ReviewDiffCache();
   connection: T3Client | undefined = undefined;
   @Prop @Watch('targetPropsChanged') cwd: string = '';
   @Prop @Watch('targetPropsChanged') threadId: string = '';
@@ -92,17 +98,164 @@ export struct ReviewPanel {
   private activeTargetKey: string = '';
   private alive: boolean = true;
   private wordDiffCache: Map<string, Map<number, WordDiffSegment[]>> = new Map();
+  private vcsSummaryUnsubs: Map<string, () => void> = new Map<string, () => void>();
+  private vcsSummaryClients: Map<string, T3Client> = new Map<string, T3Client>();
+  private vcsHeadShas: Map<string, string> = new Map<string, string>();
+  private vcsStatusRevisions: Map<string, string> = new Map<string, string>();
+  private vcsWatchedCwds: string[] = [];
 
   aboutToAppear(): void {
     this.alive = true;
     this.activeTargetKey = this.currentTargetKey();
-    void this.load();
+    if (this.isPanelActive()) {
+      if (this.cwd) this.syncVcsSummarySubscriptions([this.cwd]);
+      void this.load();
+    }
   }
 
   aboutToDisappear(): void {
     this.alive = false;
+    this.loadGeneration += 1;
     this.saveGeneration += 1;
     this.savingComment = false;
+    this.stopVcsSummarySubscriptions();
+  }
+
+  private isPanelActive(): boolean {
+    return this.alive && this.foreground !== false;
+  }
+
+  private foregroundChanged(): void {
+    if (!this.isPanelActive()) {
+      this.stopVcsSummarySubscriptions();
+      return;
+    }
+    const cwds = this.vcsWatchedCwds.length > 0 ? this.vcsWatchedCwds : (this.cwd ? [this.cwd] : []);
+    this.syncVcsSummarySubscriptions(cwds);
+    void this.load(true);
+  }
+
+  private stopVcsSummarySubscriptions(): void {
+    this.vcsSummaryUnsubs.forEach((unsub: () => void) => {
+      try { unsub(); } catch (_) {}
+    });
+    this.vcsSummaryUnsubs.clear();
+    this.vcsSummaryClients.clear();
+  }
+
+  private vcsRevisionKey(vcs: VcsView): string {
+    const filePart = vcs.filesOmitted === true
+      ? ((vcs.filesDigest || '') + ':' + String(vcs.fileCount !== undefined ? vcs.fileCount : 0))
+      : vcs.files.map((item: VcsChange) => item.path + ':' + String(item.insertions) + ':' + String(item.deletions)).join('\u0001');
+    return [
+      vcs.refName || '',
+      vcs.headSha || '',
+      vcs.refsRevision || '',
+      String(vcs.insertions),
+      String(vcs.deletions),
+      filePart
+    ].join('\0');
+  }
+
+  private syncVcsSummarySubscriptions(cwds: string[]): void {
+    const clean: string[] = [];
+    const seen: Set<string> = new Set<string>();
+    for (const raw of cwds) {
+      const trimmed = raw ? raw.trim() : '';
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      clean.push(trimmed);
+    }
+    this.vcsWatchedCwds = clean;
+    if (!this.isPanelActive()) {
+      this.stopVcsSummarySubscriptions();
+      return;
+    }
+    const conn = this.connection;
+    if (!conn || typeof conn.watchVcsSummary !== 'function') {
+      this.stopVcsSummarySubscriptions();
+      return;
+    }
+    const toRemove: string[] = [];
+    this.vcsSummaryUnsubs.forEach((_unsub: () => void, cwd: string) => {
+      if (!seen.has(cwd) || this.vcsSummaryClients.get(cwd) !== conn) {
+        toRemove.push(cwd);
+      }
+    });
+    for (const cwd of toRemove) {
+      const unsub = this.vcsSummaryUnsubs.get(cwd);
+      this.vcsSummaryUnsubs.delete(cwd);
+      this.vcsSummaryClients.delete(cwd);
+      if (unsub) {
+        try { unsub(); } catch (_) {}
+      }
+    }
+    for (const cwd of clean) {
+      if (this.vcsSummaryUnsubs.has(cwd)) continue;
+      this.vcsSummaryClients.set(cwd, conn);
+      const unsub = conn.watchVcsSummary(cwd, (vcs: VcsView): void => {
+        this.handleVcsSummary(cwd, conn, vcs);
+      });
+      if (!this.isPanelActive() || !this.vcsWatchedCwds.includes(cwd) || this.vcsSummaryClients.get(cwd) !== conn) {
+        this.vcsSummaryClients.delete(cwd);
+        try { unsub(); } catch (_) {}
+      } else {
+        this.vcsSummaryUnsubs.set(cwd, unsub);
+      }
+    }
+  }
+
+  private handleVcsSummary(cwd: string, sourceConn: T3Client, vcs: VcsView): void {
+    if (!this.isPanelActive() || this.connection !== sourceConn) return;
+    const nextHeadSha = (vcs.headSha || '').trim();
+    const prevHeadSha = this.vcsHeadShas.get(cwd) || '';
+    let headChanged = false;
+    if (nextHeadSha) {
+      const invalidated = this.diffCache ? this.diffCache.invalidateForHeadSha(cwd, nextHeadSha) : false;
+      if ((prevHeadSha && prevHeadSha !== nextHeadSha) || invalidated) {
+        headChanged = true;
+      }
+      this.vcsHeadShas.set(cwd, nextHeadSha);
+    }
+    const nextRev = this.vcsRevisionKey(vcs);
+    const prevRev = this.vcsStatusRevisions.get(cwd);
+    this.vcsStatusRevisions.set(cwd, nextRev);
+    const summaryChanged = prevRev !== undefined && prevRev !== nextRev;
+    if (headChanged || summaryChanged) {
+      if (this.savingComment) return;
+      void this.load(true);
+    }
+  }
+
+  private parseSourceWithCache(cwd: string, source: ReviewSource): DiffFile[] {
+    const baseRef = this.mode === 'branch-range' ? this.baseRef.trim() : '';
+    const headSha = this.vcsHeadShas.get(cwd) || (this.diffCache ? this.diffCache.headShaFor(cwd) : '');
+    const parsed = this.diffCache
+      ? this.diffCache.parseSourceFiles(cwd, this.mode, baseRef, headSha, source)
+      : parseDiff(source.diff);
+    return orderParsedDiffFilesForReview(parsed);
+  }
+
+  private async fetchPreviewWithCompletion(
+    connection: T3Client,
+    cwd: string,
+    baseRef: string,
+    mode: string,
+    gen: number
+  ): Promise<ReviewPreview> {
+    const initial = await connection.reviewDiffPreview(cwd, baseRef, mode, false, false, true);
+    if (gen !== this.loadGeneration || !initial.incomplete || !initial.completionToken) {
+      return initial;
+    }
+    try {
+      const delta = await connection.reviewDiffPreview(
+        cwd, baseRef, mode, false, false, true, initial.completionToken, true
+      );
+      if (gen !== this.loadGeneration) return initial;
+      return this.diffCache ? this.diffCache.mergeCompletionDelta(initial, delta) : delta;
+    } catch (_) {
+      return initial;
+    }
   }
 
   private currentTargetKey(): string {
@@ -136,6 +289,9 @@ export struct ReviewPanel {
       this.clearCommentDraft();
     }
     this.activeTargetKey = nextKey;
+    if (this.isPanelActive() && this.cwd && !this.vcsSummaryUnsubs.has(this.cwd)) {
+      this.syncVcsSummarySubscriptions([this.cwd]);
+    }
   }
 
   private rowWordSegments(hunk: DiffHunk, index: number): WordDiffSegment[] {
@@ -169,7 +325,7 @@ export struct ReviewPanel {
     return threadGitRepositories(changed, taskFolder, folders, this.cwd);
   }
 
-  private async load(): Promise<void> {
+  private async load(preserveSelection: boolean = false): Promise<void> {
     const connection = this.connection;
     const gen = ++this.loadGeneration;
     const nextKey = this.currentTargetKey();
@@ -179,22 +335,36 @@ export struct ReviewPanel {
     this.activeTargetKey = nextKey;
     if (!connection || !this.cwd) { this.error = '当前会话没有工作目录'; return; }
     if (this.mode === 'branch-range' && !this.baseRef.trim()) { this.error = '请输入对比分支'; return; }
-    this.loading = true; this.error = ''; this.selectedPath = ''; this.selectedFileRepoKey = '';
-    this.start = -1; this.end = -1;
+    const previousSelectedPath = preserveSelection ? this.selectedPath : '';
+    const previousSelectedRepoKey = preserveSelection ? this.selectedFileRepoKey : '';
+    this.loading = true; this.error = '';
+    if (!preserveSelection) {
+      this.selectedPath = ''; this.selectedFileRepoKey = '';
+      this.start = -1; this.end = -1;
+    }
     this.wordDiffCache.clear();
+    const effectiveBaseRef = this.mode === 'branch-range' ? this.baseRef.trim() : '';
     try {
       const extraRepos = await this.discoverMultiRepos();
       if (gen !== this.loadGeneration) return;
       if (extraRepos.length === 0) {
         this.repoGroups = [];
         this.selectedRepoKey = '';
-        const preview = await connection.reviewDiffPreview(this.cwd,
-          this.mode === 'branch-range' ? this.baseRef.trim() : '', this.mode);
+        this.syncVcsSummarySubscriptions([this.cwd]);
+        const preview = await this.fetchPreviewWithCompletion(connection, this.cwd, effectiveBaseRef, this.mode, gen);
         if (gen !== this.loadGeneration) return;
         this.sources = preview.sources;
         this.sourceIndex = 0;
         this.activeTargetKey = this.currentTargetKey();
-        this.files = preview.sources.length ? orderParsedDiffFilesForReview(parseDiff(preview.sources[0].diff)) : [];
+        this.files = preview.sources.length ? this.parseSourceWithCache(this.cwd, preview.sources[0]) : [];
+        if (preserveSelection && previousSelectedPath) {
+          const stillPresent = this.files.some((item: DiffFile) => (item.path || item.previousPath) === previousSelectedPath);
+          if (!stillPresent) {
+            this.selectedPath = '';
+            this.selectedFileRepoKey = '';
+            this.clearCommentDraft();
+          }
+        }
         if (preview.incomplete) this.error = '部分 Diff 无法读取；已显示可用文件';
         return;
       }
@@ -209,17 +379,17 @@ export struct ReviewPanel {
         seenCwds.add(repo.cwd);
         targets.push(repo);
       }
+      this.syncVcsSummarySubscriptions(targets.map((target: ThreadGitRepository) => target.cwd));
 
       const groups: RepoReviewGroup[] = [];
       let anyIncomplete = false;
       for (const target of targets) {
         try {
-          const preview = await connection.reviewDiffPreview(target.cwd,
-            this.mode === 'branch-range' ? this.baseRef.trim() : '', this.mode);
+          const preview = await this.fetchPreviewWithCompletion(connection, target.cwd, effectiveBaseRef, this.mode, gen);
           if (gen !== this.loadGeneration) return;
           if (preview.incomplete) anyIncomplete = true;
           const parsed = preview.sources.length
-            ? orderParsedDiffFilesForReview(parseDiff(preview.sources[0].diff))
+            ? this.parseSourceWithCache(target.cwd, preview.sources[0])
             : [];
           let additions = 0;
           let deletions = 0;
@@ -253,6 +423,16 @@ export struct ReviewPanel {
         for (const f of g.files) flat.push(f);
       }
       this.files = flat;
+      if (preserveSelection && previousSelectedPath) {
+        const stillPresent = groups.some((g: RepoReviewGroup) =>
+          (!previousSelectedRepoKey || g.key === previousSelectedRepoKey) &&
+          g.files.some((item: DiffFile) => (item.path || item.previousPath) === previousSelectedPath));
+        if (!stillPresent) {
+          this.selectedPath = '';
+          this.selectedFileRepoKey = '';
+          this.clearCommentDraft();
+        }
+      }
       if (anyIncomplete) this.error = '部分仓库 Diff 无法读取；已显示可用文件';
     } catch (reason) {
       if (gen === this.loadGeneration) this.error = (reason as Error).message;
@@ -266,7 +446,7 @@ export struct ReviewPanel {
     this.clearCommentDraft();
     this.activeTargetKey = this.currentTargetKey();
     this.wordDiffCache.clear();
-    this.files = orderParsedDiffFilesForReview(parseDiff(this.sources[index].diff));
+    this.files = this.parseSourceWithCache(this.cwd, this.sources[index]);
   }
 
   private activeGroups(): RepoReviewGroup[] {

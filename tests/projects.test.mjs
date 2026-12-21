@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { compile, data } from './load-core.mjs';
+import { compile, data, threadListPerfUrl } from './load-core.mjs';
 import { projectsUrl } from './load-projects.mjs';
 const P = await import(projectsUrl);
 
@@ -347,9 +347,10 @@ test('saved filters stay scoped before snapshots, through reconnect and regroupi
   const bind = methodRange('  private bindEnvironment()', '  private workspace()');
   assert.match(bind, /this\.syncProjectFilter\(\)/);
   assert.doesNotMatch(bind, /this\.(?:environmentFilter|projectFilterKey)\s*=\s*''/);
-  const shelves = methodRange('  private rebuildWorkspace()', '    if (this.snoozeTimer)');
+  const shelves = methodRange('  private rebuildWorkspace(', '    if (this.snoozeTimer)');
   const { FilterPage, workspacePrefs } = await import(data(compile(`
     import { buildProjectGroups, projectGroupRefs, buildThreadShelves, newTaskDestination } from ${JSON.stringify(projectsUrl)};
+    import { buildProjectLookupMap, computeNextSnoozeBoundaryMs, computeSearchHitsSignature, computeTurnableThreads, computeWorkspaceRebuildSignature, equalBooleanRecord } from ${JSON.stringify(threadListPerfUrl)};
     export const workspacePrefs = { projectGroupingMode: 'repository', projectFilterGroupingMode: 'repository',
       projectFilterKey: 'github:org/repo', environmentFilter: 'a', useLastProjectForNewThreads: true,
       lastThreadProject: { environmentId: 'env-b', projectId: 'other' } };
@@ -368,13 +369,13 @@ test('saved filters stay scoped before snapshots, through reconnect and regroupi
   const b = scopedProject('b', project('other', 'Other', '/work/other'));
   const elsewhere = scopedThread('b', thread('other-thread', b.id, 'Other'));
   const target = scopedThread('a', thread('target-thread', a.id, 'Target'));
-  const clients = new Map([['b', { ready: true }]]);
+  const clients = new Map([['b', { ready: true, shell: { changeSeq: 0, liveSyncEpoch: 0 }, supports: () => false }]]);
   let pickers = 0;
   const page = Object.assign(new FilterPage(), {
     page: 'sessions', selectedLocalId: 'b', threadId: '', threadQuery: '', searchHits: {}, threadSearchHits: {},
     projectFilterKey: workspacePrefs.projectFilterKey, environmentFilter: workspacePrefs.environmentFilter,
-    projectGroups: [], scopedProjects: [], scopedThreads: [], environmentEntries: [],
-    threadCapabilities: {}, registry: () => ({ clients }), openProjectPicker: () => { pickers++; },
+    projectGroups: [], scopedProjects: [], scopedThreads: [], environmentEntries: [], turnableThreads: {}, lastWorkspaceSignature: '',
+    threadSortOrder: 'updated_at', threadCapabilities: {}, registry: () => ({ clients }), openProjectPicker: () => { pickers++; },
   });
   page.syncProjectFilter(); page.rebuildWorkspace();
   assert.deepEqual(page.shelves.active, []);

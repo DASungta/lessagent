@@ -36,6 +36,7 @@ const PROTOCOL_DIR_URL = pathToFileURL(PROTOCOL_DIR + path.sep).href;
 
 const MANIFEST_PATH = path.join(GOLDEN_DIR, 'manifest.json');
 const PHASE1_PATH = path.join(GOLDEN_DIR, 'phase1-vectors.json');
+const PHASE2_PATH = path.join(GOLDEN_DIR, 'phase2-vectors.json');
 
 function sha256Hex(content) {
   return createHash('sha256').update(content).digest('hex');
@@ -147,6 +148,9 @@ const manifest = JSON.parse(manifestRaw);
 
 const phase1Raw = readFileSync(PHASE1_PATH, 'utf8');
 const phase1 = JSON.parse(phase1Raw);
+
+const phase2Raw = readFileSync(PHASE2_PATH, 'utf8');
+const phase2 = JSON.parse(phase2Raw);
 
 // ---------------------------------------------------------------------------
 // 1. Manifest & Fixture Integrity (always strict)
@@ -957,6 +961,123 @@ test('Harmony parity: rpcPermissions (RpcPermissions.ts)', async (t) => {
   finalizeParityCheck(t, `rpcPermissions (${found.fileName})`, diffs, tracker.consumed);
 });
 
+test('Harmony parity: Phase 2 shellWire (ShellWire.ts)', async (t) => {
+  const loaded = await tryLoadHarmonyModule('ShellWire.ts');
+  assert.equal(loaded.status, 'loaded', 'ShellWire.ts must load');
+  const { expandCompactShellStreamItem } = loaded.module;
+  const vectors = phase2.sections.shellWire;
+  let consumed = 0;
+  for (const vector of vectors) {
+    consumed += 1;
+    const actual = expandCompactShellStreamItem(structuredClone(vector.wire));
+    assert.deepEqual(actual, vector.expected, `shellWire mismatch for ${vector.id}`);
+  }
+  consumedBySection['phase2.shellWire'] = consumed;
+  assert.equal(consumed, phase2.countsBySection.shellWire);
+});
+
+test('Harmony parity: Phase 2 serverConfigWire (ServerConfigWire.ts)', async (t) => {
+  const loaded = await tryLoadHarmonyModule('ServerConfigWire.ts');
+  assert.equal(loaded.status, 'loaded', 'ServerConfigWire.ts must load');
+  const {
+    serverConfigSnapshotDigest,
+    expandCompactServerConfig,
+    expandSnapshotUnchangedConfig,
+    applyServerSettingsWirePatch,
+  } = loaded.module;
+  const section = phase2.sections.serverConfigWire;
+  let consumed = 0;
+
+  for (const v of section.snapshotDigest) {
+    consumed += 1;
+    assert.equal(
+      serverConfigSnapshotDigest(structuredClone(v.input)),
+      v.expected,
+      `serverConfigSnapshotDigest mismatch for ${v.id}`,
+    );
+  }
+  for (const v of section.compactServerConfig) {
+    consumed += 1;
+    assert.deepEqual(
+      expandCompactServerConfig(structuredClone(v.wire)),
+      v.expected,
+      `expandCompactServerConfig mismatch for ${v.id}`,
+    );
+  }
+  for (const v of section.snapshotUnchanged) {
+    consumed += 1;
+    assert.deepEqual(
+      expandSnapshotUnchangedConfig(structuredClone(v.cached), structuredClone(v.event)),
+      v.expected,
+      `expandSnapshotUnchangedConfig mismatch for ${v.id}`,
+    );
+  }
+  for (const v of section.settingsWirePatch) {
+    consumed += 1;
+    assert.deepEqual(
+      applyServerSettingsWirePatch(
+        structuredClone(v.base),
+        structuredClone(v.patch),
+        structuredClone(v.defaults),
+      ),
+      v.expected,
+      `applyServerSettingsWirePatch mismatch for ${v.id}`,
+    );
+  }
+  consumedBySection['phase2.serverConfigWire'] = consumed;
+  assert.equal(consumed, phase2.countsBySection.serverConfigWire);
+});
+
+test('Harmony parity: Phase 2 hostPressure (HostPressure.ts)', async (t) => {
+  const loaded = await tryLoadHarmonyModule('HostPressure.ts');
+  assert.equal(loaded.status, 'loaded', 'HostPressure.ts must load');
+  const {
+    worstHostPressureLevel,
+    severeHostPressureKinds,
+    hostPressureRanking,
+    hostPressureWarningKinds,
+    hostPressureCulprit,
+  } = loaded.module;
+  const vectors = phase2.sections.hostPressure;
+  let consumed = 0;
+  for (const v of vectors) {
+    consumed += 1;
+    assert.equal(worstHostPressureLevel(v.pressure), v.expected.worstLevel, `${v.id}.worstLevel`);
+    assert.deepEqual(severeHostPressureKinds(v.pressure), v.expected.severeKinds, `${v.id}.severeKinds`);
+    assert.equal(hostPressureRanking(v.pressure), v.expected.ranking, `${v.id}.ranking`);
+    assert.deepEqual(hostPressureWarningKinds(v.pressure), v.expected.warningKinds, `${v.id}.warningKinds`);
+    assert.deepEqual(hostPressureCulprit(v.pressure, v.threadId), v.expected.culprit, `${v.id}.culprit`);
+  }
+  consumedBySection['phase2.hostPressure'] = consumed;
+  assert.equal(consumed, phase2.countsBySection.hostPressure);
+});
+
+test('Harmony parity: Phase 2 socketAckWindow (Wire.ts)', async (t) => {
+  const loaded = await tryLoadHarmonyModule('Wire.ts');
+  assert.equal(loaded.status, 'loaded', 'Wire.ts must load');
+  const { parseSocketAckWindow, isByteWindowedRpcMethod } = loaded.module;
+  const section = phase2.sections.socketAckWindow;
+  let consumed = 0;
+  for (const v of section.parseSocketAckWindow) {
+    consumed += 1;
+    assert.equal(
+      parseSocketAckWindow(materializeUndefined(v.input, phase2.undefinedSentinel)),
+      v.expected,
+      `parseSocketAckWindow mismatch for ${v.id}`,
+    );
+  }
+  for (const v of section.byteWindowedMethods) {
+    consumed += 1;
+    assert.equal(
+      isByteWindowedRpcMethod(v.method),
+      v.expected,
+      `isByteWindowedRpcMethod mismatch for ${v.method}`,
+    );
+  }
+  consumedBySection['phase2.socketAckWindow'] = consumed;
+  assert.equal(consumed, phase2.countsBySection.socketAckWindow);
+});
+
 test('Harmony parity: strict zero-skip vector coverage equals manifest.totalVectorCount', (t) => {
   if (!STRICT_HARMONY_PARITY) {
     t.skip('non-strict mode (HARMONY_GOLDEN_STRICT=0)');
@@ -969,7 +1090,14 @@ test('Harmony parity: strict zero-skip vector coverage equals manifest.totalVect
       `section ${sectionName} consumed ${consumedBySection[sectionName]} !== expected ${expectedCount}`,
     );
   }
+  for (const [sectionName, expectedCount] of Object.entries(phase2.countsBySection)) {
+    assert.equal(
+      consumedBySection[`phase2.${sectionName}`],
+      expectedCount,
+      `section phase2.${sectionName} consumed ${consumedBySection[`phase2.${sectionName}`]} !== expected ${expectedCount}`,
+    );
+  }
   const totalConsumed = Object.values(consumedBySection).reduce((acc, count) => acc + count, 0);
   assert.equal(totalConsumed, manifest.totalVectorCount);
-  assert.equal(totalConsumed, 192);
+  assert.ok(totalConsumed > 192, `expected > 192 total vectors after Phase 2, got ${totalConsumed}`);
 });

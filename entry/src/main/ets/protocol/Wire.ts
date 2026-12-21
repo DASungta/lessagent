@@ -169,11 +169,19 @@ export function validateServerConfig(value: Object): Record<string, Object> {
   return config;
 }
 
-export function socketUrl(base: string, ticket: string, dpopProof?: string): string {
+export function appendAckWindowParam(targetUrl: string, ackWindow: number): string {
+  const resolved = resolveAckWindow(ackWindow);
+  if (resolved <= 1) return targetUrl;
+  if (/(?:^|[?&])ackWindow=/.test(targetUrl)) return targetUrl;
+  return targetUrl + (targetUrl.includes('?') ? '&' : '?') + 'ackWindow=' + String(resolved);
+}
+
+export function socketUrl(base: string, ticket: string, dpopProof?: string, ackWindow: number = 1): string {
   const dpop = dpopProof ? '&dpop=' + encodeURIComponent(dpopProof) : '';
-  return base.replace(/^http/, 'ws') + '/ws?orchestrationProtocol=2&wsTicket=' +
+  const baseUrl = base.replace(/^http/, 'ws') + '/ws?orchestrationProtocol=2&wsTicket=' +
     encodeURIComponent(ticket) + dpop +
     '&clientSurface=mobile&clientOs=HarmonyOS&connectionMethod=direct&frameParts=1';
+  return appendAckWindowParam(baseUrl, ackWindow);
 }
 
 export interface RpcSender {
@@ -260,11 +268,31 @@ function extractFailureCode(cause: Object | undefined): FailureCode {
   return emptyFailureCode();
 }
 
+export const DEFAULT_SOCKET_ACK_WINDOW: number = 4;
+export const MAX_SOCKET_ACK_WINDOW: number = 4;
+
+export function isByteWindowedRpcMethod(method: string): boolean {
+  return method === 'terminal.attach' || method === 'terminal.observe';
+}
+
+export function resolveAckWindow(advertised: number | undefined): number {
+  if (advertised === undefined || !Number.isFinite(advertised)) return 1;
+  return Math.max(1, Math.min(Math.floor(advertised), MAX_SOCKET_ACK_WINDOW));
+}
+
+export function parseSocketAckWindow(value: string | null | undefined): number {
+  if (value === null || value === undefined || !/^\d+$/.test(value)) return 1;
+  const parsed = Number.parseInt(value, 10);
+  return Math.max(1, Math.min(parsed, MAX_SOCKET_ACK_WINDOW));
+}
+
 interface Pending {
   resolve: (value: Object) => void;
   reject: (error: Error) => void;
   chunk: ((value: Object) => void) | undefined;
   timer: number;
+  ackWindowOverride: number;
+  unackedChunks: number;
 }
 
 export class RpcClient {
@@ -273,12 +301,24 @@ export class RpcClient {
   private nextId: number = 0;
   private live: boolean = true;
   private parts: string = '';
+  private ackWindow: number = 1;
   onFailure: (message: string) => void = () => {};
 
-  constructor(sender: RpcSender) { this.sender = sender; }
+  constructor(sender: RpcSender, ackWindow: number = 1) {
+    this.sender = sender;
+    this.ackWindow = resolveAckWindow(ackWindow);
+  }
+
+  setAckWindow(advertised: number | undefined): void {
+    this.ackWindow = resolveAckWindow(advertised);
+  }
+
+  effectiveAckWindow(): number {
+    return this.ackWindow;
+  }
 
   request(method: string, payload: Object, chunk?: (value: Object) => void,
-    timeoutMs: number = 15000, fatalTimeout: boolean = true): Promise<Object> {
+    timeoutMs: number = 15000, fatalTimeout: boolean = true, ackWindowOverride: number = 0): Promise<Object> {
     if (!this.live) return Promise.reject(new Error('连接已断开，请重新连接后核对会话'));
     const id = String(++this.nextId);
     return new Promise<Object>((resolve, reject) => {
@@ -292,7 +332,17 @@ export class RpcClient {
           reject(new RpcFailure('请求超时，请重试', false));
         }
       }, timeoutMs) as number;
-      this.pending.set(id, { resolve, reject, chunk, timer });
+      const resolvedOverride = isByteWindowedRpcMethod(method)
+        ? 1
+        : (ackWindowOverride > 0 ? Math.max(1, Math.min(Math.floor(ackWindowOverride), MAX_SOCKET_ACK_WINDOW)) : 0);
+      this.pending.set(id, {
+        resolve,
+        reject,
+        chunk,
+        timer,
+        ackWindowOverride: resolvedOverride,
+        unackedChunks: 0
+      });
       this.sender.send(JSON.stringify({ _tag: 'Request', id, tag: method, payload, headers: [] }))
         .catch(() => this.fail('发送失败；提交结果未知，请重新连接后核对会话'));
     });
@@ -340,8 +390,19 @@ export class RpcClient {
       for (const value of objects(message.values)) pending.chunk(value);
       clearTimeout(pending.timer);
       pending.timer = 0;
-      void this.sender.send(JSON.stringify({ _tag: 'Ack', requestId: message.requestId }))
-        .catch(() => this.fail('流式确认失败，请重新连接同步'));
+      const windowSize = pending.ackWindowOverride > 0 ? pending.ackWindowOverride : this.ackWindow;
+      if (windowSize <= 1) {
+        pending.unackedChunks = 0;
+        void this.sender.send(JSON.stringify({ _tag: 'Ack', requestId: message.requestId }))
+          .catch(() => this.fail('流式确认失败，请重新连接同步'));
+      } else {
+        pending.unackedChunks += 1;
+        if (pending.unackedChunks >= windowSize) {
+          pending.unackedChunks = 0;
+          void this.sender.send(JSON.stringify({ _tag: 'Ack', requestId: message.requestId }))
+            .catch(() => this.fail('流式确认失败，请重新连接同步'));
+        }
+      }
       return;
     }
     const exit = record(message.exit);
@@ -556,6 +617,20 @@ export class ThreadState {
   resetForReconnect(): void {
     if (this.cursor >= 0) this.resumeCursor = this.cursor;
     this.cursor = -1;
+  }
+
+  syncVisibleAfterTextDelta(
+    updatedMessageRecord?: Record<string, Object>,
+    updatedItem?: Record<string, Object>
+  ): void {
+    if (updatedItem !== undefined) {
+      this.upsertItemMessage(updatedItem);
+    } else if (updatedMessageRecord !== undefined) {
+      if (!this.isHiddenContinuationMessage(updatedMessageRecord) &&
+        !this.isHeldRunId(updatedMessageRecord.runId)) {
+        this.upsert(updatedMessageRecord);
+      }
+    }
   }
 
   applyPreservingHistory(value: Object): void {

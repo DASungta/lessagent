@@ -37,9 +37,11 @@ export interface ReviewSource {
   commitSubject: string;
   baseRef: string;
   headRef: string;
+  mergeBase?: string;
   diff: string;
   diffHash: string;
   truncated: boolean;
+  patchesDeferred?: boolean;
   files: ReviewFileStat[];
 }
 
@@ -49,11 +51,14 @@ export interface ReviewFileStat {
   changeType: string;
   additions: number;
   deletions: number;
+  fingerprint?: string;
 }
 
 export interface ReviewPreview {
   sources: ReviewSource[];
   incomplete: boolean;
+  completionToken?: string;
+  completionMode?: string;
 }
 
 const LONE_FILE_HEADER =
@@ -741,7 +746,9 @@ function isValidGitCwd(cwd: string): boolean {
 }
 
 export function reviewPreviewInput(cwd: string, baseRef: string = '', sourceKind: string = '',
-  trackedOnly: boolean = false, ignoreWhitespace: boolean = false): Object {
+  trackedOnly: boolean = false, ignoreWhitespace: boolean = false,
+  includeFileFingerprints: boolean = false, completionToken: string = '',
+  completionDelta: boolean = false): Object {
   if (!isValidGitCwd(cwd)) throw new Error('缺少工作目录');
   const input: Record<string, Object> = { cwd };
   if (baseRef) {
@@ -752,23 +759,32 @@ export function reviewPreviewInput(cwd: string, baseRef: string = '', sourceKind
   if (sourceKind) input.sourceKind = sourceKind;
   if (trackedOnly) input.trackedOnly = true;
   if (ignoreWhitespace) input.ignoreWhitespace = true;
+  if (includeFileFingerprints) input.includeFileFingerprints = true;
+  if (completionToken) {
+    input.completionToken = completionToken;
+    if (completionDelta) input.completionDelta = true;
+  }
   return input;
 }
 
 function reviewFileStat(value: Object): ReviewFileStat {
   const row = record(value);
-  return {
+  const out: ReviewFileStat = {
     path: text(row.path), previousPath: row.previousPath === null || row.previousPath === undefined ? '' : text(row.previousPath),
     changeType: typeof row.changeType === 'string' ? row.changeType : 'change',
     additions: Number(row.additions), deletions: Number(row.deletions)
   };
+  if (typeof row.fingerprint === 'string' && row.fingerprint.trim()) {
+    out.fingerprint = row.fingerprint.trim();
+  }
+  return out;
 }
 
 export function reviewPreview(value: Object): ReviewPreview {
   const row = record(value);
   const sources = compactArray(objects(row.sources), (source: Object): ReviewSource => {
     const item = record(source);
-    return {
+    const out: ReviewSource = {
       id: text(item.id), kind: text(item.kind), title: text(item.title),
       commitSubject: typeof item.commitSubject === 'string' ? item.commitSubject : '',
       baseRef: item.baseRef === null || item.baseRef === undefined ? '' : text(item.baseRef),
@@ -776,8 +792,14 @@ export function reviewPreview(value: Object): ReviewPreview {
       diff: text(item.diff), diffHash: text(item.diffHash), truncated: item.truncated === true,
       files: item.files === undefined ? [] : compactArray(item.files, reviewFileStat)
     };
+    if (typeof item.mergeBase === 'string' && item.mergeBase.trim()) out.mergeBase = item.mergeBase.trim();
+    if (item.patchesDeferred === true) out.patchesDeferred = true;
+    return out;
   });
-  return { sources, incomplete: row.incomplete === true };
+  const result: ReviewPreview = { sources, incomplete: row.incomplete === true };
+  if (typeof row.completionToken === 'string' && row.completionToken) result.completionToken = row.completionToken;
+  if (typeof row.completionMode === 'string' && row.completionMode) result.completionMode = row.completionMode;
+  return result;
 }
 
 export interface DiffSelection {
@@ -861,10 +883,15 @@ export interface VcsChange { path: string; insertions: number; deletions: number
 export interface VcsView {
   isRepo: boolean;
   refName: string;
+  headSha?: string;
+  refsRevision?: string;
   hasPrimaryRemote: boolean;
   isDefaultRef: boolean;
   hasWorkingTreeChanges: boolean;
   files: VcsChange[];
+  filesOmitted?: boolean;
+  fileCount?: number;
+  filesDigest?: string;
   insertions: number;
   deletions: number;
   hasUpstream: boolean;
@@ -889,7 +916,7 @@ function mergeVcs(current: VcsView, value: Record<string, Object>): VcsView {
   const provider = value.sourceControlProvider === undefined || value.sourceControlProvider === null ?
     undefined : record(value.sourceControlProvider);
   const pr = value.pr === undefined || value.pr === null ? undefined : record(value.pr);
-  return {
+  const next: VcsView = {
     isRepo: value.isRepo === undefined ? current.isRepo : value.isRepo === true,
     refName: value.refName === null ? '' : (typeof value.refName === 'string' ? value.refName : current.refName),
     hasPrimaryRemote: value.hasPrimaryRemote === undefined ? current.hasPrimaryRemote : value.hasPrimaryRemote === true,
@@ -912,6 +939,24 @@ function mergeVcs(current: VcsView, value: Record<string, Object>): VcsView {
     prTitle: pr === undefined ? current.prTitle : (typeof pr.title === 'string' ? pr.title : ''),
     prUrl: pr === undefined ? current.prUrl : (typeof pr.url === 'string' ? pr.url : '')
   };
+  if (typeof value.headSha === 'string' && value.headSha.trim()) next.headSha = value.headSha.trim();
+  else if (value.headSha === undefined && current.headSha) next.headSha = current.headSha;
+  if (typeof value.refsRevision === 'string' && value.refsRevision.trim()) next.refsRevision = value.refsRevision.trim();
+  else if (value.refsRevision === undefined && current.refsRevision) next.refsRevision = current.refsRevision;
+  if (workingTree !== undefined) {
+    if (workingTree.filesOmitted === true) next.filesOmitted = true;
+    if (typeof workingTree.fileCount === 'number' && Number.isFinite(workingTree.fileCount)) {
+      next.fileCount = workingTree.fileCount as number;
+    }
+    if (typeof workingTree.filesDigest === 'string' && workingTree.filesDigest.trim()) {
+      next.filesDigest = workingTree.filesDigest.trim();
+    }
+  } else {
+    if (current.filesOmitted) next.filesOmitted = current.filesOmitted;
+    if (current.fileCount !== undefined) next.fileCount = current.fileCount;
+    if (current.filesDigest) next.filesDigest = current.filesDigest;
+  }
+  return next;
 }
 
 export function applyVcsStatus(current: VcsView, value: Object): VcsView {
@@ -1134,9 +1179,12 @@ export function listRefs(
   return payload;
 }
 
-export function vcsWatchInput(cwd: string): Object {
+export function vcsWatchInput(cwd: string, includeRemote: boolean = true,
+  omitWorkingTreeFiles: boolean = false): Object {
   if (!isValidGitCwd(cwd)) throw new Error('缺少工作目录');
-  return { cwd, includeRemote: true };
+  const input: Record<string, Object> = { cwd, includeRemote };
+  if (omitWorkingTreeFiles) input.omitWorkingTreeFiles = true;
+  return input;
 }
 
 export function refs(value: Object): RefView[] {

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { compile, composerUrl, data, r5Url } from './load-core.mjs';
+import { compile, composerUrl, data, hostPressureUrl, r5Url } from './load-core.mjs';
 
 const wireUrl = data(compile(await readFile(new URL('../entry/src/main/ets/protocol/Wire.ts', import.meta.url), 'utf8')));
 const wire = await import(wireUrl);
@@ -19,6 +19,7 @@ const prefsSource = (await readFile(new URL('../entry/src/main/ets/services/Work
   .replace("'../protocol/Composer'", JSON.stringify(composerUrl))
   .replace("'../protocol/Issues'", JSON.stringify(issuesUrl))
   .replace("'../protocol/R5'", JSON.stringify(r5Url))
+  .replace("'../protocol/HostPressure'", JSON.stringify(hostPressureUrl))
   .replace("'../protocol/Terminal'", JSON.stringify(new URL('../entry/src/main/ets/protocol/Terminal.ts', import.meta.url).href));
 const prefs = await import(data(compile(prefsSource)));
 

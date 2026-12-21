@@ -1,5 +1,5 @@
 // Execute the actual NetworkKit adapter with a small fake kit; HAP build checks the SDK types.
-import { coreUrl, projectsUrl, composerUrl, r4Url, mentionsUrl, filesUrl, r5Url, floatingStatusUrl, markdownUrl, htmlRenderUrl, threadRepositoriesUrl, linkedThreadUrl, linkBatchUrl, serverClockUrl, agentFeedbackUrl, filePreviewUrl, mcpAppUrl, powerPolicyUrl, issuesUrl, voiceProtocolUrl, capabilitiesUrl, rpcPermissionsUrl } from './load-core.mjs';
+import { coreUrl, projectsUrl, composerUrl, r4Url, mentionsUrl, filesUrl, r5Url, floatingStatusUrl, markdownUrl, htmlRenderUrl, threadRepositoriesUrl, linkedThreadUrl, linkBatchUrl, serverClockUrl, agentFeedbackUrl, filePreviewUrl, mcpAppUrl, powerPolicyUrl, issuesUrl, voiceProtocolUrl, capabilitiesUrl, rpcPermissionsUrl, shellWireUrl, serverConfigWireUrl, hostPressureUrl, threadDeltaUrl } from './load-core.mjs';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -290,7 +290,11 @@ async function setup(options = {}) {
     .replace("'../protocol/Issues'", JSON.stringify(issuesUrl))
     .replace("'../protocol/VoiceProtocol'", JSON.stringify(voiceProtocolUrl))
     .replace("'../protocol/Capabilities'", JSON.stringify(capabilitiesUrl))
-    .replace("'../protocol/RpcPermissions'", JSON.stringify(rpcPermissionsUrl));
+    .replace("'../protocol/RpcPermissions'", JSON.stringify(rpcPermissionsUrl))
+    .replace("'../protocol/ShellWire'", JSON.stringify(shellWireUrl))
+    .replace("'../protocol/ServerConfigWire'", JSON.stringify(serverConfigWireUrl))
+    .replace("'../protocol/HostPressure'", JSON.stringify(hostPressureUrl))
+    .replace("'../protocol/ThreadDelta'", JSON.stringify(threadDeltaUrl));
   const compiled = ts.transpileModule(sourceWithR4, { compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 } }).outputText;
   const { T3Client } = await import('data:text/javascript;base64,' + Buffer.from(compiled + '\n// instance ' + ++moduleId).toString('base64'));
   const client = new T3Client();
@@ -1298,7 +1302,8 @@ test('bounded subscribeThread payload, disconnect-reconnect re-watch, transient 
    threadId: 'thread-bound',
    acceptBoundedSnapshot: true,
    requestCompletionMarker: true,
-   acceptDedupedBodies: true
+   acceptDedupedBodies: true,
+   acceptTextDeltas: true
   });
 
   // Apply bounded snapshot history metadata and load older history without compactIds=1
@@ -1415,7 +1420,16 @@ test('connect uses subscribeServerConfig with workspaceSnapshotsOnDemand, applie
   await fast.client.connect('https://test', 'synthetic');
   const subFrame = fast.frames.find((f) => f.tag === 'subscribeServerConfig');
   assert.ok(subFrame, 'must send subscribeServerConfig');
-  assert.deepEqual(subFrame.payload, { workspaceSnapshotsOnDemand: true, providerStatusDeltas: true });
+  assert.deepEqual(subFrame.payload, {
+   workspaceSnapshotsOnDemand: true,
+   providerStatusDeltas: true,
+   omitKeybindings: true,
+   modelCapabilityProfiles: true,
+   discoveryDeltas: true,
+   checkStampDeltas: true,
+   hostPressure: true,
+   sparseSettings: false
+  });
   assert.equal(fast.frames.some((f) => f.tag === 'server.getConfig'), false);
   // Late settingsUpdated, providerStatusDeltas & snapshot updates apply live without reconnecting
   fast.socket().emit({ _tag: 'Chunk', requestId: subFrame.id, values: [

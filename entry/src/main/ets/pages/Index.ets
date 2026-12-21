@@ -182,6 +182,23 @@ import { picker, fileIo, fileUri } from '@kit.CoreFileKit';
 import { systemShare } from '@kit.ShareKit';
 import { Attachment, Choice, ModelChoice, ActionCard, cards, LinkRequestView, linkRequests, linkAccessChoices } from '../protocol/Core';
 import { MessageSource } from '../components/MessageSource';
+import { HostPressurePill } from '../components/HostPressurePill';
+import {
+  buildStrainedMachineViews,
+  hideHostPressure,
+  HostPressureHide,
+  HostPressureMachineInput,
+  StrainedMachineView
+} from '../protocol/HostPressure';
+import {
+  buildProjectLookupMap,
+  computeNextSnoozeBoundaryMs,
+  computeSearchHitsSignature,
+  computeTurnableThreads,
+  computeWorkspaceRebuildSignature,
+  equalBooleanRecord,
+  WorkspaceEnvSignatureEntry
+} from '../protocol/ThreadListPerf';
 import { RequestCard } from '../components/RequestCard';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { abilityAccessCtrl, common } from '@kit.AbilityKit';
@@ -258,6 +275,8 @@ import {
   setLocalModelFavorite,
   setSplitSidebarCollapsed,
   setWorkingShelfEnabled,
+  localHostPressureDismissals,
+  saveHostPressureDismissals,
   subscribeWorkspacePrefs,
   workspacePrefs
 } from '../services/WorkspacePrefs';
@@ -768,6 +787,7 @@ struct Index {
   private attachmentUploadCancelled: boolean = false;
   private source: MessageSource = new MessageSource();
   private scroller: Scroller = new Scroller();
+  private lastWorkspaceSignature: string = '';
   @State unknown: boolean = false;
   @State cloudConfigured: boolean = false;
   @State cloudSignInReady: boolean = false;
@@ -957,7 +977,12 @@ struct Index {
         this.prompt = '';
         this.textDrafts.delete(this.draftKey());
       }
-      this.source.update(this.messages);
+      const messageDelta = this.source.updateWithDelta(this.messages);
+      if (messageDelta.kind === 'prepend' && messageDelta.prependedCount > 0 && this.page === 'chat') {
+        try {
+          this.scroller.scrollToIndex(Math.max(0, this.chatScrollIndex + messageDelta.prependedCount), false, ScrollAlign.START);
+        } catch (_) {}
+      }
       if (this.chatSearchOpen && this.chatSearchQuery && this.chatSearchQuery.trim() &&
         typeof this.recomputeChatSearchMatches === 'function') {
         this.recomputeChatSearchMatches(false);
@@ -1782,20 +1807,61 @@ struct Index {
     this.rebuildWorkspace();
   }
 
-  private rebuildWorkspace(): void {
-    this.nowMs = Date.now();
-    const turnable: Record<string, boolean> = {};
-    this.scopedThreads.forEach((thread: ScopedThread) => {
-      const project = this.scopedProjects.find((candidate: ScopedProject) =>
-        candidate.localId === thread.localId && candidate.id === thread.projectId);
-      const connection = this.registry().clients.get(thread.localId);
-      if (project?.isScratch && !!thread.worktreePath && connection?.supports('threadProjectFromScratch')) {
-        turnable[thread.localId + ':' + thread.id] = true;
+  private rebuildWorkspace(force: boolean = false): void {
+    const now = Date.now();
+    const reg = this.registry();
+    const projectRefs = this.projectFilterKey && !this.projectFilterRefs.length ? [] : this.projectFilterRefs;
+    const threads = this.projectFilterKey && !this.projectFilterRefs.length ? [] : this.scopedThreads;
+    const nextSnooze = computeNextSnoozeBoundaryMs(this.scopedThreads, now);
+    const envEntries: WorkspaceEnvSignatureEntry[] = [];
+    let hasLiveChangeTracking = false;
+    for (let i = 0; i < this.environmentEntries.length; i += 1) {
+      const entry = this.environmentEntries[i];
+      const conn = reg.clients.get(entry.localId);
+      const seq = conn ? conn.shell.changeSeq : 0;
+      const epoch = conn ? conn.shell.liveSyncEpoch : 0;
+      if (seq > 0 || epoch > 0) hasLiveChangeTracking = true;
+      envEntries.push({
+        localId: entry.localId,
+        shellChangeSeq: seq,
+        shellLiveSyncEpoch: epoch,
+        ready: conn ? conn.ready : false,
+        caps: this.threadCapabilities[entry.localId],
+        canTurnFromScratch: conn ? conn.supports('threadProjectFromScratch') : false
+      });
+    }
+    const workspaceSig = computeWorkspaceRebuildSignature({
+      environments: envEntries,
+      environmentFilter: this.environmentFilter,
+      projectFilterKey: this.projectFilterKey,
+      projectFilterRefs: projectRefs,
+      query: this.threadQuery,
+      searchHitsSignature: computeSearchHitsSignature(this.threadSearchHits),
+      selectedKey: this.selectedLocalId + ':' + this.threadId,
+      sortOrder: this.threadSortOrder,
+      workingShelfEnabled: workspacePrefs.workingShelfEnabled,
+      nowMs: now,
+      nextSnoozeExpiryMs: nextSnooze
+    }) + '|c=' + String(this.scopedThreads.length) + ':' + String(this.scopedProjects.length);
+    if (!force && hasLiveChangeTracking && this.lastWorkspaceSignature === workspaceSig) {
+      return;
+    }
+    this.lastWorkspaceSignature = workspaceSig;
+    this.nowMs = now;
+    const projectMap = buildProjectLookupMap(this.scopedProjects);
+    const turnable = computeTurnableThreads(
+      this.scopedThreads,
+      projectMap,
+      (localId: string): boolean => {
+        const connection = reg.clients.get(localId);
+        return !!connection && connection.supports('threadProjectFromScratch');
       }
-    });
-    this.turnableThreads = turnable;
+    );
+    if (!equalBooleanRecord(this.turnableThreads, turnable)) {
+      this.turnableThreads = turnable;
+    }
     this.shelves = buildThreadShelves({
-      threads: this.projectFilterKey && !this.projectFilterRefs.length ? [] : this.scopedThreads, environmentId: this.environmentFilter,
+      threads, environmentId: this.environmentFilter,
       projectRefs: this.projectFilterRefs, query: this.threadQuery, searchHits: this.threadSearchHits,
       nowMs: this.nowMs, capabilities: this.threadCapabilities, sortOrder: this.threadSortOrder,
       selectedKey: this.selectedLocalId + ':' + this.threadId, workingShelfEnabled: workspacePrefs.workingShelfEnabled
@@ -1804,18 +1870,84 @@ struct Index {
       this.keepListKeyboardFocusValid();
     }
     if (this.snoozeTimer) { clearTimeout(this.snoozeTimer); this.snoozeTimer = 0; }
-    let next = 0;
-    for (const thread of this.scopedThreads) {
-      const wake = Date.parse(thread.snoozedUntil);
-      if (Number.isFinite(wake) && wake > this.nowMs && (!next || wake < next)) next = wake;
-    }
-    if (next && this.appForeground) {
+    if (nextSnooze && this.appForeground) {
       this.snoozeTimer = setTimeout(() => {
         this.snoozeTimer = 0;
         if (!this.alive || !this.appForeground) return;
-        this.nowMs = Date.now(); this.rebuildWorkspace();
-      }, Math.max(500, Math.min(next - this.nowMs + 100, 60000))) as number;
+        this.rebuildWorkspace(true);
+      }, Math.max(500, Math.min(nextSnooze - this.nowMs + 100, 60000))) as number;
     }
+  }
+
+  private strainedMachines(): StrainedMachineView[] {
+    const reg = this.registry();
+    const machines: HostPressureMachineInput[] = [];
+    for (let i = 0; i < this.environmentEntries.length; i += 1) {
+      const entry = this.environmentEntries[i];
+      if (!entry.enabled || entry.deleting) continue;
+      const conn = reg.clients.get(entry.localId);
+      if (!conn || !conn.ready || conn.hostPressure === undefined) continue;
+      const titles: Record<string, string> = {};
+      const runIds: Record<string, string> = {};
+      for (let t = 0; t < conn.shell.threads.length; t += 1) {
+        const row = conn.shell.threads[t];
+        titles[row.id] = row.label;
+        if (row.activeRunId) runIds[row.id] = row.activeRunId;
+        else if (row.latestRunId && row.status !== 'queued') runIds[row.id] = row.latestRunId;
+      }
+      machines.push({
+        localId: entry.localId,
+        environmentId: conn.activeEnvironmentId() || entry.environmentId,
+        label: entry.label || conn.environmentLabel || entry.environmentId,
+        connected: conn.ready,
+        pressure: conn.hostPressure,
+        canForceStop: conn.supports('threadForceStop') && conn.canScope('orchestration:operate') !== false,
+        threadTitles: titles,
+        threadRunIds: runIds
+      });
+    }
+    return buildStrainedMachineViews(machines, localHostPressureDismissals(), this.nowMs || Date.now());
+  }
+
+  private openHostPressureThread(localId: string, environmentId: string, threadId: string): void {
+    const matched = this.scopedThreads.find((t: ScopedThread) =>
+      t.localId === localId && t.id === threadId && (!environmentId || t.environmentId === environmentId));
+    if (matched) {
+      void this.openScopedThread(matched);
+      return;
+    }
+    const conn = this.registry().clients.get(localId);
+    if (!conn || !conn.ready) return;
+    if (environmentId && conn.activeEnvironmentId() && conn.activeEnvironmentId() !== environmentId) return;
+    const envId = environmentId || conn.activeEnvironmentId();
+    if (!envId) return;
+    void this.openThreadLink({ environmentId: envId, threadId, decodedThreadId: threadId });
+  }
+
+  private forceStopHostPressureAgent(localId: string, environmentId: string, threadId: string, runId: string): void {
+    const conn = this.registry().clients.get(localId);
+    if (!conn || !conn.ready) {
+      this.status = '目标环境已断开，无法强制停止';
+      return;
+    }
+    if (environmentId && conn.activeEnvironmentId() && conn.activeEnvironmentId() !== environmentId) {
+      this.status = '目标环境身份已变化，已取消强制停止';
+      return;
+    }
+    void conn.forceStopThread(threadId, runId).then(() => {
+      this.status = '已发送强制停止请求';
+    }).catch((error: Error) => {
+      this.status = error.message || '强制停止失败';
+    });
+  }
+
+  private dismissHostPressureNotice(choice: HostPressureHide): void {
+    const current = this.strainedMachines();
+    if (current.length === 0) return;
+    const next = hideHostPressure(localHostPressureDismissals(), current, choice, Date.now());
+    void saveHostPressureDismissals(next).then(() => {
+      this.nowMs = Date.now();
+    }).catch(() => {});
   }
   private readModifierKey(event: KeyEvent, name: string): boolean {
     if (!event.getModifierKeyState) return false;
@@ -10522,8 +10654,23 @@ struct Index {
         Blank()
       }.layoutWeight(1).width('100%').padding({ bottom: this.usesSplitView() ? Space.md : 88 })
     } else {
-      ThreadList({
-        shelves: this.shelves, query: this.threadQuery, searchHits: this.threadSearchHits,
+      Column() {
+        if (this.strainedMachines().length > 0) {
+          HostPressurePill({
+            entries: this.strainedMachines(),
+            onOpenThread: (localId: string, environmentId: string, threadId: string) => {
+              this.openHostPressureThread(localId, environmentId, threadId);
+            },
+            onForceStop: (localId: string, environmentId: string, threadId: string, runId: string) => {
+              this.forceStopHostPressureAgent(localId, environmentId, threadId, runId);
+            },
+            onDismiss: (choice: HostPressureHide) => {
+              this.dismissHostPressureNotice(choice);
+            }
+          })
+        }
+        ThreadList({
+          shelves: this.shelves, query: this.threadQuery, searchHits: this.threadSearchHits,
         turnable: this.turnableThreads, capabilities: this.threadCapabilities,
         selectedKey: (!this.usesSplitView() || this.page !== 'sessions') ? (this.selectedLocalId + ':' + this.threadId) : '',
         nowMs: this.nowMs, environmentEntries: this.environmentEntries,
@@ -10608,6 +10755,7 @@ struct Index {
         },
         onShowMoreSettled: () => { this.settledLimit += 25; }
       }).layoutWeight(1).width('100%')
+      }.layoutWeight(1).width('100%')
     }
   }
 
@@ -12648,6 +12796,7 @@ struct Index {
                 projectId: '', projectLabel: '',
                 embedded: true, bottomInset: this.usesSplitView() ? Space.md : 88,
                 showIssuesSwitch: true,
+                panelVisible: this.page === 'home-pulls',
                 refreshTick: this.workflowRevision,
                 openTarget: this.prOpenTarget,
                 onConsumeOpenTarget: (token: number) => { this.consumePullRequestOpenTarget(token); },
@@ -13063,6 +13212,7 @@ struct Index {
                 connectionFor: (localId: string): T3Client | undefined => this.registry().clients.get(localId),
                 projectId: this.pullRequestsProjectId || this.projectId,
                 projectLabel: this.pullRequestsProjectLabel || this.projects.find((project: ProjectView) => project.id === this.projectId)?.label || '',
+                panelVisible: this.page === 'pull-requests',
                 refreshTick: this.workflowRevision,
                 onBack: () => { this.workflowReturnPage = 'workflows'; this.page = 'chat'; },
                 onStatus: (value: string) => this.status = value,
