@@ -71,7 +71,7 @@ export function providerAuthView(value: Object, instanceId: string): ProviderAut
   if (!Number.isFinite(expiresAt)) throw new Error('登录期限无效');
   const acceptsCallback = type === 'browser' && interaction.acceptsCallback === true;
   const rawCallbackKind = type === 'browser' ? interaction.callbackKind : undefined;
-  const callbackKind = rawCallbackKind === 'code' || rawCallbackKind === 'url' ? rawCallbackKind : '';
+  const callbackKind: string = rawCallbackKind === 'code' ? 'code' : (rawCallbackKind === 'url' ? 'url' : '');
   return { instanceId, phase: row.phase as string, flowId: identity(row.flowId, true),
     interactionId: identity(interaction.id, true), type,
     url: providerSignInUrl(type === 'browser' || type === 'deviceCode' ? interaction.url : type ? undefined : row.authorizationUrl),

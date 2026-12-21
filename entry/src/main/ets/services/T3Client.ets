@@ -4980,7 +4980,8 @@ export class T3Client implements VoiceHttpClient {
   }
   async createGuestShare(): Promise<string> {
     if (!this.thread) throw new Error('请先选择会话');
-    const payload: Record<string, Object> = { threadId: this.thread.threadId };
+    const payload: Record<string, Object> = {};
+    payload['threadId'] = this.thread.threadId;
     this.requireRpcPermission('guestShare.create', payload, '此连接没有创建访客分享链接的权限');
     const rpc = this.requireRpc();
     const result = record(await rpc.request('guestShare.create', payload, undefined, 15000, false));
@@ -5204,21 +5205,21 @@ export class T3Client implements VoiceHttpClient {
     const generation = this.generation;
     const request = http.createHttp();
     let totalBytes = 0;
-    let streamError: Error | undefined = undefined;
+    const streamErrors: Error[] = [];
     const failStream = (err: Error): void => {
-      if (!streamError) streamError = err;
+      if (streamErrors.length === 0) streamErrors.push(err);
       try { request.destroy(); } catch (_) {}
     };
     try {
       request.on('headersReceive', (header: Object) => {
-        if (streamError) return;
+        if (streamErrors.length > 0) return;
         const length = parseContentLengthHeader(header);
         if (length !== undefined && length > cap) {
           failStream(new Error('附件大小超过流式下载上限'));
         }
       });
       request.on('dataReceive', (chunk: ArrayBuffer) => {
-        if (streamError) return;
+        if (streamErrors.length > 0) return;
         if (rpc !== this.rpc || generation !== this.generation) {
           failStream(new Error('连接已变更，流式下载已中止'));
           return;
@@ -5244,14 +5245,14 @@ export class T3Client implements VoiceHttpClient {
         expectDataType: http.HttpDataType.ARRAY_BUFFER
       });
       const code = await request.requestInStream(url, options);
-      if (streamError) throw streamError;
+      if (streamErrors.length > 0) throw streamErrors[0];
       if (rpc !== this.rpc || generation !== this.generation) {
         throw new Error('连接已变更，流式下载已中止');
       }
       if (code !== 200) throw new Error('附件流式下载失败（' + code + '）');
       return totalBytes;
     } catch (reason) {
-      if (streamError) throw streamError;
+      if (streamErrors.length > 0) throw streamErrors[0];
       throw reason instanceof Error ? reason : new Error(String(reason || '附件流式下载失败'));
     } finally {
       try { request.off('headersReceive'); } catch (_) {}

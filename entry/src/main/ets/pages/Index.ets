@@ -3207,7 +3207,7 @@ struct Index {
     void this.updateGroup(group, patch);
   }
   private freezeProjectDeleteTarget(project: ScopedProject): FrozenProjectDeleteTarget {
-    const owner = environments.clients.get(project.localId);
+    const owner = this.optionalRegistry()?.clients.get(project.localId);
     const activeThreads = owner
       ? owner.shell.threads.filter((item: ThreadView) => item.projectId === project.id)
       : [];

@@ -67,6 +67,7 @@ function unsignedDebugPlugin(): HvigorPlugin {
             delete product.signingConfig;
           }
         }
+        opt.app.signingConfigs = (opt.app.signingConfigs || []).filter((cfg) => cfg.name !== 'default');
         appContext.setBuildProfileOpt(opt);
       });
     }
