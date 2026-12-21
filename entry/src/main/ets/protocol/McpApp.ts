@@ -90,15 +90,17 @@ export interface McpAppOpenLinkDecision {
   url: string;
   environmentId?: string;
   threadId?: string;
+  threadIdCandidates?: string[];
 }
 
-export type McpAppControlType = 'linked' | 'frame_loaded' | 'unlinked' | 'navigated';
+export type McpAppControlType = 'linked' | 'frame_loaded' | 'unlinked' | 'navigated' | 'closed';
 
 export interface ParsedMcpAppEnvelope {
   kind: 'control' | 'rpc';
   control?: McpAppControlType;
   linked?: boolean;
   receivedProof?: string;
+  reason?: string;
   active: boolean;
   message?: Record<string, Object>;
 }
@@ -276,16 +278,27 @@ export function mcpAppRelayDocument(src: string, allow: string, secret: string):
     'var docMsg=' + escapeScriptJson(MCP_APP_DOCUMENT_MESSAGE) + ';' +
     'var maxPending=' + MCP_APP_MAX_PENDING_PROBES + ';' +
     'var port=null;' +
+    'var linkedSent=false;' +
     'var live=true;' +
     'var loads=0;' +
     'var probe=0;' +
     'var unconfirmed=Object.create(null);' +
     'var waiting=0;' +
-    'var sendControl=function(ctrl,extra,receivedProof){' +
+    'var closePorts=function(ports,skip){' +
+    'if(!ports)return;' +
+    'for(var i=0;i<ports.length;i+=1){' +
+    'var p=ports[i];' +
+    'if(p&&p!==skip&&typeof p.close==="function"){' +
+    'try{p.close();}catch(_){}' +
+    '}}};' +
+    'var sendControl=function(ctrl,extra,receivedProof,reason){' +
     'if(window.__t3McpHost&&typeof window.__t3McpHost.post==="function"){' +
     'var payload={secret:secret,active:false,control:ctrl,linked:extra===true};' +
     'if(ctrl==="linked"){' +
     'payload.receivedProof=typeof receivedProof==="string"?receivedProof:"";' +
+    '}' +
+    'if(ctrl==="closed"&&typeof reason==="string"&&reason){' +
+    'payload.reason=reason;' +
     '}' +
     'window.__t3McpHost.post(JSON.stringify(payload));' +
     '}};' +
@@ -322,10 +335,27 @@ export function mcpAppRelayDocument(src: string, allow: string, secret: string):
     'sendControl("frame_loaded",!!port);' +
     '}});' +
     'window.addEventListener("message",function(e){' +
-    'if(!live||e.source!==frame.contentWindow)return;' +
-    'if(!port){' +
-    'if(e.data&&typeof e.data==="object"&&e.data.t3===docMsg&&e.ports&&e.ports.length===1&&e.ports[0]){' +
+    'if(e.source!==frame.contentWindow)return;' +
+    'if(!live){closePorts(e.ports,null);return;}' +
+    'var isDocHandshake=!!(e.data&&typeof e.data==="object"&&e.data.t3===docMsg);' +
+    'var hasPorts=!!(e.ports&&e.ports.length>0);' +
+    'if(port||linkedSent){' +
+    'if(isDocHandshake||hasPorts){' +
+    'var prevPort=port;' +
+    'dispose();' +
+    'closePorts(e.ports,prevPort);' +
+    'sendControl("closed",false,"","duplicate_handshake");' +
+    'return;' +
+    '}' +
+    'if(waiting<maxPending){' +
+    'var id=probe++;unconfirmed[id]=e.data;waiting+=1;' +
+    'port.postMessage({alive:id});' +
+    '}' +
+    'return;' +
+    '}' +
+    'if(isDocHandshake&&e.ports&&e.ports.length===1&&e.ports[0]){' +
     'port=e.ports[0];' +
+    'linkedSent=true;' +
     'port.onmessage=function(r){' +
     'if(!live||!r||!r.data)return;' +
     'if(r.data.closed===true){stop("navigated");return;}' +
@@ -335,18 +365,8 @@ export function mcpAppRelayDocument(src: string, allow: string, secret: string):
     '}};' +
     'sendControl("linked",true,typeof e.data.proof==="string"?e.data.proof:"");' +
     '}else{' +
-    'if(e.ports){' +
-    'for(var i=0;i<e.ports.length;i+=1){' +
-    'if(e.ports[i]&&typeof e.ports[i].close==="function"){' +
-    'try{e.ports[i].close();}catch(_){}' +
-    '}}}' +
+    'closePorts(e.ports,null);' +
     'stop("unlinked");' +
-    '}' +
-    'return;' +
-    '}' +
-    'if(waiting<maxPending){' +
-    'var id=probe++;unconfirmed[id]=e.data;waiting+=1;' +
-    'port.postMessage({alive:id});' +
     '}});' +
     'window.__t3McpAppReceive=function(m){' +
     'if(live&&port)port.postMessage({message:m,origin:location.origin});' +
@@ -427,6 +447,7 @@ export function parseMcpAppRelayEnvelope(
     else if (rawControl === 'navigated') control = 'navigated';
     else if (rawControl === 'linked') control = 'linked';
     else if (rawControl === 'frame_loaded') control = 'frame_loaded';
+    else if (rawControl === 'closed') control = 'closed';
     if (control === undefined) return undefined;
     const out: ParsedMcpAppEnvelope = {
       kind: 'control',
@@ -436,6 +457,10 @@ export function parseMcpAppRelayEnvelope(
     };
     if (control === 'linked' && typeof envelope.receivedProof === 'string') {
       out.receivedProof = envelope.receivedProof as string;
+    }
+    if (control === 'closed' && typeof envelope.reason === 'string') {
+      const trimmedReason = (envelope.reason as string).trim();
+      if (trimmedReason) out.reason = trimmedReason;
     }
     return out;
   }
@@ -483,54 +508,6 @@ export function validateMcpAppLinkUrl(value: Object | undefined): string {
 const LOOPBACK_URL_RE = /^(https?:\/\/)([^/?#@\\]*@)?(\[[a-fA-F0-9:]+\]|[^/:?#@\\]+)((?::\d{1,5})?)([/?#].*)?$/i;
 const EXPANDED_IPV6_LOOPBACK_RE = /^\[(?:0{1,4}:){7}0{0,3}1\]$/;
 const EXPANDED_IPV6_UNSPECIFIED_RE = /^\[(?:0{1,4}:){7}0{1,4}\]$/;
-const THREAD_V1_PREFIX = 't3-thread://v1/';
-const THREAD_V2_PREFIX = 't3-thread://v2/';
-const THREAD_HOSTED_PREFIX = 'https://app.t3.codes/threads/';
-const THREAD_HOSTED_PATH_RE = /^([A-Za-z0-9_%-]+)\/([A-Za-z0-9_%-]+)$/;
-const THREAD_LINK_ID_MAX_LENGTH = 2048;
-
-function safeDecodeUriPart(value: string): string {
-  try {
-    return decodeURIComponent(value);
-  } catch (_) {
-    return value;
-  }
-}
-
-function parseFallbackThreadLinkHref(rawHref: string): McpAppThreadLinkInput | undefined {
-  const trimmed = (rawHref || '').trim();
-  const href = trimmed.startsWith('<') && trimmed.endsWith('>') ? trimmed.slice(1, -1) : trimmed;
-  if (!href || /[\x00-\x1f\s]/.test(href)) return undefined;
-  if (href.startsWith(THREAD_HOSTED_PREFIX)) {
-    const match = THREAD_HOSTED_PATH_RE.exec(href.slice(THREAD_HOSTED_PREFIX.length));
-    if (!match) return undefined;
-    const environmentId = safeDecodeUriPart(match[1]).trim();
-    const threadId = safeDecodeUriPart(match[2]).trim();
-    if (!environmentId || !threadId || environmentId.length > 256 || threadId.length > THREAD_LINK_ID_MAX_LENGTH) {
-      return undefined;
-    }
-    return { environmentId, threadId, decodedThreadId: threadId };
-  }
-  if (href.startsWith(THREAD_V1_PREFIX)) {
-    const threadId = href.slice(THREAD_V1_PREFIX.length).trim();
-    if (!threadId || threadId.length > THREAD_LINK_ID_MAX_LENGTH) return undefined;
-    const decoded = safeDecodeUriPart(threadId).trim();
-    return { environmentId: '', threadId, decodedThreadId: decoded || threadId };
-  }
-  if (href.startsWith(THREAD_V2_PREFIX)) {
-    const rest = href.slice(THREAD_V2_PREFIX.length);
-    const slash = rest.indexOf('/');
-    if (slash <= 0 || slash === rest.length - 1) return undefined;
-    const environmentId = rest.slice(0, slash).trim();
-    const threadId = rest.slice(slash + 1).trim();
-    if (!environmentId || !threadId || environmentId.length > 256 || threadId.length > THREAD_LINK_ID_MAX_LENGTH) {
-      return undefined;
-    }
-    const decoded = safeDecodeUriPart(threadId).trim();
-    return { environmentId, threadId, decodedThreadId: decoded || threadId };
-  }
-  return undefined;
-}
 
 export function normalizeLoopbackPreviewUrl(rawUrl: string): string {
   const valid = validateMcpAppLinkUrl(rawUrl);
@@ -560,6 +537,12 @@ export function isLoopbackPreviewUrl(rawUrl: string): boolean {
   return normalizeLoopbackPreviewUrl(rawUrl).length > 0;
 }
 
+/**
+ * Resolves an MCP App `ui/open-link` target. Callers parse thread links through the canonical
+ * `MarkdownLinks.parseThreadLinkHref` and pass the result via `parsedThreadLink` so there is a
+ * single thread-link parser across the codebase. Raw/written thread IDs take precedence over
+ * percent-decoded fallbacks (aligned with upstream `threadLinks.ts`).
+ */
 export function resolveMcpAppOpenLinkTarget(
   rawUrl: string,
   currentEnvironmentId: string,
@@ -571,18 +554,23 @@ export function resolveMcpAppOpenLinkTarget(
     return { kind: 'blocked', url: '' };
   }
   const envId = (currentEnvironmentId || '').trim();
-  const threadLink = parsedThreadLink !== undefined ? parsedThreadLink : parseFallbackThreadLinkHref(trimmed);
-  if (threadLink !== undefined) {
-    const linkEnvId = (threadLink.environmentId || '').trim();
+  if (parsedThreadLink !== undefined) {
+    const linkEnvId = (parsedThreadLink.environmentId || '').trim();
     const targetEnvId = linkEnvId || envId;
     if (targetEnvId === envId) {
-      const targetThreadId = (threadLink.decodedThreadId || threadLink.threadId || '').trim();
+      const rawThreadId = (parsedThreadLink.threadId || '').trim();
+      const decodedThreadId = (parsedThreadLink.decodedThreadId || '').trim();
+      const targetThreadId = rawThreadId || decodedThreadId;
       if (targetThreadId) {
+        const candidates: string[] = decodedThreadId && decodedThreadId !== targetThreadId
+          ? [targetThreadId, decodedThreadId]
+          : [targetThreadId];
         return {
           kind: 'thread',
           url: trimmed,
           environmentId: envId,
-          threadId: targetThreadId
+          threadId: targetThreadId,
+          threadIdCandidates: candidates
         };
       }
     }

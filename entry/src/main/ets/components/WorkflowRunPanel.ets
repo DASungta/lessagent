@@ -583,6 +583,10 @@ export struct WorkflowRunPanel {
   private acting: boolean = false;
   private questionSubmitSeqs: Map<string, number> = new Map();
   private clockTimer: number = -1;
+  private snapshotObservedTargetRunId: string | undefined = undefined;
+  private snapshotObservedQuestionKeys: Set<string> | undefined = undefined;
+  private snapshotClosedQuestionKeys: Set<string> | undefined = undefined;
+  private snapshotVersionSeq: number | undefined = undefined;
 
   private hasReadAccess(): boolean {
     return this.canRead &&
@@ -659,6 +663,9 @@ export struct WorkflowRunPanel {
     this.detailError = reason !== undefined && reason.trim() !== ''
       ? reason.trim()
       : this.accessRestrictionMessage();
+    this.snapshotObservedTargetRunId = undefined;
+    this.snapshotObservedQuestionKeys = undefined;
+    this.snapshotClosedQuestionKeys = undefined;
   }
 
   private currentTargetKey(): string {
@@ -810,6 +817,125 @@ export struct WorkflowRunPanel {
     this.draftVersion += 1;
   }
 
+  private recordSnapshotQuestionTransitions(): void {
+    const targetRunId = this.runId;
+    if (targetRunId === '') {
+      this.snapshotObservedTargetRunId = undefined;
+      this.snapshotObservedQuestionKeys = undefined;
+      this.snapshotClosedQuestionKeys = undefined;
+      return;
+    }
+    const snap = this.snapshot;
+    if (this.snapshotObservedTargetRunId !== targetRunId) {
+      this.snapshotObservedTargetRunId = targetRunId;
+      const initialKeys = new Set<string>();
+      if (snap !== undefined) {
+        for (let i = 0; i < snap.questions.length; i += 1) {
+          const sq = snap.questions[i];
+          if (sq.runId === targetRunId) {
+            initialKeys.add(workflowQuestionKey(sq.runId, sq.name));
+          }
+        }
+      }
+      this.snapshotObservedQuestionKeys = initialKeys;
+      this.snapshotClosedQuestionKeys = new Set<string>();
+      return;
+    }
+    if (snap === undefined) return;
+    if (this.snapshotObservedQuestionKeys === undefined) {
+      this.snapshotObservedQuestionKeys = new Set<string>();
+    }
+    if (this.snapshotClosedQuestionKeys === undefined) {
+      this.snapshotClosedQuestionKeys = new Set<string>();
+    }
+    const currentKeys = new Set<string>();
+    for (let i = 0; i < snap.questions.length; i += 1) {
+      const sq = snap.questions[i];
+      if (sq.runId === targetRunId) {
+        currentKeys.add(workflowQuestionKey(sq.runId, sq.name));
+      }
+    }
+    for (const prevKey of Array.from(this.snapshotObservedQuestionKeys)) {
+      if (!currentKeys.has(prevKey)) {
+        this.snapshotClosedQuestionKeys.add(prevKey);
+      }
+    }
+    for (const curKey of Array.from(currentKeys)) {
+      this.snapshotClosedQuestionKeys.delete(curKey);
+    }
+    this.snapshotObservedQuestionKeys = currentKeys;
+  }
+
+  private authoritativeQuestionsForRun(targetRunId: string): WorkflowQuestion[] {
+    if (targetRunId === '') return [];
+    const snap = this.snapshot;
+    const detailMatches = this.detail !== undefined && this.detail.run.runId === targetRunId;
+    const detailRun = detailMatches && this.detail !== undefined ? this.detail.run : undefined;
+    const detailQuestions: WorkflowQuestion[] =
+      detailMatches && this.detail !== undefined && Array.isArray(this.detail.questions)
+        ? this.detail.questions
+        : [];
+
+    let liveRun: WorkflowRun | undefined = undefined;
+    const merged: WorkflowQuestion[] = [];
+    const seenKeys = new Set<string>();
+    if (snap !== undefined) {
+      for (let i = 0; i < snap.runs.length; i += 1) {
+        if (snap.runs[i].runId === targetRunId) {
+          liveRun = snap.runs[i];
+          break;
+        }
+      }
+      for (let i = 0; i < snap.questions.length; i += 1) {
+        const sq = snap.questions[i];
+        if (sq.runId !== targetRunId) continue;
+        const key = workflowQuestionKey(sq.runId, sq.name);
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          merged.push(sq);
+        }
+      }
+    }
+
+    // Unified rule for merging detail.questions (shared by display and draft pruning):
+    // - Listed runs (liveRun !== undefined): snapshot.questions is already complete for all
+    //   listed runs. Never use global snapshot.unlisted.questions > 0 (from other runs) to
+    //   resurrect questions closed on this listed run. Only supplement from detail when
+    //   detail is strictly newer than the listed run and the run is still open.
+    // - Unlisted runs (liveRun === undefined): supplement from detail when snapshot is absent,
+    //   snapshot explicitly indicates unlisted questions exist, or unlisted metadata is omitted
+    //   (older server / pre-snapshot deep link) while the run has not ended.
+    let allowDetailQuestions = false;
+    if (detailRun !== undefined && detailQuestions.length > 0) {
+      if (liveRun !== undefined) {
+        allowDetailQuestions = detailRun.updatedAt > liveRun.updatedAt && detailRun.endedAt === null;
+      } else if (snap === undefined) {
+        allowDetailQuestions = true;
+      } else if (snap.unlisted !== undefined) {
+        allowDetailQuestions = snap.unlisted.questions > 0;
+      } else {
+        allowDetailQuestions = detailRun.endedAt === null;
+      }
+    }
+
+    if (allowDetailQuestions) {
+      const closedKeys =
+        this.snapshotObservedTargetRunId === targetRunId ? this.snapshotClosedQuestionKeys : undefined;
+      for (let i = 0; i < detailQuestions.length; i += 1) {
+        const dq = detailQuestions[i];
+        if (dq.runId !== targetRunId) continue;
+        const key = workflowQuestionKey(dq.runId, dq.name);
+        if (closedKeys !== undefined && closedKeys.has(key)) continue;
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          merged.push(dq);
+        }
+      }
+    }
+
+    return merged;
+  }
+
   private pruneClosedQuestionDrafts(): void {
     const snap = this.snapshot;
     const targetRunId = this.runId;
@@ -828,21 +954,10 @@ export struct WorkflowRunPanel {
     const envId = this.draftEnvId();
     const prefix = envId + '\0' + targetRunId + '\0';
     const openKeys = new Set<string>();
-    if (snap !== undefined) {
-      for (let i = 0; i < snap.questions.length; i += 1) {
-        const q = snap.questions[i];
-        if (q.runId === targetRunId) {
-          openKeys.add(questionDraftKey(envId, q.runId, q.name, q.askedAt));
-        }
-      }
-    }
-    if (!runInSnapshot && detailMatches && this.detail !== undefined && Array.isArray(this.detail.questions)) {
-      for (let i = 0; i < this.detail.questions.length; i += 1) {
-        const q = this.detail.questions[i];
-        if (q.runId === targetRunId) {
-          openKeys.add(questionDraftKey(envId, q.runId, q.name, q.askedAt));
-        }
-      }
+    const authoritative = this.authoritativeQuestionsForRun(targetRunId);
+    for (let i = 0; i < authoritative.length; i += 1) {
+      const q = authoritative[i];
+      openKeys.add(questionDraftKey(envId, q.runId, q.name, q.askedAt));
     }
     let changed = false;
     let nextReasons: Map<string, string> | undefined = undefined;
@@ -1118,11 +1233,15 @@ export struct WorkflowRunPanel {
     this.cancelDialogError = '';
     this.expandedQuick = {};
     this.expandedSaid = {};
+    this.snapshotObservedTargetRunId = undefined;
+    this.snapshotObservedQuestionKeys = undefined;
+    this.snapshotClosedQuestionKeys = undefined;
     if (!this.alive) return;
     if (!this.hasReadAccess()) {
       this.clearProtectedDetail();
       return;
     }
+    this.recordSnapshotQuestionTransitions();
     this.syncViewState();
     if (this.runId !== '') {
       void this.loadDetail(true);
@@ -1136,6 +1255,8 @@ export struct WorkflowRunPanel {
       this.clearProtectedDetail();
       return;
     }
+    this.snapshotVersionSeq = (this.snapshotVersionSeq ?? 0) + 1;
+    this.recordSnapshotQuestionTransitions();
     this.pruneClosedQuestionDrafts();
     this.syncViewState();
     const targetRunId = this.runId;
@@ -1202,6 +1323,7 @@ export struct WorkflowRunPanel {
     this.detailInFlightClientGen = clientGen;
     this.detailRefreshQueued = false;
     const gen = this.detailGeneration;
+    const startSnapVersion = this.snapshotVersionSeq ?? 0;
     this.detailLoading = true;
     this.detailError = '';
     try {
@@ -1224,6 +1346,11 @@ export struct WorkflowRunPanel {
       this.accessRevokedDisabled = false;
       this.detail = parsed;
       this.detailError = '';
+      if ((this.snapshotVersionSeq ?? 0) === startSnapVersion &&
+        this.snapshotObservedTargetRunId === targetRunId &&
+        this.snapshotClosedQuestionKeys !== undefined) {
+        this.snapshotClosedQuestionKeys.clear();
+      }
       this.pruneClosedQuestionDrafts();
       this.syncViewState();
     } catch (reason) {
@@ -1290,9 +1417,7 @@ export struct WorkflowRunPanel {
     const detailChildren: WorkflowRun[] = detailMatches && this.detail !== undefined && Array.isArray(this.detail.children)
       ? this.detail.children
       : [];
-    const detailQuestions: WorkflowQuestion[] = detailMatches && this.detail !== undefined && Array.isArray(this.detail.questions)
-      ? this.detail.questions
-      : [];
+    const authoritativeQuestions = this.authoritativeQuestionsForRun(targetRunId);
 
     if (this.snapshot !== undefined) {
       const groups = groupWorkflowRuns(this.snapshot.workflows, this.snapshot.runs, this.snapshot.questions);
@@ -1315,59 +1440,21 @@ export struct WorkflowRunPanel {
             const mergedChildren = Array.from(childById.values()).sort((left: WorkflowRunNode, right: WorkflowRunNode): number =>
               left.run.startedAt.localeCompare(right.run.startedAt)
             );
-            const mergedQuestions = candidate.questions.slice();
-            const allowDetailQuestions = detailRun.updatedAt > liveRun.updatedAt ||
-              (this.snapshot.unlisted !== undefined && this.snapshot.unlisted.questions > 0);
-            if (allowDetailQuestions && detailQuestions.length > 0) {
-              const seenKeys = new Set<string>();
-              for (let q = 0; q < mergedQuestions.length; q += 1) {
-                seenKeys.add(workflowQuestionKey(mergedQuestions[q].runId, mergedQuestions[q].name));
-              }
-              for (let q = 0; q < detailQuestions.length; q += 1) {
-                const dq = detailQuestions[q];
-                if (dq.runId !== targetRunId) continue;
-                const key = workflowQuestionKey(dq.runId, dq.name);
-                if (!seenKeys.has(key)) {
-                  seenKeys.add(key);
-                  mergedQuestions.push(dq);
-                }
-              }
-            }
             return {
               run: chosenRun,
               children: mergedChildren,
-              questions: mergedQuestions
+              questions: authoritativeQuestions
             };
           }
-          return candidate;
+          return {
+            run: candidate.run,
+            children: candidate.children,
+            questions: authoritativeQuestions
+          };
         }
       }
     }
     if (detailMatches && this.detail !== undefined) {
-      const questions: WorkflowQuestion[] = [];
-      const seenQuestionKeys = new Set<string>();
-      if (this.snapshot !== undefined) {
-        for (let i = 0; i < this.snapshot.questions.length; i += 1) {
-          const sq = this.snapshot.questions[i];
-          if (sq.runId === targetRunId) {
-            const key = workflowQuestionKey(sq.runId, sq.name);
-            if (!seenQuestionKeys.has(key)) {
-              seenQuestionKeys.add(key);
-              questions.push(sq);
-            }
-          }
-        }
-      }
-      for (let i = 0; i < detailQuestions.length; i += 1) {
-        const dq = detailQuestions[i];
-        if (dq.runId !== targetRunId) continue;
-        const key = workflowQuestionKey(dq.runId, dq.name);
-        if (!seenQuestionKeys.has(key)) {
-          seenQuestionKeys.add(key);
-          questions.push(dq);
-        }
-      }
-
       const childById = new Map<string, WorkflowRunNode>();
       for (let i = 0; i < detailChildren.length; i += 1) {
         const childRun = detailChildren[i];
@@ -1393,7 +1480,7 @@ export struct WorkflowRunPanel {
       return {
         run: this.detail.run,
         children,
-        questions
+        questions: authoritativeQuestions
       };
     }
     return undefined;

@@ -114,22 +114,45 @@ export class CloudAuth {
     });
   }
 
-  private async persistRotatedSessionToken(nextToken: string): Promise<void> {
-    if (!this.session || !nextToken || nextToken === this.session.clientToken) return;
+  private isActiveSessionMatch(
+    expectedGeneration: number,
+    expectedAccountId: string,
+    expectedSessionId: string
+  ): boolean {
+    return expectedGeneration === this.generation &&
+      this.session !== undefined &&
+      this.session.accountId === expectedAccountId &&
+      this.session.sessionId === expectedSessionId;
+  }
+
+  private async persistRotatedSessionToken(
+    nextToken: string,
+    expectedGeneration: number,
+    expectedAccountId: string,
+    expectedSessionId: string
+  ): Promise<boolean> {
+    if (!this.isActiveSessionMatch(expectedGeneration, expectedAccountId, expectedSessionId)) {
+      return false;
+    }
+    const current = this.session;
+    if (!current || !nextToken || nextToken === current.clientToken) {
+      return true;
+    }
     const updated: CloudAccountSession = {
       version: 2,
-      accountId: this.session.accountId,
-      sessionId: this.session.sessionId,
+      accountId: current.accountId,
+      sessionId: current.sessionId,
       clientToken: nextToken,
-      email: this.session.email,
-      displayName: this.session.displayName,
-      publishableKey: this.session.publishableKey,
-      relayUrl: this.session.relayUrl,
-      jwtTemplate: this.session.jwtTemplate,
-      redirectUri: this.session.redirectUri
+      email: current.email,
+      displayName: current.displayName,
+      publishableKey: current.publishableKey,
+      relayUrl: current.relayUrl,
+      jwtTemplate: current.jwtTemplate,
+      redirectUri: current.redirectUri
     };
     this.session = updated;
     try { await this.store.save(updated); } catch (_) {}
+    return this.isActiveSessionMatch(expectedGeneration, expectedAccountId, expectedSessionId);
   }
 
   async fetchEnvironment(): Promise<ClerkEnvironmentInfo> {
@@ -511,20 +534,28 @@ export class CloudAuth {
   async getRelayToken(forceRefresh: boolean = false): Promise<string> {
     const active = this.session;
     if (!active) throw new CloudSessionExpiredError('请先登录 T3 Connect');
+    const generation = this.generation;
+    const expectedAccountId = active.accountId;
+    const expectedSessionId = active.sessionId;
     if (!forceRefresh && this.cachedTemplateToken &&
-      this.cachedTemplateToken.accountId === active.accountId &&
-      this.cachedTemplateToken.sessionId === active.sessionId &&
+      this.cachedTemplateToken.accountId === expectedAccountId &&
+      this.cachedTemplateToken.sessionId === expectedSessionId &&
       this.cachedTemplateToken.jwtTemplate === this.config.clerk.jwtTemplate &&
       this.cachedTemplateToken.expiresAtMillis > Date.now() + RELAY_TOKEN_SKEW_MS) {
       return this.cachedTemplateToken.jwt;
     }
-    if (!forceRefresh && this.mintInFlight) return this.mintInFlight;
-    const generation = this.generation;
+    if (!forceRefresh && this.mintInFlight) {
+      const sharedToken = await this.mintInFlight;
+      if (!this.isActiveSessionMatch(generation, expectedAccountId, expectedSessionId)) {
+        throw new CloudSessionExpiredError('T3 Connect 账号已切换或已退出');
+      }
+      return sharedToken;
+    }
     const promise = this.runSerialized(async (): Promise<string> => {
-      const current = this.session;
-      if (!current || generation !== this.generation) {
+      if (!this.isActiveSessionMatch(generation, expectedAccountId, expectedSessionId)) {
         throw new CloudSessionExpiredError('T3 Connect 账号已切换，请重新登录');
       }
+      const current = this.session as CloudAccountSession;
       if (!forceRefresh && this.cachedTemplateToken &&
         this.cachedTemplateToken.accountId === current.accountId &&
         this.cachedTemplateToken.sessionId === current.sessionId &&
@@ -536,11 +567,22 @@ export class CloudAuth {
         const path = '/v1/client/sessions/' + encodeURIComponent(current.sessionId) +
           '/tokens/' + encodeURIComponent(this.config.clerk.jwtTemplate);
         const response = await this.fapi(http.RequestMethod.POST, path, current.clientToken);
-        if (generation !== this.generation || !this.session || this.session.accountId !== current.accountId) {
-          throw new CloudSessionExpiredError('T3 Connect 账号已切换');
+        if (!this.isActiveSessionMatch(generation, expectedAccountId, expectedSessionId)) {
+          throw new CloudSessionExpiredError('T3 Connect 账号已切换或已退出');
         }
-        await this.persistRotatedSessionToken(response.clientToken);
+        const stillValid = await this.persistRotatedSessionToken(
+          response.clientToken,
+          generation,
+          expectedAccountId,
+          expectedSessionId
+        );
+        if (!stillValid || !this.isActiveSessionMatch(generation, expectedAccountId, expectedSessionId)) {
+          throw new CloudSessionExpiredError('T3 Connect 账号已切换或已退出');
+        }
         const minted = parseClerkTemplateToken(response.result.value, current.accountId);
+        if (!this.isActiveSessionMatch(generation, expectedAccountId, expectedSessionId)) {
+          throw new CloudSessionExpiredError('T3 Connect 账号已切换或已退出');
+        }
         this.cachedTemplateToken = {
           accountId: current.accountId,
           sessionId: current.sessionId,
@@ -550,13 +592,19 @@ export class CloudAuth {
         };
         return minted.jwt;
       } catch (error) {
-        this.cachedTemplateToken = undefined;
+        if (generation === this.generation) {
+          this.cachedTemplateToken = undefined;
+        }
         throw this.mapClerkError(error as Object);
       }
     });
     this.mintInFlight = promise;
     try {
-      return await promise;
+      const token = await promise;
+      if (!this.isActiveSessionMatch(generation, expectedAccountId, expectedSessionId)) {
+        throw new CloudSessionExpiredError('T3 Connect 账号已切换或已退出');
+      }
+      return token;
     } finally {
       if (this.mintInFlight === promise) this.mintInFlight = undefined;
     }

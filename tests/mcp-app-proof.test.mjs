@@ -188,7 +188,6 @@ async function createNativeBridgeHarness(options = {}) {
     relaySecret: options.relaySecret ?? 'relay-secret-abcdef0123456789',
     relayHtmlBase64: 'PGh0bWw+',
     expectedProof: options.expectedProof ?? 'expected-proof-secret-9999',
-    currentDocumentId: options.documentId ?? '11111111-2222-4333-8444-555555555555',
     generation: options.generation ?? 1,
     environmentId: options.environmentId ?? 'env-a',
     threadId: options.threadId ?? 'thr-current',
@@ -251,7 +250,6 @@ async function createNativeBridgeHarness(options = {}) {
       this.relaySecret = '';
       this.relayHtmlBase64 = '';
       this.expectedProof = '';
-      this.currentDocumentId = '';
       this.generation += 1;
       this.controllerAttached = false;
       this.linked = false;
@@ -404,6 +402,18 @@ test('Relay HTML never embeds expectedProof, includes referrerpolicy="no-referre
     secret, 1, 1
   );
   assert.equal(nonStringProof?.receivedProof, undefined);
+
+  const closedDup = McpApp.parseMcpAppRelayEnvelope(
+    JSON.stringify({ secret, active: false, control: 'closed', linked: false, reason: 'duplicate_handshake' }),
+    secret, 1, 1
+  );
+  assert.deepEqual(closedDup, {
+    kind: 'control',
+    control: 'closed',
+    linked: false,
+    reason: 'duplicate_handshake',
+    active: false
+  });
 });
 
 test('FIFO single-direction native gate: valid proof + immediate ui/initialize processes once with zero dropped frames', async () => {
@@ -542,6 +552,174 @@ test('FIFO native gate fails closed with zero business RPCs on missing proof, wr
   }
 });
 
+test('B1 integration: full real Relay script -> ArkTS McpAppView destroys bridge on duplicate handshake or secondary port transfer', async () => {
+  const secret = 'b1-dup-handshake-secret';
+  const expectedProof = 'b1-valid-proof-1234';
+
+  // Case 1: Full Relay -> McpAppView double document handshake with second MessagePort
+  {
+    const initialGen = 10;
+    const native = await createNativeBridgeHarness({
+      relaySecret: secret,
+      expectedProof,
+      generation: initialGen
+    });
+    const delivered = [];
+    const relay = createRelayHarness('https://host.test/app.html', '', secret, (raw) => {
+      delivered.push(native.deliver(raw, initialGen));
+    });
+    const port1 = relay.createMockPort();
+    const port2 = relay.createMockPort();
+
+    // First valid handshake links the bridge
+    relay.dispatchWindowMessage({
+      source: relay.frameContentWindow,
+      data: { t3: McpApp.MCP_APP_DOCUMENT_MESSAGE, proof: expectedProof },
+      ports: [port1]
+    });
+    assert.equal(native.ctx.linked, true);
+    assert.equal(native.ctx.generation, initialGen);
+    assert.equal(port1.closed, false);
+
+    // Queue an unconfirmed RPC in Relay before the duplicate handshake to verify queue wipe
+    const savedPort1OnMessage = port1.onmessage;
+    relay.dispatchWindowMessage({
+      source: relay.frameContentWindow,
+      data: { jsonrpc: '2.0', id: 'pending-before-dup', method: 'ping' }
+    });
+    assert.deepEqual(port1.sentToApp, [{ alive: 0 }]);
+
+    // Second document handshake through the REAL Relay script
+    relay.dispatchWindowMessage({
+      source: relay.frameContentWindow,
+      data: { t3: McpApp.MCP_APP_DOCUMENT_MESSAGE, proof: expectedProof },
+      ports: [port2]
+    });
+
+    // Synchronous teardown in Relay AND synchronous invalidation in McpAppView before any await
+    assert.equal(port1.closed, true);
+    assert.equal(port1.closeCalls, 1);
+    assert.equal(port1.onmessage, null);
+    assert.equal(port2.closed, true);
+    assert.equal(port2.closeCalls, 1);
+    assert.equal(native.ctx.linked, false);
+    assert.ok(native.ctx.generation > initialGen);
+    assert.equal(native.ctx.relaySecret, '');
+    assert.equal(native.ctx.webKey, '');
+    assert.ok(native.ctx.error.length > 0);
+
+    // Verify Relay emitted explicit closed/duplicate_handshake control frame
+    assert.equal(relay.hostPosts.length, 2);
+    const closeEnv = McpApp.parseMcpAppRelayEnvelope(relay.hostPosts[1], secret, initialGen, initialGen);
+    assert.deepEqual(closeEnv, {
+      kind: 'control',
+      control: 'closed',
+      linked: false,
+      reason: 'duplicate_handshake',
+      active: false
+    });
+
+    // Replaying alive probe on saved port1 handler must NOT forward queued message
+    savedPort1OnMessage({ data: { alive: 0 } });
+
+    // Subsequent ui/initialize sent via Relay must NOT get queued or responded to
+    relay.dispatchWindowMessage({
+      source: relay.frameContentWindow,
+      data: { jsonrpc: '2.0', id: 'init-after-dup', method: 'ui/initialize', params: {} }
+    });
+    relay.window.__t3McpAppReceive({ jsonrpc: '2.0', id: 'should-not-deliver', result: {} });
+    await Promise.all(delivered);
+
+    assert.equal(relay.hostPosts.length, 2);
+    assert.equal(port1.sentToApp.length, 1);
+    assert.equal(port2.sentToApp.length, 0);
+    assert.equal(native.postedToPage.length, 0);
+  }
+
+  // Case 2: Second document handshake without ports (t3 === docMsg only) still destroys bridge
+  {
+    const initialGen = 20;
+    const native = await createNativeBridgeHarness({
+      relaySecret: secret,
+      expectedProof,
+      generation: initialGen
+    });
+    const delivered = [];
+    const relay = createRelayHarness('https://host.test/app.html', '', secret, (raw) => {
+      delivered.push(native.deliver(raw, initialGen));
+    });
+    const port1 = relay.createMockPort();
+
+    relay.dispatchWindowMessage({
+      source: relay.frameContentWindow,
+      data: { t3: McpApp.MCP_APP_DOCUMENT_MESSAGE, proof: expectedProof },
+      ports: [port1]
+    });
+    assert.equal(native.ctx.linked, true);
+
+    relay.dispatchWindowMessage({
+      source: relay.frameContentWindow,
+      data: { t3: McpApp.MCP_APP_DOCUMENT_MESSAGE, proof: expectedProof },
+      ports: []
+    });
+    relay.dispatchWindowMessage({
+      source: relay.frameContentWindow,
+      data: { jsonrpc: '2.0', id: 'init-after-dup-noport', method: 'ui/initialize', params: {} }
+    });
+    await Promise.all(delivered);
+
+    assert.equal(port1.closed, true);
+    assert.equal(port1.closeCalls, 1);
+    assert.equal(native.ctx.linked, false);
+    assert.ok(native.ctx.generation > initialGen);
+    assert.ok(native.ctx.error.length > 0);
+    assert.equal(native.postedToPage.length, 0);
+  }
+
+  // Case 3: Secondary port transfer with non-handshake payload destroys bridge and closes all ports
+  {
+    const initialGen = 30;
+    const native = await createNativeBridgeHarness({
+      relaySecret: secret,
+      expectedProof,
+      generation: initialGen
+    });
+    const delivered = [];
+    const relay = createRelayHarness('https://host.test/app.html', '', secret, (raw) => {
+      delivered.push(native.deliver(raw, initialGen));
+    });
+    const port1 = relay.createMockPort();
+    const port2 = relay.createMockPort();
+    const port3 = relay.createMockPort();
+
+    relay.dispatchWindowMessage({
+      source: relay.frameContentWindow,
+      data: { t3: McpApp.MCP_APP_DOCUMENT_MESSAGE, proof: expectedProof },
+      ports: [port1]
+    });
+    assert.equal(native.ctx.linked, true);
+
+    relay.dispatchWindowMessage({
+      source: relay.frameContentWindow,
+      data: { jsonrpc: '2.0', id: 'smuggled-ports', method: 'ping' },
+      ports: [port2, port3]
+    });
+    relay.dispatchWindowMessage({
+      source: relay.frameContentWindow,
+      data: { jsonrpc: '2.0', id: 'init-after-ports', method: 'ui/initialize', params: {} }
+    });
+    await Promise.all(delivered);
+
+    assert.equal(port1.closed, true);
+    assert.equal(port2.closed, true);
+    assert.equal(port3.closed, true);
+    assert.equal(native.ctx.linked, false);
+    assert.ok(native.ctx.generation > initialGen);
+    assert.ok(native.ctx.error.length > 0);
+    assert.equal(native.postedToPage.length, 0);
+  }
+});
+
 test('Relay closes all ports on multi-port handshake and tears down on {closed:true}, trusted pagehide, and second load', async () => {
   const secret = 'relay-lifecycle-secret';
 
@@ -642,9 +820,8 @@ test('Old server without documentProof enters non-interactive bridgeMissing stat
   assert.ok(source.includes('util.generateRandomUUID(true)'));
   assert.ok(source.includes('conn.mcpAppAssetDocument(this.entry.app, documentId)'));
   assert.ok(source.includes('private expectedProof: string = \'\';'));
-  assert.ok(source.includes('private currentDocumentId: string = \'\';'));
   assert.equal(source.includes('@State expectedProof'), false);
-  assert.equal(source.includes('@State currentDocumentId'), false);
+  assert.equal(source.includes('currentDocumentId'), false);
 
   // Execute loadApp() body directly with a mock old server returning missing documentProof
   const start = source.indexOf('private async loadApp(): Promise<void>');
@@ -686,7 +863,6 @@ test('Old server without documentProof enters non-interactive bridgeMissing stat
     navigatedAway: false,
     toolDefinition: undefined,
     expectedProof: '',
-    currentDocumentId: '',
     relaySecret: '',
     relayHtmlBase64: '',
     webKey: '',
@@ -709,7 +885,6 @@ test('Old server without documentProof enters non-interactive bridgeMissing stat
       this.relaySecret = '';
       this.relayHtmlBase64 = '';
       this.expectedProof = '';
-      this.currentDocumentId = '';
       this.generation += 1;
       this.webKey = '';
     }
@@ -774,6 +949,74 @@ test('MarkdownLinks.parseThreadLinkHref allows long threadId up to 2048 chars an
   assert.equal(MarkdownLinks.parseThreadLinkHref('https://app.t3.codes/threads/env-1/' + tooLong2049), undefined);
 });
 
+test('MarkdownLinks.parseThreadLinkHref aligns with upstream hosted dot segments, single-decode hosted literals, and raw-first custom schemes', async () => {
+  // Single parser source of truth: McpApp.ts must not duplicate parseFallbackThreadLinkHref
+  const mcpAppSrc = await readFile(new URL('../entry/src/main/ets/protocol/McpApp.ts', import.meta.url), 'utf8');
+  assert.equal(mcpAppSrc.includes('parseFallbackThreadLinkHref'), false);
+  assert.equal(mcpAppSrc.includes('THREAD_HOSTED_PATH_RE'), false);
+
+  // Dotted hosted thread IDs & environment IDs (upstream HOSTED_SEGMENT rule)
+  assert.deepEqual(MarkdownLinks.parseThreadLinkHref('https://app.t3.codes/threads/env-1/thread.v2.abc'), {
+    environmentId: 'env-1',
+    threadId: 'thread.v2.abc',
+    decodedThreadId: 'thread.v2.abc'
+  });
+  assert.deepEqual(MarkdownLinks.parseThreadLinkHref('https://app.t3.codes/threads/env.prod/task.foo'), {
+    environmentId: 'env.prod',
+    threadId: 'task.foo',
+    decodedThreadId: 'task.foo'
+  });
+  assert.deepEqual(
+    MarkdownLinks.parseThreadLinkHref('https://app.t3.codes/threads/env%2E1/thread%3Adelegated%2Fmcp%253A1%2E'),
+    {
+      environmentId: 'env.1',
+      threadId: 'thread:delegated/mcp%3A1.',
+      decodedThreadId: 'thread:delegated/mcp%3A1.'
+    }
+  );
+  // Hosted link encoding a literal `%` (`%253A`) decodes once to `%3A` and never double-decodes
+  const hostedLiteral = MarkdownLinks.parseThreadLinkHref('https://app.t3.codes/threads/env-1/task%253A1');
+  assert.deepEqual(hostedLiteral, {
+    environmentId: 'env-1',
+    threadId: 'task%3A1',
+    decodedThreadId: 'task%3A1'
+  });
+  assert.deepEqual(MarkdownLinks.threadLinkCandidates(hostedLiteral), ['task%3A1']);
+
+  // Hosted dot edge rejections & invalid percent escape rejections
+  assert.equal(MarkdownLinks.parseThreadLinkHref('https://app.t3.codes/threads/env-1/task.'), undefined);
+  assert.equal(MarkdownLinks.parseThreadLinkHref('https://app.t3.codes/threads/.env/task'), undefined);
+  assert.equal(MarkdownLinks.parseThreadLinkHref('https://app.t3.codes/threads/env-1/.task'), undefined);
+  assert.equal(MarkdownLinks.parseThreadLinkHref('https://app.t3.codes/threads/env-1/task%ZZ'), undefined);
+  assert.equal(MarkdownLinks.parseThreadLinkHref('https://app.t3.codes/threads/env-1/thread.v2.abc?prompt=go'), undefined);
+  assert.equal(MarkdownLinks.parseThreadLinkHref('https://app.t3.codes/threads/env-1/thread.v2.abc/extra'), undefined);
+
+  // Custom-scheme links preserve raw undecoded ID first (protecting literal `%` IDs)
+  const customPctEscaped = MarkdownLinks.parseThreadLinkHref('t3-thread://v1/100%25done');
+  assert.deepEqual(customPctEscaped, {
+    environmentId: '',
+    threadId: '100%25done',
+    decodedThreadId: '100%done'
+  });
+  assert.deepEqual(MarkdownLinks.threadLinkCandidates(customPctEscaped), ['100%25done', '100%done']);
+
+  const customPctLiteral = MarkdownLinks.parseThreadLinkHref('t3-thread://v1/100%done');
+  assert.deepEqual(customPctLiteral, {
+    environmentId: '',
+    threadId: '100%done',
+    decodedThreadId: '100%done'
+  });
+  assert.deepEqual(MarkdownLinks.threadLinkCandidates(customPctLiteral), ['100%done']);
+
+  const customV2Pct = MarkdownLinks.parseThreadLinkHref('t3-thread://v2/env-a/thread:a/b%3A1');
+  assert.deepEqual(customV2Pct, {
+    environmentId: 'env-a',
+    threadId: 'thread:a/b%3A1',
+    decodedThreadId: 'thread:a/b:1'
+  });
+  assert.deepEqual(MarkdownLinks.threadLinkCandidates(customV2Pct), ['thread:a/b%3A1', 'thread:a/b:1']);
+});
+
 test('isLoopbackPreviewUrl and resolveMcpAppOpenLinkTarget route thread, loopback preview, blocked, and external URLs', () => {
   // Loopback recognition & wildcard normalization (matches upstream loopbackUrlForDevice)
   assert.equal(McpApp.isLoopbackPreviewUrl('http://localhost:5173/app?x=1'), true);
@@ -792,32 +1035,74 @@ test('isLoopbackPreviewUrl and resolveMcpAppOpenLinkTarget route thread, loopbac
   assert.equal(McpApp.isLoopbackPreviewUrl('ws://localhost:3000/'), false);
   assert.equal(McpApp.isLoopbackPreviewUrl(''), false);
 
-  // Same-environment thread links (v1, v2, hosted, including long threadId > 512)
+  const resolve = (url, envId, tunnel) =>
+    McpApp.resolveMcpAppOpenLinkTarget(url, envId, tunnel, MarkdownLinks.parseThreadLinkHref(url));
+
+  // Same-environment thread links (v1, v2, hosted dotted, long threadId > 512, and raw-first literal `%`)
   const longThreadId = 'thread:delegated:' + 'x'.repeat(600);
-  const v2LongHref = 't3-thread://v2/env-a/' + encodeURIComponent(longThreadId);
-  assert.deepEqual(
-    McpApp.resolveMcpAppOpenLinkTarget(v2LongHref, 'env-a', true, MarkdownLinks.parseThreadLinkHref(v2LongHref)),
-    { kind: 'thread', url: v2LongHref, environmentId: 'env-a', threadId: longThreadId }
-  );
-  // Also works with 3-arg call directly
-  assert.deepEqual(
-    McpApp.resolveMcpAppOpenLinkTarget('t3-thread://v1/thr-local', 'env-a', true),
-    { kind: 'thread', url: 't3-thread://v1/thr-local', environmentId: 'env-a', threadId: 'thr-local' }
-  );
-  assert.deepEqual(
-    McpApp.resolveMcpAppOpenLinkTarget('https://app.t3.codes/threads/env-a/thr-hosted', 'env-a', true),
-    { kind: 'thread', url: 'https://app.t3.codes/threads/env-a/thr-hosted', environmentId: 'env-a', threadId: 'thr-hosted' }
-  );
+  const v2LongUnescaped = 't3-thread://v2/env-a/' + longThreadId;
+  assert.deepEqual(resolve(v2LongUnescaped, 'env-a', true), {
+    kind: 'thread',
+    url: v2LongUnescaped,
+    environmentId: 'env-a',
+    threadId: longThreadId,
+    threadIdCandidates: [longThreadId]
+  });
+
+  // Custom-scheme v2 with literal `%3A` prioritizes raw undecoded ID first, decoded second
+  const encodedLongThreadId = encodeURIComponent(longThreadId);
+  const v2LongEncoded = 't3-thread://v2/env-a/' + encodedLongThreadId;
+  assert.deepEqual(resolve(v2LongEncoded, 'env-a', true), {
+    kind: 'thread',
+    url: v2LongEncoded,
+    environmentId: 'env-a',
+    threadId: encodedLongThreadId,
+    threadIdCandidates: [encodedLongThreadId, longThreadId]
+  });
+
+  assert.deepEqual(resolve('t3-thread://v1/thr-local', 'env-a', true), {
+    kind: 'thread',
+    url: 't3-thread://v1/thr-local',
+    environmentId: 'env-a',
+    threadId: 'thr-local',
+    threadIdCandidates: ['thr-local']
+  });
+  assert.deepEqual(resolve('t3-thread://v1/100%25done', 'env-a', true), {
+    kind: 'thread',
+    url: 't3-thread://v1/100%25done',
+    environmentId: 'env-a',
+    threadId: '100%25done',
+    threadIdCandidates: ['100%25done', '100%done']
+  });
+  assert.deepEqual(resolve('https://app.t3.codes/threads/env-a/thread.v2.abc', 'env-a', true), {
+    kind: 'thread',
+    url: 'https://app.t3.codes/threads/env-a/thread.v2.abc',
+    environmentId: 'env-a',
+    threadId: 'thread.v2.abc',
+    threadIdCandidates: ['thread.v2.abc']
+  });
+  assert.deepEqual(resolve('https://app.t3.codes/threads/env-a/task%253A1', 'env-a', true), {
+    kind: 'thread',
+    url: 'https://app.t3.codes/threads/env-a/task%253A1',
+    environmentId: 'env-a',
+    threadId: 'task%3A1',
+    threadIdCandidates: ['task%3A1']
+  });
+  // Trailing-dot hosted URL is NOT parsed as a thread link (stays external)
+  assert.deepEqual(resolve('https://app.t3.codes/threads/env-a/task.', 'env-a', true), {
+    kind: 'external',
+    url: 'https://app.t3.codes/threads/env-a/task.'
+  });
 
   // Cross-environment thread links
-  assert.deepEqual(
-    McpApp.resolveMcpAppOpenLinkTarget('t3-thread://v2/env-b/thr-remote', 'env-a', true),
-    { kind: 'blocked', url: '' }
-  );
-  assert.deepEqual(
-    McpApp.resolveMcpAppOpenLinkTarget('https://app.t3.codes/threads/env-b/thr-remote', 'env-a', true),
-    { kind: 'external', url: 'https://app.t3.codes/threads/env-b/thr-remote' }
-  );
+  assert.deepEqual(resolve('t3-thread://v2/env-b/thr-remote', 'env-a', true), {
+    kind: 'blocked',
+    url: ''
+  });
+  assert.deepEqual(resolve('https://app.t3.codes/threads/env-b/thr-remote', 'env-a', true), {
+    kind: 'external',
+    url: 'https://app.t3.codes/threads/env-b/thr-remote'
+  });
 
   // Loopback URLs with enablePreviewTunnel: true vs false
   assert.deepEqual(
@@ -966,4 +1251,40 @@ test('McpAppView ui/open-link dispatches thread, loopback_preview, external, and
   assert.deepEqual(native.openedExternalLinks, ['https://example.com/help']);
   assert.equal(native.postedToPage[4].id, 'open-external');
   assert.deepEqual(native.postedToPage[4].result, {});
+
+  // 6. Hosted dotted thread ID -> onOpenThread with dotted ID intact
+  await native.deliver(
+    JSON.stringify({
+      secret,
+      active: true,
+      message: {
+        jsonrpc: '2.0',
+        id: 'open-dotted-hosted',
+        method: 'ui/open-link',
+        params: { url: 'https://app.t3.codes/threads/env-a/thread.v2.abc' }
+      }
+    }),
+    1
+  );
+  assert.deepEqual(native.openedThreads[1], { environmentId: 'env-a', threadId: 'thread.v2.abc' });
+  assert.equal(native.postedToPage[5].id, 'open-dotted-hosted');
+  assert.deepEqual(native.postedToPage[5].result, {});
+
+  // 7. Custom-scheme thread ID with literal `%` -> onOpenThread preserves raw undecoded ID
+  await native.deliver(
+    JSON.stringify({
+      secret,
+      active: true,
+      message: {
+        jsonrpc: '2.0',
+        id: 'open-percent-raw',
+        method: 'ui/open-link',
+        params: { url: 't3-thread://v2/env-a/task%25done' }
+      }
+    }),
+    1
+  );
+  assert.deepEqual(native.openedThreads[2], { environmentId: 'env-a', threadId: 'task%25done' });
+  assert.equal(native.postedToPage[6].id, 'open-percent-raw');
+  assert.deepEqual(native.postedToPage[6].result, {});
 });

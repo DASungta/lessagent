@@ -182,7 +182,32 @@ test('project, thread and clone commands carry only the original fields', () => 
     createWorkspaceRootIfMissing: true, defaultModelSelection: null
   });
   assert.deepEqual(P.projectUpdateCommand('c', 'p', { title: 'New' }), { type: 'project.update', commandId: 'c', projectId: 'p', title: 'New' });
-  assert.deepEqual(P.projectDeleteCommand('c', 'p'), { type: 'project.delete', commandId: 'c', projectId: 'p', force: true });
+  const deleteThreadIds = ['t1', 't2'];
+  const deleteCmd = P.projectDeleteCommand('c', 'p', deleteThreadIds, 42);
+  assert.deepEqual(deleteCmd, {
+    type: 'project.delete', commandId: 'c', projectId: 'p', force: true,
+    expectedThreadIds: ['t1', 't2'], snapshotSequence: 42
+  });
+  deleteThreadIds.push('mutated');
+  assert.deepEqual(deleteCmd.expectedThreadIds, ['t1', 't2']);
+  assert.deepEqual(P.projectDeleteCommand('c', 'p', [], 0), {
+    type: 'project.delete', commandId: 'c', projectId: 'p', force: true,
+    expectedThreadIds: [], snapshotSequence: 0
+  });
+  for (const args of [
+    ['c', 'p'],
+    ['c', 'p', ['t1']],
+    ['c', 'p', undefined, 5],
+    ['c', 'p', ['t1'], -1],
+    ['c', 'p', ['t1'], 1.5],
+    ['c', 'p', ['t1'], Number.NaN],
+    ['c', 'p', 'not-array', 1]
+  ]) {
+    assert.throws(
+      () => P.projectDeleteCommand(...args),
+      /缺少同步游标或线程快照，已阻止无并发保护的强制项目删除，请等待同步完成后重试/
+    );
+  }
   assert.deepEqual(P.threadMetadataCommand('c', 't', 'Name'), { type: 'thread.metadata.update', commandId: 'c', threadId: 't', title: 'Name' });
   assert.deepEqual(P.threadRegenerateCommand('c', 't'), { type: 'thread.metadata.update', commandId: 'c', threadId: 't', regenerateTitle: true });
   assert.equal(P.normalizeCloneUrl('org/repo'), 'https://github.com/org/repo.git');

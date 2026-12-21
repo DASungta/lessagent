@@ -360,12 +360,11 @@ test('P1-22: unansweredUsageAccessRequests and submitUsageAccessDecisions enforc
   );
   assert.equal(calls.length, 0);
 
-  // Authorized write: reads config, skips disabled agent, writes claude=allowed (preserving config/env) & codex=denied, verifies readback.
+  // Authorized write: reads config, writes claude=allowed (preserving config/env) & codex=denied, verifies readback.
   scopeVal = true;
   const verified = await Usage.submitUsageAccessDecisions(conn, 'env-a', [
     { instanceId: 'claude', driver: 'claudeAgent', access: 'allowed' },
-    { instanceId: 'codex', driver: 'codex', access: 'denied' },
-    { instanceId: 'disabled-agent', driver: 'cursor', access: 'allowed' }
+    { instanceId: 'codex', driver: 'codex', access: 'denied' }
   ]);
   assert.equal(calls[0].method, 'server.getConfig');
   const updates = calls.filter(c => c.method === 'server.updateSettings');
@@ -380,6 +379,16 @@ test('P1-22: unansweredUsageAccessRequests and submitUsageAccessDecisions enforc
   assert.equal(calls.at(-1).method, 'server.getConfig');
   assert.equal(verified.settings.providerInstances['disabled-agent'], undefined);
   assert.deepEqual(Usage.unansweredUsageAccessRequests(true, summary, verified), []);
+
+  // Disabled provider cannot be written and rejects before any server.updateSettings call.
+  const updatesBeforeDisabled = calls.filter(c => c.method === 'server.updateSettings').length;
+  await assert.rejects(
+    Usage.submitUsageAccessDecisions(conn, 'env-a', [
+      { instanceId: 'disabled-agent', driver: 'cursor', access: 'allowed' }
+    ]),
+    /配置或授权状态已变更/
+  );
+  assert.equal(calls.filter(c => c.method === 'server.updateSettings').length, updatesBeforeDisabled);
 
   // Verify UsagePanel.ets wires per-environment independent cards, toggles, and providers:manage gating at runtime.
   const usagePanelSource = await readFile(new URL('../entry/src/main/ets/components/UsagePanel.ets', import.meta.url), 'utf8');
@@ -396,7 +405,7 @@ test('P1-22: unansweredUsageAccessRequests and submitUsageAccessDecisions enforc
   const wireMod = await import(wireUrl);
   const UsagePanelClass = new Function(
     'optionalRecord', 'record', 'cloneRecord',
-    'unansweredUsageAccessRequests', 'submitUsageAccessDecisions', 'usageProviderLabel',
+    'captureUsageAccessSnapshot', 'unansweredUsageAccessRequests', 'submitUsageAccessDecisions', 'usageProviderLabel',
     'mergeUsageSummaries', 'USAGE_CONTRACT_VERSION', 'usageSourceMessages',
     'collectPooledLimitAccounts', 'collectPooledLimitGroups', 'collectPooledLimitNotices', 'collectExternalUsageLinks',
     'makeUsageWindow', 'usageWindowPayload', 'parseUsageSummaryContract', 'parseUsageSummary',
@@ -406,7 +415,7 @@ test('P1-22: unansweredUsageAccessRequests and submitUsageAccessDecisions enforc
     ts.transpileModule('return class { ' + usageMethods + ' }', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
   )(
     wireMod.optionalRecord, wireMod.record, obj => Object.assign({}, obj),
-    Usage.unansweredUsageAccessRequests, Usage.submitUsageAccessDecisions, Usage.usageProviderLabel,
+    Usage.captureUsageAccessSnapshot, Usage.unansweredUsageAccessRequests, Usage.submitUsageAccessDecisions, Usage.usageProviderLabel,
     Usage.mergeUsageSummaries, Usage.USAGE_CONTRACT_VERSION, Usage.usageSourceMessages,
     Usage.collectPooledLimitAccounts, Usage.collectPooledLimitGroups, Usage.collectPooledLimitNotices, Usage.collectExternalUsageLinks,
     Usage.makeUsageWindow, Usage.usageWindowPayload, Usage.parseUsageSummaryContract, Usage.parseUsageSummary,
@@ -530,6 +539,230 @@ test('P1-22: unansweredUsageAccessRequests and submitUsageAccessDecisions enforc
   await usagePanel.submitEnvUsageAccess(usagePanel.usageAccessGroups[0], true);
   assert.equal(envBUpdates.length, 0);
   assert.match(usagePanel.accessErrorFor('env-b'), /权限/);
+});
+
+test('H3: usage authorization preflight blocks stale driver reassignment, concurrent denied overwrite, and config drift without sending server.updateSettings', async () => {
+  // 1) Protocol-level withProviderUsageAccess & buildUsageAccessSettingsUpdatePayload preflight checks
+  assert.throws(
+    () => Usage.withProviderUsageAccess({ driver: 'codex', enabled: true }, 'claudeAgent', 'allowed'),
+    /配置或授权状态已变更/
+  );
+  assert.throws(
+    () => Usage.withProviderUsageAccess({ driver: 'claudeAgent', enabled: true, usageAccess: 'denied' }, 'claudeAgent', 'allowed'),
+    /配置或授权状态已变更/
+  );
+  assert.throws(
+    () => Usage.withProviderUsageAccess({ driver: 'claudeAgent', enabled: false }, 'claudeAgent', 'allowed'),
+    /配置或授权状态已变更/
+  );
+
+  // 2) Repro: prompt card showed Claude (instanceId='work-ai', driver='claudeAgent'),
+  //    but live readback shows same ID reassigned to Codex with usageAccess:'denied'.
+  let serverConfig = {
+    environment: { environmentId: 'env-h3' },
+    providers: [
+      { instanceId: 'work-ai', driver: 'codex', displayName: 'Work Codex', enabled: true }
+    ],
+    settings: {
+      providerInstances: {
+        'work-ai': {
+          driver: 'codex',
+          displayName: 'Work Codex',
+          enabled: true,
+          usageAccess: 'denied',
+          command: '/usr/local/bin/codex',
+          baseUrl: 'https://codex.example'
+        }
+      }
+    }
+  };
+  const updateCalls = [];
+  const conn = {
+    ready: true,
+    config: serverConfig,
+    generationValue: () => 1,
+    canScope: s => s === 'providers:manage',
+    rpcRequest: async (method, payload) => {
+      if (method === 'server.updateSettings') {
+        updateCalls.push(payload);
+        return {};
+      }
+      return serverConfig;
+    }
+  };
+
+  await assert.rejects(
+    Usage.submitUsageAccessDecisions(conn, 'env-h3', [
+      { instanceId: 'work-ai', driver: 'claudeAgent', access: 'allowed' }
+    ]),
+    /配置或授权状态已变更/
+  );
+  assert.equal(updateCalls.length, 0);
+  assert.equal(serverConfig.settings.providerInstances['work-ai'].usageAccess, 'denied');
+
+  // 3) Same instanceId & same driver (claudeAgent), but another client already wrote usageAccess:'denied'
+  serverConfig = {
+    environment: { environmentId: 'env-h3' },
+    providers: [{ instanceId: 'work-ai', driver: 'claudeAgent', displayName: 'Work Claude', enabled: true }],
+    settings: {
+      providerInstances: {
+        'work-ai': { driver: 'claudeAgent', displayName: 'Work Claude', enabled: true, usageAccess: 'denied' }
+      }
+    }
+  };
+  await assert.rejects(
+    Usage.submitUsageAccessDecisions(conn, 'env-h3', [
+      { instanceId: 'work-ai', driver: 'claudeAgent', access: 'allowed' }
+    ]),
+    /配置或授权状态已变更/
+  );
+  assert.equal(updateCalls.length, 0);
+  assert.equal(serverConfig.settings.providerInstances['work-ai'].usageAccess, 'denied');
+
+  // 4) Same instanceId, same driver, still unanswered, but key config fields (label/command/baseUrl) drifted
+  const promptTimeConfig = {
+    environment: { environmentId: 'env-h3' },
+    providers: [{ instanceId: 'work-ai', driver: 'claudeAgent', displayName: 'Work Claude', enabled: true }],
+    settings: {
+      providerInstances: {
+        'work-ai': {
+          driver: 'claudeAgent',
+          label: 'Primary',
+          enabled: true,
+          config: { command: '/opt/claude', baseUrl: 'https://api.anthropic.com' }
+        }
+      }
+    }
+  };
+  const promptSnapshot = Usage.captureUsageAccessSnapshot(promptTimeConfig, 'work-ai', 'claudeAgent');
+  serverConfig = {
+    environment: { environmentId: 'env-h3' },
+    providers: [{ instanceId: 'work-ai', driver: 'claudeAgent', displayName: 'Work Claude', enabled: true }],
+    settings: {
+      providerInstances: {
+        'work-ai': {
+          driver: 'claudeAgent',
+          label: 'Primary',
+          enabled: true,
+          config: { command: '/opt/claude', baseUrl: 'https://proxy.other.example' }
+        }
+      }
+    }
+  };
+  await assert.rejects(
+    Usage.submitUsageAccessDecisions(conn, 'env-h3', [
+      { instanceId: 'work-ai', driver: 'claudeAgent', access: 'allowed', expected: promptSnapshot }
+    ]),
+    /配置或授权状态已变更/
+  );
+  assert.equal(updateCalls.length, 0);
+
+  // 5) Real UsagePanel.ets runtime repro: card shows Claude, readback flips same ID to Codex + denied ->
+  //    no server.updateSettings sent, config refreshed, stale card cleared, conflict error surfaced!
+  const usagePanelSource = await readFile(new URL('../entry/src/main/ets/components/UsagePanel.ets', import.meta.url), 'utf8');
+  const usageMethods = usagePanelSource.slice(
+    usagePanelSource.indexOf('  private targetEnvironments():'),
+    usagePanelSource.indexOf('  @Builder\n  filterActionButton()')
+  );
+  const wireMod = await import(wireUrl);
+  const UsagePanelClass = new Function(
+    'optionalRecord', 'record', 'cloneRecord',
+    'captureUsageAccessSnapshot', 'unansweredUsageAccessRequests', 'submitUsageAccessDecisions', 'usageProviderLabel',
+    'mergeUsageSummaries', 'USAGE_CONTRACT_VERSION', 'usageSourceMessages',
+    'collectPooledLimitAccounts', 'collectPooledLimitGroups', 'collectPooledLimitNotices', 'collectExternalUsageLinks',
+    'makeUsageWindow', 'usageWindowPayload', 'parseUsageSummaryContract', 'parseUsageSummary',
+    'toggleUsageEnvironmentSelection', 'consumeUsageResetCredit', 'enumerateUsageHourStarts', 'enumerateUsageDays',
+    'buildUsageChartBars', 'formatResetsIn', 'paceRemainingPercent', 'formatUsageTokens', 'formatUsageUsd',
+    'formatUsagePercent', 'usageProviderKind', 'AUTO_LIMITS_REFRESH_MS',
+    ts.transpileModule('return class { ' + usageMethods + ' }', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+  )(
+    wireMod.optionalRecord, wireMod.record, obj => Object.assign({}, obj),
+    Usage.captureUsageAccessSnapshot, Usage.unansweredUsageAccessRequests, Usage.submitUsageAccessDecisions, Usage.usageProviderLabel,
+    Usage.mergeUsageSummaries, Usage.USAGE_CONTRACT_VERSION, Usage.usageSourceMessages,
+    Usage.collectPooledLimitAccounts, Usage.collectPooledLimitGroups, Usage.collectPooledLimitNotices, Usage.collectExternalUsageLinks,
+    Usage.makeUsageWindow, Usage.usageWindowPayload, Usage.parseUsageSummaryContract, Usage.parseUsageSummary,
+    Usage.toggleUsageEnvironmentSelection, Usage.consumeUsageResetCredit, Usage.enumerateUsageHourStarts, Usage.enumerateUsageDays,
+    Usage.buildUsageChartBars, Usage.formatResetsIn, Usage.paceRemainingPercent, Usage.formatUsageTokens, Usage.formatUsageUsd,
+    Usage.formatUsagePercent, Usage.usageProviderKind, 300000
+  );
+
+  const initialClaudeCfg = {
+    environment: { environmentId: 'env-h3' },
+    providers: [{ instanceId: 'work-ai', driver: 'claudeAgent', displayName: 'Work Claude', enabled: true }],
+    settings: { providerInstances: { 'work-ai': { driver: 'claudeAgent', enabled: true } } }
+  };
+  const flippedCodexDeniedCfg = {
+    environment: { environmentId: 'env-h3' },
+    providers: [{ instanceId: 'work-ai', driver: 'codex', displayName: 'Work Codex', enabled: true }],
+    settings: { providerInstances: { 'work-ai': { driver: 'codex', enabled: true, usageAccess: 'denied' } } }
+  };
+  const panelUpdates = [];
+  let reloadedUsage = 0;
+  const panelClient = {
+    ready: true,
+    config: initialClaudeCfg,
+    generationValue: () => 1,
+    canScope: s => s === 'providers:manage' || s === 'diagnostics:read',
+    rpcRequest: async (method, payload) => {
+      if (method === 'server.updateSettings') {
+        panelUpdates.push(payload);
+        return {};
+      }
+      return flippedCodexDeniedCfg;
+    }
+  };
+  const panel = Object.assign(new UsagePanelClass(), {
+    alive: true,
+    connection: panelClient,
+    environments: [
+      { localId: 'loc-h3', environmentId: 'env-h3', label: 'Mac H3', enabled: true, deleting: false, pendingBase: false }
+    ],
+    connectionFor: () => panelClient,
+    liveConfigs: new Map([['env-h3', initialClaudeCfg]]),
+    selectedEnvIds: null,
+    selectedEnvs: [{
+      environmentId: 'env-h3',
+      label: 'Mac H3',
+      isConnected: true,
+      canReadDiagnostics: true,
+      isPending: false,
+      error: '',
+      incompatibleDirection: '',
+      summary: Usage.parseUsageSummary({
+        contractVersion: 6,
+        readAt: '2026-12-20T00:00:00Z',
+        pricing: { status: 'fresh' },
+        sources: [],
+        buckets: [],
+        accessRequests: [{ instanceId: 'work-ai', driver: 'claudeAgent', provider: 'claude', paths: [] }]
+      })
+    }],
+    usageAccessGroups: [],
+    accessDeclinedKeys: [],
+    accessSavingEnvId: '',
+    accessErrors: [],
+    limitSnapshots: [],
+    selectedSnapshots: [],
+    pooledGroups: [],
+    pooledNotices: [],
+    externalLinks: [],
+    limitsNowMs: Date.now(),
+    onUsageAccessUpdated: () => {},
+    loadAllUsage: async () => { reloadedUsage += 1; }
+  });
+
+  panel.recomputeUsageAccessGroups();
+  assert.equal(panel.usageAccessGroups.length, 1);
+  assert.equal(panel.usageAccessGroups[0].prompts[0].driver, 'claudeAgent');
+
+  await panel.submitEnvUsageAccess(panel.usageAccessGroups[0], true);
+  assert.equal(panelUpdates.length, 0, 'must NOT send server.updateSettings on conflict');
+  assert.equal(flippedCodexDeniedCfg.settings.providerInstances['work-ai'].usageAccess, 'denied');
+  assert.match(panel.accessErrorFor('env-h3'), /配置或授权状态已变更/);
+  assert.equal(panel.liveConfigs.get('env-h3').settings.providerInstances['work-ai'].usageAccess, 'denied');
+  assert.equal(panel.usageAccessGroups.length, 0, 'stale Claude card should be cleared after config refresh');
+  assert.equal(panel.standaloneAccessErrors().length, 1, 'conflict notice stays visible even after card clears');
+  assert.ok(reloadedUsage >= 1);
 });
 
 // ---------------------------------------------------------------------------
@@ -740,6 +973,201 @@ test('P1-23: ProviderSettingsPanel submits callback via provider.auth.complete, 
   assert.match(panel.callbackError, /已提交/);
 });
 
+test('H6: ProviderSettingsPanel blocks cross-flow clipboard paste/submit race and rejects >4096 credentials without truncating', async () => {
+  const panelSource = await readFile(new URL('../entry/src/main/ets/components/ProviderSettingsPanel.ets', import.meta.url), 'utf8');
+  assert.equal(panelSource.includes('.slice(0, PROVIDER_CALLBACK_MAX_LENGTH)'), false, 'must NOT silently slice clipboard credentials');
+  assert.equal(panelSource.includes('.maxLength(PROVIDER_CALLBACK_MAX_LENGTH)'), false, 'must NOT silently truncate input via maxLength');
+
+  const methodsSlice = panelSource.slice(
+    panelSource.indexOf('  aboutToAppear(): void'),
+    panelSource.indexOf('  build() {')
+  );
+  let clipboardHandler = async () => 'DEFAULT_CODE';
+  const PanelClass = new Function(
+    'providerCatalog', 'providerStatus', 'providerAuthView', 'providerAuthActive', 'providerAuthLabel',
+    'providerAuthCompletePayload', 'PROVIDER_CALLBACK_MAX_LENGTH', 'configEnvironmentId', 'pasteboard',
+    ts.transpileModule('return class { ' + methodsSlice + ' }', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+  )(
+    ProviderSettings.providerCatalog, ProviderSettings.providerStatus, ProviderSettings.providerAuthView,
+    ProviderSettings.providerAuthActive, ProviderSettings.providerAuthLabel,
+    ProviderSettings.providerAuthCompletePayload, ProviderSettings.PROVIDER_CALLBACK_MAX_LENGTH,
+    cfg => (cfg && cfg.environment ? cfg.environment.environmentId : ''),
+    { getSystemPasteboard: () => ({ getData: async () => ({ getPrimaryText: () => clipboardHandler() }) }) }
+  );
+
+  const makeAuth = (flowId, interactionId = flowId, callbackKind = 'code') => ProviderSettings.providerAuthView({
+    instanceId: 'claude',
+    phase: 'waiting',
+    flowId,
+    expiresAt: null,
+    authorizationUrl: null,
+    interaction: {
+      type: 'browser',
+      id: interactionId,
+      url: 'https://claude.ai/oauth/authorize',
+      requiresConsent: false,
+      acceptsCallback: true,
+      callbackKind
+    }
+  }, 'claude');
+
+  const rpcCalls = [];
+  let generation = 3;
+  let pendingRpcResolve;
+  const conn = {
+    ready: true,
+    config: { environment: { environmentId: 'env-1' } },
+    generationValue: () => generation,
+    canScope: s => s === 'providers:manage',
+    rpcRequest: async (method, payload) => {
+      rpcCalls.push({ method, payload });
+      if (pendingRpcResolve) {
+        return new Promise(resolve => { pendingRpcResolve(resolve); });
+      }
+      return {
+        instanceId: 'claude',
+        phase: 'verifying',
+        flowId: payload.flowId,
+        expiresAt: null,
+        authorizationUrl: null,
+        interaction: null
+      };
+    }
+  };
+
+  const makePanel = () => Object.assign(new PanelClass(), {
+    connection: conn,
+    environmentId: 'env-1',
+    providers: [
+      { id: 'claude', name: 'Claude Code', driver: 'claudeAgent', status: 'ready', authStatus: 'unauthenticated', enabled: true, installed: true, allowed: true, canAuthenticate: true, models: [] },
+      { id: 'codex', name: 'Codex', driver: 'codex', status: 'ready', authStatus: 'unauthenticated', enabled: true, installed: true, allowed: true, canAuthenticate: true, models: [] }
+    ],
+    selectedId: 'claude',
+    observedGeneration: 3,
+    authRevision: 1,
+    callbackFlowRevision: 1,
+    alive: true,
+    busy: false,
+    mutationUnconfirmed: false,
+    callbackInput: '',
+    callbackSubmitting: false,
+    callbackError: '',
+    callbackFlowKey: 'claude\u0000flow-1\u0000int-1',
+    callbackSubmittedFlowId: '',
+    auth: makeAuth('flow-1', 'int-1', 'code')
+  });
+
+  // 1a) Cross-flow clipboard race while awaiting getPrimaryText():
+  //     start paste in flow-1, wait until getPrimaryText is pending, switch to flow-2 ->
+  //     old clipboard value MUST NOT be written to flow-2 or submitted to flow-2!
+  const panel = makePanel();
+  let resolveFlow1Clipboard;
+  clipboardHandler = () => new Promise(resolve => { resolveFlow1Clipboard = resolve; });
+  const pastePromise = panel.pasteCallbackFromClipboard();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(typeof resolveFlow1Clipboard, 'function');
+
+  // Switch to flow-2 while flow-1 paste is still pending
+  const flow2 = makeAuth('flow-2', 'int-2', 'code');
+  panel.syncCallbackFlow(flow2);
+  panel.auth = flow2;
+  panel.authRevision += 1;
+
+  resolveFlow1Clipboard('STALE_FLOW1_SECRET');
+  await pastePromise;
+  assert.equal(panel.callbackInput, '', 'stale flow-1 clipboard MUST NOT populate flow-2 input');
+  assert.match(panel.callbackError, /登录流程已变化/);
+
+  // Attempting submit in flow-2 sends nothing because input stayed empty
+  await panel.submitCallback();
+  assert.equal(rpcCalls.length, 0);
+
+  // 1b) Cross-flow clipboard race while awaiting getData() (before getPrimaryText is even invoked):
+  const panelEarly = makePanel();
+  let resolveEarlyClipboard;
+  clipboardHandler = () => new Promise(resolve => { resolveEarlyClipboard = resolve; });
+  const earlyPaste = panelEarly.pasteCallbackFromClipboard();
+  // Switch to flow-2 synchronously BEFORE getData() resolves!
+  const earlyFlow2 = makeAuth('flow-2', 'int-2', 'code');
+  panelEarly.syncCallbackFlow(earlyFlow2);
+  panelEarly.auth = earlyFlow2;
+  panelEarly.authRevision += 1;
+  await earlyPaste;
+  assert.equal(resolveEarlyClipboard, undefined, 'getPrimaryText must not even be read after flow switched during getData()');
+  assert.equal(panelEarly.callbackInput, '');
+  assert.match(panelEarly.callbackError, /登录流程已变化/);
+
+  // 2) Same flowId but changed connection generation also discards pending paste
+  const panelGen = makePanel();
+  let resolveGenClipboard;
+  clipboardHandler = () => new Promise(resolve => { resolveGenClipboard = resolve; });
+  const genPaste = panelGen.pasteCallbackFromClipboard();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(typeof resolveGenClipboard, 'function');
+  generation += 1;
+  resolveGenClipboard('OLD_GEN_SECRET');
+  await genPaste;
+  assert.equal(panelGen.callbackInput, '');
+  assert.match(panelGen.callbackError, /登录流程已变化/);
+  generation = 3;
+
+  // 2b) Same flowId but changed interactionId discards pending paste
+  const panelInteraction = makePanel();
+  let resolveIntClipboard;
+  clipboardHandler = () => new Promise(resolve => { resolveIntClipboard = resolve; });
+  const intPaste = panelInteraction.pasteCallbackFromClipboard();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const nextInt = makeAuth('flow-1', 'int-2', 'code');
+  panelInteraction.syncCallbackFlow(nextInt);
+  panelInteraction.auth = nextInt;
+  panelInteraction.authRevision += 1;
+  resolveIntClipboard('OLD_INT_SECRET');
+  await intPaste;
+  assert.equal(panelInteraction.callbackInput, '');
+  assert.match(panelInteraction.callbackError, /登录流程已变化/);
+
+  // 3) Over-length (> 4096) clipboard content and manual input are explicitly rejected, NEVER truncated
+  const panelLong = makePanel();
+  const overlongCode = 'S'.repeat(4097);
+  clipboardHandler = async () => overlongCode;
+  await panelLong.pasteCallbackFromClipboard();
+  assert.equal(panelLong.callbackInput, '', 'overlong clipboard credential MUST NOT be truncated into input');
+  assert.match(panelLong.callbackError, /超过长度上限/);
+  assert.equal(panelLong.callbackError.includes('SSSS'), false);
+
+  panelLong.onCallbackInputChange(overlongCode);
+  assert.equal(panelLong.callbackInput, '', 'overlong manual input MUST NOT be truncated into input');
+  assert.match(panelLong.callbackError, /超过长度上限/);
+
+  // 4) In-flight submit for flow-1 switching to flow-2 does NOT clobber flow-2 state
+  const panelSubmit = makePanel();
+  panelSubmit.callbackInput = 'FLOW1_VALID_CODE';
+  let releaseSubmit;
+  pendingRpcResolve = (resolve) => { releaseSubmit = resolve; };
+  const submitPromise = panelSubmit.submitCallback();
+  await new Promise(resolve => setTimeout(resolve, 5));
+
+  const nextFlow2 = makeAuth('flow-2', 'int-2', 'code');
+  panelSubmit.syncCallbackFlow(nextFlow2);
+  panelSubmit.auth = nextFlow2;
+  panelSubmit.authRevision += 1;
+  panelSubmit.callbackInput = 'FLOW2_USER_DRAFT';
+
+  releaseSubmit({
+    instanceId: 'claude',
+    phase: 'verifying',
+    flowId: 'flow-1',
+    expiresAt: null,
+    authorizationUrl: null,
+    interaction: null
+  });
+  await submitPromise;
+  assert.equal(panelSubmit.auth.flowId, 'flow-2', 'stale flow-1 response MUST NOT overwrite flow-2 auth');
+  assert.equal(panelSubmit.callbackInput, 'FLOW2_USER_DRAFT', 'stale flow-1 response MUST NOT wipe flow-2 draft');
+  assert.equal(panelSubmit.callbackSubmittedFlowId, '', 'stale flow-1 response MUST NOT mark flow-2 submitted');
+  assert.match(panelSubmit.callbackError, /登录流程已变化/);
+});
+
 // ---------------------------------------------------------------------------
 // 4. Browser 4500/4503 pre-close messages priority
 // ---------------------------------------------------------------------------
@@ -836,6 +1264,62 @@ test('Browser 4500/4503: Preview protocol parsers and PreviewStream prioritize p
   assert.ok(failures[3].includes('sudo npx t3 browser setup'));
 
   stream.stop();
+});
+
+test('L2: PreviewPanel hostSetupCommand copy reports status on both sync throw and async rejection without empty catch', async () => {
+  const previewPanelSource = await readFile(new URL('../entry/src/main/ets/components/PreviewPanel.ets', import.meta.url), 'utf8');
+  assert.ok(previewPanelSource.includes('this.copyHostSetupCommand('));
+  const hostSetupBlock = previewPanelSource.slice(
+    previewPanelSource.indexOf('if (this.hostSetupCommand)'),
+    previewPanelSource.indexOf('if (this.frameSkipped)')
+  );
+  assert.equal(hostSetupBlock.includes('.catch(() => {})'), false, 'must NOT swallow clipboard rejection with empty catch');
+  assert.equal(hostSetupBlock.includes('catch (_) {}'), false, 'must NOT swallow clipboard sync error with empty catch');
+
+  const methodsSlice = previewPanelSource.slice(
+    previewPanelSource.indexOf('  aboutToAppear(): void'),
+    previewPanelSource.indexOf('  build() {')
+  );
+  const PreviewPanelClass = new Function(
+    'PreviewStream', 'DEFAULT_PREVIEW_ZOOM_FACTOR', 'PREVIEW_RESIZE_CHOICES', 'PREVIEW_ZOOM_LEVELS',
+    'previewFrameMatchesViewport', 'previewDialogDraftReset', 'previewDialogResponse', 'previewSelectMenuResponse',
+    'previewHistory', 'previewPoint', 'previewMouse', 'previewKey', 'previewNavigation',
+    ts.transpileModule('return class { ' + methodsSlice + ' }', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+  )(
+    class {}, Preview.DEFAULT_PREVIEW_ZOOM_FACTOR, Preview.PREVIEW_RESIZE_CHOICES, Preview.PREVIEW_ZOOM_LEVELS,
+    Preview.previewFrameMatchesViewport, Preview.previewDialogDraftReset, Preview.previewDialogResponse,
+    Preview.previewSelectMenuResponse, Preview.previewHistory, Preview.previewPoint, Preview.previewMouse,
+    Preview.previewKey, Preview.previewNavigation
+  );
+
+  const panel = Object.assign(new PreviewPanelClass(), {
+    hostSetupCommand: 'sudo npx t3 browser setup',
+    status: '画面已停止',
+    generation: 1
+  });
+
+  // 1) Async clipboard rejection surfaces failure notice guiding manual copy
+  await panel.copyHostSetupCommand(async () => { throw new Error('clipboard denied'); });
+  assert.match(panel.status, /复制安装命令失败/);
+  assert.match(panel.status, /手动复制/);
+
+  // 2) Synchronous clipboard exception surfaces failure notice guiding manual copy
+  panel.status = '画面已停止';
+  await panel.copyHostSetupCommand(() => { throw new Error('pasteboard unavailable'); });
+  assert.match(panel.status, /复制安装命令失败/);
+  assert.match(panel.status, /手动复制/);
+
+  // 3) Successful copy updates status cleanly
+  await panel.copyHostSetupCommand(async () => {});
+  assert.match(panel.status, /已复制安装命令/);
+
+  // 4) Generation change during async clipboard write ignores stale result
+  panel.status = '新会话状态';
+  await panel.copyHostSetupCommand(async () => {
+    panel.generation += 1;
+    throw new Error('late failure');
+  });
+  assert.equal(panel.status, '新会话状态');
 });
 
 // ---------------------------------------------------------------------------
@@ -973,10 +1457,9 @@ test('Agent Feedback entry is relocated to ServiceMaintenancePanel and deduplica
   assert.equal(maint.feedbackMode, 'auto');
   assert.deepEqual(writeInvocations, [{ envId: 'env-m', mode: 'auto' }]);
 
-  // LabsSettingsPanel avoids duplicate Agent Feedback choice controls and points to Service Maintenance.
+  // LabsSettingsPanel avoids duplicate Agent Feedback choice controls and dead write methods, pointing to Service Maintenance.
   const labsPanelSource = await readFile(new URL('../entry/src/main/ets/components/LabsSettingsPanel.ets', import.meta.url), 'utf8');
   assert.ok(labsPanelSource.includes('已移至「设置 → 服务维护」'));
-  assert.equal(labsPanelSource.includes("this.chooseFeedbackMode('off')"), false);
-  assert.equal(labsPanelSource.includes("this.chooseFeedbackMode('on-request')"), false);
-  assert.equal(labsPanelSource.includes("this.chooseFeedbackMode('auto')"), false);
+  assert.equal(labsPanelSource.includes('chooseFeedbackMode'), false);
+  assert.equal(labsPanelSource.includes('writeAgentFeedbackMode'), false);
 });

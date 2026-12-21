@@ -1588,3 +1588,280 @@ test('Batch 7B Round 24 P1 #1 & P2 #2/#3: legacy __proto__ without explicit owne
     prefs.WorkspacePrefsStore.prototype.save = origSave;
   }
 });
+
+test('M7 IssuesPanel: provenance-checked cache lookup matches tracker/scope/key case-insensitively via issueIdentityKey while preserving displayKey and provenance guards', async () => {
+  const panelSource = await readFile(
+    new URL('../entry/src/main/ets/components/IssuesPanel.ets', import.meta.url),
+    'utf8'
+  );
+  assert.ok(panelSource.includes('issueIdentityKey'), 'IssuesPanel.ets must import and use issueIdentityKey');
+
+  const controllerSlice = panelSource.slice(
+    panelSource.indexOf('export class IssuesPanelController'),
+    panelSource.indexOf('export interface IssueOpenTarget')
+  ).replace(/\bexport\s+class\s+/g, 'class ');
+  const helperSlice = panelSource.slice(
+    panelSource.indexOf('const STATE_OPTIONS'),
+    panelSource.indexOf('@Component\nexport struct IssuesPanel')
+  );
+  const methodsSlice = panelSource.slice(
+    panelSource.indexOf('  aboutToAppear(): void'),
+    panelSource.indexOf('  @Builder\n')
+  );
+  const compiled = compile(
+    controllerSlice + '\n' + helperSlice + '\nreturn class { ' + methodsSlice + ' };'
+  );
+
+  const buildHarness = (injectIdentityKey) => {
+    const paramNames = [
+      'filterIssueEntriesFallback',
+      'findIssueSavedViewLabelOwners',
+      'hasIssueCursors',
+      'isIssueAuthorizationError',
+      'isIssueUnavailableError',
+      'isSystemGeneratedSavedViewName',
+      'ISSUE_CREATE_MAX_BODY',
+      'ISSUE_CREATE_MAX_TITLE',
+      'ISSUE_LIST_DEFAULT_LIMIT',
+      'ISSUE_LIST_MAX_LABELS',
+      'ISSUE_SAVED_VIEW_MAX_NAME',
+      'issueAssigneesAfterPicks',
+      'issueDisplayScopeKey',
+      'issueErrorMessage',
+      ...(injectIdentityKey ? ['issueIdentityKey'] : []),
+      'issueRowIdentity',
+      'issueSafeWebUrl',
+      'issueSavedViewMatches',
+      'issueSessionIdentityKey',
+      'issueSessionPrincipalKey',
+      'issueStatusPresentation',
+      'mergeIssueCandidates',
+      'mergeIssueEntries',
+      'tagIssueEntries',
+      'relativeTime',
+      'pullRequestProjectChoices',
+      'configEnvironmentId',
+      'deleteIssueSavedView',
+      'localIssueSavedViews',
+      'pruneIssueSavedViews',
+      'saveIssueSavedView',
+      'subscribeWorkspacePrefs'
+    ];
+    const paramValues = [
+      api.filterIssueEntriesFallback,
+      api.findIssueSavedViewLabelOwners,
+      api.hasIssueCursors,
+      api.isIssueAuthorizationError,
+      api.isIssueUnavailableError,
+      api.isSystemGeneratedSavedViewName,
+      api.ISSUE_CREATE_MAX_BODY,
+      api.ISSUE_CREATE_MAX_TITLE,
+      api.ISSUE_LIST_DEFAULT_LIMIT,
+      api.ISSUE_LIST_MAX_LABELS,
+      api.ISSUE_SAVED_VIEW_MAX_NAME,
+      api.issueAssigneesAfterPicks,
+      api.issueDisplayScopeKey,
+      api.issueErrorMessage,
+      ...(injectIdentityKey ? [api.issueIdentityKey] : []),
+      api.issueRowIdentity,
+      api.issueSafeWebUrl,
+      api.issueSavedViewMatches,
+      api.issueSessionIdentityKey,
+      api.issueSessionPrincipalKey,
+      api.issueStatusPresentation,
+      api.mergeIssueCandidates,
+      api.mergeIssueEntries,
+      api.tagIssueEntries,
+      () => '刚刚',
+      () => [],
+      wire.configEnvironmentId,
+      async () => [],
+      () => [],
+      async () => [],
+      async () => [],
+      () => () => {}
+    ];
+    return new Function(...paramNames, compiled)(...paramValues);
+  };
+
+  for (const injectIdentityKey of [true, false]) {
+    const Panel = buildHarness(injectIdentityKey);
+    const sessionAccess = { authenticated: true, sessionId: 'sess-a', userId: 'u-a', permissions: ['orchestration:read'] };
+    const sessionSig = api.issueSessionIdentityKey(sessionAccess);
+    const conn = {
+      ready: true,
+      config: { environment: { environmentId: 'env-1' } },
+      sessionAccess,
+      generationValue: () => 7,
+      currentEnvironmentId: () => 'env-1',
+      supportsIssues: () => true,
+      canScope: (s) => s === 'orchestration:read'
+    };
+    const cachedEng1 = makeEntry({
+      tracker: 'linear',
+      host: 'Linear.App',
+      scope: 'ENG',
+      key: 'ENG-1',
+      displayKey: 'ENG-1',
+      title: 'Cached ENG-1 Detail',
+      url: 'https://linear.app/acme/issue/ENG-1/cached',
+      projectId: 'proj-1',
+      projectTitle: 'Acme',
+      localId: 'loc-1',
+      environmentId: 'env-1',
+      environmentLabel: 'Mac'
+    });
+    const consumedNonces = [];
+    const panel = Object.assign(new Panel(), {
+      alive: true,
+      connection: conn,
+      environments: [{ localId: 'loc-1', label: 'Mac', environmentId: 'env-1', enabled: true }],
+      projects: [{ key: 'loc-1::proj-1', localId: 'loc-1', environmentId: 'env-1', environmentLabel: 'Mac', id: 'proj-1', label: 'Acme' }],
+      activeLocalId: 'loc-1',
+      connectionFor: (id) => (id === 'loc-1' ? conn : undefined),
+      projectId: '',
+      projectLabel: '',
+      openTarget: undefined,
+      lastOpenTargetNonce: 0,
+      onConsumeOpenTarget: (n) => consumedNonces.push(n),
+      onDetailChange: () => {},
+      onDetailNavigate: () => {},
+      onStatus: () => {},
+      error: '',
+      filterSheetOpen: false,
+      creating: false,
+      createSheetInstanceId: 0,
+      createSubmitSeq: 0,
+      createSubmitting: false,
+      detailStack: [],
+      detailNavNonce: 0,
+      listNeedsRefreshOnDetailClose: false,
+      listStaleWhileDetailOpen: false,
+      selected: undefined,
+      selectedInitialSummary: undefined,
+      selectedInitialSummaryOwner: undefined,
+      stateFilter: 'open',
+      involvementFilter: 'all',
+      sortOrder: 'updated',
+      query: '',
+      requestedQuery: '',
+      labelFilters: [],
+      assigneeFilter: null,
+      selectedEnvLocalId: '',
+      selectedProjectKey: '',
+      savedViews: [],
+      activeSavedViewId: '',
+      saveViewName: '',
+      filterAssigneeSearchQuery: '',
+      entries: [cachedEng1],
+      entriesByTarget: new Map([['loc-1', [cachedEng1]]]),
+      cursorsByTarget: new Map(),
+      trackersByTarget: new Map(),
+      errorsByTarget: new Map(),
+      scopesByTarget: new Map(),
+      targetLocalByKey: new Map([['loc-1', 'loc-1']]),
+      targetMetaByKey: new Map([[
+        'loc-1',
+        {
+          localId: 'loc-1',
+          environmentId: 'env-1',
+          clientEnvironmentId: 'env-1',
+          generation: 7,
+          sessionSig,
+          sessionRef: sessionAccess,
+          projectId: '',
+          appliedQuery: false,
+          appliedLabels: false,
+          appliedAssignee: false
+        }
+      ]]),
+      lastLoadedTargetSessionRefs: new Map(),
+      inFlightListTargetSessionRefs: new Map(),
+      envFilterCandidates: new Map(),
+      createKnownAssignees: new Map(),
+      queryOwnerTargets: [],
+      submittedQueryOwnerTargets: [],
+      labelOwnersByName: new Map(),
+      assigneeFilterOwnerTargets: [],
+      saveViewNameOwnerTargets: [],
+      panelSessionTargets: [],
+      filterCandidatesError: '',
+      filterCandidatesErrorOwners: [],
+      filterAssigneeSearchOwners: [],
+      filterAssigneeSearchOwnerTargets: [],
+      filterCandidateLabelOwners: new Map(),
+      filterCandidateAssigneeOwners: new Map(),
+      filterCandidatesPurgedSinceOpen: false,
+      filterCandidatesSeq: 0,
+      filterAssigneeSearchSeq: 0,
+      lastFilterScopesSig: '',
+      filterCandidatesLoading: false,
+      syncViewState: () => {},
+      notifyDetailVisibility: () => {}
+    });
+
+    // 1. Direct lookup with lowercase/mixed-case deep-link variant hits cached ENG-1 with full provenance
+    const hit = panel.findCachedEntryWithProvenance('loc-1', 'env-1', 'proj-1', 'LINEAR', 'eng', 'eng-1', 'linear.app');
+    assert.ok(hit !== undefined, `injectIdentityKey=${injectIdentityKey}: eng-1 must hit cached ENG-1`);
+    assert.equal(hit.entry.key, 'ENG-1');
+    assert.equal(hit.entry.displayKey, 'ENG-1', 'original canonical displayKey must be preserved');
+    assert.equal(hit.entry.title, 'Cached ENG-1 Detail');
+    assert.equal(hit.owner.environmentId, 'env-1');
+    assert.equal(hit.owner.generation, 7);
+    assert.equal(hit.owner.sessionSig, sessionSig);
+
+    // 2. Deep-link openTargetChanged with lowercase eng-1 opens cached ENG-1 entry & initialSummaryOwner
+    panel.openTarget = {
+      localId: 'loc-1',
+      environmentId: 'env-1',
+      projectId: 'proj-1',
+      tracker: 'Linear',
+      host: 'linear.app',
+      scope: 'eng',
+      key: 'eng-1',
+      nonce: 11
+    };
+    panel.openTargetChanged();
+    assert.deepEqual(consumedNonces, [11]);
+    assert.equal(panel.selected?.displayKey, 'ENG-1');
+    assert.equal(panel.selected?.title, 'Cached ENG-1 Detail');
+    assert.equal(panel.selectedInitialSummary, cachedEng1);
+    assert.equal(panel.selectedInitialSummaryOwner?.generation, 7);
+
+    // 3. Navigating from ENG-1 to another referenced issue and back via handleDetailBack restores cached ENG-1
+    // even when the stacked locator carries lowercase eng-1 / eng / LINEAR
+    panel.detailStack = [{
+      localId: 'loc-1',
+      environmentId: 'env-1',
+      environmentLabel: 'Mac',
+      projectId: 'proj-1',
+      tracker: 'LINEAR',
+      host: 'linear.app',
+      scope: 'eng',
+      key: 'eng-1',
+      displayKey: 'eng-1'
+    }];
+    panel.selected = makeEntry({ key: 'ENG-2', displayKey: 'ENG-2', title: 'Other' });
+    panel.selectedInitialSummary = undefined;
+    panel.selectedInitialSummaryOwner = undefined;
+    panel.handleDetailBack();
+    assert.equal(panel.selected?.displayKey, 'ENG-1');
+    assert.equal(panel.selectedInitialSummary, cachedEng1);
+    assert.equal(panel.selectedInitialSummaryOwner?.environmentId, 'env-1');
+
+    // 4. Provenance & boundary checks remain fail-closed
+    assert.equal(panel.findCachedEntryWithProvenance('loc-other', 'env-1', 'proj-1', 'linear', 'eng', 'eng-1', 'linear.app'), undefined);
+    assert.equal(panel.findCachedEntryWithProvenance('loc-1', 'env-other', 'proj-1', 'linear', 'eng', 'eng-1', 'linear.app'), undefined);
+    assert.equal(panel.findCachedEntryWithProvenance('loc-1', 'env-1', 'proj-other', 'linear', 'eng', 'eng-1', 'linear.app'), undefined);
+    assert.equal(panel.findCachedEntryWithProvenance('loc-1', 'env-1', 'proj-1', 'linear', 'eng', 'eng-1', 'other.app'), undefined);
+    assert.equal(panel.findCachedEntryWithProvenance('loc-1', 'env-1', 'proj-1', 'linear', 'eng', 'eng-1', ''), undefined);
+
+    // Switched account/session invalidates cached provenance match
+    conn.sessionAccess = { authenticated: true, sessionId: 'sess-b', userId: 'u-b', permissions: ['orchestration:read'] };
+    assert.equal(
+      panel.findCachedEntryWithProvenance('loc-1', 'env-1', 'proj-1', 'linear', 'eng', 'eng-1', 'linear.app'),
+      undefined,
+      'cache lookup must fail closed when session/account provenance changes'
+    );
+  }
+});

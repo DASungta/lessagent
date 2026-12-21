@@ -5,6 +5,7 @@ import { EnvironmentEntry } from '../protocol/Environment';
 import {
   accountDisplayName,
   buildUsageChartBars,
+  captureUsageAccessSnapshot,
   CHATGPT_USAGE_URL,
   collectExternalUsageLinks,
   collectPooledLimitAccounts,
@@ -44,6 +45,7 @@ import {
   unansweredUsageAccessRequests,
   USAGE_CONTRACT_VERSION,
   UsageAccessDecision,
+  UsageAccessPromptConfigSnapshot,
   UsageAccessRequest,
   UsageChartBar,
   UsageChartSegment,
@@ -137,6 +139,7 @@ interface UsageAccessPromptItem {
   displayName: string;
   reads: string;
   paths: string[];
+  expected: UsageAccessPromptConfigSnapshot;
 }
 
 interface EnvUsageAccessGroup {
@@ -595,6 +598,7 @@ export struct UsagePanel {
           displayName: this.resolveProviderDisplayName(cfg, req.instanceId, req.driver),
           reads: req.reads,
           paths: req.paths,
+          expected: captureUsageAccessSnapshot(cfg, req.instanceId, req.driver),
         });
       }
       groups.push({
@@ -654,6 +658,36 @@ export struct UsagePanel {
     this.accessErrors = next;
   }
 
+  private standaloneAccessErrors(): EnvAccessError[] {
+    const activeIds: Set<string> = new Set();
+    for (let i = 0; i < this.usageAccessGroups.length; i += 1) {
+      activeIds.add(this.usageAccessGroups[i].environmentId);
+    }
+    return this.accessErrors.filter(
+      (item: EnvAccessError) => item.message.length > 0 && !activeIds.has(item.environmentId),
+    );
+  }
+
+  private async refreshConfigAfterAccessConflict(envId: string, client: T3Client): Promise<void> {
+    if (!client.ready) return;
+    const gen = client.generationValue();
+    try {
+      const emptyParams: Record<string, Object> = {};
+      const rawConfig = record(await client.rpcRequest('server.getConfig', emptyParams, 15000, false));
+      if (!this.alive || !client.ready || client.generationValue() !== gen) return;
+      const config = cloneRecord(rawConfig);
+      const existing = this.liveConfigs.get(envId);
+      if (config.usageLimitSources === undefined && existing && existing.usageLimitSources !== undefined) {
+        config.usageLimitSources = existing.usageLimitSources;
+      }
+      this.liveConfigs.set(envId, config);
+      const prefix = envId + '\u0000';
+      this.accessDeclinedKeys = this.accessDeclinedKeys.filter((item: string) => !item.startsWith(prefix));
+      this.rebuildLimitSnapshots();
+      void this.loadAllUsage(false);
+    } catch (_) {}
+  }
+
   private async submitEnvUsageAccess(group: EnvUsageAccessGroup, allowSelected: boolean): Promise<void> {
     if (this.accessSavingEnvId.length > 0) return;
     const client = this.findExactClientForEnvironment(group.environmentId);
@@ -680,6 +714,7 @@ export struct UsagePanel {
         instanceId: prompt.instanceId,
         driver: prompt.driver,
         access,
+        expected: prompt.expected,
       });
     }
     this.accessSavingEnvId = group.environmentId;
@@ -700,6 +735,7 @@ export struct UsagePanel {
           group.environmentId,
           (error as Error).message || '无法保存用量读取授权，请刷新核对后重试',
         );
+        await this.refreshConfigAfterAccessConflict(group.environmentId, client);
       }
     } finally {
       if (this.alive && this.accessSavingEnvId === group.environmentId) {
@@ -1992,6 +2028,34 @@ export struct UsagePanel {
         this.accessDeclinedKeys.join('|') +
         ':' +
         this.accessErrorFor(group.environmentId),
+    )
+
+    ForEach(
+      this.standaloneAccessErrors(),
+      (item: EnvAccessError) => {
+        Row({ space: Space.xs }) {
+          Text(item.message)
+            .fontSize(FontSize.callout)
+            .lineHeight(LineHeight.callout)
+            .fontColor($r('app.color.danger'))
+            .layoutWeight(1)
+          AppButton({
+            label: '关闭',
+            kind: 'text',
+            compact: true,
+            onTap: () => {
+              this.setAccessError(item.environmentId, '');
+            },
+          })
+        }
+        .width('100%')
+        .padding(Space.sm)
+        .backgroundColor($r('app.color.danger_bg'))
+        .border({ width: Sizes.hairline, color: $r('app.color.danger_border'), radius: Radius.card })
+        .borderRadius(Radius.card)
+        .alignItems(VerticalAlign.Center)
+      },
+      (item: EnvAccessError) => item.environmentId + ':' + item.message,
     )
   }
 

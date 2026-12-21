@@ -637,6 +637,21 @@ export struct PreviewPanel {
   private dismissSelectMenu(): void {
     this.selectMenu = undefined;
   }
+  private async copyHostSetupCommand(writeText: (command: string) => Promise<void>): Promise<void> {
+    const command = this.hostSetupCommand;
+    if (!command) return;
+    const generation = this.generation;
+    try {
+      await writeText(command);
+      if (generation === this.generation) {
+        this.status = '已复制安装命令（请在宿主机终端手动执行）';
+      }
+    } catch (_) {
+      if (generation === this.generation) {
+        this.status = '复制安装命令失败，请长按上方命令手动复制并在宿主机终端执行';
+      }
+    }
+  }
   build() {
     Stack() {
       Column() {
@@ -712,12 +727,10 @@ export struct PreviewPanel {
                 kind: 'secondary',
                 compact: true,
                 onTap: () => {
-                  try {
-                    const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.hostSetupCommand);
-                    void pasteboard.getSystemPasteboard().setData(data).then(() => {
-                      this.status = '已复制安装命令（请在宿主机终端手动执行）';
-                    }).catch(() => {});
-                  } catch (_) {}
+                  void this.copyHostSetupCommand((command: string): Promise<void> => {
+                    const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, command);
+                    return pasteboard.getSystemPasteboard().setData(data);
+                  });
                 }
               })
             }

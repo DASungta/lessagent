@@ -4,8 +4,8 @@ import { FormRow } from './ui/FormRow';
 import { AppButton } from './ui/AppButton';
 import { FontSize, LineHeight, Sizes, Space } from '../common/Theme';
 import { EnvironmentEntry } from '../protocol/Environment';
-import { AgentFeedbackMode, agentFeedbackModeLabel } from '../protocol/AgentFeedback';
-import { LabsField, LabsSettingKey, LabsSettings, readLabsSettings, writeAgentFeedbackMode, writeLabsSetting } from '../protocol/LabsSettings';
+import { agentFeedbackModeLabel } from '../protocol/AgentFeedback';
+import { LabsField, LabsSettingKey, LabsSettings, readLabsSettings, writeLabsSetting } from '../protocol/LabsSettings';
 import { T3Client } from '../services/T3Client';
 
 @Component
@@ -139,28 +139,6 @@ export struct LabsSettingsPanel {
     if (allowed === false) return '当前连接仅可查看，无权修改实验设置';
     if (allowed !== true) return '正在确认当前连接权限，暂不可修改实验设置';
     return '';
-  }
-  private async chooseFeedbackMode(mode: AgentFeedbackMode): Promise<void> {
-    const entry = this.target();
-    const connection = entry ? this.connectionFor(entry.localId) : undefined;
-    if (!entry || !connection || !this.canEditFeedback()) return;
-    const epoch = ++this.epoch;
-    this.busy = true;
-    this.message = '';
-    try {
-      const result = await writeAgentFeedbackMode(connection, entry.environmentId, mode);
-      if (this.current(entry, connection, epoch)) {
-        this.snapshot = result;
-        this.message = '已保存并核对服务端结果';
-      }
-    } catch (_) {
-      if (this.epoch === epoch) {
-        this.needsRefresh = true;
-        this.message = '修改未确认，请刷新核对';
-      }
-    } finally {
-      if (this.epoch === epoch) this.busy = false;
-    }
   }
 
   @Builder

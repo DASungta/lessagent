@@ -807,6 +807,23 @@ struct Index {
   private worktreeDraftRecoveries: Map<string, WorktreeDraftRecovery> = new Map<string, WorktreeDraftRecovery>();
   private unsubscribeWorkspacePrefs: (() => void) | undefined = undefined;
 
+  private projectPlatformsMap(): Record<string, string> {
+    const map: Record<string, string> = {};
+    const registry = typeof this.optionalRegistry === 'function' ? this.optionalRegistry() : undefined;
+    if (registry && registry.clients) {
+      registry.clients.forEach((conn: T3Client, localId: string) => {
+        if (conn && typeof conn.platform === 'string' && conn.platform) {
+          map[localId] = conn.platform;
+        }
+      });
+    }
+    return map;
+  }
+
+  private rebuildProjectGroups(projects: ScopedProject[], mode: ProjectGroupingMode): ProjectGroup[] {
+    return buildProjectGroups(projects, mode, this.projectPlatformsMap());
+  }
+
   private syncWorkspacePrefsFromStore(rebuild: boolean): void {
     this.environmentFilter = workspacePrefs.environmentFilter;
     this.threadSortOrder = workspacePrefs.threadSortOrder;
@@ -816,7 +833,7 @@ struct Index {
     this.settledExpanded = workspacePrefs.settledShelfExpanded;
     this.localFavorites = localModelFavorites();
     if (rebuild) {
-      this.projectGroups = buildProjectGroups(this.scopedProjects, workspacePrefs.projectGroupingMode);
+      this.projectGroups = this.rebuildProjectGroups(this.scopedProjects, workspacePrefs.projectGroupingMode);
       this.syncProjectFilter();
       this.rebuildWorkspace();
     }
@@ -1686,7 +1703,7 @@ struct Index {
     this.offlineCount = offline;
     this.scopedThreads = attachPendingSubagentRequests(threads); this.scopedProjects = projects;
     this.threadCapabilities = capabilities;
-    this.projectGroups = buildProjectGroups(projects, workspacePrefs.projectGroupingMode);
+    this.projectGroups = this.rebuildProjectGroups(projects, workspacePrefs.projectGroupingMode);
     this.syncProjectFilter();
     const localId = registry.directory.selectedLocalId;
     const next = registry.clients.get(localId);
@@ -2959,7 +2976,7 @@ struct Index {
   private pickerGroups(): ProjectGroup[] {
     const projects = this.scopedProjects.filter((project: ScopedProject) => !project.archivedAt &&
       (!this.pickerEnvironmentId || project.environmentId === this.pickerEnvironmentId));
-    return pickableProjectGroups(sortProjectGroups(buildProjectGroups(projects, workspacePrefs.projectGroupingMode),
+    return pickableProjectGroups(sortProjectGroups(this.rebuildProjectGroups(projects, workspacePrefs.projectGroupingMode),
       this.scopedThreads));
   }
   private pickerEnvironments() {
@@ -3208,6 +3225,7 @@ struct Index {
   }
   private freezeProjectDeleteTarget(project: ScopedProject): FrozenProjectDeleteTarget {
     const owner = this.optionalRegistry()?.clients.get(project.localId);
+    const liveSynced = !!(owner && owner.ready && owner.shell.liveSynced && owner.shell.cursor >= 0);
     const activeThreads = owner
       ? owner.shell.threads.filter((item: ThreadView) => item.projectId === project.id)
       : [];
@@ -3217,7 +3235,7 @@ struct Index {
     const activeCount = activeThreads.filter((item: ThreadView) => isListedThread(item)).length;
     const archivedCount = archivedThreads.filter((item: ThreadView) => isListedThread(item)).length;
     const expectedThreadIds = activeThreads.map((item: ThreadView) => item.id);
-    const snapshotSequence = owner && owner.shell.cursor >= 0 ? owner.shell.cursor : -1;
+    const snapshotSequence = liveSynced && owner ? owner.shell.cursor : -1;
     const machineLabel = project.environmentLabel || project.environmentId || project.localId;
     return {
       project,
@@ -3225,7 +3243,11 @@ struct Index {
       snapshotSequence,
       activeCount,
       archivedCount,
-      machineLabel
+      machineLabel,
+      liveSynced,
+      ownerClient: owner,
+      environmentId: owner ? owner.currentEnvironmentId() : project.environmentId,
+      generation: owner ? owner.generationValue() : -1
     };
   }
   private formatProjectDeleteConfirmMessage(targets: FrozenProjectDeleteTarget[], wholeProject: boolean): string {
@@ -3252,6 +3274,10 @@ struct Index {
   }
   private confirmRemoveCheckout(project: ScopedProject): void {
     const frozen = this.freezeProjectDeleteTarget(project);
+    if (!frozen.liveSynced || frozen.snapshotSequence < 0) {
+      this.status = '环境 ' + frozen.machineLabel + ' 尚未完成实时同步，请等待同步完成后再移除 checkout';
+      return;
+    }
     AlertDialog.show({
       title: '移除 checkout？',
       message: this.formatProjectDeleteConfirmMessage([frozen], false),
@@ -3279,6 +3305,12 @@ struct Index {
   }
   private confirmRemoveProject(group: ProjectGroup): void {
     const targets = group.projects.map((project: ScopedProject) => this.freezeProjectDeleteTarget(project));
+    const unsynced = targets.filter((target: FrozenProjectDeleteTarget) => !target.liveSynced || target.snapshotSequence < 0);
+    if (unsynced.length > 0) {
+      const names = unsynced.map((target: FrozenProjectDeleteTarget) => target.machineLabel).join('、');
+      this.status = '环境（' + names + '）尚未完成实时同步，请等待同步完成后再删除项目';
+      return;
+    }
     AlertDialog.show({
       title: targets.length > 1 ? '删除所有 checkout？' : '删除项目？',
       message: this.formatProjectDeleteConfirmMessage(targets, true),
@@ -3315,14 +3347,14 @@ struct Index {
   private chooseGrouping(mode: string): void {
     workspacePrefs.projectGroupingMode = mode;
     saveWorkspacePreferences({ projectGroupingMode: mode });
-    this.projectGroups = buildProjectGroups(this.scopedProjects, mode);
+    this.projectGroups = this.rebuildProjectGroups(this.scopedProjects, mode);
     this.syncProjectFilter();
     this.rebuildWorkspace();
   }
   private selectedProjectFilter(): ProjectGroup | undefined {
     if (!this.projectFilterKey) return undefined;
     const mode = workspacePrefs.projectFilterGroupingMode || workspacePrefs.projectGroupingMode;
-    const groups = mode === workspacePrefs.projectGroupingMode ? this.projectGroups : buildProjectGroups(this.scopedProjects, mode);
+    const groups = mode === workspacePrefs.projectGroupingMode ? this.projectGroups : this.rebuildProjectGroups(this.scopedProjects, mode);
     return groups.find((group: ProjectGroup) => group.key === this.projectFilterKey);
   }
   private syncProjectFilter(): void {
@@ -4991,8 +5023,16 @@ struct Index {
     try {
       let outcome: 'saved' | 'cancelled';
       if (item.sizeBytes > ATTACHMENT_MEMORY_CAP_BYTES) {
-        outcome = await saveStreamToDocumentPicker(item.name, async (writeChunk: (chunk: ArrayBuffer) => void) => {
-          await client.downloadAttachmentToStream(item.id, item.name, item.mimeType, writeChunk);
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        outcome = await saveStreamToDocumentPicker(context, item.name, async (writeChunk: (chunk: ArrayBuffer) => void) => {
+          await client.downloadAttachmentToStream(
+            item.id,
+            item.name,
+            item.mimeType,
+            writeChunk,
+            undefined,
+            item.sizeBytes
+          );
         });
       } else {
         const bytes = await client.downloadAttachment(item.id, item.name, item.mimeType, item.sizeBytes);
@@ -5171,16 +5211,42 @@ struct Index {
 
   private currentThreadView(): ThreadView | undefined {
     if (this.draftMode || !this.threadId) return undefined;
-    const fromShell = this.threads.find((item: ThreadView) => item.id === this.threadId);
-    if (fromShell) return fromShell;
     if (client.thread && client.thread.threadId === this.threadId && Object.keys(client.thread.details).length > 0) {
       try { return threadView(client.thread.details); } catch (_) {}
     }
-    return undefined;
+    const fromShell = this.threads.find((item: ThreadView) => item.id === this.threadId);
+    if (fromShell) return fromShell;
+    const fromArchived = Array.isArray(this.archived)
+      ? this.archived.find((item: ThreadView) => item.id === this.threadId)
+      : undefined;
+    return fromArchived;
   }
 
   private currentThreadReadOnlyReason(): string {
-    return threadComposerReadOnlyReason(this.currentThreadView());
+    if (this.draftMode || !this.threadId) return '';
+    if (typeof client.threadReadOnlyReason === 'function') {
+      const clientReason = client.threadReadOnlyReason(this.threadId);
+      if (clientReason) return clientReason;
+    }
+    const fromShell = this.threads.find((item: ThreadView) => item.id === this.threadId);
+    if (fromShell) {
+      const shellReason = threadComposerReadOnlyReason(fromShell);
+      if (shellReason) return shellReason;
+    }
+    if (Array.isArray(this.archived)) {
+      const fromArchived = this.archived.find((item: ThreadView) => item.id === this.threadId);
+      if (fromArchived) {
+        const archivedReason = threadComposerReadOnlyReason(fromArchived);
+        if (archivedReason) return archivedReason;
+      }
+    }
+    if (client.thread && client.thread.threadId === this.threadId && Object.keys(client.thread.details).length > 0) {
+      try {
+        const detailReason = threadComposerReadOnlyReason(threadView(client.thread.details));
+        if (detailReason) return detailReason;
+      } catch (_) {}
+    }
+    return '';
   }
 
   private currentThreadHandoff(): ThreadHandoffView | undefined {
@@ -6470,7 +6536,8 @@ struct Index {
       const id = source.slice('t3-attachment://'.length);
       const att = this.resolveAttachmentById(id);
       if (!att) throw new Error('附件已不在当前快照中');
-      return owner.downloadAttachment(att.id, att.name, att.mimeType || 'application/octet-stream');
+      const expectedBytes = att.fullSizeBytes !== undefined && att.fullSizeBytes > 0 ? att.fullSizeBytes : att.sizeBytes;
+      return owner.downloadAttachment(att.id, att.name, att.mimeType || 'application/octet-stream', expectedBytes);
     }
     if (currentUrl && currentUrl.startsWith('file://')) {
       try {
@@ -6520,12 +6587,24 @@ struct Index {
     return !!this.markdownImageUrl && canSaveToPhotoGallery(this.markdownPreviewFileName(), '', this.markdownImageKind);
   }
 
+  private resolveLargeAttachmentForSource(source: string): ChatAttachment | undefined {
+    if (!source || !source.startsWith('t3-attachment://')) return undefined;
+    const att = this.resolveAttachmentById(source.slice('t3-attachment://'.length));
+    if (!att) return undefined;
+    const expectedBytes = att.fullSizeBytes !== undefined && att.fullSizeBytes > 0 ? att.fullSizeBytes : att.sizeBytes;
+    return expectedBytes > ATTACHMENT_MEMORY_CAP_BYTES ? att : undefined;
+  }
+
   private async saveMarkdownMediaToGallery(viaSaveButton: boolean): Promise<void> {
     if (this.markdownImageBusy || (!this.markdownImageUrl && !this.markdownImageSource)) return;
     const owner = this.markdownImageOwner || client;
     const fileName = this.markdownPreviewFileName();
     if (!canSaveToPhotoGallery(fileName, '', this.markdownImageKind)) {
       await this.saveMarkdownMediaToFile();
+      return;
+    }
+    if (this.resolveLargeAttachmentForSource(this.markdownImageSource)) {
+      this.markdownImageStatus = '附件超过 50 MiB 内存安全上限，不支持直接存入相册，请改用“保存到文件”流式保存';
       return;
     }
     this.markdownImageBusy = true;
@@ -6552,17 +6631,36 @@ struct Index {
     if (this.markdownImageBusy || (!this.markdownImageUrl && !this.markdownImageSource)) return;
     const owner = this.markdownImageOwner || client;
     const fileName = this.markdownPreviewFileName();
+    const largeAtt = this.resolveLargeAttachmentForSource(this.markdownImageSource);
     this.markdownImageBusy = true;
-    this.markdownImageStatus = '正在下载…';
+    this.markdownImageStatus = largeAtt ? '正在流式下载大附件…' : '正在下载…';
     try {
-      const bytes = await this.loadMediaBytesFor(
-        owner,
-        this.markdownImageThreadId,
-        this.markdownImageCwd,
-        this.markdownImageSource,
-        this.markdownImageUrl
-      );
-      const outcome = await saveBytesToDocumentPicker(bytes, fileName);
+      let outcome: 'saved' | 'cancelled';
+      if (largeAtt) {
+        const expectedBytes = largeAtt.fullSizeBytes !== undefined && largeAtt.fullSizeBytes > 0
+          ? largeAtt.fullSizeBytes
+          : largeAtt.sizeBytes;
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        outcome = await saveStreamToDocumentPicker(context, largeAtt.name || fileName, async (writeChunk: (chunk: ArrayBuffer) => void) => {
+          await owner.downloadAttachmentToStream(
+            largeAtt.id,
+            largeAtt.name || fileName,
+            largeAtt.mimeType || 'application/octet-stream',
+            writeChunk,
+            undefined,
+            expectedBytes
+          );
+        });
+      } else {
+        const bytes = await this.loadMediaBytesFor(
+          owner,
+          this.markdownImageThreadId,
+          this.markdownImageCwd,
+          this.markdownImageSource,
+          this.markdownImageUrl
+        );
+        outcome = await saveBytesToDocumentPicker(bytes, fileName);
+      }
       this.markdownImageStatus = outcome === 'saved' ? '已保存到所选位置' : '已取消保存';
     } catch (error) {
       this.markdownImageStatus = '保存失败：' + (error as Error).message;
@@ -6578,6 +6676,10 @@ struct Index {
     const expectedUrl = this.markdownImageUrl;
     const expectedSource = this.markdownImageSource;
     const fileName = this.markdownPreviewFileName();
+    if (this.resolveLargeAttachmentForSource(expectedSource)) {
+      this.markdownImageStatus = '附件超过 50 MiB 内存安全上限，不支持直接系统分享，请改用“保存到文件”流式保存';
+      return;
+    }
     this.markdownImageBusy = true;
     this.markdownImageStatus = '正在准备分享…';
     try {
@@ -6619,6 +6721,10 @@ struct Index {
       await this.saveInlineMediaToFileFor(owner, threadId, cwd, source, alt, kind, resolvedUrl, displayPath);
       return;
     }
+    if (this.resolveLargeAttachmentForSource(source)) {
+      this.status = '附件超过 50 MiB 内存安全上限，不支持直接存入相册，请改用“保存到文件”流式保存';
+      return;
+    }
     this.busy = true;
     this.status = '正在保存到相册…';
     try {
@@ -6645,13 +6751,32 @@ struct Index {
   ): Promise<void> {
     if (this.busy) return;
     const att = source.startsWith('t3-attachment://') ? this.resolveAttachmentById(source.slice('t3-attachment://'.length)) : undefined;
+    const largeAtt = this.resolveLargeAttachmentForSource(source);
     const mime = att ? att.mimeType : '';
     const fileName = att ? att.name : mediaFileName(displayPath || source, alt, resolvedUrl, mime, kind);
     this.busy = true;
-    this.status = '正在下载…';
+    this.status = largeAtt ? '正在流式下载大附件…' : '正在下载…';
     try {
-      const bytes = await this.loadMediaBytesFor(owner, threadId, cwd, source, resolvedUrl);
-      const outcome = await saveBytesToDocumentPicker(bytes, fileName);
+      let outcome: 'saved' | 'cancelled';
+      if (largeAtt) {
+        const expectedBytes = largeAtt.fullSizeBytes !== undefined && largeAtt.fullSizeBytes > 0
+          ? largeAtt.fullSizeBytes
+          : largeAtt.sizeBytes;
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        outcome = await saveStreamToDocumentPicker(context, largeAtt.name || fileName, async (writeChunk: (chunk: ArrayBuffer) => void) => {
+          await owner.downloadAttachmentToStream(
+            largeAtt.id,
+            largeAtt.name || fileName,
+            largeAtt.mimeType || 'application/octet-stream',
+            writeChunk,
+            undefined,
+            expectedBytes
+          );
+        });
+      } else {
+        const bytes = await this.loadMediaBytesFor(owner, threadId, cwd, source, resolvedUrl);
+        outcome = await saveBytesToDocumentPicker(bytes, fileName);
+      }
       this.status = outcome === 'saved' ? '已保存到所选位置' : '已取消保存';
     } catch (error) {
       this.status = '保存失败：' + (error as Error).message;
@@ -6675,6 +6800,10 @@ struct Index {
     const att = source.startsWith('t3-attachment://') ? this.resolveAttachmentById(source.slice('t3-attachment://'.length)) : undefined;
     const mime = att ? att.mimeType : '';
     const fileName = att ? att.name : mediaFileName(displayPath || source, alt, resolvedUrl, mime, kind);
+    if (this.resolveLargeAttachmentForSource(source)) {
+      this.status = '附件超过 50 MiB 内存安全上限，不支持直接系统分享，请改用“保存到文件”流式保存';
+      return;
+    }
     this.busy = true;
     this.status = '正在准备分享…';
     try {
@@ -7490,6 +7619,13 @@ struct Index {
     const targetThreadId = (pinnedThreadId || this.threadId).trim();
     if (!targetThreadId || targetThreadId !== this.threadId || client.thread?.threadId !== targetThreadId) {
       throw new Error('目标会话已变化，未发送应用消息');
+    }
+    if (typeof this.currentThreadReadOnlyReason === 'function') {
+      const readOnlyReason = this.currentThreadReadOnlyReason();
+      if (readOnlyReason) {
+        this.status = readOnlyReason;
+        throw new Error(readOnlyReason);
+      }
     }
     const runs = client.thread ? client.thread.runs : [];
     const items = client.thread ? client.thread.items : [];

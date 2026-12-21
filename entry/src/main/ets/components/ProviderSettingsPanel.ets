@@ -19,6 +19,16 @@ interface BrowserConsentResponse { type: string; action: string; }
 interface ProviderBrowserConsentPayload {
   instanceId: string; flowId: string; interactionId: string; response: BrowserConsentResponse;
 }
+interface CallbackFlowIdentity {
+  client: T3Client;
+  environmentId: string;
+  generation: number;
+  instanceId: string;
+  flowId: string;
+  interactionId: string;
+  authRevision: number;
+  flowRevision: number;
+}
 
 @Component
 export struct ProviderSettingsPanel {
@@ -37,6 +47,7 @@ export struct ProviderSettingsPanel {
   @State callbackError: string = '';
   private callbackFlowKey: string = '';
   private callbackSubmittedFlowId: string = '';
+  private callbackFlowRevision: number = 0;
   private authRevision: number = 0;
   private environmentId: string = '';
   private observedGeneration: number = -1;
@@ -47,7 +58,11 @@ export struct ProviderSettingsPanel {
 
   aboutToAppear(): void { this.alive = true; void this.load(false); }
   aboutToDisappear(): void { this.alive = false; this.stopWatch(); this.resetCallbackState(); this.auth = undefined; }
+  private bumpFlowRevision(): void {
+    this.callbackFlowRevision = (this.callbackFlowRevision || 0) + 1;
+  }
   private resetCallbackState(): void {
+    this.bumpFlowRevision();
     this.callbackInput = '';
     this.callbackSubmitting = false;
     this.callbackError = '';
@@ -55,8 +70,9 @@ export struct ProviderSettingsPanel {
     this.callbackSubmittedFlowId = '';
   }
   private syncCallbackFlow(next: ProviderAuthView): void {
-    const nextKey = next.flowId + '\u0000' + next.interactionId;
+    const nextKey = next.instanceId + '\u0000' + next.flowId + '\u0000' + next.interactionId;
     if (nextKey !== this.callbackFlowKey || !providerAuthActive(next) || !next.acceptsCallback) {
+      this.bumpFlowRevision();
       this.callbackInput = '';
       this.callbackError = '';
       this.callbackFlowKey = nextKey;
@@ -103,7 +119,7 @@ export struct ProviderSettingsPanel {
     finally { if (this.alive) this.busy = false; }
   }
   private watchAuth(): void {
-    this.stopWatch(); this.auth = undefined;
+    this.stopWatch(); this.auth = undefined; this.bumpFlowRevision();
     const owner = this.connection; const id = this.selectedId; const generation = this.observedGeneration;
     const provider = this.selected();
     if (!owner || !provider || !provider.canAuthenticate || !provider.allowed || !provider.enabled || !provider.installed) return;
@@ -140,6 +156,7 @@ export struct ProviderSettingsPanel {
     const owner = this.connection; const selected = this.selected(); const state = this.auth;
     if (!owner || !selected || !state || !this.manageable()) return;
     const id = selected.id; const generation = this.observedGeneration; const revision = this.authRevision;
+    this.bumpFlowRevision();
     this.busy = true; this.error = '';
     try {
       let value: Object;
@@ -164,45 +181,142 @@ export struct ProviderSettingsPanel {
     } catch (_) { if (this.alive) { this.mutationUnconfirmed = true; this.error = '登录操作未确认，不会自动重试；请刷新后核对状态'; } }
     finally { if (this.alive) this.busy = false; }
   }
+  private resolveEnvironmentIdentity(owner: T3Client): string {
+    if (this.environmentId) return this.environmentId;
+    if (owner.config !== undefined) {
+      try {
+        return configEnvironmentId(owner.config) || '';
+      } catch (_) {}
+    }
+    return '';
+  }
+  private captureCallbackIdentity(): CallbackFlowIdentity | undefined {
+    const owner = this.connection;
+    const selected = this.selected();
+    const state = this.auth;
+    if (!owner || !owner.ready || !selected || !state) return undefined;
+    if (!providerAuthActive(state) || !state.acceptsCallback || state.requiresConsent || !state.flowId) {
+      return undefined;
+    }
+    if (state.instanceId !== selected.id || this.selectedId !== selected.id) return undefined;
+    const generation = owner.generationValue();
+    if (generation !== this.observedGeneration) return undefined;
+    return {
+      client: owner,
+      environmentId: this.resolveEnvironmentIdentity(owner),
+      generation,
+      instanceId: selected.id,
+      flowId: state.flowId,
+      interactionId: state.interactionId,
+      authRevision: this.authRevision || 0,
+      flowRevision: this.callbackFlowRevision || 0
+    };
+  }
+  private matchesCallbackIdentity(expected: CallbackFlowIdentity): boolean {
+    if (!this.alive) return false;
+    const owner = this.connection;
+    const selected = this.selected();
+    const state = this.auth;
+    if (!owner || owner !== expected.client || !owner.ready) return false;
+    const liveGeneration = owner.generationValue();
+    if (liveGeneration !== expected.generation || this.observedGeneration !== expected.generation) return false;
+    const liveEnvId = this.resolveEnvironmentIdentity(owner);
+    if (liveEnvId !== expected.environmentId) return false;
+    if (!selected || selected.id !== expected.instanceId || this.selectedId !== expected.instanceId) return false;
+    if (!state || state.instanceId !== expected.instanceId) return false;
+    if (!providerAuthActive(state) || !state.acceptsCallback || state.requiresConsent) return false;
+    if (state.flowId !== expected.flowId || state.interactionId !== expected.interactionId) return false;
+    if ((this.authRevision || 0) !== expected.authRevision || (this.callbackFlowRevision || 0) !== expected.flowRevision) {
+      return false;
+    }
+    return true;
+  }
+  private onCallbackInputChange(value: string): void {
+    if (value.trim().length > PROVIDER_CALLBACK_MAX_LENGTH) {
+      this.callbackInput = '';
+      this.callbackError = this.auth?.callbackKind === 'code'
+        ? '一次性验证码超过长度上限（4096 字符），已拒收，请重新复制'
+        : '回调链接超过长度上限（4096 字符），已拒收，请重新复制';
+      return;
+    }
+    this.callbackInput = value;
+    this.callbackError = '';
+  }
   private canSubmitCallback(): boolean {
     const state = this.auth;
     return this.manageable() && !this.callbackSubmitting && !!state && providerAuthActive(state) &&
       state.acceptsCallback && !state.requiresConsent && state.flowId.length > 0;
   }
   private async pasteCallbackFromClipboard(): Promise<void> {
-    if (!this.manageable() || this.callbackSubmitting) return;
+    if (!this.canSubmitCallback()) return;
+    const identity = this.captureCallbackIdentity();
+    if (!identity) {
+      this.callbackError = '当前登录流程状态已变化，请重新确认后再粘贴';
+      return;
+    }
+    const callbackKind = this.auth?.callbackKind || '';
     this.callbackError = '';
     try {
       const board = pasteboard.getSystemPasteboard();
       const data = await board.getData();
+      if (!this.matchesCallbackIdentity(identity)) {
+        if (this.alive) {
+          this.callbackError = '登录流程已变化，已取消粘贴，请重新粘贴当前登录流程的内容';
+        }
+        return;
+      }
       const plain = await data.getPrimaryText();
-      if (!this.alive) return;
+      if (!this.matchesCallbackIdentity(identity)) {
+        if (this.alive) {
+          this.callbackError = '登录流程已变化，已取消粘贴，请重新粘贴当前登录流程的内容';
+        }
+        return;
+      }
       if (!plain || !plain.trim()) {
         this.callbackError = '剪贴板暂无可粘贴内容';
         return;
       }
-      this.callbackInput = plain.trim().slice(0, PROVIDER_CALLBACK_MAX_LENGTH);
+      const trimmed = plain.trim();
+      if (trimmed.length > PROVIDER_CALLBACK_MAX_LENGTH) {
+        this.callbackError = callbackKind === 'code'
+          ? '剪贴板中的一次性验证码超过长度上限（4096 字符），已拒收，请重新复制'
+          : '剪贴板中的回调链接超过长度上限（4096 字符），已拒收，请重新复制';
+        return;
+      }
+      this.callbackInput = trimmed;
     } catch (_) {
-      if (this.alive) this.callbackError = '无法读取剪贴板，请手动粘贴';
+      if (this.alive && this.matchesCallbackIdentity(identity)) {
+        this.callbackError = '无法读取剪贴板，请手动粘贴';
+      }
     }
   }
   private async submitCallback(): Promise<void> {
-    const owner = this.connection;
-    const selected = this.selected();
+    if (!this.canSubmitCallback()) return;
+    const identity = this.captureCallbackIdentity();
     const state = this.auth;
-    if (!owner || !selected || !state || !this.canSubmitCallback()) return;
-    if (this.callbackSubmittedFlowId === state.flowId) {
+    if (!identity || !state) {
+      this.callbackError = '当前登录流程状态已变化，请刷新后重试';
+      return;
+    }
+    if (this.callbackSubmittedFlowId === identity.flowId) {
       this.callbackError = state.callbackKind === 'code'
         ? '验证码已提交，请等待验证或取消后重新发起登录'
         : '回调链接已提交，请等待验证或取消后重新发起登录';
       return;
     }
+    if (this.callbackInput.trim().length > PROVIDER_CALLBACK_MAX_LENGTH) {
+      this.callbackInput = '';
+      this.callbackError = state.callbackKind === 'code'
+        ? '一次性验证码超过长度上限（4096 字符），已拒收，请重新复制'
+        : '回调链接超过长度上限（4096 字符），已拒收，请重新复制';
+      return;
+    }
     let payload: Record<string, Object>;
     try {
       payload = providerAuthCompletePayload(
-        selected.id,
-        state.flowId,
-        state.interactionId,
+        identity.instanceId,
+        identity.flowId,
+        identity.interactionId,
         this.callbackInput,
         state.callbackKind
       );
@@ -210,30 +324,39 @@ export struct ProviderSettingsPanel {
       this.callbackError = (reason as Error).message || '输入格式无效，请重新粘贴';
       return;
     }
-    const id = selected.id;
-    const generation = this.observedGeneration;
-    const revision = this.authRevision;
+    if (!this.matchesCallbackIdentity(identity)) {
+      this.callbackInput = '';
+      this.callbackError = '登录流程已变化，已中止提交，请重新粘贴当前登录流程的内容';
+      return;
+    }
+    const callbackKind = state.callbackKind;
     this.callbackSubmitting = true;
     this.busy = true;
     this.callbackError = '';
     this.error = '';
     try {
-      const value = await owner.rpcRequest('provider.auth.complete', payload, 15000, false);
+      const value = await identity.client.rpcRequest('provider.auth.complete', payload, 15000, false);
       if (!this.alive) return;
+      if (!this.matchesCallbackIdentity(identity)) {
+        this.callbackError = '登录流程已变化，已忽略旧流程的提交结果';
+        return;
+      }
       this.callbackInput = '';
-      this.callbackSubmittedFlowId = state.flowId;
-      if (this.connection === owner && this.selectedId === id && owner.generationValue() === generation && this.authRevision === revision) {
-        const parsed = providerAuthView(value, id);
-        this.syncCallbackFlow(parsed);
-        this.auth = parsed;
-      }
+      this.callbackSubmittedFlowId = identity.flowId;
+      this.bumpFlowRevision();
+      const parsed = providerAuthView(value, identity.instanceId);
+      this.syncCallbackFlow(parsed);
+      this.auth = parsed;
     } catch (_) {
-      if (this.alive) {
-        this.callbackInput = '';
-        this.callbackError = state.callbackKind === 'code'
-          ? '验证码提交失败，请核对后重试或取消后重新发起登录'
-          : '回调链接提交失败，请核对后重试或取消后重新发起登录';
+      if (!this.alive) return;
+      if (!this.matchesCallbackIdentity(identity)) {
+        this.callbackError = '登录流程已变化，已忽略旧流程的提交结果';
+        return;
       }
+      this.callbackInput = '';
+      this.callbackError = callbackKind === 'code'
+        ? '验证码提交失败，请核对后重试或取消后重新发起登录'
+        : '回调链接提交失败，请核对后重试或取消后重新发起登录';
     } finally {
       if (this.alive) {
         this.callbackSubmitting = false;
@@ -264,7 +387,7 @@ export struct ProviderSettingsPanel {
         onBack: () => {
           if (this.busy) return;
           if (this.selected()) {
-            this.stopWatch(); this.selectedId = ''; this.query = ''; this.auth = undefined;
+            this.stopWatch(); this.resetCallbackState(); this.selectedId = ''; this.query = ''; this.auth = undefined;
           } else {
             this.onBack();
           }
@@ -382,12 +505,10 @@ export struct ProviderSettingsPanel {
                           .padding({ left: Space.sm, right: Space.sm })
                           .type(this.auth.callbackKind === 'code' ? InputType.Password : InputType.Normal)
                           .enableAutoFill(false)
-                          .maxLength(PROVIDER_CALLBACK_MAX_LENGTH)
                           .enabled(this.canSubmitCallback())
                           .accessibilityText(this.auth.callbackKind === 'code' ? '一次性验证码输入框' : '回调链接输入框')
                           .onChange((value: string) => {
-                            this.callbackInput = value;
-                            this.callbackError = '';
+                            this.onCallbackInputChange(value);
                           })
                         AppButton({
                           label: '粘贴',

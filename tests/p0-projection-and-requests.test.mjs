@@ -384,22 +384,80 @@ test('ThreadState handles run.output-submitted, run.background-work-cancelled, p
   assert.deepEqual(preserved.output, { value: 42, submittedAt: 't' });
   assert.equal(preserved.explicitQueue, true);
 
-  // checkpoint.rollback-requested advances cursor without throwing
+  // M1 regression: already-recorded output (v2) MUST win even when a later run.updated/run.created
+  // carries a stale output (v1); only run.output-submitted updates output.
+  const v1 = { value: { version: 1 }, submittedAt: '2026-12-20T01:00:00.000Z' };
+  const v2 = { value: { version: 2 }, submittedAt: '2026-12-20T01:01:00.000Z' };
+  const v3 = { value: { version: 3 }, submittedAt: '2026-12-20T01:05:00.000Z' };
+  assert.deepEqual(
+    preserveRunRecordedFields(
+      { id: 'r1', status: 'running', output: v2 },
+      { id: 'r1', status: 'completed', output: v1 }
+    ).output,
+    v2,
+    'preserveRunRecordedFields must retain current.output over stale lifecycle output'
+  );
+  // First submit v2 on r1
   state.apply({
     kind: 'event',
     sequence: 15,
+    event: {
+      threadId: 'thr-run',
+      type: 'run.output-submitted',
+      payload: { runId: 'r1', output: v2 }
+    }
+  });
+  assert.deepEqual(state.runs[0].output, v2);
+  // Stale run.updated carrying v1 must NOT regress r1.output from v2 to v1
+  state.apply({
+    kind: 'event',
+    sequence: 16,
+    event: {
+      threadId: 'thr-run',
+      type: 'run.updated',
+      payload: { id: 'r1', ordinal: 1, status: 'completed', output: v1 }
+    }
+  });
+  assert.deepEqual(state.runs[0].output, v2, 'run.updated with stale v1 must keep v2');
+  // Stale run.created carrying v1 must also NOT regress r1.output from v2 to v1
+  state.apply({
+    kind: 'event',
+    sequence: 17,
+    event: {
+      threadId: 'thr-run',
+      type: 'run.created',
+      payload: { id: 'r1', ordinal: 1, status: 'completed', output: v1 }
+    }
+  });
+  assert.deepEqual(state.runs[0].output, v2, 'run.created with stale v1 must keep v2');
+  // Explicit run.output-submitted updates r1.output to v3
+  state.apply({
+    kind: 'event',
+    sequence: 18,
+    event: {
+      threadId: 'thr-run',
+      type: 'run.output-submitted',
+      payload: { runId: 'r1', output: v3 }
+    }
+  });
+  assert.deepEqual(state.runs[0].output, v3, 'run.output-submitted must update output to v3');
+
+  // checkpoint.rollback-requested advances cursor without throwing
+  state.apply({
+    kind: 'event',
+    sequence: 19,
     event: {
       threadId: 'thr-run',
       type: 'checkpoint.rollback-requested',
       payload: { requestId: 'cmd-rb', checkpointId: 'cp-1' }
     }
   });
-  assert.equal(state.cursor, 15);
+  assert.equal(state.cursor, 19);
 
   // context-handoff.updated & context-transfer.created/updated upsert cleanly
   state.apply({
     kind: 'event',
-    sequence: 16,
+    sequence: 20,
     event: {
       threadId: 'thr-run',
       type: 'context-handoff.updated',
@@ -411,7 +469,7 @@ test('ThreadState handles run.output-submitted, run.background-work-cancelled, p
 
   state.apply({
     kind: 'event',
-    sequence: 17,
+    sequence: 21,
     event: {
       threadId: 'thr-run',
       type: 'context-transfer.created',
@@ -420,7 +478,7 @@ test('ThreadState handles run.output-submitted, run.background-work-cancelled, p
   });
   state.apply({
     kind: 'event',
-    sequence: 18,
+    sequence: 22,
     event: {
       threadId: 'thr-run',
       type: 'context-transfer.updated',
@@ -980,6 +1038,121 @@ test('RequestCard enforces minSelections on submit, renders hint, and preserves 
   assert.equal(sent.length, 1);
   assert.deepEqual(sent[0], { q1: ['Web', 'CI'], q2: 'prefilled-note' });
   assert.equal(card.submitted, true);
+});
+
+test('M6 RequestCard: live option update removes stale selections, blocks invalid minSelections/maxSelections submit, and succeeds after picking valid replacement', async () => {
+  const sent = [];
+  const makeQuestion = (values, overrides = {}) => ({
+    id: 'q-targets',
+    header: 'Targets',
+    text: 'Pick 2 targets',
+    label: 'Targets',
+    options: values.slice(),
+    optionItems: values.map((v) => ({ label: v, description: '', preview: '', value: v, recommended: false })),
+    descriptions: values.map(() => ''),
+    values: values.slice(),
+    multi: true,
+    required: true,
+    custom: false,
+    initial: '',
+    minSelections: 2,
+    ...overrides
+  });
+
+  const card = Object.assign(new RequestCardHarness(), {
+    foreground: true,
+    card: {
+      id: 'card-m6',
+      kind: 'input',
+      requestId: 'req-m6',
+      enabled: true,
+      questions: [makeQuestion(['Web', 'Desktop', 'Mobile'])],
+      secretFields: []
+    },
+    secretValue: '',
+    secretValues: new Map(),
+    secretVisible: false,
+    fieldVisible: new Map(),
+    answers: new Map([['q-targets', ['Web', 'Desktop']]]),
+    customAnswers: new Map([['q-targets', 'Disallowed Custom']]),
+    attachments: new Map(),
+    busy: false,
+    submitted: false,
+    status: '',
+    connection: {
+      async respond(_requestId, _decision, answers) {
+        sent.push(answers);
+      }
+    }
+  });
+
+  // Live update: same question id updates options to ['Web', 'Mobile'] with custom: false
+  card.card = {
+    ...card.card,
+    questions: [makeQuestion(['Web', 'Mobile'], { custom: false, minSelections: 2 })]
+  };
+
+  // Even BEFORE reconcileQuestionAnswers() runs, derived count & finalAnswers ignore stale 'Desktop' and disallowed custom text
+  assert.equal(card.questionSelectionCountOf(card.card.questions[0]), 1);
+  assert.deepEqual(card.finalAnswers(), { 'q-targets': ['Web'] });
+  assert.equal(card.validateQuestionAnswer(card.card.questions[0]), '请至少选择 2 项');
+
+  // Submitting directly prunes 'Desktop' & disallowed custom text, blocks submit, and NEVER sends 'Desktop'
+  await card.submit('');
+  assert.equal(sent.length, 0, 'stale Desktop must not satisfy minSelections=2');
+  assert.equal(card.submitted, false);
+  assert.equal(card.status, '请至少选择 2 项');
+  assert.deepEqual(card.answers.get('q-targets'), ['Web'], 'Desktop must be removed from local answers');
+  assert.equal(card.customAnswers.has('q-targets'), false, 'disallowed custom answer must be removed');
+
+  // Selecting 'Mobile' brings valid selection count to 2 -> submit succeeds with ['Web', 'Mobile']
+  card.answers.set('q-targets', ['Web', 'Mobile']);
+  await card.submit('');
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0], { 'q-targets': ['Web', 'Mobile'] });
+  assert.equal(card.submitted, true);
+
+  // maxSelections enforcement + custom preservation when custom: true
+  const maxSent = [];
+  const maxCard = Object.assign(new RequestCardHarness(), {
+    foreground: true,
+    card: {
+      id: 'card-m6-max',
+      kind: 'input',
+      requestId: 'req-m6-max',
+      enabled: true,
+      questions: [makeQuestion(['Web', 'Mobile', 'CLI'], { custom: true, minSelections: 1, maxSelections: 2 })],
+      secretFields: []
+    },
+    secretValue: '',
+    secretValues: new Map(),
+    secretVisible: false,
+    fieldVisible: new Map(),
+    answers: new Map([['q-targets', ['Web', 'Desktop', 'Mobile', 'CLI']]]),
+    customAnswers: new Map([['q-targets', 'Extra note']]),
+    attachments: new Map(),
+    busy: false,
+    submitted: false,
+    status: '',
+    connection: {
+      async respond(_requestId, _decision, answers) {
+        maxSent.push(answers);
+      }
+    }
+  });
+  maxCard.reconcileQuestionAnswers();
+  assert.deepEqual(maxCard.answers.get('q-targets'), ['Web', 'Mobile', 'CLI'], 'reconcile removes stale Desktop and keeps valid options');
+  assert.equal(maxCard.customAnswers.get('q-targets'), 'Extra note', 'reconcile preserves custom text when custom is allowed');
+  await maxCard.submit('');
+  assert.equal(maxSent.length, 0);
+  assert.equal(maxCard.status, '最多选择 2 项');
+
+  // Trim back within maxSelections=2 -> submit succeeds
+  maxCard.answers.set('q-targets', ['Web']);
+  maxCard.customAnswers.set('q-targets', '');
+  await maxCard.submit('');
+  assert.equal(maxSent.length, 1);
+  assert.deepEqual(maxSent[0], { 'q-targets': ['Web'] });
 });
 
 // ---------------------------------------------------------------------------

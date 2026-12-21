@@ -18,6 +18,7 @@ import {
   IssueCreateRequest,
   issueDisplayScopeKey,
   issueErrorMessage,
+  issueIdentityKey,
   IssueExternalTemplate,
   IssueInvolvement,
   IssueLabel,
@@ -277,6 +278,32 @@ function assigneeLoginsSignature(entry: IssueListEntry): string[] {
     out.push(entry.assignees[i].login);
   }
   return out;
+}
+
+function canonicalCachedIssueKey(tracker: string, host: string, scope: string, key: string): string {
+  if (typeof issueIdentityKey === 'function') {
+    return issueIdentityKey(tracker, host, scope, key);
+  }
+  const fallbackEntry: IssueListEntry = {
+    tracker,
+    host,
+    scope,
+    key,
+    displayKey: key,
+    title: '',
+    url: '',
+    author: null,
+    state: { category: 'open', name: 'Open' },
+    createdAt: '',
+    updatedAt: '',
+    closedAt: null,
+    assignees: [],
+    labels: [],
+    commentCount: 0,
+    projectId: '',
+    projectTitle: ''
+  };
+  return issueRowIdentity(fallbackEntry);
 }
 
 @Component
@@ -1622,6 +1649,7 @@ export struct IssuesPanel {
     if (normalizedHost.length === 0) {
       return undefined;
     }
+    const targetIdentity = canonicalCachedIssueKey(tracker, host, scope, key);
     let matched: CachedIssueEntryMatch | undefined = undefined;
     this.entriesByTarget.forEach((list: IssueListEntry[], targetKey: string) => {
       if (matched !== undefined) return;
@@ -1643,10 +1671,8 @@ export struct IssuesPanel {
           (item.localId || '') === localId &&
           (environmentId.length === 0 || (item.environmentId || '') === environmentId) &&
           item.projectId === projectId &&
-          item.tracker === tracker &&
-          item.scope === scope &&
-          item.key === key &&
-          (item.host || '').trim().toLowerCase() === normalizedHost
+          (item.host || '').trim().toLowerCase() === normalizedHost &&
+          canonicalCachedIssueKey(item.tracker, item.host || '', item.scope, item.key) === targetIdentity
         ) {
           const owner: IssueSummaryProvenance = {
             client: ownerClient,

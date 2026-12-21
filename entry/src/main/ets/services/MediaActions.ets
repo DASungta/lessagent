@@ -103,8 +103,16 @@ export async function saveBytesToDocumentPicker(bytes: ArrayBuffer, fileName: st
   return 'saved';
 }
 
-/** Streams chunks directly into a user-selected document location without buffering the entire file in RAM. */
+const STREAM_COPY_CHUNK_BYTES: number = 256 * 1024;
+
+/**
+ * Streams chunks into an app-private temporary file first and only copies into the
+ * user-selected document target after the download completes and passes integrity checks.
+ * Prevents error responses, truncated transfers, or mid-stream cancellations from truncating
+ * or corrupting the user's destination file.
+ */
 export async function saveStreamToDocumentPicker(
+  context: common.UIAbilityContext,
   fileName: string,
   streamToWriter: (writeChunk: (chunk: ArrayBuffer) => void) => Promise<void>
 ): Promise<MediaSaveOutcome> {
@@ -112,24 +120,63 @@ export async function saveStreamToDocumentPicker(
   options.newFileNames = [sanitizeMediaFileName(fileName, 'media')];
   const targets = await new picker.DocumentViewPicker().save(options);
   if (!targets || targets.length === 0) return 'cancelled';
-  const handle = fileIo.openSync(targets[0], fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+  const cacheDir = context && typeof context.cacheDir === 'string' && context.cacheDir.trim()
+    ? context.cacheDir
+    : '';
+  if (!cacheDir) throw new Error('临时缓存目录不可用，无法安全流式保存');
+  const tempPath = cacheDir + '/t3-stream-' + Date.now() + '-' + util.generateRandomUUID() + '.tmp';
+  let tempHandle: fileIo.File | undefined = undefined;
   try {
-    await streamToWriter((chunk: ArrayBuffer) => {
-      if (chunk.byteLength <= 0) return;
-      const total = chunk.byteLength;
-      let offset = 0;
-      while (offset < total) {
-        const slice = offset === 0 ? chunk : chunk.slice(offset);
-        const written = fileIo.writeSync(handle.fd, slice);
-        if (written <= 0) throw new Error('流式写入文件失败');
-        offset += written;
+    tempHandle = fileIo.openSync(
+      tempPath,
+      fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC
+    );
+    try {
+      await streamToWriter((chunk: ArrayBuffer) => {
+        if (chunk.byteLength <= 0) return;
+        const total = chunk.byteLength;
+        let offset = 0;
+        while (offset < total) {
+          const slice = offset === 0 ? chunk : chunk.slice(offset);
+          const written = fileIo.writeSync((tempHandle as fileIo.File).fd, slice);
+          if (written <= 0) throw new Error('流式写入临时文件失败');
+          offset += written;
+        }
+      });
+      fileIo.fsyncSync(tempHandle.fd);
+    } finally {
+      fileIo.closeSync(tempHandle);
+      tempHandle = undefined;
+    }
+
+    const src = fileIo.openSync(tempPath, fileIo.OpenMode.READ_ONLY);
+    try {
+      const dst = fileIo.openSync(
+        targets[0],
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC
+      );
+      try {
+        const buf = new ArrayBuffer(STREAM_COPY_CHUNK_BYTES);
+        while (true) {
+          const read = fileIo.readSync(src.fd, buf);
+          if (read <= 0) break;
+          const view = read === buf.byteLength ? buf : buf.slice(0, read);
+          writeBufferSync(dst.fd, view);
+        }
+        fileIo.fsyncSync(dst.fd);
+      } finally {
+        fileIo.closeSync(dst);
       }
-    });
-    fileIo.fsyncSync(handle.fd);
+    } finally {
+      fileIo.closeSync(src);
+    }
+    return 'saved';
   } finally {
-    fileIo.closeSync(handle);
+    if (tempHandle !== undefined) {
+      try { fileIo.closeSync(tempHandle); } catch (_) {}
+    }
+    try { fileIo.unlinkSync(tempPath); } catch (_) {}
   }
-  return 'saved';
 }
 
 /** Writes bytes to a managed share cache file and opens the HarmonyOS system Share Sheet. */

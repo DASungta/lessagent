@@ -63,8 +63,11 @@ export struct RequestCard {
   private headScroller: Scroller = new Scroller();
   private tailScroller: Scroller = new Scroller();
   private tailScrolledCardId: string = '';
+  private alive: boolean = false;
+  private syncedQuestionsSig: string = '';
 
   aboutToDisappear(): void {
+    this.alive = false;
     this.secretValue = '';
     this.secretValues = new Map();
     this.secretVisible = false;
@@ -72,17 +75,41 @@ export struct RequestCard {
     this.answers = new Map();
     this.customAnswers = new Map();
     this.tailScrolledCardId = '';
+    this.syncedQuestionsSig = '';
   }
   aboutToAppear(): void {
-    for (const q of this.card.questions) {
-      if (q.initial && !this.customAnswers.has(q.id)) this.customAnswers.set(q.id, q.initial);
+    this.alive = true;
+    this.reconcileQuestionAnswers();
+    this.syncedQuestionsSig = this.questionSchemaSignature();
+  }
+
+  private currentQuestionDisplays(): QuestionDisplay[] {
+    const sig = this.questionSchemaSignature();
+    if (sig !== this.syncedQuestionsSig) {
+      this.syncedQuestionsSig = sig;
+      Promise.resolve().then(() => {
+        if (this.alive) {
+          this.reconcileQuestionAnswers();
+        }
+      });
     }
+    return questionDisplays(this.card.questions);
   }
 
   private choose(q: Question, value: string): void {
+    this.reconcileQuestionAnswers();
+    const allowed = this.allowedOptionValuesOf(q);
+    if (allowed.length > 0 && !allowed.includes(value)) {
+      return;
+    }
     const combineCustomWithMulti = q.multi && effectiveQuestionMinSelections(q) > 1;
     if (!combineCustomWithMulti) {
-      if (q.initial) {
+      if (q.custom === false) {
+        if (this.customAnswers.has(q.id)) {
+          this.customAnswers.delete(q.id);
+          this.customAnswers = new Map(this.customAnswers);
+        }
+      } else if (q.initial) {
         this.customAnswers.set(q.id, '');
         this.customAnswers = new Map(this.customAnswers);
       } else if (this.customAnswers.has(q.id)) {
@@ -91,24 +118,40 @@ export struct RequestCard {
       }
     }
     if (q.multi) {
-      const values = (this.answers.get(q.id) || []) as string[];
-      this.answers.set(q.id, values.includes(value) ? values.filter((v: string) => v !== value) : values.concat(value));
-    } else this.answers.set(q.id, value);
+      const values = this.sanitizedOptionSelectionsOf(q);
+      if (values.includes(value)) {
+        const nextValues = values.filter((v: string) => v !== value);
+        if (nextValues.length > 0) this.answers.set(q.id, nextValues);
+        else this.answers.delete(q.id);
+      } else {
+        const max = this.questionMaxSelectionsOf(q);
+        const currentCount = this.questionSelectionCountOf(q);
+        if (max > 0 && currentCount >= max) {
+          this.status = '最多选择 ' + max + ' 项';
+          return;
+        }
+        this.answers.set(q.id, values.concat(value));
+      }
+    } else {
+      this.answers.set(q.id, value);
+    }
     this.answers = new Map(this.answers);
+    if (!this.submitted && this.status) {
+      this.status = '';
+    }
   }
 
   private selected(q: Question, value: string): boolean {
+    const sanitized = this.sanitizedAnswerValueOf(q);
     if (q.multi && effectiveQuestionMinSelections(q) > 1) {
-      return answerSelected(this.answers.get(q.id), value);
+      return answerSelected(sanitized, value);
     }
     const custom = this.customText(q);
-    return !custom.trim() && answerSelected(this.answers.get(q.id), value);
+    return !custom.trim() && answerSelected(sanitized, value);
   }
 
   private customText(q: Question): string {
-    const custom = this.customAnswers.get(q.id);
-    if (custom !== undefined) return custom;
-    return q.initial ? q.initial : '';
+    return this.effectiveCustomTextOf(q);
   }
 
   private hasCustomText(q: Question): boolean {
@@ -116,41 +159,39 @@ export struct RequestCard {
   }
 
   private hasSelectedOption(q: Question): boolean {
-    const answer = this.answers.get(q.id);
-    if (typeof answer === 'string') return answer.trim().length > 0;
-    if (Array.isArray(answer)) return answer.some((value: Object) => typeof value === 'string' && value.trim().length > 0);
-    return false;
+    return this.sanitizedOptionSelectionsOf(q).length > 0;
   }
 
   private questionValid(q: Question): boolean {
-    return isQuestionAnswerValid(
-      q,
-      this.answers.get(q.id),
-      this.customText(q),
-      this.questionAttachments(q.id).length
-    );
+    const sanitized = this.sanitizedAnswerValueOf(q);
+    const custom = this.customText(q);
+    const attachCount = q.custom === false ? 0 : this.questionAttachments(q.id).length;
+    const count = questionSelectionCount(q, sanitized, custom, attachCount);
+    const max = this.questionMaxSelectionsOf(q);
+    if (max > 0 && count > max) return false;
+    return isQuestionAnswerValid(q, sanitized, custom, attachCount);
   }
 
   private questionAnswered(q: Question): boolean {
-    const count = questionSelectionCount(
-      q,
-      this.answers.get(q.id),
-      this.customText(q),
-      this.questionAttachments(q.id).length
-    );
+    const sanitized = this.sanitizedAnswerValueOf(q);
+    const custom = this.customText(q);
+    const attachCount = q.custom === false ? 0 : this.questionAttachments(q.id).length;
+    const count = questionSelectionCount(q, sanitized, custom, attachCount);
     return count > 0 && this.questionValid(q);
   }
 
   private questionMinHint(q: Question): string {
+    const sanitized = this.sanitizedAnswerValueOf(q);
+    const custom = this.customText(q);
+    const attachCount = q.custom === false ? 0 : this.questionAttachments(q.id).length;
+    const count = questionSelectionCount(q, sanitized, custom, attachCount);
+    const max = this.questionMaxSelectionsOf(q);
+    if (max > 0 && count > max) {
+      return '最多选择 ' + max + ' 项（已选 ' + count + '/' + max + '）';
+    }
     if (!q.multi) return '';
     const min = effectiveQuestionMinSelections(q);
     if (min <= 1) return '';
-    const count = questionSelectionCount(
-      q,
-      this.answers.get(q.id),
-      this.customText(q),
-      this.questionAttachments(q.id).length
-    );
     if (count >= min) return '';
     return '至少选择 ' + min + ' 项' + (count > 0 ? '（已选 ' + count + '/' + min + '）' : '');
   }
@@ -370,31 +411,281 @@ export struct RequestCard {
 
   private finalAnswers(): Record<string, Object> {
     const result: Record<string, Object> = {};
+    if (!this.card || !Array.isArray(this.card.questions)) return result;
     for (const q of this.card.questions) {
       const allowCustom = q.custom !== false;
-      const rawCustom = this.customAnswers ? this.customAnswers.get(q.id) : undefined;
-      const effectiveCustom = rawCustom !== undefined ? rawCustom : (q.initial ? q.initial : '');
-      const trimmedCustom = allowCustom && typeof effectiveCustom === 'string' ? effectiveCustom.trim() : '';
-      const rawAnswer = this.answers ? this.answers.get(q.id) : undefined;
-      if (q.multi && this.questionMinSelectionsOf(q) > 1 && Array.isArray(rawAnswer)) {
-        const selected: string[] = [];
-        for (const entry of rawAnswer as Object[]) {
-          if (typeof entry === 'string' && entry.trim().length > 0 && !selected.includes(entry)) {
-            selected.push(entry);
+      const effectiveCustom = this.effectiveCustomTextOf(q);
+      const trimmedCustom = allowCustom ? effectiveCustom.trim() : '';
+      const selected = this.sanitizedOptionSelectionsOf(q);
+      if (q.multi) {
+        const min = this.questionMinSelectionsOf(q);
+        if (min > 1 && selected.length > 0) {
+          const combined = selected.slice();
+          if (trimmedCustom.length > 0 && !combined.includes(trimmedCustom)) {
+            combined.push(trimmedCustom);
           }
+          result[q.id] = combined;
+        } else if (trimmedCustom.length > 0) {
+          result[q.id] = effectiveCustom;
+        } else if (selected.length > 0) {
+          result[q.id] = selected;
         }
-        if (trimmedCustom.length > 0 && !selected.includes(trimmedCustom)) {
-          selected.push(trimmedCustom);
-        }
-        if (selected.length > 0) result[q.id] = selected;
-        else if (rawAnswer !== undefined) result[q.id] = rawAnswer;
       } else if (trimmedCustom.length > 0) {
         result[q.id] = effectiveCustom;
-      } else if (this.answers && this.answers.has(q.id)) {
-        result[q.id] = this.answers.get(q.id) as Object;
+      } else if (selected.length > 0) {
+        result[q.id] = selected[0];
       }
     }
     return result;
+  }
+
+  private allowedOptionValuesOf(q: Question): string[] {
+    const allowed: string[] = [];
+    const seen = new Set<string>();
+    const pushValue = (value: string): void => {
+      if (value.trim().length > 0 && !seen.has(value)) {
+        seen.add(value);
+        allowed.push(value);
+      }
+    };
+    if (Array.isArray(q.optionItems) && q.optionItems.length > 0) {
+      for (let i = 0; i < q.optionItems.length; i += 1) {
+        const opt = q.optionItems[i];
+        if (typeof opt.value === 'string') {
+          pushValue(opt.value);
+        } else if (typeof opt.label === 'string') {
+          pushValue(opt.label);
+        }
+      }
+      return allowed;
+    }
+    if (Array.isArray(q.values) && q.values.length > 0) {
+      for (let i = 0; i < q.values.length; i += 1) {
+        const val = q.values[i];
+        if (typeof val === 'string') {
+          pushValue(val);
+        }
+      }
+      return allowed;
+    }
+    if (Array.isArray(q.options) && q.options.length > 0) {
+      for (let i = 0; i < q.options.length; i += 1) {
+        const val = q.options[i];
+        if (typeof val === 'string') {
+          pushValue(val);
+        }
+      }
+      return allowed;
+    }
+    return allowed;
+  }
+
+  private questionSchemaSignature(): string {
+    if (!this.card || !Array.isArray(this.card.questions)) return '';
+    const parts: string[] = [this.card.id || ''];
+    for (let i = 0; i < this.card.questions.length; i += 1) {
+      const q = this.card.questions[i];
+      const allowed = this.allowedOptionValuesOf(q);
+      parts.push(JSON.stringify([
+        q.id,
+        q.multi === true,
+        q.required !== false,
+        q.custom !== false,
+        this.questionMinSelectionsOf(q),
+        this.questionMaxSelectionsOf(q),
+        q.initial || '',
+        allowed
+      ]));
+    }
+    return parts.join('\0');
+  }
+
+  private effectiveCustomTextOf(q: Question): string {
+    if (q.custom === false) return '';
+    const rawCustom = this.customAnswers ? this.customAnswers.get(q.id) : undefined;
+    if (rawCustom !== undefined) return rawCustom;
+    return typeof q.initial === 'string' ? q.initial : '';
+  }
+
+  private sanitizedOptionSelectionsOf(q: Question): string[] {
+    const rawAnswer = this.answers ? this.answers.get(q.id) : undefined;
+    if (rawAnswer === undefined) return [];
+    const allowed = this.allowedOptionValuesOf(q);
+    const hasOptions = allowed.length > 0;
+    const allowCustom = q.custom !== false;
+    const allowedSet = new Set<string>(allowed);
+    const candidates: string[] = [];
+    if (Array.isArray(rawAnswer)) {
+      for (const entry of rawAnswer as Object[]) {
+        if (typeof entry === 'string') {
+          candidates.push(entry);
+        }
+      }
+    } else if (typeof rawAnswer === 'string') {
+      candidates.push(rawAnswer);
+    }
+    const valid: string[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < candidates.length; i += 1) {
+      const entry = candidates[i];
+      const trimmed = entry.trim();
+      if (trimmed.length === 0) continue;
+      if (hasOptions) {
+        if (!allowedSet.has(entry)) continue;
+        if (!seen.has(entry)) {
+          seen.add(entry);
+          valid.push(entry);
+        }
+      } else if (allowCustom) {
+        if (!seen.has(trimmed)) {
+          seen.add(trimmed);
+          valid.push(entry);
+        }
+      }
+    }
+    if (!q.multi && valid.length > 1) {
+      return [valid[0]];
+    }
+    return valid;
+  }
+
+  private sanitizedAnswerValueOf(q: Question): Object | undefined {
+    const selected = this.sanitizedOptionSelectionsOf(q);
+    if (selected.length === 0) return undefined;
+    return q.multi ? selected : selected[0];
+  }
+
+  private sameAnswerEntry(prev: Object | undefined, next: Object | undefined): boolean {
+    if (prev === next) return true;
+    if (Array.isArray(prev) && Array.isArray(next)) {
+      const a = prev as Object[];
+      const b = next as Object[];
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i += 1) {
+        if (a[i] !== b[i]) return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  private hasNonBlankAnswerEntries(raw: Object | undefined): string[] {
+    const out: string[] = [];
+    if (Array.isArray(raw)) {
+      for (const entry of raw as Object[]) {
+        if (typeof entry === 'string' && entry.trim().length > 0) {
+          out.push(entry);
+        }
+      }
+    } else if (typeof raw === 'string' && raw.trim().length > 0) {
+      out.push(raw);
+    }
+    return out;
+  }
+
+  private reconcileQuestionAnswersWithReport(): boolean {
+    if (!this.card || !Array.isArray(this.card.questions)) return false;
+    const prevAnswers = this.answers ? this.answers : new Map<string, Object>();
+    const prevCustom = this.customAnswers ? this.customAnswers : new Map<string, string>();
+    const nextAnswers = new Map<string, Object>();
+    const nextCustom = new Map<string, string>();
+    let answersChanged = false;
+    let customChanged = false;
+    let strippedInvalid = false;
+
+    const currentIds = new Set<string>();
+    for (let i = 0; i < this.card.questions.length; i += 1) {
+      const q = this.card.questions[i];
+      currentIds.add(q.id);
+      const prevRaw = prevAnswers.get(q.id);
+      const nonBlankPrev = this.hasNonBlankAnswerEntries(prevRaw);
+      const validSelections = this.sanitizedOptionSelectionsOf(q);
+      const nextValue: Object | undefined =
+        validSelections.length === 0 ? undefined : (q.multi ? validSelections : validSelections[0]);
+      if (nextValue !== undefined) {
+        nextAnswers.set(q.id, nextValue);
+      }
+      if (!this.sameAnswerEntry(prevRaw, nextValue)) {
+        answersChanged = true;
+      }
+      if (nonBlankPrev.length > 0) {
+        const customSupersedesOptions =
+          q.custom !== false &&
+          !(q.multi && this.questionMinSelectionsOf(q) > 1) &&
+          this.effectiveCustomTextOf(q).trim().length > 0;
+        if (!customSupersedesOptions) {
+          const validSet = new Set<string>(validSelections);
+          for (let j = 0; j < nonBlankPrev.length; j += 1) {
+            if (!validSet.has(nonBlankPrev[j])) {
+              strippedInvalid = true;
+              break;
+            }
+          }
+        }
+      }
+
+      if (q.custom === false) {
+        if (prevCustom.has(q.id)) {
+          const prevText = prevCustom.get(q.id) || '';
+          if (prevText.trim().length > 0) {
+            strippedInvalid = true;
+          }
+          customChanged = true;
+        }
+      } else {
+        if (prevCustom.has(q.id)) {
+          nextCustom.set(q.id, prevCustom.get(q.id) as string);
+        } else if (typeof q.initial === 'string' && q.initial.length > 0) {
+          nextCustom.set(q.id, q.initial);
+          customChanged = true;
+        }
+      }
+    }
+
+    for (const key of Array.from(prevAnswers.keys())) {
+      if (!currentIds.has(key)) {
+        answersChanged = true;
+      }
+    }
+    for (const key of Array.from(prevCustom.keys())) {
+      if (!currentIds.has(key)) {
+        customChanged = true;
+      }
+    }
+
+    if (this.attachments && this.attachments.size > 0) {
+      let attachmentsChanged = false;
+      const nextAttachments = new Map<string, DraftAttachment[]>();
+      const allowCustomById = new Map<string, boolean>();
+      for (let i = 0; i < this.card.questions.length; i += 1) {
+        allowCustomById.set(this.card.questions[i].id, this.card.questions[i].custom !== false);
+      }
+      this.attachments.forEach((rows: DraftAttachment[], qId: string) => {
+        if (!currentIds.has(qId) || allowCustomById.get(qId) === false) {
+          if (rows.length > 0 && currentIds.has(qId)) {
+            strippedInvalid = true;
+          }
+          attachmentsChanged = true;
+        } else {
+          nextAttachments.set(qId, rows);
+        }
+      });
+      if (attachmentsChanged) {
+        this.attachments = nextAttachments;
+      }
+    }
+
+    if (answersChanged) {
+      this.answers = nextAnswers;
+    }
+    if (customChanged) {
+      this.customAnswers = nextCustom;
+    }
+    return strippedInvalid;
+  }
+
+  private reconcileQuestionAnswers(): boolean {
+    return this.reconcileQuestionAnswersWithReport();
   }
 
   private questionMinSelectionsOf(q: Question): number {
@@ -405,37 +696,61 @@ export struct RequestCard {
     return q.multi && q.required ? 1 : 0;
   }
 
+  private questionMaxSelectionsOf(q: Question): number {
+    const rawObj = (q as Object) as Record<string, Object>;
+    const raw = rawObj['maxSelections'];
+    if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0) {
+      return raw as number;
+    }
+    return 0;
+  }
+
   private questionSelectionCountOf(q: Question): number {
-    const answer = this.answers ? this.answers.get(q.id) : undefined;
+    const selected = this.sanitizedOptionSelectionsOf(q);
     let count = 0;
     const seen = new Set<string>();
-    if (Array.isArray(answer)) {
-      for (const entry of answer as Object[]) {
-        if (typeof entry === 'string') {
-          const trimmed = entry.trim();
-          if (trimmed.length > 0 && !seen.has(trimmed)) {
-            seen.add(trimmed);
-            count += 1;
-          }
-        }
-      }
-    } else if (typeof answer === 'string') {
-      const trimmed = answer.trim();
-      if (trimmed.length > 0) {
+    for (let i = 0; i < selected.length; i += 1) {
+      const trimmed = selected[i].trim();
+      if (trimmed.length > 0 && !seen.has(trimmed)) {
         seen.add(trimmed);
         count += 1;
       }
     }
     const allowCustom = q.custom !== false;
-    const rawCustom = this.customAnswers ? this.customAnswers.get(q.id) : undefined;
-    const customText = rawCustom !== undefined ? rawCustom : (q.initial ? q.initial : '');
-    const trimmedCustom = allowCustom && typeof customText === 'string' ? customText.trim() : '';
+    const trimmedCustom = allowCustom ? this.effectiveCustomTextOf(q).trim() : '';
     if (trimmedCustom.length > 0 && !seen.has(trimmedCustom)) {
       count += 1;
     } else if (allowCustom && count === 0 && this.questionAttachments(q.id).length > 0) {
       count += 1;
     }
     return count;
+  }
+
+  private validateQuestionAnswer(q: Question): string {
+    const count = this.questionSelectionCountOf(q);
+    const max = this.questionMaxSelectionsOf(q);
+    if (q.multi) {
+      const min = this.questionMinSelectionsOf(q);
+      if (q.required) {
+        const requiredMin = min > 0 ? min : 1;
+        if (count < requiredMin) {
+          return requiredMin > 1 ? '请至少选择 ' + requiredMin + ' 项' : '请回答所有必填问题';
+        }
+      } else if (count > 0 && count < min) {
+        return '请至少选择 ' + min + ' 项';
+      }
+      if (max > 0 && count > max) {
+        return '最多选择 ' + max + ' 项';
+      }
+    } else {
+      if (q.required && count < 1) {
+        return '请回答所有必填问题';
+      }
+      if (max > 0 && count > max) {
+        return '最多选择 ' + max + ' 项';
+      }
+    }
+    return '';
   }
 
   private hasSecretFields(): boolean {
@@ -533,7 +848,6 @@ export struct RequestCard {
     this.busy = true;
     const value = this.secretValue;
     const multiValues = this.finalSecretValues();
-    const answers = this.card.kind === 'input' ? this.finalAnswers() : inputAnswers(this.answers);
     this.secretValue = '';
     this.secretValues = new Map();
     this.secretVisible = false;
@@ -546,26 +860,25 @@ export struct RequestCard {
         this.submitted = true;
       }
       else {
+        let answers: Record<string, Object> = {};
         if (this.card.kind === 'input') {
+          const strippedInvalid = this.reconcileQuestionAnswersWithReport();
           for (const q of this.card.questions) {
-            const count = this.questionSelectionCountOf(q);
-            if (q.multi) {
-              const min = this.questionMinSelectionsOf(q);
-              if (q.required) {
-                const requiredMin = min > 0 ? min : 1;
-                if (count < requiredMin) {
-                  throw new Error(requiredMin > 1 ? '请至少选择 ' + requiredMin + ' 项' : '请回答所有必填问题');
-                }
-              } else if (count > 0 && count < min) {
-                throw new Error('请至少选择 ' + min + ' 项');
-              }
-            } else if (q.required && count < 1) {
-              throw new Error('请回答所有必填问题');
+            const err = this.validateQuestionAnswer(q);
+            if (err.length > 0) {
+              throw new Error(err);
             }
           }
+          if (strippedInvalid) {
+            throw new Error('选项已更新，已移除失效选项，请确认后重新提交');
+          }
+          answers = this.finalAnswers();
+        } else {
+          answers = inputAnswers(this.answers);
         }
         const attachmentAnswers: Record<string, Object[]> = {};
         for (const q of this.card.questions) {
+          if (q.custom === false) continue;
           const map = this.attachments;
           const rows = map && map.get ? (map.get(q.id) || []) : [];
           if (rows.length) attachmentAnswers[q.id] = rows.slice();
@@ -647,9 +960,9 @@ export struct RequestCard {
             .fontWeight(Weight.semibold)
             .fontColor($r('app.color.muted'))
             .layoutWeight(1)
-          if (this.progressBadgeText(questionDisplays(this.card.questions)).length > 0) {
+          if (this.progressBadgeText(this.currentQuestionDisplays()).length > 0) {
             StatusBadge({
-              text: this.progressBadgeText(questionDisplays(this.card.questions)),
+              text: this.progressBadgeText(this.currentQuestionDisplays()),
               tone: this.requiredProgress()[1] > 0
                 ? (this.allRequiredAnswered() ? 'success' : 'info')
                 : 'neutral'
@@ -896,7 +1209,7 @@ export struct RequestCard {
             onTap: () => { void this.submit('acceptForSession'); } })
         }
       } else {
-        ForEach(questionDisplays(this.card.questions), (display: QuestionDisplay) => {
+        ForEach(this.currentQuestionDisplays(), (display: QuestionDisplay) => {
           Column({ space: Space.xs }) {
             if (!display.companion && display.ordinal > 1) {
               Divider()

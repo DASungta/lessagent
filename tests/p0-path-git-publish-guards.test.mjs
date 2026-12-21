@@ -11,6 +11,7 @@ import {
 } from './load-core.mjs';
 
 const Files = await import(filesUrl);
+const Projects = await import(projectsUrl);
 const TR = await import(threadRepositoriesUrl);
 const R5 = await import(r5Url);
 
@@ -330,16 +331,16 @@ test('P0-05 R5.ts: publishHostInput, parsePublishHostResult, and publishReposito
   assert.throws(() => R5.publishHostInput('/work/repo', ''));
   assert.throws(() => R5.publishHostInput('/work/repo', 'GitLab!'));
 
-  // parsePublishHostResult — 3 states + malformed inputs fail closed to supported: false
+  // parsePublishHostResult — valid concrete/null host returns supported: true; malformed payloads throw to fail closed
   assert.deepEqual(R5.parsePublishHostResult({ host: 'gitlab.corp.com' }), { supported: true, host: 'gitlab.corp.com' });
   assert.deepEqual(R5.parsePublishHostResult({ host: '  gitlab.com  ' }), { supported: true, host: 'gitlab.com' });
   assert.deepEqual(R5.parsePublishHostResult({ host: null }), { supported: true, host: null });
-  assert.deepEqual(R5.parsePublishHostResult(undefined), { supported: false, host: null });
-  assert.deepEqual(R5.parsePublishHostResult({}), { supported: false, host: null });
-  assert.deepEqual(R5.parsePublishHostResult({ supported: false, host: null }), { supported: false, host: null });
-  assert.deepEqual(R5.parsePublishHostResult({ host: '' }), { supported: false, host: null });
-  assert.deepEqual(R5.parsePublishHostResult({ host: 'bad\nhost' }), { supported: false, host: null });
-  assert.deepEqual(R5.parsePublishHostResult({ host: 'bad host' }), { supported: false, host: null });
+  assert.throws(() => R5.parsePublishHostResult(undefined), /发布主机格式无效/);
+  assert.throws(() => R5.parsePublishHostResult({}), /发布主机格式无效/);
+  assert.throws(() => R5.parsePublishHostResult({ supported: false, host: null }), /发布主机格式无效/);
+  assert.throws(() => R5.parsePublishHostResult({ host: '' }), /发布主机格式无效/);
+  assert.throws(() => R5.parsePublishHostResult({ host: 'bad\nhost' }), /发布主机格式无效/);
+  assert.throws(() => R5.parsePublishHostResult({ host: 'bad host' }), /发布主机格式无效/);
 
   // publishRepositoryInput — omits expectedHost when empty/undefined, carries trimmed host when set
   const withoutExpected = R5.publishRepositoryInput('/work/repo ', 'github', 'me/demo', 'private');
@@ -856,4 +857,170 @@ test('P0-05 AddProjectPanel.ets: handles supported host:null (State 2) and legac
   resolveSlow({ supported: true, host: 'gitlab.stale.example' });
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(panel.publishHostValue, 'github.com', 'stale gitlab host response must not overwrite github host');
+});
+
+// ---------------------------------------------------------------------------
+// 6. H5: Platform-aware POSIX path identity in Projects.ts & AddProjectPanel.ets
+// ---------------------------------------------------------------------------
+
+test('H5 Projects.ts: POSIX path identity preserves spaces & literal backslashes, separates groups, and folds only on Windows', () => {
+  // 1) pathIdentity / samePath: trailing spaces and literal backslashes stay distinct on POSIX
+  assert.equal(Projects.samePath('/demo', '/demo '), false);
+  assert.equal(Projects.samePath('/demo', ' /demo'), false);
+  assert.equal(Projects.samePath('/demo/', '/demo'), true);
+  assert.equal(Projects.samePath('/demo /', '/demo '), true);
+  assert.equal(Projects.samePath('/', ''), false);
+  assert.equal(Projects.samePath('/', '///'), true);
+
+  // Backslash vs slash: distinct on POSIX (default, darwin, linux), equal on win32
+  assert.equal(Projects.samePath('/demo/a\\b', '/demo/a/b'), false);
+  assert.equal(Projects.samePath('/demo/a\\b', '/demo/a/b', 'darwin'), false);
+  assert.equal(Projects.samePath('/demo/a\\b', '/demo/a/b', 'linux'), false);
+  assert.equal(Projects.samePath('/demo/a\\b', '/demo/a/b', 'win32'), true);
+  assert.equal(Projects.samePath('/Demo/A\\B', '/demo/a/b', 'win32'), true);
+
+  // Explicit Windows drive & UNC paths normalize backslashes and case even without platform arg
+  assert.equal(Projects.samePath('C:\\Work\\Repo\\', 'c:/work/repo'), true);
+  assert.equal(Projects.samePath('C:\\', 'c:/'), true);
+  assert.equal(Projects.samePath('\\\\Server\\Share\\Dir\\', '\\\\server\\share\\dir'), true);
+
+  // 2) Real project grouping: `/demo` and `/demo ` in separate mode produce 2 distinct groups
+  const makeScoped = (id, title, root, extra = {}) => Projects.scopedProjectView(
+    Projects.projectView({
+      id,
+      title,
+      workspaceRoot: root,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-02T00:00:00.000Z',
+      ...extra
+    }),
+    'a',
+    'env-a',
+    'Mac',
+    false
+  );
+
+  const spaceGroups = Projects.buildProjectGroups(
+    [makeScoped('p1', 'demo', '/demo'), makeScoped('p2', 'demo space', '/demo ')],
+    'separate'
+  );
+  assert.equal(spaceGroups.length, 2);
+  assert.deepEqual(
+    spaceGroups.map((g) => g.representative.workspaceRoot).sort(),
+    ['/demo', '/demo ']
+  );
+
+  // `/demo/a\b` and `/demo/a/b` produce 2 groups on POSIX and 1 group on win32
+  const backslashProjects = [
+    makeScoped('p-bs', 'a\\b', '/demo/a\\b'),
+    makeScoped('p-sl', 'b', '/demo/a/b')
+  ];
+  assert.equal(Projects.buildProjectGroups(backslashProjects, 'separate').length, 2);
+  assert.equal(Projects.buildProjectGroups(backslashProjects, 'separate', { a: 'darwin' }).length, 2);
+  assert.equal(Projects.buildProjectGroups(backslashProjects, 'separate', { a: 'win32' }).length, 1);
+
+  // repository_path mode distinguishes POSIX `/work/repo/a\b` vs `/work/repo/a/b`
+  const repoId = { canonicalKey: 'github:org/repo', displayName: 'repo', name: 'repo', rootPath: '/work/repo' };
+  const monoGroups = Projects.buildProjectGroups(
+    [
+      makeScoped('m1', 'bs', '/work/repo/a\\b', { repositoryIdentity: repoId }),
+      makeScoped('m2', 'sl', '/work/repo/a/b', { repositoryIdentity: repoId })
+    ],
+    'repository_path'
+  );
+  assert.equal(monoGroups.length, 2);
+
+  // 3) resolveProjectPath, inferProjectTitle, parseProjectTrackedFolders, preview/clone helpers
+  assert.equal(Projects.resolveProjectPath('/demo ', 'darwin'), '/demo ');
+  assert.equal(Projects.resolveProjectPath('/demo /', 'darwin'), '/demo ');
+  assert.equal(Projects.resolveProjectPath('/demo/a\\b', 'darwin'), '/demo/a\\b');
+  assert.equal(Projects.resolveProjectPath('/demo/a\\b\\', 'darwin'), '/demo/a\\b\\');
+  assert.equal(Projects.resolveProjectPath('/', 'darwin'), '/');
+  assert.equal(Projects.resolveProjectPath('C:\\Work\\Repo\\', 'win32'), 'C:\\Work\\Repo');
+  assert.equal(Projects.resolveProjectPath('C:\\', 'win32'), 'C:\\');
+
+  // UI title cleanup is separated from raw path identity
+  assert.equal(Projects.inferProjectTitle('/demo ', 'darwin'), 'demo');
+  assert.equal(Projects.inferProjectTitle('/demo/a\\b', 'darwin'), 'a\\b');
+  assert.equal(Projects.inferProjectTitle('/demo/a\\b', 'win32'), 'b');
+  assert.equal(Projects.newProjectPathPreview('/work/a\\', 'My App', 'darwin'), '/work/a\\/my-app');
+  assert.equal(Projects.cloneDestination('/work/dir ', 'repo', 'darwin'), '/work/dir /repo');
+
+  const tracked = Projects.parseProjectTrackedFolders([
+    { path: '/demo', name: 'demo' },
+    { path: '/demo/', name: 'demo dup' },
+    { path: '/demo ', name: 'demo space' },
+    { path: '/demo/a\\b', name: 'bs' },
+    { path: '/demo/a/b', name: 'sl' }
+  ], 'darwin');
+  assert.deepEqual(tracked.map((f) => f.path), ['/demo', '/demo ', '/demo/a\\b', '/demo/a/b']);
+});
+
+test('H5 AddProjectPanel.ets: existing-project lookup, local creation, and browse respect platform-aware POSIX/Windows path identity', async () => {
+  const AddProjectPanel = await createAddProjectPanelClass();
+
+  // POSIX environment: `/demo` already exists; adding `/demo ` or `/demo/a\b` (when `/demo/a/b` exists) must create new targets!
+  const createdPaths = [];
+  const opened = [];
+  const darwinEnv = makeEnv('env-posix', '/work/new');
+  darwinEnv.platform = 'darwin';
+  darwinEnv.client.shell.projects = [
+    { id: 'p-demo', label: 'demo', workspaceRoot: '/demo', archivedAt: '', pinnedAt: '' },
+    { id: 'p-slash', label: 'b', workspaceRoot: '/demo/a/b', archivedAt: '', pinnedAt: '' }
+  ];
+  darwinEnv.client.browseFilesystem = async () => ({ entries: [], parentPath: '/' });
+
+  const panel = new AddProjectPanel();
+  panel.environments = [darwinEnv];
+  panel.actions = {
+    environment: (id) => (id === darwinEnv.environmentId ? darwinEnv : undefined),
+    createProject: async (_env, p) => {
+      createdPaths.push(p);
+      const id = 'created-' + createdPaths.length;
+      darwinEnv.client.shell.projects.push({ id, label: 'new', workspaceRoot: p, archivedAt: '', pinnedAt: '' });
+      return id;
+    },
+    waitForProject: async () => true
+  };
+  panel.onOpenProject = (p) => { opened.push(p); };
+  panel.aboutToAppear();
+
+  // Adding `/demo ` must NOT match `/demo`
+  panel.pathInput = '/demo ';
+  await panel.createLocal();
+  assert.deepEqual(createdPaths, ['/demo ']);
+  assert.equal(opened.at(-1).workspaceRoot, '/demo ');
+
+  // Adding `/demo/a\b` on darwin must NOT match `/demo/a/b`
+  panel.pathInput = '/demo/a\\b';
+  await panel.createLocal();
+  assert.deepEqual(createdPaths, ['/demo ', '/demo/a\\b']);
+  assert.equal(opened.at(-1).workspaceRoot, '/demo/a\\b');
+
+  // Browsing a POSIX folder ending with literal `\` appends `/`
+  panel.openPath('/work/a\\');
+  assert.equal(panel.pathInput, '/work/a\\/');
+
+  // Windows environment: `/demo/a\b` DOES match existing `/demo/a/b` and opens it instead of creating a duplicate
+  const winCreated = [];
+  const winOpened = [];
+  const winEnv = makeEnv('env-win', 'C:\\work\\new');
+  winEnv.platform = 'win32';
+  winEnv.client.shell.projects = [
+    { id: 'p-win', label: 'b', workspaceRoot: '/demo/a/b', archivedAt: '', pinnedAt: '' }
+  ];
+  const winPanel = new AddProjectPanel();
+  winPanel.environments = [winEnv];
+  winPanel.actions = {
+    environment: (id) => (id === winEnv.environmentId ? winEnv : undefined),
+    createProject: async (_env, p) => { winCreated.push(p); return 'dup'; },
+    waitForProject: async () => true
+  };
+  winPanel.onOpenProject = (p) => { winOpened.push(p); };
+  winPanel.aboutToAppear();
+  winPanel.pathInput = '/demo/a\\b';
+  await winPanel.createLocal();
+  assert.equal(winCreated.length, 0);
+  assert.equal(winOpened.length, 1);
+  assert.equal(winOpened[0].id, 'p-win');
 });

@@ -1204,7 +1204,13 @@ export function isOwnWorkflowAnswer(
     answer.answeredBySession === sessionId;
 }
 
-export function workflowNeedsYouCount(snapshot: WorkflowRunsSnapshot | undefined): number {
+export function workflowNeedsYouCount(
+  snapshot: WorkflowRunsSnapshot | undefined,
+  counts?: WorkflowCounts | undefined
+): number {
+  if (counts !== undefined) {
+    return nonNegativeInt(counts.needsYou, 0);
+  }
   if (snapshot === undefined) return 0;
   let pausedRunsCount = 0;
   for (let i = 0; i < snapshot.runs.length; i += 1) {
@@ -1212,7 +1218,13 @@ export function workflowNeedsYouCount(snapshot: WorkflowRunsSnapshot | undefined
       pausedRunsCount += 1;
     }
   }
-  return snapshot.questions.length + pausedRunsCount;
+  const unlistedCount = snapshot.unlisted !== undefined
+    ? Math.max(
+        nonNegativeInt(snapshot.unlisted.runs, 0),
+        nonNegativeInt(snapshot.unlisted.questions, 0)
+      )
+    : 0;
+  return snapshot.questions.length + pausedRunsCount + unlistedCount;
 }
 
 function needsPerson(node: WorkflowRunNode): boolean {

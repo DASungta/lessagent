@@ -524,6 +524,184 @@ test('P0-09: WorkflowRunPanel surfaces detail.questions & detail.children (inclu
   panel.onSelectRun = undefined;
   panel.selectChildRun('r-child-1');
   assert.deepEqual(selectedViaOpenRun, ['r-child-1']);
+
+  // M5 regression 1: Listed run whose question closed MUST NOT resurrect stale detail.questions
+  // solely because OTHER unlisted runs have snapshot.unlisted.questions > 0, and draft pruning
+  // must stay strictly consistent with displayed questions.
+  const listedRunOld = makeRun('r-listed', { status: 'waiting', updatedAt: at(2) });
+  const listedQuestion = makeQuestion('r-listed', 'approve-prod', { askedAt: at(1) });
+  const listedDetail = {
+    run: listedRunOld,
+    steps: [makeStep('approve-prod', 'ask', at(1), null)],
+    references: [],
+    questions: [listedQuestion],
+    children: []
+  };
+  const listedConn = {
+    ready: true,
+    workflowsEnabled: true,
+    generationValue: () => 1,
+    canScope: () => true,
+    workflowRunDetail: async () => listedDetail
+  };
+  const listedPanel = Object.assign(new Panel(), {
+    connection: listedConn,
+    localId: 'loc-a',
+    environmentId: 'env-a',
+    environmentLabel: 'Mac',
+    runId: 'r-listed',
+    snapshot: Workflows.parseWorkflowRunsSnapshot({
+      workflows: [],
+      runs: [listedRunOld],
+      questions: [listedQuestion],
+      unlisted: { runs: 2, questions: 4 }
+    }),
+    snapshotRevision: 1,
+    canRead: true,
+    workflowsEnabled: true,
+    canOperate: true,
+    onOpenRun: () => {},
+    onSelectRun: () => {},
+    onRefreshList: () => {},
+    onAccessDeniedOrDisabled: () => {},
+    detail: undefined,
+    detailLoading: false,
+    detailError: '',
+    accessRevoked: false,
+    accessRevokedDisabled: false,
+    activeNode: undefined,
+    activeTimeline: undefined,
+    questionDraftReasons: new Map(),
+    questionDraftChoices: new Map(),
+    questionSubmittingChoices: new Map(),
+    questionSubmitErrors: new Map(),
+    questionReasonExpanded: new Map(),
+    draftVersion: 0,
+    nowMs: Date.parse(at(5)),
+    alive: true,
+    detailGeneration: 0,
+    detailInFlight: false,
+    detailInFlightTarget: '',
+    detailInFlightClient: undefined,
+    detailInFlightClientGen: -1,
+    detailRefreshQueued: false,
+    lastDetailRefreshKey: '',
+    lastTargetKey: 'loc-a\0r-listed',
+    actionSeq: 0,
+    acting: false,
+    questionSubmitSeqs: new Map()
+  });
+
+  await listedPanel.loadDetail(true);
+  listedPanel.updateQuestionDraft('env-a', listedQuestion, 'No', 'Hold for QA');
+  const listedDraftKey = `env-a\0r-listed\0approve-prod\0${at(1)}`;
+  assert.deepEqual(listedPanel.activeNode.questions.map((q) => q.name), ['approve-prod']);
+  assert.equal(listedPanel.questionDraftReasons.get(listedDraftKey), 'Hold for QA');
+
+  // Snapshot confirms r-listed's question is now CLOSED, while OTHER runs still have unlisted.questions = 4.
+  // Keep detail stale (still holding approve-prod) by making follow-up detail fetch hang.
+  listedConn.workflowRunDetail = () => new Promise(() => {});
+  listedPanel.snapshot = Workflows.parseWorkflowRunsSnapshot({
+    workflows: [],
+    runs: [makeRun('r-listed', { status: 'running', updatedAt: at(3) })],
+    questions: [],
+    unlisted: { runs: 2, questions: 4 }
+  });
+  listedPanel.onSnapshotChange();
+  assert.deepEqual(
+    listedPanel.activeNode.questions,
+    [],
+    'closed question on listed run must NOT resurrect when other runs have unlisted.questions > 0'
+  );
+  assert.deepEqual(listedPanel.activeTimeline.looseQuestions, []);
+  assert.equal(
+    listedPanel.questionDraftReasons.has(listedDraftKey),
+    false,
+    'draft for closed question must be pruned consistently with displayed questions'
+  );
+
+  // M5 regression 2: Listed run with genuinely newer detail (detail.updatedAt > liveRun.updatedAt)
+  // retains BOTH display and draft consistently (no split between shown question and pruned draft).
+  const fresherQuestion = makeQuestion('r-listed', 'second-signoff', { askedAt: at(4) });
+  listedPanel.detail = Workflows.parseWorkflowRunDetail({
+    run: makeRun('r-listed', { status: 'waiting', updatedAt: at(4) }),
+    steps: [makeStep('second-signoff', 'ask', at(4), null)],
+    references: [],
+    questions: [fresherQuestion],
+    children: []
+  });
+  listedPanel.updateQuestionDraft('env-a', fresherQuestion, 'Yes', 'Ready to ship');
+  const fresherDraftKey = `env-a\0r-listed\0second-signoff\0${at(4)}`;
+  listedPanel.pruneClosedQuestionDrafts();
+  listedPanel.syncViewState();
+  assert.deepEqual(listedPanel.activeNode.questions.map((q) => q.name), ['second-signoff']);
+  assert.equal(
+    listedPanel.questionDraftReasons.get(fresherDraftKey),
+    'Ready to ship',
+    'draft must stay preserved whenever detail question is authoritatively displayed'
+  );
+
+  // M5 regression 3: Unlisted run whose server snapshot explicitly reports unlisted.questions = 0
+  // drops stale detail questions AND prunes drafts in lockstep.
+  panel.snapshot = Workflows.parseWorkflowRunsSnapshot({
+    workflows: [],
+    runs: [makeRun('r-recent')],
+    questions: [],
+    unlisted: { runs: 1, questions: 0 }
+  });
+  panel.pruneClosedQuestionDrafts();
+  panel.syncViewState();
+  assert.deepEqual(panel.activeNode.questions, []);
+  assert.equal(panel.questionDraftReasons.has(draftKey), false);
+});
+
+test('M5: workflowNeedsYouCount prefers authoritative WorkflowCounts and includes unlisted backlog when falling back to snapshot', () => {
+  const boundedSnap = Workflows.parseWorkflowRunsSnapshot({
+    workflows: [],
+    runs: [makeRun('r-paused', { status: 'paused' }), makeRun('r-waiting', { status: 'waiting' })],
+    questions: [makeQuestion('r-waiting', 'q1')],
+    unlisted: { runs: 2, questions: 5 }
+  });
+
+  // Authoritative server WorkflowCounts always wins (includes unlisted runs/questions accurately)
+  assert.equal(
+    Workflows.workflowNeedsYouCount(boundedSnap, { needsYou: 9, active: 15, total: 600 }),
+    9
+  );
+  assert.equal(
+    Workflows.workflowNeedsYouCount(undefined, { needsYou: 4, active: 6, total: 20 }),
+    4
+  );
+  assert.equal(
+    Workflows.workflowNeedsYouCount(boundedSnap, { needsYou: 0, active: 0, total: 10 }),
+    0
+  );
+
+  // Without WorkflowCounts: fallback incorporates snapshot.unlisted so badge never ignores unlisted backlog
+  assert.equal(Workflows.workflowNeedsYouCount(boundedSnap), 7); // 1 listed question + 1 listed paused + max(2, 5)
+  assert.equal(
+    Workflows.workflowNeedsYouCount(
+      Workflows.parseWorkflowRunsSnapshot({
+        workflows: [],
+        runs: [],
+        questions: [],
+        unlisted: { runs: 3, questions: 0 }
+      })
+    ),
+    3,
+    'unlisted paused runs with 0 unlisted questions must still contribute to badge count'
+  );
+  assert.equal(
+    Workflows.workflowNeedsYouCount(
+      Workflows.parseWorkflowRunsSnapshot({
+        workflows: [],
+        runs: [makeRun('r-paused', { status: 'paused' })],
+        questions: [makeQuestion('r-paused', 'q1')]
+      })
+    ),
+    2
+  );
+  assert.equal(Workflows.workflowNeedsYouCount(undefined), 0);
 });
 
 // ============================================================================

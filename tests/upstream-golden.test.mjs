@@ -525,13 +525,14 @@ test('phase1 rpcPermissions vectors cover all required RPC, settings patch, and 
 /**
  * Compares Harmony's `canonicalJsonDigest` against all golden canonicalDigest vectors.
  */
-export function collectCanonicalDigestDiffs(vectors, mod, undefinedSentinel) {
+export function collectCanonicalDigestDiffs(vectors, mod, undefinedSentinel, tracker) {
   const diffs = [];
   for (const vector of vectors) {
     const input = vector.usesUndefinedSentinel
       ? materializeUndefined(vector.input, undefinedSentinel)
       : vector.input;
     const actual = mod.canonicalJsonDigest(input);
+    if (tracker) tracker.consumed += 1;
     if (actual !== vector.expected) {
       diffs.push({ id: vector.id, actual, expected: vector.expected });
     }
@@ -540,13 +541,15 @@ export function collectCanonicalDigestDiffs(vectors, mod, undefinedSentinel) {
 }
 
 /**
- * Compares Harmony's `R5.ts` (`classifyChangedFile`, `isTestChangedFile`, and optional
- * `summarizeChangedFiles`) against all golden changedFileKind vectors.
+ * Compares Harmony's `R5.ts` (`classifyChangedFile`, `isTestChangedFile`, and
+ * `summarizeChangedFiles`) against all golden changedFileKind vectors with zero silent skips.
  */
-export function collectChangedFileKindDiffs(section, mod) {
+export function collectChangedFileKindDiffs(section, mod, tracker) {
   const diffs = [];
   for (const vector of section.classify) {
     const actualKind = mod.classifyChangedFile(vector.path);
+    const actualIsTest = mod.isTestChangedFile(vector.path);
+    if (tracker) tracker.consumed += 1;
     if (actualKind !== vector.expectedKind) {
       diffs.push({
         id: `classify:${vector.path}`,
@@ -554,23 +557,19 @@ export function collectChangedFileKindDiffs(section, mod) {
         expected: vector.expectedKind,
       });
     }
-    if (typeof mod.isTestChangedFile === 'function') {
-      const actualIsTest = mod.isTestChangedFile(vector.path);
-      if (actualIsTest !== vector.expectedIsTest) {
-        diffs.push({
-          id: `isTest:${vector.path}`,
-          actual: actualIsTest,
-          expected: vector.expectedIsTest,
-        });
-      }
+    if (actualIsTest !== vector.expectedIsTest) {
+      diffs.push({
+        id: `isTest:${vector.path}`,
+        actual: actualIsTest,
+        expected: vector.expectedIsTest,
+      });
     }
   }
-  if (typeof mod.summarizeChangedFiles === 'function') {
-    for (const summary of section.summarize) {
-      const actual = mod.summarizeChangedFiles(summary.files);
-      if (JSON.stringify(actual) !== JSON.stringify(summary.expected)) {
-        diffs.push({ id: `summarize:${summary.id}`, actual, expected: summary.expected });
-      }
+  for (const summary of section.summarize) {
+    const actual = mod.summarizeChangedFiles(summary.files);
+    if (tracker) tracker.consumed += 1;
+    if (JSON.stringify(actual) !== JSON.stringify(summary.expected)) {
+      diffs.push({ id: `summarize:${summary.id}`, actual, expected: summary.expected });
     }
   }
   return diffs;
@@ -579,10 +578,11 @@ export function collectChangedFileKindDiffs(section, mod) {
 /**
  * Compares Harmony's `ScheduledTasks.ts` (`reportedScheduledRunStatus`) against all golden vectors.
  */
-export function collectScheduledTaskDiffs(section, mod) {
+export function collectScheduledTaskDiffs(section, mod, tracker) {
   const diffs = [];
   for (const vector of section.reportedScheduledRunStatus) {
     const actual = mod.reportedScheduledRunStatus(vector.input);
+    if (tracker) tracker.consumed += 1;
     if (actual !== vector.expected) {
       diffs.push({ id: vector.id, actual, expected: vector.expected });
     }
@@ -591,10 +591,10 @@ export function collectScheduledTaskDiffs(section, mod) {
 }
 
 /**
- * Compares Harmony's `Awareness.ts` (`projectThreadAwareness`, `resolvePendingSubagentRequests`,
- * and optional `subagentUserWait` / `turnItemCanChangeUserWait`) against all golden vectors.
+ * Compares Harmony's `Awareness.ts` (`projectThreadAwareness`, `subagentUserWait`,
+ * and `turnItemCanChangeUserWait`) against all golden vectors with zero silent skips.
  */
-export function collectAgentAwarenessDiffs(section, mod) {
+export function collectAgentAwarenessDiffs(section, mod, tracker) {
   const diffs = [];
 
   for (const vector of section.projectThreadAwarenessV2) {
@@ -626,6 +626,7 @@ export function collectAgentAwarenessDiffs(section, mod) {
       thread,
       pendingSubagentRequest: sub,
     });
+    if (tracker) tracker.consumed += 1;
 
     if (vector.expected === null) {
       if (actual !== null) {
@@ -715,59 +716,23 @@ export function collectAgentAwarenessDiffs(section, mod) {
       ...vector.input,
     };
     const childThread = mod.awarenessThreadFromRaw(childRaw);
-
-    let actual = null;
-    if (typeof mod.subagentUserWait === 'function') {
-      actual = mod.subagentUserWait(childThread);
-    } else {
-      const parentRaw = {
-        id: 'parent-synth-1',
-        projectId: 'proj-synth',
-        title: 'Parent Thread',
-        status: 'running',
-        activityRunStatus: 'running',
-        latestRunId: 'run-parent-1',
-        latestRunCompletedAt: '',
-        latestRunStopRequested: false,
-        latestRunBackgroundWake: false,
-        settledOverride: null,
-        archivedAt: '',
-        deletedAt: '',
-        updatedAt: '2026-06-01T12:00:00.000Z',
-        snoozedAt: '',
-        snoozedUntil: '',
-        pendingGuestMessageCount: 0,
-        creationSource: 'web',
-        lineage: {
-          rootThreadId: 'parent-synth-1',
-          parentThreadId: null,
-          relationshipToParent: null,
-        },
-        pendingRuntimeRequest: null,
-        pendingBackgroundTasks: [],
-        modelSelection: { instanceId: 'codex', model: 'gpt-5.4' },
-      };
-      const parentThread = mod.awarenessThreadFromRaw(parentRaw);
-      const resolved = mod.resolvePendingSubagentRequests([parentThread, childThread]);
-      const entry = resolved.get('parent-synth-1') ?? null;
-      actual = entry ? { id: entry.requestId, waitsForInput: entry.waitsForInput } : null;
-    }
+    const actual = mod.subagentUserWait(childThread);
+    if (tracker) tracker.consumed += 1;
 
     if (JSON.stringify(actual) !== JSON.stringify(vector.expected)) {
       diffs.push({ id: `subagentUserWait:${vector.id}`, actual, expected: vector.expected });
     }
   }
 
-  if (typeof mod.turnItemCanChangeUserWait === 'function') {
-    for (const item of section.turnItemCanChangeUserWait) {
-      const actual = mod.turnItemCanChangeUserWait({ type: item.type });
-      if (actual !== item.expected) {
-        diffs.push({
-          id: `turnItemCanChangeUserWait:${item.type}`,
-          actual,
-          expected: item.expected,
-        });
-      }
+  for (const item of section.turnItemCanChangeUserWait) {
+    const actual = mod.turnItemCanChangeUserWait({ type: item.type });
+    if (tracker) tracker.consumed += 1;
+    if (actual !== item.expected) {
+      diffs.push({
+        id: `turnItemCanChangeUserWait:${item.type}`,
+        actual,
+        expected: item.expected,
+      });
     }
   }
 
@@ -779,11 +744,12 @@ export function collectAgentAwarenessDiffs(section, mod) {
  * `requiredScopesForServerSettingsPatch`, `requiredScopesForProjectMutation`)
  * against all golden rpcPermissions vectors.
  */
-export function collectRpcPermissionsDiffs(section, mod) {
+export function collectRpcPermissionsDiffs(section, mod, tracker) {
   const diffs = [];
 
   for (const vector of section.clientRpcRequiredScopes) {
     const actual = [...mod.clientRpcRequiredScopes(vector.method, vector.input)];
+    if (tracker) tracker.consumed += 1;
     if (JSON.stringify(actual) !== JSON.stringify(vector.expectedScopes)) {
       diffs.push({
         id: `clientRpc:${vector.id}`,
@@ -795,6 +761,7 @@ export function collectRpcPermissionsDiffs(section, mod) {
 
   for (const vector of section.requiredScopesForServerSettingsPatch) {
     const actual = [...mod.requiredScopesForServerSettingsPatch(vector.patch)];
+    if (tracker) tracker.consumed += 1;
     if (JSON.stringify(actual) !== JSON.stringify(vector.expectedScopes)) {
       diffs.push({
         id: `settingsPatch:${vector.id}`,
@@ -806,6 +773,7 @@ export function collectRpcPermissionsDiffs(section, mod) {
 
   for (const vector of section.requiredScopesForProjectMutation) {
     const actual = [...mod.requiredScopesForProjectMutation(vector.mutation)];
+    if (tracker) tracker.consumed += 1;
     if (JSON.stringify(actual) !== JSON.stringify(vector.expectedScopes)) {
       diffs.push({
         id: `projectMutation:${vector.id}`,
@@ -850,8 +818,10 @@ function handleMissingExport(t, label, detail) {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Harmony Parity Tests (conditional until STRICT_HARMONY_PARITY is flipped)
+// 4. Harmony Parity Tests (strict zero-skip coverage tracking)
 // ---------------------------------------------------------------------------
+const consumedBySection = {};
+
 test('Harmony parity: canonicalDigest (CanonicalDigest.ts / Settings.ts / Wire.ts)', async (t) => {
   const found = await findHarmonyModuleWithExport(
     ['CanonicalDigest.ts', 'ServerConfig.ts', 'Capabilities.ts', 'Settings.ts', 'Wire.ts', 'Core.ts'],
@@ -862,22 +832,47 @@ test('Harmony parity: canonicalDigest (CanonicalDigest.ts / Settings.ts / Wire.t
     return;
   }
   const vectors = phase1.sections.canonicalDigest;
-  const diffs = collectCanonicalDigestDiffs(vectors, found.module, phase1.undefinedSentinel);
-  finalizeParityCheck(t, `canonicalDigest (${found.fileName})`, diffs, vectors.length);
+  const tracker = { consumed: 0 };
+  const diffs = collectCanonicalDigestDiffs(vectors, found.module, phase1.undefinedSentinel, tracker);
+  consumedBySection.canonicalDigest = tracker.consumed;
+  if (STRICT_HARMONY_PARITY) {
+    assert.equal(tracker.consumed, phase1.countsBySection.canonicalDigest);
+  }
+  finalizeParityCheck(t, `canonicalDigest (${found.fileName})`, diffs, tracker.consumed);
 });
 
 test('Harmony parity: changedFileKind (R5.ts)', async (t) => {
   const loaded = await tryLoadHarmonyModule('R5.ts');
-  if (loaded.status !== 'loaded' || typeof loaded.module.classifyChangedFile !== 'function') {
-    handleMissingExport(t, 'changedFileKind', 'R5.ts classifyChangedFile not loadable');
+  if (
+    loaded.status !== 'loaded' ||
+    typeof loaded.module.classifyChangedFile !== 'function' ||
+    typeof loaded.module.isTestChangedFile !== 'function' ||
+    typeof loaded.module.summarizeChangedFiles !== 'function'
+  ) {
+    handleMissingExport(
+      t,
+      'changedFileKind',
+      'R5.ts classifyChangedFile / isTestChangedFile / summarizeChangedFiles exports missing',
+    );
     return;
   }
   const section = phase1.sections.changedFileKind;
-  const diffs = collectChangedFileKindDiffs(section, loaded.module);
-  const total =
-    section.classify.length +
-    (typeof loaded.module.summarizeChangedFiles === 'function' ? section.summarize.length : 0);
-  finalizeParityCheck(t, 'changedFileKind (R5.ts)', diffs, total);
+  // Direct R5.summarizeChangedFiles verification (empty + all golden summary vectors)
+  assert.deepEqual(loaded.module.summarizeChangedFiles([]), {
+    code: { additions: 0, deletions: 0 },
+    tests: { additions: 0, deletions: 0 },
+    mocks: { additions: 0, deletions: 0 },
+    generated: { additions: 0, deletions: 0 },
+    docs: { additions: 0, deletions: 0 },
+  });
+  const tracker = { consumed: 0 };
+  const diffs = collectChangedFileKindDiffs(section, loaded.module, tracker);
+  consumedBySection.changedFileKind = tracker.consumed;
+  if (STRICT_HARMONY_PARITY) {
+    assert.equal(tracker.consumed, section.classify.length + section.summarize.length);
+    assert.equal(tracker.consumed, phase1.countsBySection.changedFileKind);
+  }
+  finalizeParityCheck(t, 'changedFileKind (R5.ts)', diffs, tracker.consumed);
 });
 
 test('Harmony parity: scheduledTask (ScheduledTasks.ts)', async (t) => {
@@ -894,13 +889,13 @@ test('Harmony parity: scheduledTask (ScheduledTasks.ts)', async (t) => {
     return;
   }
   const section = phase1.sections.scheduledTask;
-  const diffs = collectScheduledTaskDiffs(section, loaded.module);
-  finalizeParityCheck(
-    t,
-    'scheduledTask (ScheduledTasks.ts)',
-    diffs,
-    section.reportedScheduledRunStatus.length,
-  );
+  const tracker = { consumed: 0 };
+  const diffs = collectScheduledTaskDiffs(section, loaded.module, tracker);
+  consumedBySection.scheduledTask = tracker.consumed;
+  if (STRICT_HARMONY_PARITY) {
+    assert.equal(tracker.consumed, phase1.countsBySection.scheduledTask);
+  }
+  finalizeParityCheck(t, 'scheduledTask (ScheduledTasks.ts)', diffs, tracker.consumed);
 });
 
 test('Harmony parity: agentAwareness (Awareness.ts)', async (t) => {
@@ -908,20 +903,31 @@ test('Harmony parity: agentAwareness (Awareness.ts)', async (t) => {
   if (
     loaded.status !== 'loaded' ||
     typeof loaded.module.projectThreadAwareness !== 'function' ||
-    typeof loaded.module.awarenessThreadFromRaw !== 'function'
+    typeof loaded.module.awarenessThreadFromRaw !== 'function' ||
+    typeof loaded.module.subagentUserWait !== 'function' ||
+    typeof loaded.module.turnItemCanChangeUserWait !== 'function'
   ) {
-    handleMissingExport(t, 'agentAwareness', 'Awareness.ts exports not loadable');
+    handleMissingExport(
+      t,
+      'agentAwareness',
+      'Awareness.ts projectThreadAwareness / awarenessThreadFromRaw / subagentUserWait / turnItemCanChangeUserWait exports missing',
+    );
     return;
   }
   const section = phase1.sections.agentAwareness;
-  const diffs = collectAgentAwarenessDiffs(section, loaded.module);
-  const total =
-    section.projectThreadAwarenessV2.length +
-    section.subagentUserWait.length +
-    (typeof loaded.module.turnItemCanChangeUserWait === 'function'
-      ? section.turnItemCanChangeUserWait.length
-      : 0);
-  finalizeParityCheck(t, 'agentAwareness (Awareness.ts)', diffs, total);
+  const tracker = { consumed: 0 };
+  const diffs = collectAgentAwarenessDiffs(section, loaded.module, tracker);
+  consumedBySection.agentAwareness = tracker.consumed;
+  if (STRICT_HARMONY_PARITY) {
+    assert.equal(
+      tracker.consumed,
+      section.projectThreadAwarenessV2.length +
+        section.subagentUserWait.length +
+        section.turnItemCanChangeUserWait.length,
+    );
+    assert.equal(tracker.consumed, phase1.countsBySection.agentAwareness);
+  }
+  finalizeParityCheck(t, 'agentAwareness (Awareness.ts)', diffs, tracker.consumed);
 });
 
 test('Harmony parity: rpcPermissions (RpcPermissions.ts)', async (t) => {
@@ -942,10 +948,28 @@ test('Harmony parity: rpcPermissions (RpcPermissions.ts)', async (t) => {
     return;
   }
   const section = phase1.sections.rpcPermissions;
-  const diffs = collectRpcPermissionsDiffs(section, found.module);
-  const total =
-    section.clientRpcRequiredScopes.length +
-    section.requiredScopesForServerSettingsPatch.length +
-    section.requiredScopesForProjectMutation.length;
-  finalizeParityCheck(t, `rpcPermissions (${found.fileName})`, diffs, total);
+  const tracker = { consumed: 0 };
+  const diffs = collectRpcPermissionsDiffs(section, found.module, tracker);
+  consumedBySection.rpcPermissions = tracker.consumed;
+  if (STRICT_HARMONY_PARITY) {
+    assert.equal(tracker.consumed, phase1.countsBySection.rpcPermissions);
+  }
+  finalizeParityCheck(t, `rpcPermissions (${found.fileName})`, diffs, tracker.consumed);
+});
+
+test('Harmony parity: strict zero-skip vector coverage equals manifest.totalVectorCount', (t) => {
+  if (!STRICT_HARMONY_PARITY) {
+    t.skip('non-strict mode (HARMONY_GOLDEN_STRICT=0)');
+    return;
+  }
+  for (const [sectionName, expectedCount] of Object.entries(phase1.countsBySection)) {
+    assert.equal(
+      consumedBySection[sectionName],
+      expectedCount,
+      `section ${sectionName} consumed ${consumedBySection[sectionName]} !== expected ${expectedCount}`,
+    );
+  }
+  const totalConsumed = Object.values(consumedBySection).reduce((acc, count) => acc + count, 0);
+  assert.equal(totalConsumed, manifest.totalVectorCount);
+  assert.equal(totalConsumed, 192);
 });

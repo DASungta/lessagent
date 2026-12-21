@@ -111,7 +111,7 @@ import { actionInput, applyVcsStatus, commentInput, emptyVcs, firstPullRequestCu
   vcsWatchInput } from '../protocol/R5';
 import { applyAuthAccessEvent, AuthAccess, CloudSessionExpiredError, ConnectApprovalPendingError } from '../protocol/Cloud';
 import { capability, MAX_ENTITY_ID_LENGTH, objectBool, objectText, offeredProvidersFrom, ProjectView, sessionAllows,
-  snoozeSettingsFrom, SnoozePresetSetting } from '../protocol/Projects';
+  snoozeSettingsFrom, SnoozePresetSetting, threadComposerReadOnlyReason, threadView, ThreadView } from '../protocol/Projects';
 import {
   parseTaskFolder,
   parseTaskFolderResult,
@@ -216,6 +216,16 @@ class ServerConfigUpdateError extends Error {
 class PreSendMutationError extends Error {
   constructor(message: string) {
     super(message);
+  }
+}
+
+export type QueueEditOutcomeKind = 'not_sent' | 'rejected' | 'unknown';
+
+export class QueueEditOutcomeError extends Error {
+  readonly outcome: QueueEditOutcomeKind;
+  constructor(outcome: QueueEditOutcomeKind, message: string) {
+    super(message);
+    this.outcome = outcome;
   }
 }
 
@@ -555,7 +565,6 @@ export class T3Client implements VoiceHttpClient {
   addProjectBaseDirectory: string = '';
   ghqCloneLayout: boolean = false;
   workflowsEnabled: boolean = false;
-  configDigestBaselineValid: boolean = false;
   snoozePresets: SnoozePresetSetting[] = snoozeSettingsFrom(undefined);
   offeredSourceControlProviders: Record<string, boolean> = {};
   sessionAccess: Object | undefined = undefined;
@@ -828,8 +837,14 @@ export class T3Client implements VoiceHttpClient {
   private isUnsupportedRpcMethodError(reason: Object | undefined, message: string): boolean {
     const parts: string[] = [message.toLowerCase()];
     if (reason instanceof RpcFailure) {
-      const tag = (reason.errorTag || '').toLowerCase();
-      if (tag.includes('notfound') || tag.includes('unimplemented') || tag.includes('unsupported') || tag.includes('methodnotfound')) {
+      const tag = (reason.errorTag || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (
+        tag === 'methodnotfound' ||
+        tag === 'unknownmethod' ||
+        tag === 'unimplemented' ||
+        tag === 'unsupportedmethod' ||
+        tag === 'rpcunsupportedmethod'
+      ) {
         return true;
       }
       if (reason.errorMessage) parts.push(reason.errorMessage.toLowerCase());
@@ -837,8 +852,8 @@ export class T3Client implements VoiceHttpClient {
     }
     const combined = parts.join(' ');
     return combined.includes('unknown method') || combined.includes('not implemented') ||
-      combined.includes('not found') || combined.includes('unsupported method') ||
-      combined.includes('method not found') || combined.includes('no handler');
+      combined.includes('unsupported method') || combined.includes('method not found') ||
+      combined.includes('no handler');
   }
   async publishRepository(payload: Object): Promise<Object> {
     this.requireRpcPermission('sourceControl.publishRepository', payload, '此连接没有发布仓库的权限');
@@ -1644,7 +1659,10 @@ export class T3Client implements VoiceHttpClient {
       if (sent && error instanceof RpcFailure && error.known && this.recovery &&
         (method === 'orchestration.launchThread' ||
           (method === 'secrets.answerRequest' && this.recovery.pendingId === id &&
-            error.errorReason !== 'record_failed'))) {
+            error.errorReason !== 'record_failed') ||
+          (method === 'orchestration.dispatchCommand' &&
+            record(payload).type === 'queued-run.edit' &&
+            this.recovery.pendingId === id))) {
         const rejected = this.recovery;
         this.recovery = { base: rejected.base, environmentId: rejected.environmentId, threadId: rejected.threadId, pendingId: '', pendingKind: '' };
         try { await this.saveRecovery(); } catch (_) { this.recovery = rejected; }
@@ -2228,7 +2246,6 @@ export class T3Client implements VoiceHttpClient {
             ? record(refreshed.settings) : undefined;
           this.workflowsEnabled = settingsObj !== undefined && settingsObj.workflowsEnabled === true;
           this.config = refreshed;
-          this.configDigestBaselineValid = false;
         }
         this.emitUpdate();
       }
@@ -2451,9 +2468,33 @@ export class T3Client implements VoiceHttpClient {
     const value = record(await this.rpcRequest('orchestration.getTurnItem', payload, 15000, false));
     return value.item === undefined || value.item === null ? undefined : record(value.item);
   }
+  threadReadOnlyReason(threadId: string = ''): string {
+    const tid = threadId.trim() || (this.thread ? this.thread.threadId : '');
+    if (!tid) return '';
+    const shellActive = this.shell.threads.find((item: ThreadView) => item.id === tid);
+    if (shellActive) {
+      const reason = threadComposerReadOnlyReason(shellActive);
+      if (reason) return reason;
+    }
+    const shellArchived = this.shell.archived.find((item: ThreadView) => item.id === tid);
+    if (shellArchived) {
+      const reason = threadComposerReadOnlyReason(shellArchived);
+      if (reason) return reason;
+    }
+    if (this.thread && this.thread.threadId === tid && Object.keys(this.thread.details).length > 0) {
+      try {
+        const detailView = threadView(this.thread.details);
+        const reason = threadComposerReadOnlyReason(detailView);
+        if (reason) return reason;
+      } catch (_) {}
+    }
+    return '';
+  }
   async sendToSideThread(threadId: string, prompt: string): Promise<void> {
     const tid = threadId.trim();
     if (!tid || !prompt.trim()) throw new Error('请输入指令');
+    const readOnly = this.threadReadOnlyReason(tid);
+    if (readOnly) throw new PreSendMutationError(readOnly);
     const rpc = this.requireRpc();
     const commandId = util.generateRandomUUID();
     const messageId = util.generateRandomUUID();
@@ -3125,7 +3166,6 @@ export class T3Client implements VoiceHttpClient {
     this.ghqCloneLayout = objectBool(this.serverSettings, 'ghqCloneLayout');
     this.workflowsEnabled = this.serverSettings.workflowsEnabled === true;
     this.config = nextConfig;
-    this.configDigestBaselineValid = nextConfig.environment !== undefined && nextConfig.environment !== null;
     this.snoozePresets = snoozeSettingsFrom(this.serverSettings.snoozePresets);
     this.offeredSourceControlProviders = offeredProvidersFrom(this.serverSettings.offeredSourceControlProviders);
     this.captureDirectAddresses(nextConfig);
@@ -3274,7 +3314,6 @@ export class T3Client implements VoiceHttpClient {
     this.addProjectBaseDirectory = '';
     this.ghqCloneLayout = false;
     this.workflowsEnabled = false;
-    this.configDigestBaselineValid = false;
     this.snoozePresets = snoozeSettingsFrom(undefined);
     this.offeredSourceControlProviders = {};
     this.sessionAccess = undefined;
@@ -3429,27 +3468,46 @@ export class T3Client implements VoiceHttpClient {
     prompt: string = '',
     modelSelection?: ModelSelection
   ): Promise<void> {
-    if (!this.thread || this.thread.cursor < 0) throw new Error('请先同步会话');
+    if (!this.thread || this.thread.cursor < 0) {
+      if (action === 'edit') throw new QueueEditOutcomeError('not_sent', '请先同步会话');
+      throw new Error('请先同步会话');
+    }
+    const threadId = this.thread.threadId;
+    const readOnly = this.threadReadOnlyReason(threadId);
+    if (readOnly) {
+      if (action === 'edit') throw new QueueEditOutcomeError('not_sent', readOnly);
+      throw new PreSendMutationError(readOnly);
+    }
     if (action === 'start' && this.thread.runs.some((run: Record<string, Object>) =>
       ['preparing', 'starting', 'running', 'waiting'].includes(String(run.status)))) {
       throw new Error('运行中不能立即开始排队消息，请使用立即引导或等待结束');
     }
     if (action !== 'resume' && !this.thread.runs.some((run: Record<string, Object>) => run.id === runId && run.status === 'queued')) {
+      if (action === 'edit') throw new QueueEditOutcomeError('not_sent', '队列任务状态已变化，请同步后再操作');
       throw new Error('队列任务状态已变化，请同步后再操作');
     }
-    const threadId = this.thread.threadId;
     const id = util.generateRandomUUID();
-    const resend = action === 'start' || action === 'resume' || action === 'edit';
+    // P0-11: Never auto-resend queued-run.edit after socket loss / unknown outcome.
+    const resend = action === 'start' || action === 'resume';
     const command = queueCommand(id, threadId, action, runId, beforeRunId, prompt, modelSelection);
     let result: Record<string, Object> = {};
     try {
       result = await this.mutate('orchestration.dispatchCommand', command, id, 'response', false, resend);
     } catch (error) {
-      if (action === 'edit' && modelSelection !== undefined && error instanceof RpcFailure && error.known) {
-        const lower = ((error.errorMessage || '') + ' ' + (error.message || '')).toLowerCase();
-        if (lower.includes('modelselection') || lower.includes('unexpected') || lower.includes('schema') || lower.includes('decode') || lower.includes('invalid')) {
-          throw new Error('当前服务端版本不支持修改排队消息的模型或选项，仅支持编辑文本');
+      if (action === 'edit') {
+        if (error instanceof PreSendMutationError) {
+          throw new QueueEditOutcomeError('not_sent', error.message || '未发送请求，请重新操作');
         }
+        if (error instanceof RpcFailure && error.known) {
+          if (modelSelection !== undefined) {
+            const lower = ((error.errorMessage || '') + ' ' + (error.message || '')).toLowerCase();
+            if (lower.includes('modelselection') || lower.includes('unexpected') || lower.includes('schema') || lower.includes('decode') || lower.includes('invalid')) {
+              throw new QueueEditOutcomeError('rejected', '当前服务端版本不支持修改排队消息的模型或选项，仅支持编辑文本');
+            }
+          }
+          throw new QueueEditOutcomeError('rejected', error.message || '服务端拒绝了排队编辑');
+        }
+        throw new QueueEditOutcomeError('unknown', '操作结果未确认，请先刷新队列核对，不会自动重试');
       }
       throw error as Error;
     }
@@ -3670,6 +3728,8 @@ export class T3Client implements VoiceHttpClient {
     const rpc = this.requireRpc();
     if (!this.thread || this.thread.cursor < 0) throw new Error('请先同步会话');
     const threadId = this.thread.threadId;
+    const readOnly = this.threadReadOnlyReason(threadId);
+    if (readOnly) throw new PreSendMutationError(readOnly);
     const messageId = util.generateRandomUUID();
     const composed = composeMessageWithContexts(prompt, context);
     const command = record(sendMessage(util.generateRandomUUID(), threadId, messageId, composed.text));
@@ -3696,6 +3756,8 @@ export class T3Client implements VoiceHttpClient {
     if (!threadId || !threadId.trim() || this.thread.threadId !== threadId) {
       throw new Error('目标会话已变化，未发送应用消息');
     }
+    const readOnly = this.threadReadOnlyReason(threadId);
+    if (readOnly) throw new PreSendMutationError(readOnly);
     if (!['auto', 'start', 'queue', 'steer'].includes(delivery)) throw new Error('无效发送方式');
     const body = prompt.trim();
     if (!body) throw new Error('请输入指令');
@@ -4962,6 +5024,8 @@ export class T3Client implements VoiceHttpClient {
   }
   async promoteQueued(runId: string): Promise<void> {
     if (!this.thread) throw new Error('请先选择会话');
+    const readOnly = this.threadReadOnlyReason(this.thread.threadId);
+    if (readOnly) throw new PreSendMutationError(readOnly);
     const target = this.thread.runs.find((run: Record<string, Object>) =>
       ['preparing', 'starting', 'running', 'waiting'].includes(String(run.status)));
     if (!target) throw new Error('当前没有可引导的运行');
@@ -5197,14 +5261,21 @@ export class T3Client implements VoiceHttpClient {
     name: string,
     mimeType: string,
     onChunk: (chunk: ArrayBuffer) => void,
-    maxBytes: number = ATTACHMENT_STREAM_MAX_BYTES
+    maxBytes: number = ATTACHMENT_STREAM_MAX_BYTES,
+    expectedSizeBytes: number = 0
   ): Promise<number> {
     const cap = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.min(maxBytes, ATTACHMENT_STREAM_MAX_BYTES) : ATTACHMENT_STREAM_MAX_BYTES;
+    const expectedSize = Number.isFinite(expectedSizeBytes) && expectedSizeBytes > 0 ? Math.floor(expectedSizeBytes) : 0;
+    if (expectedSize > cap) {
+      throw new Error('附件大小超过流式下载上限');
+    }
     const url = await this.attachmentUrl(id, name, mimeType, false);
     const rpc = this.rpc;
     const generation = this.generation;
     const request = http.createHttp();
     let totalBytes = 0;
+    let contentLength: number | undefined = undefined;
+    let encodedTransfer = false;
     const streamErrors: Error[] = [];
     const failStream = (err: Error): void => {
       if (streamErrors.length === 0) streamErrors.push(err);
@@ -5213,9 +5284,32 @@ export class T3Client implements VoiceHttpClient {
     try {
       request.on('headersReceive', (header: Object) => {
         if (streamErrors.length > 0) return;
+        const headerRow = header && typeof header === 'object' && !Array.isArray(header)
+          ? header as Record<string, Object>
+          : undefined;
+        if (headerRow) {
+          const keys = Object.keys(headerRow);
+          for (let i = 0; i < keys.length; i += 1) {
+            const lower = keys[i].toLowerCase();
+            const rawVal = headerRow[keys[i]];
+            if (lower === ':status' || lower === 'status' || lower === 'statuscode') {
+              const statusNum = Number(String(rawVal || '').trim());
+              if (Number.isInteger(statusNum) && statusNum >= 100 && statusNum !== 200) {
+                failStream(new Error('附件流式下载失败（' + statusNum + '）'));
+                return;
+              }
+            } else if (lower === 'content-encoding') {
+              const enc = String(rawVal || '').trim().toLowerCase();
+              if (enc && enc !== 'identity') encodedTransfer = true;
+            }
+          }
+        }
         const length = parseContentLengthHeader(header);
-        if (length !== undefined && length > cap) {
-          failStream(new Error('附件大小超过流式下载上限'));
+        if (length !== undefined) {
+          contentLength = length;
+          if (length > cap) {
+            failStream(new Error('附件大小超过流式下载上限'));
+          }
         }
       });
       request.on('dataReceive', (chunk: ArrayBuffer) => {
@@ -5229,6 +5323,10 @@ export class T3Client implements VoiceHttpClient {
           failStream(new Error('附件累计字节超过流式下载上限'));
           return;
         }
+        if (contentLength !== undefined && totalBytes + chunk.byteLength > contentLength) {
+          failStream(new Error('附件流式下载字节数超出声明长度'));
+          return;
+        }
         try {
           onChunk(chunk);
           totalBytes += chunk.byteLength;
@@ -5236,8 +5334,11 @@ export class T3Client implements VoiceHttpClient {
           failStream(err instanceof Error ? err : new Error(String(err || '写入流失败')));
         }
       });
+      const streamHeaders: Record<string, string> = {};
+      streamHeaders['Accept-Encoding'] = 'identity';
       const options: http.HttpRequestOptions = withDirectProxyPolicy(url, {
         method: http.RequestMethod.GET,
+        header: streamHeaders,
         usingCache: false,
         maxRedirects: 0,
         connectTimeout: 10000,
@@ -5250,6 +5351,15 @@ export class T3Client implements VoiceHttpClient {
         throw new Error('连接已变更，流式下载已中止');
       }
       if (code !== 200) throw new Error('附件流式下载失败（' + code + '）');
+      if (contentLength !== undefined && totalBytes !== contentLength) {
+        throw new Error('附件流式下载不完整，请重试');
+      }
+      if (expectedSize > 0 && !encodedTransfer && totalBytes !== expectedSize) {
+        throw new Error('附件流式下载字节数与声明不一致，请重试');
+      }
+      if (totalBytes <= 0 && (expectedSize > 0 || (contentLength !== undefined && contentLength > 0))) {
+        throw new Error('附件流式下载为空，请重试');
+      }
       return totalBytes;
     } catch (reason) {
       if (streamErrors.length > 0) throw streamErrors[0];

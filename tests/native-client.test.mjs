@@ -4160,11 +4160,21 @@ test('6B-6: providerRuntimeModeLimits, stop unconfirmed auto-queue, queued-run.e
     assert.equal(branchCalls[0].refKind, 'local');
     assert.equal(branchCalls[0].cursor, 100);
 
-    // #41814: queued-run.edit reconnect replays with identical commandId and modelSelection
+    // P0-11 / H1: queued-run.edit NEVER auto-resends on socket loss; reports unknown outcome instead
     const sel = { instanceId: 'codex', model: 'gpt-6.2', options: [{ id: 'reasoningEffort', value: 'high' }] };
+    await assert.rejects(
+      () => s.client.queue('edit', 'run-queued', null, 'updated prompt', sel),
+      (err) => err?.outcome === 'unknown' && /结果未确认|不会自动重试/.test(err?.message || '')
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(editFrames.length, 1, 'queued-run.edit must NEVER auto-resend after socket loss');
+    // Reconnect and reconcile before testing subsequent server compatibility responses
+    await s.client.connect('https://test', 'synthetic');
+    await s.client.watch('thread-6b');
+    await new Promise(setImmediate);
+    if (s.client.recovery) s.client.recovery.pendingId = '';
     await s.client.queue('edit', 'run-queued', null, 'updated prompt', sel);
-    assert.equal(editFrames.length, 2, 'edit must replay once across reconnect');
-    assert.equal(editFrames[0].commandId, editFrames[1].commandId, 'replayed edit must reuse exact commandId');
+    assert.equal(editFrames.length, 2);
     assert.deepEqual(editFrames[1].modelSelection, sel);
 
     // #41814 Finding #3: pre-#41814 server silently drops modelSelection while returning Success({ sequence })

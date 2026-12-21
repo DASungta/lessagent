@@ -100,10 +100,36 @@ export interface UsageAccessRequest {
   reads: string;
 }
 
+export const USAGE_ACCESS_CONFLICT_MESSAGE: string =
+  '该 Provider 实例配置或授权状态已变更，请刷新后重新确认';
+
+export interface UsageAccessPromptConfigSnapshot {
+  driver: string;
+  displayName?: string;
+  label?: string;
+  command?: string;
+  baseUrl?: string;
+  expectedUsageAccess?: ProviderUsageAccess | null;
+  configFingerprint?: string;
+}
+
+export interface UsageAccessWritePreflight {
+  expectedDriver?: string;
+  expectedUsageAccess?: ProviderUsageAccess | null;
+  expectedDisplayName?: string;
+  expectedLabel?: string;
+  expectedCommand?: string;
+  expectedBaseUrl?: string;
+  expectedConfigFingerprint?: string;
+  liveProvider?: Object;
+  requireProviderPresent?: boolean;
+}
+
 export interface UsageAccessDecision {
   instanceId: string;
   driver: string;
   access: ProviderUsageAccess;
+  expected?: UsageAccessPromptConfigSnapshot;
 }
 
 export interface UsageSummaryView {
@@ -541,6 +567,136 @@ function parseUsageAccessRequest(raw: Object): UsageAccessRequest {
   return { instanceId, driver, provider, paths, reads };
 }
 
+function canonicalizeUsageConfigValue(value: Object | undefined): string {
+  if (value === undefined) return 'undefined';
+  if (value === null) return 'null';
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    const items = value as Object[];
+    const parts: string[] = [];
+    for (let i = 0; i < items.length; i += 1) {
+      parts.push(canonicalizeUsageConfigValue(items[i]));
+    }
+    return '[' + parts.join(',') + ']';
+  }
+  if (typeof value === 'object') {
+    const obj = value as Record<string, Object>;
+    const keys = Object.keys(obj).sort();
+    const parts: string[] = [];
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      if (obj[k] !== undefined) {
+        parts.push(JSON.stringify(k) + ':' + canonicalizeUsageConfigValue(obj[k]));
+      }
+    }
+    return '{' + parts.join(',') + '}';
+  }
+  return String(value);
+}
+
+function firstNonEmptyString(values: Array<Object | undefined>): string {
+  for (let i = 0; i < values.length; i += 1) {
+    const entry = values[i];
+    if (typeof entry === 'string' && entry.trim().length > 0) {
+      return entry.trim();
+    }
+  }
+  return '';
+}
+
+function findProviderEntry(
+  config: Record<string, Object> | undefined,
+  instanceId: string,
+): Record<string, Object> | undefined {
+  if (config === undefined || !Array.isArray(config.providers)) return undefined;
+  const list = config.providers as Object[];
+  for (let i = 0; i < list.length; i += 1) {
+    const row = optionalRecord(list[i]);
+    if (row !== undefined && row.instanceId === instanceId) {
+      return row;
+    }
+  }
+  return undefined;
+}
+
+function extractUsageAccessInstanceSnapshot(
+  liveProvider: Record<string, Object> | undefined,
+  existingInstance: Record<string, Object> | undefined,
+  fallbackDriver: string,
+): UsageAccessPromptConfigSnapshot {
+  const existingConfig = existingInstance !== undefined ? optionalRecord(existingInstance.config) : undefined;
+  const existingEnv = existingInstance !== undefined ? optionalRecord(existingInstance.env) : undefined;
+  const driver = firstNonEmptyString([
+    existingInstance !== undefined ? existingInstance.driver : undefined,
+    liveProvider !== undefined ? liveProvider.driver : undefined,
+    fallbackDriver,
+  ]);
+  const displayName = firstNonEmptyString([
+    existingInstance !== undefined ? existingInstance.displayName : undefined,
+    liveProvider !== undefined ? liveProvider.displayName : undefined,
+  ]);
+  const label = firstNonEmptyString([
+    existingInstance !== undefined ? existingInstance.label : undefined,
+    liveProvider !== undefined ? liveProvider.label : undefined,
+  ]);
+  const command = firstNonEmptyString([
+    existingInstance !== undefined ? existingInstance.command : undefined,
+    existingInstance !== undefined ? existingInstance.binaryPath : undefined,
+    existingConfig !== undefined ? existingConfig.command : undefined,
+    existingConfig !== undefined ? existingConfig.binaryPath : undefined,
+    liveProvider !== undefined ? liveProvider.command : undefined,
+    liveProvider !== undefined ? liveProvider.binaryPath : undefined,
+  ]);
+  const baseUrl = firstNonEmptyString([
+    existingInstance !== undefined ? existingInstance.baseUrl : undefined,
+    existingInstance !== undefined ? existingInstance.apiBaseUrl : undefined,
+    existingConfig !== undefined ? existingConfig.baseUrl : undefined,
+    existingConfig !== undefined ? existingConfig.apiBaseUrl : undefined,
+    existingEnv !== undefined ? existingEnv.ANTHROPIC_BASE_URL : undefined,
+    existingEnv !== undefined ? existingEnv.OPENAI_BASE_URL : undefined,
+    existingEnv !== undefined ? existingEnv.BASE_URL : undefined,
+    liveProvider !== undefined ? liveProvider.baseUrl : undefined,
+  ]);
+  const rawAccess = existingInstance !== undefined ? existingInstance.usageAccess : undefined;
+  const expectedUsageAccess: ProviderUsageAccess | null =
+    rawAccess === 'allowed' ? 'allowed' : (rawAccess === 'denied' ? 'denied' : null);
+
+  const fingerprintParts: string[] = [
+    'driver=' + JSON.stringify(driver),
+    'displayName=' + JSON.stringify(displayName),
+    'label=' + JSON.stringify(label),
+    'command=' + JSON.stringify(command),
+    'baseUrl=' + JSON.stringify(baseUrl),
+    'config=' + canonicalizeUsageConfigValue(existingConfig),
+    'env=' + canonicalizeUsageConfigValue(existingEnv),
+    'environment=' + canonicalizeUsageConfigValue(existingInstance !== undefined ? existingInstance.environment : undefined),
+  ];
+
+  return {
+    driver,
+    displayName,
+    label,
+    command,
+    baseUrl,
+    expectedUsageAccess,
+    configFingerprint: fingerprintParts.join(';'),
+  };
+}
+
+export function captureUsageAccessSnapshot(
+  config: Record<string, Object> | undefined,
+  instanceId: string,
+  fallbackDriver: string,
+): UsageAccessPromptConfigSnapshot {
+  const settings = config !== undefined ? optionalRecord(config.settings) : undefined;
+  const providerInstances = settings !== undefined ? optionalRecord(settings.providerInstances) : undefined;
+  const existingInstance = providerInstances !== undefined ? optionalRecord(providerInstances[instanceId]) : undefined;
+  const liveProvider = findProviderEntry(config, instanceId);
+  return extractUsageAccessInstanceSnapshot(liveProvider, existingInstance, fallbackDriver);
+}
+
 export function unansweredUsageAccessRequests(
   canAnswer: boolean,
   summary: UsageSummaryView | undefined,
@@ -553,20 +709,28 @@ export function unansweredUsageAccessRequests(
   if (settings === undefined) return [];
   const providerInstances = optionalRecord(settings.providerInstances);
   const providers = Array.isArray(config.providers) ? (config.providers as Object[]) : [];
-  const enabledIds: Set<string> = new Set();
+  const enabledProviders: Map<string, Record<string, Object>> = new Map();
   for (let i = 0; i < providers.length; i += 1) {
     const p = optionalRecord(providers[i]);
     if (p !== undefined && typeof p.instanceId === 'string' && p.enabled === true) {
-      enabledIds.add(p.instanceId);
+      enabledProviders.set(p.instanceId, p);
     }
   }
   const result: UsageAccessRequest[] = [];
   for (let i = 0; i < rawRequests.length; i += 1) {
     const req = rawRequests[i];
-    if (!enabledIds.has(req.instanceId)) continue;
+    const liveProvider = enabledProviders.get(req.instanceId);
+    if (liveProvider === undefined) continue;
+    const providerDriver = optionalText(liveProvider.driver).trim();
+    if (providerDriver && providerDriver !== req.driver) continue;
     const existing = providerInstances !== undefined ? optionalRecord(providerInstances[req.instanceId]) : undefined;
-    if (existing !== undefined && existing.usageAccess !== undefined && existing.usageAccess !== null) {
-      continue;
+    if (existing !== undefined) {
+      if (existing.enabled === false) continue;
+      const existingDriver = optionalText(existing.driver).trim();
+      if (existingDriver && existingDriver !== req.driver) continue;
+      if (existing.usageAccess !== undefined && existing.usageAccess !== null) {
+        continue;
+      }
     }
     result.push(req);
   }
@@ -577,12 +741,73 @@ export function withProviderUsageAccess(
   existingInstance: Object | undefined,
   driver: string,
   access: ProviderUsageAccess,
+  preflight?: UsageAccessWritePreflight,
 ): Record<string, Object> {
   const cleanDriver = typeof driver === 'string' ? driver.trim() : '';
   if (!cleanDriver) throw new Error('Provider 驱动类型无效');
   if (access !== 'allowed' && access !== 'denied') throw new Error('用量授权选项无效');
-  const next: Record<string, Object> = {};
+
   const existing = optionalRecord(existingInstance);
+  const liveProvider = preflight !== undefined ? optionalRecord(preflight.liveProvider) : undefined;
+
+  if (preflight !== undefined && preflight.requireProviderPresent === true && liveProvider === undefined) {
+    throw new Error(USAGE_ACCESS_CONFLICT_MESSAGE);
+  }
+  if (preflight !== undefined && preflight.expectedDriver !== undefined && preflight.expectedDriver.trim() !== cleanDriver) {
+    throw new Error(USAGE_ACCESS_CONFLICT_MESSAGE);
+  }
+  if (liveProvider !== undefined) {
+    if (liveProvider.enabled !== true) {
+      throw new Error(USAGE_ACCESS_CONFLICT_MESSAGE);
+    }
+    const providerDriver = optionalText(liveProvider.driver).trim();
+    if (providerDriver && providerDriver !== cleanDriver) {
+      throw new Error(USAGE_ACCESS_CONFLICT_MESSAGE);
+    }
+  }
+  if (existing !== undefined) {
+    if (existing.enabled === false) {
+      throw new Error(USAGE_ACCESS_CONFLICT_MESSAGE);
+    }
+    const existingDriver = optionalText(existing.driver).trim();
+    if (existingDriver && existingDriver !== cleanDriver) {
+      throw new Error(USAGE_ACCESS_CONFLICT_MESSAGE);
+    }
+  }
+
+  const rawCurrentAccess = existing !== undefined ? existing.usageAccess : undefined;
+  const hasCurrentAccess = rawCurrentAccess !== undefined && rawCurrentAccess !== null;
+  const currentAccess: ProviderUsageAccess | null =
+    rawCurrentAccess === 'allowed' ? 'allowed' : (rawCurrentAccess === 'denied' ? 'denied' : null);
+  const expectedAccess: ProviderUsageAccess | null =
+    preflight !== undefined && preflight.expectedUsageAccess !== undefined ? preflight.expectedUsageAccess : null;
+  if ((hasCurrentAccess && currentAccess === null) || currentAccess !== expectedAccess) {
+    throw new Error(USAGE_ACCESS_CONFLICT_MESSAGE);
+  }
+
+  if (preflight !== undefined) {
+    const liveSnapshot = extractUsageAccessInstanceSnapshot(liveProvider, existing, cleanDriver);
+    if (preflight.expectedDisplayName !== undefined && liveSnapshot.displayName !== preflight.expectedDisplayName) {
+      throw new Error(USAGE_ACCESS_CONFLICT_MESSAGE);
+    }
+    if (preflight.expectedLabel !== undefined && liveSnapshot.label !== preflight.expectedLabel) {
+      throw new Error(USAGE_ACCESS_CONFLICT_MESSAGE);
+    }
+    if (preflight.expectedCommand !== undefined && liveSnapshot.command !== preflight.expectedCommand) {
+      throw new Error(USAGE_ACCESS_CONFLICT_MESSAGE);
+    }
+    if (preflight.expectedBaseUrl !== undefined && liveSnapshot.baseUrl !== preflight.expectedBaseUrl) {
+      throw new Error(USAGE_ACCESS_CONFLICT_MESSAGE);
+    }
+    if (
+      preflight.expectedConfigFingerprint !== undefined &&
+      liveSnapshot.configFingerprint !== preflight.expectedConfigFingerprint
+    ) {
+      throw new Error(USAGE_ACCESS_CONFLICT_MESSAGE);
+    }
+  }
+
+  const next: Record<string, Object> = {};
   if (existing !== undefined) {
     const keys = Object.keys(existing);
     for (let i = 0; i < keys.length; i += 1) {
@@ -592,9 +817,7 @@ export function withProviderUsageAccess(
       }
     }
   }
-  if (typeof next.driver !== 'string' || (next.driver as string).trim().length === 0) {
-    next.driver = cleanDriver;
-  }
+  next.driver = cleanDriver;
   next.usageAccess = access;
   return next;
 }
@@ -604,19 +827,31 @@ export function buildUsageAccessSettingsUpdatePayload(
   instanceId: string,
   driver: string,
   access: ProviderUsageAccess,
+  preflight?: UsageAccessWritePreflight,
 ): Record<string, Object> {
   const cleanInstanceId = typeof instanceId === 'string' ? instanceId.trim() : '';
   if (!cleanInstanceId) throw new Error('Provider 实例标识无效');
+  if (preflight !== undefined && preflight.liveProvider !== undefined) {
+    const liveProvider = optionalRecord(preflight.liveProvider);
+    if (liveProvider === undefined || optionalText(liveProvider.instanceId).trim() !== cleanInstanceId) {
+      throw new Error(USAGE_ACCESS_CONFLICT_MESSAGE);
+    }
+  }
   const patch: Record<string, Object> = {};
   const mutation: Record<string, Object> = {
     operation: 'upsert',
     instanceId: cleanInstanceId,
-    instance: withProviderUsageAccess(existingInstance, driver, access),
+    instance: withProviderUsageAccess(existingInstance, driver, access, preflight),
   };
   return {
     patch,
     providerInstanceMutation: mutation,
   };
+}
+
+interface PreparedUsageAccessWrite {
+  decision: UsageAccessDecision;
+  payload: Record<string, Object>;
 }
 
 export async function submitUsageAccessDecisions(
@@ -653,32 +888,54 @@ export async function submitUsageAccessDecisions(
   const freshSettings = optionalRecord(freshConfig.settings);
   const providerInstances = freshSettings !== undefined ? optionalRecord(freshSettings.providerInstances) : undefined;
   const freshProviders = Array.isArray(freshConfig.providers) ? (freshConfig.providers as Object[]) : [];
-  const enabledIds: Set<string> = new Set();
+  const liveProvidersById: Map<string, Record<string, Object>> = new Map();
   for (let i = 0; i < freshProviders.length; i += 1) {
     const p = optionalRecord(freshProviders[i]);
-    if (p !== undefined && typeof p.instanceId === 'string' && p.enabled === true) {
-      enabledIds.add(p.instanceId);
+    if (p !== undefined && typeof p.instanceId === 'string' && p.instanceId.trim().length > 0) {
+      liveProvidersById.set(p.instanceId, p);
     }
   }
-  const written: UsageAccessDecision[] = [];
+
+  // Validate EVERY decision against live config before sending ANY server.updateSettings mutation.
+  const prepared: PreparedUsageAccessWrite[] = [];
   for (let i = 0; i < decisions.length; i += 1) {
     const decision = decisions[i];
-    if (!enabledIds.has(decision.instanceId)) continue;
+    const liveProvider = liveProvidersById.get(decision.instanceId);
+    const existing = providerInstances !== undefined ? providerInstances[decision.instanceId] : undefined;
+    const expected = decision.expected;
+    const preflight: UsageAccessWritePreflight = {
+      liveProvider,
+      requireProviderPresent: true,
+      expectedDriver: expected !== undefined ? expected.driver : decision.driver,
+      expectedUsageAccess:
+        expected !== undefined && expected.expectedUsageAccess !== undefined ? expected.expectedUsageAccess : null,
+      expectedDisplayName: expected !== undefined ? expected.displayName : undefined,
+      expectedLabel: expected !== undefined ? expected.label : undefined,
+      expectedCommand: expected !== undefined ? expected.command : undefined,
+      expectedBaseUrl: expected !== undefined ? expected.baseUrl : undefined,
+      expectedConfigFingerprint: expected !== undefined ? expected.configFingerprint : undefined,
+    };
+    const payload = buildUsageAccessSettingsUpdatePayload(
+      existing,
+      decision.instanceId,
+      decision.driver,
+      decision.access,
+      preflight,
+    );
+    prepared.push({ decision, payload });
+  }
+
+  const written: UsageAccessDecision[] = [];
+  for (let i = 0; i < prepared.length; i += 1) {
+    const entry = prepared[i];
     if (!connection.ready || connection.generationValue() !== generation) {
       throw new Error('环境连接已变化，请刷新核对授权状态');
     }
     if (connection.canScope('providers:manage') !== true) {
       throw new Error('管理 Provider 权限已变化，无法保存用量授权');
     }
-    const existing = providerInstances !== undefined ? providerInstances[decision.instanceId] : undefined;
-    const payload = buildUsageAccessSettingsUpdatePayload(
-      existing,
-      decision.instanceId,
-      decision.driver,
-      decision.access,
-    );
-    await connection.rpcRequest('server.updateSettings', payload, 15000, false);
-    written.push(decision);
+    await connection.rpcRequest('server.updateSettings', entry.payload, 15000, false);
+    written.push(entry.decision);
   }
   if (!connection.ready || connection.generationValue() !== generation) {
     throw new Error('环境连接已变化，请刷新核对授权状态');
@@ -693,7 +950,12 @@ export async function submitUsageAccessDecisions(
   for (let i = 0; i < written.length; i += 1) {
     const decision = written[i];
     const saved = verifiedInstances !== undefined ? optionalRecord(verifiedInstances[decision.instanceId]) : undefined;
-    if (saved === undefined || saved.usageAccess !== decision.access) {
+    const savedDriver = saved !== undefined ? optionalText(saved.driver).trim() : '';
+    if (
+      saved === undefined ||
+      saved.usageAccess !== decision.access ||
+      (savedDriver.length > 0 && savedDriver !== decision.driver)
+    ) {
       throw new Error('服务端回读结果与用量授权设置不一致，请刷新核对');
     }
   }

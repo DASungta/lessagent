@@ -251,6 +251,7 @@ export interface ArchiveEnvironmentEntry {
   localId: string;
   environmentId: string;
   label: string;
+  platform?: string;
 }
 
 export const DEFAULT_SNOOZE_PRESETS: SnoozePresetSetting[] = [
@@ -402,7 +403,7 @@ export function groupProjectIcon(group: ProjectGroup | undefined): ProjectIconVi
   return group.projects.find((project: ScopedProject) => project.projectIcon !== undefined)?.projectIcon;
 }
 
-export function parseProjectTrackedFolders(value: Object | undefined): ProjectTrackedFolder[] | undefined {
+export function parseProjectTrackedFolders(value: Object | undefined, platform?: string): ProjectTrackedFolder[] | undefined {
   if (value === undefined || value === null) return undefined;
   if (!Array.isArray(value)) return undefined;
   const result: ProjectTrackedFolder[] = [];
@@ -416,8 +417,9 @@ export function parseProjectTrackedFolders(value: Object | undefined): ProjectTr
     const folderName = row.name.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
     if (!folderPath.trim() || folderPath.length > MAX_RAW_PATH_LENGTH || /[\u0000-\u001f\u007f]/.test(folderPath)) continue;
     if (!folderName || folderName.length > 128) continue;
-    if (seen.has(folderPath)) continue;
-    seen.add(folderPath);
+    const key = pathIdentity(folderPath, platform);
+    if (seen.has(key)) continue;
+    seen.add(key);
     const folder: ProjectTrackedFolder = { path: folderPath, name: folderName };
     if (row.discovered === true) folder.discovered = true;
     result.push(folder);
@@ -851,35 +853,79 @@ export function projectMatchesQuery(project: ScopedProject, query: string): bool
     .some((value: string) => searchText(value).includes(needle));
 }
 
-export function normalizePathForComparison(value: string): string {
-  const trimmed = value.trim().replace(/\\/g, '/').replace(/\/+$/, '');
-  return /^[a-zA-Z]:/.test(trimmed) || trimmed.startsWith('//') ? trimmed.toLowerCase() : trimmed;
+function isWindowsPlatform(platform?: string): boolean {
+  return typeof platform === 'string' && /^win/i.test(platform);
 }
 
-export function samePath(left: string, right: string): boolean {
-  return normalizePathForComparison(left) === normalizePathForComparison(right);
+function isWindowsStylePath(value: string): boolean {
+  return /^[a-zA-Z]:[\\/]/.test(value) || value.startsWith('\\\\');
 }
 
-function relativeToRoot(project: ScopedProject): string {
+function usesWindowsPathSemantics(value: string, platform?: string): boolean {
+  if (isWindowsPlatform(platform)) return true;
+  if (typeof platform === 'string' && platform.length > 0) return false;
+  return isWindowsStylePath(value);
+}
+
+function stripTrailingPathSeparators(value: string, windows: boolean): string {
+  if (!value) return '';
+  if (windows) {
+    const normalized = value.replace(/\\/g, '/');
+    if (/^[a-zA-Z]:\/+$/.test(normalized)) {
+      return normalized.slice(0, 2) + '/';
+    }
+    if (/^\/+$/.test(normalized)) {
+      return '/';
+    }
+    return normalized.replace(/\/+$/, '');
+  }
+  if (/^\/+$/.test(value)) {
+    return '/';
+  }
+  return value.replace(/\/+$/, '');
+}
+
+export function pathIdentity(value: string, platform?: string): string {
+  if (!value) return '';
+  const windows = usesWindowsPathSemantics(value, platform);
+  const stripped = stripTrailingPathSeparators(value, windows);
+  return windows ? stripped.toLowerCase() : stripped;
+}
+
+export function normalizePathForComparison(value: string, platform?: string): string {
+  return pathIdentity(value, platform);
+}
+
+export function samePath(left: string, right: string, platform?: string): boolean {
+  return pathIdentity(left, platform) === pathIdentity(right, platform);
+}
+
+function projectPlatform(project: ScopedProject, platforms?: Record<string, string>): string | undefined {
+  if (platforms === undefined) return undefined;
+  return platforms[project.localId] || platforms[project.environmentId];
+}
+
+function relativeToRoot(project: ScopedProject, platform?: string): string {
   const identity = project.repository;
   if (identity === undefined || !identity.rootPath) return '';
-  const root = normalizePathForComparison(identity.rootPath);
-  const path = normalizePathForComparison(project.workspaceRoot);
+  const root = pathIdentity(identity.rootPath, platform);
+  const path = pathIdentity(project.workspaceRoot, platform);
   if (path === root) return '';
-  return path.startsWith(root + '/') ? path.slice(root.length + 1) : '';
+  const prefix = root === '/' || /^[a-z]:\/$/.test(root) ? root : root + '/';
+  return path.startsWith(prefix) ? path.slice(prefix.length) : '';
 }
 
-function physicalKey(project: ScopedProject): string {
-  return project.localId + ':' + normalizePathForComparison(project.workspaceRoot);
+function physicalKey(project: ScopedProject, platform?: string): string {
+  return project.localId + ':' + pathIdentity(project.workspaceRoot, platform);
 }
 
-function logicalKey(project: ScopedProject, mode: string): string {
+function logicalKey(project: ScopedProject, mode: string, platform?: string): string {
   if (project.isScratch) return '\u0000no-project';
-  if (mode === 'separate') return physicalKey(project);
+  if (mode === 'separate') return physicalKey(project, platform);
   const identity = project.repository;
-  if (identity === undefined) return physicalKey(project);
+  if (identity === undefined) return physicalKey(project, platform);
   if (mode === 'repository_path') {
-    const relative = relativeToRoot(project);
+    const relative = relativeToRoot(project, platform);
     return relative ? identity.groupingKey + '::' + relative : identity.groupingKey;
   }
   return identity.groupingKey;
@@ -914,10 +960,14 @@ function groupLabel(groupKey: string, representative: ScopedProject, members: Sc
   return representative.label;
 }
 
-export function buildProjectGroups(projects: ScopedProject[], mode: string): ProjectGroup[] {
+export function buildProjectGroups(
+  projects: ScopedProject[],
+  mode: string,
+  platforms?: Record<string, string>
+): ProjectGroup[] {
   const winners = new Map<string, ScopedProject>();
   for (const project of projects) {
-    const key = physicalKey(project);
+    const key = physicalKey(project, projectPlatform(project, platforms));
     const current = winners.get(key);
     if (current === undefined || projectUpdatedAt(project) > projectUpdatedAt(current) ||
       (projectUpdatedAt(project) === projectUpdatedAt(current) && project.id > current.id)) winners.set(key, project);
@@ -925,12 +975,14 @@ export function buildProjectGroups(projects: ScopedProject[], mode: string): Pro
   const members = new Map<string, ScopedProject[]>();
   const refs = new Map<string, ProjectRef[]>();
   for (const winner of winners.values()) {
-    const key = logicalKey(winner, mode);
+    const key = logicalKey(winner, mode, projectPlatform(winner, platforms));
     const existing = members.get(key);
     if (existing === undefined) members.set(key, [winner]); else existing.push(winner);
   }
   for (const project of projects) {
-    const key = logicalKey(winners.get(physicalKey(project)) || project, mode);
+    const plat = projectPlatform(project, platforms);
+    const winner = winners.get(physicalKey(project, plat)) || project;
+    const key = logicalKey(winner, mode, projectPlatform(winner, platforms));
     const existing = refs.get(key);
     const ref: ProjectRef = { localId: project.localId, environmentId: project.environmentId, projectId: project.id };
     if (existing === undefined) refs.set(key, [ref]); else existing.push(ref);
@@ -1199,7 +1251,7 @@ export function buildArchiveGroups(input: {
     const projects: ScopedProject[] = compactArray(snapshot.projects, (value: Object): ScopedProject => {
       const project = projectView(value);
       return scopedProjectView(project, localId, entry.environmentId, entry.label,
-        !!input.scratchRoots[localId] && samePath(project.workspaceRoot, input.scratchRoots[localId]));
+        !!input.scratchRoots[localId] && samePath(project.workspaceRoot, input.scratchRoots[localId], entry.platform));
     });
     const archived: ScopedThread[] = compactArray(snapshot.threads, (value: Object): ScopedThread => {
       const thread = threadView(value);
@@ -1406,22 +1458,44 @@ export function resolveCustomSnooze(input: CustomSnoozeInput, now: Date): string
   return wake.getTime() > now.getTime() ? wake.toISOString() : '';
 }
 
-export function inferProjectTitle(path: string): string {
-  const trimmed = path.trim().replace(/[\\/]+$/, '');
-  const parts = trimmed.split(/[\\/]/);
-  return parts[parts.length - 1] || trimmed;
+export function inferProjectTitle(path: string, platform?: string): string {
+  const windows = usesWindowsPathSemantics(path, platform);
+  const stripped = stripTrailingPathSeparators(path, windows);
+  const parts = stripped.split('/');
+  const rawLast = parts[parts.length - 1] || stripped;
+  return rawLast.trim() || rawLast;
 }
 
-export function resolveProjectPath(rawPath: string, platform: string): string {
-  const path = rawPath.trim();
-  if (!path) throw new Error('请输入项目目录');
-  if (/^(\.\.?[/\\]|[A-Za-z0-9._-]+[/\\])/.test(path) && !path.startsWith('~/') && !path.startsWith('/')) {
-    throw new Error('相对路径需要当前项目目录，请填写完整路径');
+export function resolveProjectPath(rawPath: string, platform: string = ''): string {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) throw new Error('请输入项目目录');
+  if (rawPath.length > MAX_RAW_PATH_LENGTH || /[\u0000-\u001f\u007f]/.test(rawPath)) {
+    throw new Error('项目目录路径无效');
   }
-  if (/^[A-Za-z]:[/\\]/.test(path) && !/^win/i.test(platform)) {
+  const windows = isWindowsPlatform(platform);
+  if (windows) {
+    const path = rawPath.trim();
+    if (/^[A-Za-z]:[/\\]/.test(path) || path.startsWith('\\\\') || path === '~' || path.startsWith('~/') || path.startsWith('~\\') || path.startsWith('/')) {
+      if (/^[A-Za-z]:[/\\]+$/.test(path)) return path.slice(0, 3);
+      if (/^[/\\]+$/.test(path)) return path.charAt(0);
+      return path.replace(/[/\\]+$/, '') || path;
+    }
+    if (/^(\.\.?[/\\]|[A-Za-z0-9._-]+[/\\])/.test(path)) {
+      throw new Error('相对路径需要当前项目目录，请填写完整路径');
+    }
+    return path.replace(/[/\\]+$/, '') || path;
+  }
+  // POSIX path identity: never trim leading/trailing spaces and never fold or strip backslashes.
+  if (/^[A-Za-z]:[/\\]/.test(rawPath.trim())) {
     throw new Error('Windows 路径仅适用于 Windows 环境');
   }
-  return path.replace(/[\\/]+$/, '') || path;
+  if (!rawPath.startsWith('/') && !rawPath.startsWith('~/') && rawPath !== '~') {
+    if (/^(\.\.?[/\\]|[A-Za-z0-9._-]+[/\\])/.test(rawPath.trim())) {
+      throw new Error('相对路径需要当前项目目录，请填写完整路径');
+    }
+  }
+  if (/^\/+$/.test(rawPath)) return '/';
+  if (/^~\/+$/.test(rawPath)) return '~/';
+  return rawPath.replace(/\/+$/, '') || rawPath;
 }
 
 export function newProjectFolderName(name: string): string {
@@ -1431,9 +1505,17 @@ export function newProjectFolderName(name: string): string {
   return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(slug) ? slug + '-project' : slug;
 }
 
-export function newProjectPathPreview(root: string, name: string): string {
-  const base = root.replace(/[\\/]+$/, '');
-  return base + '/' + newProjectFolderName(name);
+export function newProjectPathPreview(root: string, name: string, platform?: string): string {
+  const folder = newProjectFolderName(name);
+  if (!root) return folder;
+  const windows = usesWindowsPathSemantics(root, platform);
+  if (windows) {
+    const sep = root.includes('\\') && !root.includes('/') ? '\\' : '/';
+    const base = root.replace(/[/\\]+$/, '');
+    return (base || sep) + (base && !base.endsWith(sep) ? sep : '') + folder;
+  }
+  if (/^\/+$/.test(root)) return '/' + folder;
+  return root.replace(/\/+$/, '') + '/' + folder;
 }
 
 export function cloneDirectoryName(value: string): string {
@@ -1465,16 +1547,24 @@ export function cloneDirectoryPath(remoteUrl: string, ghq: boolean): string {
   return match[1] + '/' + segments.slice(0, -1).join('/') + '/' + repo;
 }
 
-export function cloneDestination(base: string, name: string): string {
-  const directory = base.trim();
-  if (!directory) return name;
-  return directory.replace(/[\\/]+$/, '') + '/' + name;
+export function cloneDestination(base: string, name: string, platform?: string): string {
+  if (!base || !base.trim()) return name;
+  const windows = usesWindowsPathSemantics(base, platform);
+  if (windows) {
+    const trimmed = base.trim();
+    const sep = trimmed.includes('\\') && !trimmed.includes('/') ? '\\' : '/';
+    const dir = trimmed.replace(/[/\\]+$/, '');
+    const child = sep === '\\' ? name.replace(/\//g, '\\') : name;
+    return (dir || sep) + (dir && !dir.endsWith(sep) ? sep : '') + child;
+  }
+  if (/^\/+$/.test(base)) return '/' + name;
+  return base.replace(/\/+$/, '') + '/' + name;
 }
 
-export function projectCreateCommand(commandId: string, projectId: string, workspaceRoot: string): Object {
+export function projectCreateCommand(commandId: string, projectId: string, workspaceRoot: string, platform?: string): Object {
   return {
     type: 'project.create', commandId, projectId,
-    title: inferProjectTitle(workspaceRoot), workspaceRoot,
+    title: inferProjectTitle(workspaceRoot, platform), workspaceRoot,
     createWorkspaceRootIfMissing: true, defaultModelSelection: null
   };
 }
@@ -1483,22 +1573,38 @@ export function projectUpdateCommand(commandId: string, projectId: string, patch
   return { type: 'project.update', commandId, projectId, ...patch };
 }
 
+export interface ProjectDeleteCommandPayload {
+  type: string;
+  commandId: string;
+  projectId: string;
+  force: boolean;
+  expectedThreadIds: string[];
+  snapshotSequence: number;
+}
+
 export function projectDeleteCommand(
   commandId: string,
   projectId: string,
   expectedThreadIds?: string[],
   snapshotSequence?: number
 ): Object {
-  const cmd: Record<string, Object> = { type: 'project.delete', commandId, projectId, force: true };
   if (
-    expectedThreadIds !== undefined &&
-    snapshotSequence !== undefined &&
-    Number.isSafeInteger(snapshotSequence) &&
-    snapshotSequence >= 0
+    !Array.isArray(expectedThreadIds) ||
+    expectedThreadIds.some((id: string) => typeof id !== 'string') ||
+    typeof snapshotSequence !== 'number' ||
+    !Number.isSafeInteger(snapshotSequence) ||
+    snapshotSequence < 0
   ) {
-    cmd['expectedThreadIds'] = expectedThreadIds.slice();
-    cmd['snapshotSequence'] = snapshotSequence;
+    throw new Error('缺少同步游标或线程快照，已阻止无并发保护的强制项目删除，请等待同步完成后重试');
   }
+  const cmd: ProjectDeleteCommandPayload = {
+    type: 'project.delete',
+    commandId,
+    projectId,
+    force: true,
+    expectedThreadIds: expectedThreadIds.slice(),
+    snapshotSequence
+  };
   return cmd;
 }
 

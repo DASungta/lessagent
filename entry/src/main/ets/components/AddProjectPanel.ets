@@ -93,9 +93,19 @@ function browseRows(value: Object): BrowseRow[] {
 }
 function parentPath(value: Object): string { return clean(row(value).parentPath); }
 
-function browseBase(directory: string | undefined): string {
+function isWindowsEnv(platform: string | undefined): boolean {
+  return typeof platform === 'string' && /^win/i.test(platform);
+}
+
+function browseBase(directory: string | undefined, platform?: string): string {
   if (!directory) return '~/';
-  return directory.endsWith('/') || directory.endsWith('\\') ? directory : directory + '/';
+  const windows = isWindowsEnv(platform) ||
+    (!platform && (/^[a-zA-Z]:[\\/]/.test(directory) || directory.startsWith('\\\\')));
+  if (windows) {
+    if (directory.endsWith('/') || directory.endsWith('\\')) return directory;
+    return directory + (directory.includes('\\') && !directory.includes('/') ? '\\' : '/');
+  }
+  return directory.endsWith('/') ? directory : directory + '/';
 }
 
 @Component
@@ -160,10 +170,10 @@ export struct AddProjectPanel {
   }
   private scoped(value: ProjectView, environment: AddProjectEnvironment): ScopedProject {
     return scopedProjectView(value, environment.localId, environment.environmentId, environment.label,
-      !!environment.scratchWorkspaceRoot && samePath(value.workspaceRoot, environment.scratchWorkspaceRoot));
+      !!environment.scratchWorkspaceRoot && samePath(value.workspaceRoot, environment.scratchWorkspaceRoot, environment.platform));
   }
   private existing(environment: AddProjectEnvironment, path: string): ScopedProject | undefined {
-    const project = environment.client.shell.projects.find((item: ProjectView) => samePath(item.workspaceRoot, path));
+    const project = environment.client.shell.projects.find((item: ProjectView) => samePath(item.workspaceRoot, path, environment.platform));
     return project ? this.scoped(project, environment) : undefined;
   }
   private suggestedDestination: string = '';
@@ -339,7 +349,9 @@ export struct AddProjectPanel {
     const step = this.step;
     const current = (): boolean => this.environmentId === environment.environmentId && this.pathInput === input && this.step === step;
     // A suggested clone directory normally does not exist until the clone starts.
-    const path = step === 'destination' && input === this.suggestedDestination ? browseBase(environment.baseDirectory) : input;
+    const path = step === 'destination' && input === this.suggestedDestination
+      ? browseBase(environment.baseDirectory, environment.platform)
+      : input;
     try {
       const value = await environment.client.browseFilesystem(path);
       if (!current()) return;
@@ -355,7 +367,7 @@ export struct AddProjectPanel {
     this.resetPublishHost();
     const environment = this.environment();
     if (environment) {
-      this.pathInput = browseBase(environment.baseDirectory);
+      this.pathInput = browseBase(environment.baseDirectory, environment.platform);
     }
   }
   private startSource(kind: string, provider: string = ''): void {
@@ -363,7 +375,7 @@ export struct AddProjectPanel {
     this.step = kind === 'new' ? 'new' : kind === 'local' ? 'local' : 'repository';
     const environment = this.environment();
     if (kind === 'local') {
-      this.pathInput = browseBase(environment?.baseDirectory);
+      this.pathInput = browseBase(environment?.baseDirectory, environment?.platform);
       void this.loadBrowse();
     }
     if (kind === 'new') {
@@ -394,10 +406,23 @@ export struct AddProjectPanel {
   }
   private async resolveHome(path: string): Promise<string> {
     const environment = this.environment();
-    if (!environment?.ready || !environment.client.canReadFiles() || !path.startsWith('~/')) return path;
+    if (!environment?.ready || !environment.client.canReadFiles()) return path;
+    const windows = isWindowsEnv(environment.platform);
+    const isHome = path === '~' || path.startsWith('~/') || (windows && path.startsWith('~\\'));
+    if (!isHome) return path;
     try {
-      const home = parentPath(await environment.client.browseFilesystem('~')).replace(/[\\/]+$/, '');
-      if (home) return home + path.slice(1);
+      const rawHome = parentPath(await environment.client.browseFilesystem('~'));
+      if (!rawHome) return path;
+      if (windows) {
+        const home = /^[a-zA-Z]:[/\\]+$/.test(rawHome) ? rawHome.slice(0, 3) : rawHome.replace(/[/\\]+$/, '');
+        if (!home) return path;
+        if (path === '~' || /^~[/\\]+$/.test(path)) return home;
+        return home + path.slice(1);
+      }
+      const home = /^\/+$/.test(rawHome) ? '/' : rawHome.replace(/\/+$/, '');
+      if (!home) return path;
+      if (path === '~' || /^~\/+$/.test(path)) return home;
+      return home === '/' ? path.slice(1) : (home + path.slice(1));
     } catch (_) {}
     return path;
   }
@@ -456,8 +481,7 @@ export struct AddProjectPanel {
       if (commitError) this.error = '项目已创建但没有首个提交：' + commitError;
       if (publishRequested && publishKind) {
         const workspaceRoot = clean(result.workspaceRoot);
-        const rootParts = workspaceRoot.split(/[\\/]/).filter((part: string) => part.length > 0);
-        const repository = (rootParts.length > 0 ? rootParts[rootParts.length - 1] : this.name).trim() || this.name.trim();
+        const repository = inferProjectTitle(workspaceRoot, environment.platform).trim() || this.name.trim();
         let hostVerified = true;
         if (confirmedHostState === 'resolved' || confirmedHostState === 'default') {
           try {
@@ -517,8 +541,8 @@ export struct AddProjectPanel {
         if (!this.remoteUrl) throw new Error('仓库地址无效');
       }
       const cloneName = cloneDirectoryPath(this.remoteUrl, environment.ghqCloneLayout);
-      const base = browseBase(environment.baseDirectory);
-      this.suggestedDestination = cloneDestination(base, cloneName);
+      const base = browseBase(environment.baseDirectory, environment.platform);
+      this.suggestedDestination = cloneDestination(base, cloneName, environment.platform);
       this.pathInput = this.suggestedDestination;
       this.step = 'destination';
       void this.loadBrowse();
@@ -534,7 +558,7 @@ export struct AddProjectPanel {
       const path = await this.resolveHome(resolveProjectPath(this.pathInput, environment.platform));
       if (await this.openExisting(environment, path)) return;
       const projectId = await actions.startClone(environment, this.remoteUrl, path,
-        inferProjectTitle(path), '');
+        inferProjectTitle(path, environment.platform), '');
       this.cloneProjectId = projectId; this.cloneStatus = '克隆已开始';
       this.watchClone(environment);
       const found = await actions.waitForProject(environment, projectId, 30000);
@@ -584,7 +608,7 @@ export struct AddProjectPanel {
     });
   }
   private openPath(fullPath: string): void {
-    this.setPath(fullPath.endsWith('/') ? fullPath : fullPath + '/');
+    this.setPath(browseBase(fullPath, this.environment()?.platform));
   }
 
   @Builder
@@ -672,8 +696,9 @@ export struct AddProjectPanel {
     Column({ space: Space.sm }) {
       GroupCard({
         footnote: this.environment()?.newProjectsRoot
-          ? (this.name.trim() ? '将创建 ' + newProjectPathPreview(this.environment()?.newProjectsRoot || '', this.name) :
-              '位于 ' + this.environment()?.newProjectsRoot)
+          ? (this.name.trim()
+              ? '将创建 ' + newProjectPathPreview(this.environment()?.newProjectsRoot || '', this.name, this.environment()?.platform)
+              : '位于 ' + this.environment()?.newProjectsRoot)
           : ''
       }) {
         Row({ space: 10 }) {

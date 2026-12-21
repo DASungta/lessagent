@@ -432,7 +432,8 @@ export function preserveRunRecordedFields(
   if (current === undefined) return next;
   const patch: Record<string, Object> = {};
   let patched = false;
-  if (next.output === undefined && current.output !== undefined) {
+  // Only run.output-submitted sets output; lifecycle updates carry stale output as read.
+  if (current.output !== undefined) {
     patch.output = current.output;
     patched = true;
   }

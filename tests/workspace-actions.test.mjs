@@ -35,7 +35,7 @@ function setup(options = {}) {
     async createProjectFromThread(threadId) { calls.push({ tag: 'into-project', threadId }); return { projectId: 'p' }; },
     async createNewProject(name) { calls.push({ tag: 'new-project', name }); return { projectId: 'created', workspaceRoot: '/work/new/' + name }; },
     async ensureScratch() { calls.push({ tag: 'scratch' }); return { projectId: 'scratch' }; },
-    shell: { projects: [], threads: [] }
+    shell: { projects: [], threads: [], cursor: 10, liveSynced: true }
   };
   const registry = { directory: { entries: [{ localId: 'a', environmentId: 'env-a', label: 'A', deleting: false, pendingBase: '' }] },
     clients: new Map([['a', client]]), entryVisible: () => true };
@@ -66,8 +66,12 @@ test('project updates, deletion and thread-to-project use the R3 command contrac
   const p = project();
   await actions.updateProjects([p], { pinned: true });
   assert.equal(calls[0].type, 'project.update');assert.equal(calls[0].projectId, 'p');assert.equal(calls[0].pinned, true);
-  await actions.deleteProject(p);
+  await actions.deleteProject(p, [], 10);
   assert.equal(calls[1].type, 'project.delete');assert.equal(calls[1].force, true);
+  assert.deepEqual(calls[1].expectedThreadIds, []);
+  assert.equal(calls[1].snapshotSequence, 10);
+  await assert.rejects(actions.deleteProject(p), /同步游标|并发保护/);
+  assert.equal(calls.length, 2);
   await actions.turnIntoProject(thread());
   assert.equal(calls[2].tag, 'into-project');
 });

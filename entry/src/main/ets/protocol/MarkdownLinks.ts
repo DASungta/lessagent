@@ -32,7 +32,8 @@ export interface ResolvedFileLink {
 const V1_PREFIX = 't3-thread://v1/';
 const V2_PREFIX = 't3-thread://v2/';
 const HOSTED_PREFIX = 'https://app.t3.codes/threads/';
-const HOSTED_PATH = /^([A-Za-z0-9_%-]+)\/([A-Za-z0-9_%-]+)$/;
+const HOSTED_SEGMENT = '[A-Za-z0-9_%-]+(?:\\.+[A-Za-z0-9_%-]+)*';
+const HOSTED_PATH = new RegExp('^(' + HOSTED_SEGMENT + ')/(' + HOSTED_SEGMENT + ')$');
 const THREAD_ID_MAX_LENGTH = 2048;
 const POSIX_FILE_ROOTS: string[] = [
   '/Users/', '/home/', '/tmp/', '/var/', '/etc/', '/opt/', '/mnt/', '/Volumes/',
@@ -99,10 +100,16 @@ export function parseThreadLinkHref(rawHref: string): ThreadLinkTarget | undefin
   if (href.startsWith(HOSTED_PREFIX)) {
     const match = HOSTED_PATH.exec(href.slice(HOSTED_PREFIX.length));
     if (!match) return undefined;
-    const environmentId = safeDecode(match[1]).trim();
-    const threadId = safeDecode(match[2]).trim();
-    if (!environmentId || !threadId || environmentId.length > 256 || threadId.length > THREAD_ID_MAX_LENGTH) return undefined;
-    return { environmentId, threadId, decodedThreadId: threadId };
+    try {
+      const environmentId = decodeURIComponent(match[1]).trim();
+      const threadId = decodeURIComponent(match[2]).trim();
+      if (!environmentId || !threadId || environmentId.length > 256 || threadId.length > THREAD_ID_MAX_LENGTH) {
+        return undefined;
+      }
+      return { environmentId, threadId, decodedThreadId: threadId };
+    } catch (_) {
+      return undefined;
+    }
   }
   if (href.startsWith(V1_PREFIX)) {
     const threadId = href.slice(V1_PREFIX.length).trim();
@@ -121,6 +128,19 @@ export function parseThreadLinkHref(rawHref: string): ThreadLinkTarget | undefin
     return { environmentId, threadId, decodedThreadId: decoded || threadId };
   }
   return undefined;
+}
+
+/**
+ * Candidate thread IDs in upstream priority order: written/raw ID first, then percent-decoded
+ * fallback for custom-scheme links (hosted links decode once on parse so raw === decoded).
+ */
+export function threadLinkCandidates(target: ThreadLinkTarget): string[] {
+  const raw = (target.threadId || '').trim();
+  const decoded = (target.decodedThreadId || '').trim();
+  if (!raw && !decoded) return [];
+  if (!raw) return [decoded];
+  if (!decoded || decoded === raw) return [raw];
+  return [raw, decoded];
 }
 
 function parseFileUrlPath(href: string): { path: string; hash: string } | undefined {

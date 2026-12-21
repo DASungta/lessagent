@@ -298,7 +298,6 @@ export struct McpAppView {
   private relaySecret: string = '';
   private relayHtmlBase64: string = '';
   private expectedProof: string = '';
-  private currentDocumentId: string = '';
   private toolDefinition: Object | undefined = undefined;
   private controllerAttached: boolean = false;
   private linked: boolean = false;
@@ -377,7 +376,6 @@ export struct McpAppView {
     this.relaySecret = '';
     this.relayHtmlBase64 = '';
     this.expectedProof = '';
-    this.currentDocumentId = '';
     this.generation += 1;
     this.controllerAttached = false;
     this.linked = false;
@@ -547,7 +545,6 @@ export struct McpAppView {
       const htmlBase64 = encodeRelayHtmlBase64(html);
 
       this.expectedProof = documentProof;
-      this.currentDocumentId = documentId;
       this.relaySecret = secret;
       this.relayHtmlBase64 = htmlBase64;
       this.controllerAttached = false;
@@ -710,6 +707,13 @@ export struct McpAppView {
         this.loading = false;
         this.navigatedAway = true;
         this.onStatus('应用页面发生跳转，已断开交互桥接');
+      } else if (parsed.control === 'closed') {
+        this.invalidateHost();
+        this.loading = false;
+        this.error = parsed.reason === 'duplicate_handshake'
+          ? '检测到重复的文档桥接握手，已关闭交互桥接'
+          : '交互桥接已关闭';
+        this.onStatus(this.error);
       }
       return;
     }

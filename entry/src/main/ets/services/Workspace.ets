@@ -17,6 +17,10 @@ export interface FrozenProjectDeleteTarget {
   activeCount: number;
   archivedCount: number;
   machineLabel: string;
+  liveSynced?: boolean;
+  ownerClient?: T3Client;
+  environmentId?: string;
+  generation?: number;
 }
 
 export interface ProjectDeleteOutcome {
@@ -327,20 +331,62 @@ export class WorkspaceActions {
     expectedThreadIds?: string[],
     snapshotSequence?: number
   ): Promise<void> {
+    if (
+      !Array.isArray(expectedThreadIds) ||
+      typeof snapshotSequence !== 'number' ||
+      !Number.isSafeInteger(snapshotSequence) ||
+      snapshotSequence < 0
+    ) {
+      throw new Error('缺少同步游标或线程快照，已阻止无并发保护的强制项目删除，请等待同步完成后重试');
+    }
+    const live = this.client(project.localId);
+    if (!live.ready || !live.shell || live.shell.cursor < 0 || live.shell.liveSynced === false) {
+      throw new Error('目标环境尚未完成实时同步，已阻止无并发保护的强制项目删除');
+    }
+    const command = projectDeleteCommand(commandId(), project.id, expectedThreadIds, snapshotSequence);
     await this.run(this.key(project.localId, project.id, 'project-delete'), async () => {
-      await this.client(project.localId).projectMutate(
-        projectDeleteCommand(commandId(), project.id, expectedThreadIds, snapshotSequence)
-      );
+      await live.projectMutate(command);
     });
   }
   async deleteProjectsBatch(targets: FrozenProjectDeleteTarget[]): Promise<ProjectDeleteOutcome[]> {
     const outcomes: ProjectDeleteOutcome[] = [];
     for (const target of targets) {
       try {
+        if (
+          target.liveSynced === false ||
+          !Array.isArray(target.expectedThreadIds) ||
+          typeof target.snapshotSequence !== 'number' ||
+          !Number.isSafeInteger(target.snapshotSequence) ||
+          target.snapshotSequence < 0
+        ) {
+          throw new Error('环境尚未完成实时同步，缺少并发删除保护，请等待同步后重新确认');
+        }
+        const live = this.client(target.project.localId);
+        if (target.ownerClient !== undefined && live !== target.ownerClient) {
+          throw new Error('目标连接实例已变化，请刷新后重新确认删除');
+        }
+        if (
+          target.environmentId &&
+          typeof live.currentEnvironmentId === 'function' &&
+          live.currentEnvironmentId() !== target.environmentId
+        ) {
+          throw new Error('目标环境身份已变化，请刷新后重新确认删除');
+        }
+        if (
+          target.generation !== undefined &&
+          target.generation >= 0 &&
+          typeof live.generationValue === 'function' &&
+          live.generationValue() !== target.generation
+        ) {
+          throw new Error('连接已重连或代次已变化，请刷新后重新确认删除');
+        }
+        if (!live.ready || !live.shell || live.shell.cursor < 0 || live.shell.liveSynced === false) {
+          throw new Error('目标环境尚未完成实时同步，已阻止无并发保护的强制项目删除');
+        }
         await this.deleteProject(
           target.project,
-          target.snapshotSequence >= 0 ? target.expectedThreadIds : undefined,
-          target.snapshotSequence >= 0 ? target.snapshotSequence : undefined
+          target.expectedThreadIds,
+          target.snapshotSequence
         );
         outcomes.push({
           project: target.project,

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import {
+  compile, data,
   coreUrl, projectsUrl, composerUrl, r4Url, mentionsUrl, filesUrl, r5Url,
   floatingStatusUrl, markdownUrl, htmlRenderUrl, threadRepositoriesUrl,
   linkedThreadUrl, linkBatchUrl, serverClockUrl, agentFeedbackUrl,
@@ -62,8 +63,18 @@ async function setupClient(options = {}) {
     http: {
       RequestMethod: { GET: 'GET', POST: 'POST' },
       HttpDataType: { STRING: 'string', ARRAY_BUFFER: 'arraybuffer' },
-      createHttp: () => ({
-        request: async (url) => {
+      createHttp: () => {
+        const listeners = new Map();
+        return {
+          on: (event, fn) => { listeners.set(event, fn); },
+          off: (event) => { listeners.delete(event); },
+          requestInStream: async (url, reqOptions) => {
+            if (typeof options.onRequestInStream === 'function') {
+              return options.onRequestInStream(url, reqOptions, listeners);
+            }
+            return 200;
+          },
+          request: async (url) => {
           if (url.endsWith('/.well-known/t3/environment')) {
             return {
               responseCode: 200,
@@ -97,7 +108,8 @@ async function setupClient(options = {}) {
           return { responseCode: 200, result: JSON.stringify({ ticket: 'SYNTHETIC_TICKET' }) };
         },
         destroy: () => {}
-      })
+        };
+      }
     },
     webSocket: {
       createWebSocket: () => {
@@ -392,19 +404,26 @@ test('P0-06 & P0-12: writeWorkspaceFile uses filesystem:write, supports >512 pat
 
 test('P0-04: WorkspaceActions deleteProjectsBatch freezes expectedThreadIds/snapshotSequence and reports per-checkout partial results', async () => {
   const calls = [];
-  const makeClient = (shouldFail) => ({
+  const makeClient = (shouldFail, overrides = {}) => ({
     ready: true,
+    shell: { cursor: 12, liveSynced: true },
+    currentEnvironmentId: () => overrides.environmentId || 'env-a',
+    generationValue: () => overrides.generation ?? 1,
     async projectMutate(cmd) {
       calls.push(cmd);
       if (shouldFail) throw new Error('The project has new threads since removal was confirmed.');
       return {};
     },
     async publishHost(cwd, provider) { return { supported: true, host: 'gitlab.internal' }; },
-    async publishRepository(payload) { calls.push({ tag: 'publish', ...payload }); return {}; }
+    async publishRepository(payload) { calls.push({ tag: 'publish', ...payload }); return {}; },
+    ...overrides
   });
+  const clientA = makeClient(false, { environmentId: 'env-a', generation: 1 });
+  const clientB = makeClient(true, { environmentId: 'env-b', generation: 2 });
+  const clientHydrated = makeClient(false, { environmentId: 'env-c', generation: 1, shell: { cursor: -1, liveSynced: false } });
   const registry = {
     directory: { entries: [] },
-    clients: new Map([['a', makeClient(false)], ['b', makeClient(true)]]),
+    clients: new Map([['a', clientA], ['b', clientB], ['c', clientHydrated]]),
     entryVisible: () => true
   };
   const actions = new WorkspaceActions(registry);
@@ -416,11 +435,15 @@ test('P0-04: WorkspaceActions deleteProjectsBatch freezes expectedThreadIds/snap
     ...P.projectView({ id: 'pb', title: 'Repo', workspaceRoot: '/work/b', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }),
     localId: 'b', environmentId: 'env-b', environmentLabel: 'Mac B', isScratch: false
   };
+  const pC = {
+    ...P.projectView({ id: 'pc', title: 'Repo', workspaceRoot: '/work/c', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }),
+    localId: 'c', environmentId: 'env-c', environmentLabel: 'Mac C', isScratch: false
+  };
   assert.equal(pA.workspaceRoot, '/work/a ');
 
   const outcomes = await actions.deleteProjectsBatch([
-    { project: pA, expectedThreadIds: ['t1', 't2'], snapshotSequence: 12, activeCount: 2, archivedCount: 1, machineLabel: 'Mac A' },
-    { project: pB, expectedThreadIds: ['t3'], snapshotSequence: 7, activeCount: 1, archivedCount: 0, machineLabel: 'Mac B' }
+    { project: pA, expectedThreadIds: ['t1', 't2'], snapshotSequence: 12, activeCount: 2, archivedCount: 1, machineLabel: 'Mac A', liveSynced: true, ownerClient: clientA, environmentId: 'env-a', generation: 1 },
+    { project: pB, expectedThreadIds: ['t3'], snapshotSequence: 7, activeCount: 1, archivedCount: 0, machineLabel: 'Mac B', liveSynced: true, ownerClient: clientB, environmentId: 'env-b', generation: 2 }
   ]);
   assert.equal(outcomes.length, 2);
   assert.equal(outcomes[0].ok, true);
@@ -430,6 +453,17 @@ test('P0-04: WorkspaceActions deleteProjectsBatch freezes expectedThreadIds/snap
   assert.equal(calls[0].snapshotSequence, 12);
   assert.deepEqual(calls[1].expectedThreadIds, ['t3']);
   assert.equal(calls[1].snapshotSequence, 7);
+
+  // B2 regressions: unsynced cache cursor=-1, liveSynced=false, and drifted client/env/generation MUST NOT send project.delete
+  const beforeCalls = calls.length;
+  const blockedOutcomes = await actions.deleteProjectsBatch([
+    { project: pC, expectedThreadIds: [], snapshotSequence: -1, activeCount: 0, archivedCount: 0, machineLabel: 'Mac C', liveSynced: false, ownerClient: clientHydrated, environmentId: 'env-c', generation: 1 },
+    { project: pA, expectedThreadIds: ['t1'], snapshotSequence: 12, activeCount: 1, archivedCount: 0, machineLabel: 'Mac A', liveSynced: true, ownerClient: clientA, environmentId: 'env-other', generation: 1 },
+    { project: pA, expectedThreadIds: ['t1'], snapshotSequence: 12, activeCount: 1, archivedCount: 0, machineLabel: 'Mac A', liveSynced: true, ownerClient: clientA, environmentId: 'env-a', generation: 99 },
+    { project: pA, expectedThreadIds: ['t1'], snapshotSequence: 12, activeCount: 1, archivedCount: 0, machineLabel: 'Mac A', liveSynced: true, ownerClient: makeClient(false), environmentId: 'env-a', generation: 1 }
+  ]);
+  assert.equal(blockedOutcomes.every((o) => o.ok === false), true);
+  assert.equal(calls.length, beforeCalls, 'B2: zero project.delete commands may be emitted without valid live-synced concurrency protection');
 
   const envA = { localId: 'a', environmentId: 'env-a', label: 'Mac A', platform: 'darwin', baseDirectory: '/work', newProjectsRoot: '/work', scratchWorkspaceRoot: '', ghqCloneLayout: false, ready: true, client: registry.clients.get('a') };
   const hostInfo = await actions.publishHost(envA, '/work/a ', 'gitlab');
@@ -463,4 +497,278 @@ test('P0-13: LocalNotifications accepts background:<taskId>@<iso> eventId', asyn
     eventId: 'background:task-9@2026-12-20T01:02:03.000Z'
   });
   assert.equal(parsed.eventId, 'background:task-9@2026-12-20T01:02:03.000Z');
+});
+
+test('H2: T3Client blocks send, sendMcpAppMessage, sendToSideThread, queue, and promoteQueued when Shell OR thread details is read-only', async () => {
+  let dispatched = 0;
+  const { client } = await setupClient({
+    onRequest: (frame, sock) => {
+      if (frame.tag === 'orchestration.dispatchCommand') {
+        dispatched += 1;
+        sock.emit({ _tag: 'Exit', requestId: frame.id, exit: { _tag: 'Success', value: { sequence: 2 } } });
+        return 'handled';
+      }
+      return undefined;
+    }
+  });
+  try {
+    await client.connect('https://env.test', 'code');
+    await new Promise(setImmediate);
+    // Simulate stale shell (no handoff yet) vs authoritative thread.details with handoff=departed
+    client.shell.threads = [
+      P.threadView({ id: 't-departed', projectId: 'p1', title: 'Normal In Shell' })
+    ];
+    client.thread = {
+      threadId: 't-departed',
+      cursor: 5,
+      details: {
+        id: 't-departed',
+        projectId: 'p1',
+        title: 'Departed In Detail',
+        handoff: { state: 'departed', handoffId: 'h-1', environmentId: 'env-2', label: 'Mac 2', threadId: 't-remote' }
+      },
+      runs: [
+        { id: 'r-run', status: 'running' },
+        { id: 'r-q1', status: 'queued' }
+      ],
+      items: []
+    };
+
+    await assert.rejects(client.send('hello'), /已迁移/);
+    await assert.rejects(client.sendMcpAppMessage('t-departed', 'from mcp'), /已迁移/);
+    await assert.rejects(client.sendToSideThread('t-departed', 'from side'), /已迁移/);
+    await assert.rejects(client.queue('edit', 'r-q1', null, 'edited'), (err) => err?.outcome === 'not_sent' && /已迁移/.test(err?.message || ''));
+    await assert.rejects(client.promoteQueued('r-q1'), /已迁移/);
+    assert.equal(dispatched, 0, 'H2: zero orchestration.dispatchCommand calls allowed on departed thread');
+
+    // Now test reverse: Shell says provider-native subagent while thread.details is empty/lagging
+    client.shell.threads = [
+      P.threadView({
+        id: 't-native-sub',
+        projectId: 'p1',
+        title: 'Native Sub',
+        creationSource: 'provider',
+        lineage: { relationshipToParent: 'subagent', parentThreadId: 't-parent' }
+      })
+    ];
+    client.thread = { threadId: 't-native-sub', cursor: 3, details: {}, runs: [], items: [] };
+    await assert.rejects(client.send('hi'), /Provider 原生管理/);
+    await assert.rejects(client.sendMcpAppMessage('t-native-sub', 'hi'), /Provider 原生管理/);
+    await assert.rejects(client.sendToSideThread('t-native-sub', 'hi'), /Provider 原生管理/);
+    assert.equal(dispatched, 0, 'H2: zero commands allowed on provider-native subagent');
+  } finally {
+    client.disconnect();
+  }
+});
+
+test('M4: T3Client.publishHost blocks on repository not found and malformed responses, degrading ONLY on explicit unsupported RPC method', async () => {
+  let mode = 'repo-not-found';
+  const { client } = await setupClient({
+    onRequest: (frame, sock) => {
+      if (frame.tag !== 'sourceControl.publishHost') return undefined;
+      if (mode === 'repo-not-found') {
+        sock.emit({
+          _tag: 'Exit',
+          requestId: frame.id,
+          exit: { _tag: 'Failure', cause: { _tag: 'Fail', error: { _tag: 'NotFoundError', message: 'repository not found' } } }
+        });
+        return 'handled';
+      }
+      if (mode === 'malformed') {
+        sock.emit({ _tag: 'Exit', requestId: frame.id, exit: { _tag: 'Success', value: { host: 'bad host with space' } } });
+        return 'handled';
+      }
+      if (mode === 'unsupported') {
+        sock.emit({
+          _tag: 'Exit',
+          requestId: frame.id,
+          exit: { _tag: 'Failure', cause: { _tag: 'Fail', error: { _tag: 'MethodNotFound', message: 'Unknown method sourceControl.publishHost' } } }
+        });
+        return 'handled';
+      }
+      return undefined;
+    }
+  });
+  try {
+    await client.connect('https://env.test', 'code');
+    await new Promise(setImmediate);
+
+    mode = 'repo-not-found';
+    await assert.rejects(client.publishHost('/repo', 'gitlab'), /拒绝|失败|not found/i);
+
+    mode = 'malformed';
+    await assert.rejects(client.publishHost('/repo', 'gitlab'), /发布主机格式无效/);
+
+    mode = 'unsupported';
+    assert.deepEqual(await client.publishHost('/repo', 'gitlab'), { supported: false, host: null });
+  } finally {
+    client.disconnect();
+  }
+});
+
+test('H4 + M3: downloadAttachmentToStream rejects 403/truncated transfers and saveStreamToDocumentPicker never truncates destination on failure', async () => {
+  // 1) Test MediaActions.saveStreamToDocumentPicker atomic temp-file staging using real fs in os.tmpdir
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 't3-h4-stream-'));
+  const targetFile = path.join(tmpRoot, 'existing-user-file.bin');
+  fs.writeFileSync(targetFile, 'ORIGINAL_SAFE_CONTENT');
+
+  const mediaKey = '__h4MediaActions_' + Math.random().toString(36).slice(2);
+  let seq = 0;
+  const openFds = new Map();
+  globalThis[mediaKey] = {
+    util: { generateRandomUUID: () => 'u-' + (++seq), Base64Helper: class {} },
+    uniformTypeDescriptor: { getUniformDataTypeByFilenameExtension: () => '', getUniformDataTypeByMIMEType: () => '' },
+    photoAccessHelper: {},
+    systemShare: {},
+    registerSharedFile: () => {},
+    picker: {
+      DocumentSaveOptions: class {},
+      DocumentViewPicker: class { async save() { return [targetFile]; } }
+    },
+    fileUri: { FileUri: class { constructor(p) { this.path = p; } } },
+    fileIo: {
+      OpenMode: { READ_ONLY: 0o0, READ_WRITE: 0o2, CREATE: 0o100, TRUNC: 0o1000 },
+      openSync: (p, mode) => {
+        const flags = mode === 0 ? 'r' : 'w+';
+        const fd = fs.openSync(p, flags);
+        openFds.set(fd, p);
+        return { fd };
+      },
+      writeSync: (fd, buf) => fs.writeSync(fd, Buffer.from(buf)),
+      readSync: (fd, buf) => fs.readSync(fd, Buffer.from(buf), 0, buf.byteLength, null),
+      fsyncSync: (fd) => fs.fsyncSync(fd),
+      closeSync: (handle) => {
+        const fd = typeof handle === 'number' ? handle : handle.fd;
+        openFds.delete(fd);
+        fs.closeSync(fd);
+      },
+      unlinkSync: (p) => fs.unlinkSync(p),
+      statSync: (p) => fs.statSync(p)
+    }
+  };
+  const mediaTransferUrl = new URL('../entry/src/main/ets/protocol/MediaTransfer.ts', import.meta.url).href;
+  const mediaSource = (await readFile(new URL('../entry/src/main/ets/services/MediaActions.ets', import.meta.url), 'utf8'))
+    .replace(/^import \{ common \} from '@kit\.AbilityKit';\n/m, '')
+    .replace(/^import \{ uniformTypeDescriptor \} from '@kit\.ArkData';\n/m, `const { uniformTypeDescriptor } = globalThis[${JSON.stringify(mediaKey)}];\n`)
+    .replace(/^import \{ util \} from '@kit\.ArkTS';\n/m, `const { util } = globalThis[${JSON.stringify(mediaKey)}];\n`)
+    .replace(/^import \{ BusinessError \} from '@kit\.BasicServicesKit';\n/m, '')
+    .replace(/^import \{ fileIo, fileUri, picker \} from '@kit\.CoreFileKit';\n/m, `const { fileIo, fileUri, picker } = globalThis[${JSON.stringify(mediaKey)}];\n`)
+    .replace(/^import \{ photoAccessHelper \} from '@kit\.MediaLibraryKit';\n/m, `const { photoAccessHelper } = globalThis[${JSON.stringify(mediaKey)}];\n`)
+    .replace(/^import \{ systemShare \} from '@kit\.ShareKit';\n/m, `const { systemShare } = globalThis[${JSON.stringify(mediaKey)}];\n`)
+    .replace(/from '\.\.\/protocol\/MediaTransfer';/, 'from ' + JSON.stringify(mediaTransferUrl) + ';')
+    .replace(/^import \{ registerSharedFile \} from '\.\/ShareCache';\n/m, `const { registerSharedFile } = globalThis[${JSON.stringify(mediaKey)}];\n`);
+  const MediaActions = await import(data(compile(mediaSource) + '\n//' + Math.random()));
+  const cacheDir = path.join(tmpRoot, 'cache');
+  fs.mkdirSync(cacheDir);
+  const ctx = { cacheDir };
+
+  try {
+    // Failure mid-stream MUST leave targetFile untouched AND remove temp file
+    await assert.rejects(
+      MediaActions.saveStreamToDocumentPicker(ctx, 'big.bin', async (writeChunk) => {
+        writeChunk(new TextEncoder().encode('403!').buffer);
+        throw new Error('附件流式下载失败（403）');
+      }),
+      /403/
+    );
+    assert.equal(fs.readFileSync(targetFile, 'utf8'), 'ORIGINAL_SAFE_CONTENT', 'H4: failed stream must NEVER truncate existing destination file');
+    assert.deepEqual(fs.readdirSync(cacheDir), [], 'H4: temp file must be cleaned up on failure');
+
+    // Successful complete stream replaces targetFile cleanly AND cleans temp file
+    const outcome = await MediaActions.saveStreamToDocumentPicker(ctx, 'big.bin', async (writeChunk) => {
+      writeChunk(new TextEncoder().encode('VERIFIED_').buffer);
+      writeChunk(new TextEncoder().encode('PAYLOAD_200').buffer);
+    });
+    assert.equal(outcome, 'saved');
+    assert.equal(fs.readFileSync(targetFile, 'utf8'), 'VERIFIED_PAYLOAD_200');
+    assert.deepEqual(fs.readdirSync(cacheDir), [], 'H4: temp file must be cleaned up after success');
+
+    // 2) Verify Index.ets M3 wiring: loadMediaBytesFor passes expectedBytes, Markdown file save streams >50MiB, gallery/share refuse >50MiB
+    const indexSrc = await readFile(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
+    assert.match(indexSrc, /owner\.downloadAttachment\(att\.id, att\.name, att\.mimeType \|\| 'application\/octet-stream', expectedBytes\)/);
+    assert.match(indexSrc, /resolveLargeAttachmentForSource\(this\.markdownImageSource\)/);
+    assert.match(indexSrc, /resolveLargeAttachmentForSource\(source\)/);
+    assert.match(indexSrc, /sendMcpAppMessage[\s\S]{0,600}currentThreadReadOnlyReason/);
+  } finally {
+    delete globalThis[mediaKey];
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  // 3) Real T3Client.downloadAttachmentToStream: rejects 403, truncated Content-Length, expectedSize mismatch; accepts exact 200
+  let streamScenario = 'http-403';
+  const { client } = await setupClient({
+    onRequest: (frame, sock) => {
+      if (frame.tag === 'assets.createUrl') {
+        sock.emit({
+          _tag: 'Exit',
+          requestId: frame.id,
+          exit: { _tag: 'Success', value: { relativeUrl: '/api/assets/tok/f.bin', expiresAt: Date.now() + 60000 } }
+        });
+        return 'handled';
+      }
+      return undefined;
+    },
+    onRequestInStream: async (_url, _opts, listeners) => {
+      const onHeaders = listeners.get('headersReceive');
+      const onData = listeners.get('dataReceive');
+      if (streamScenario === 'http-403') {
+        if (onHeaders) onHeaders({ 'content-length': '4' });
+        if (onData) onData(new TextEncoder().encode('403!').buffer);
+        return 403;
+      }
+      if (streamScenario === 'truncated-cl') {
+        if (onHeaders) onHeaders({ 'content-length': '20' });
+        if (onData) onData(new TextEncoder().encode('PART').buffer);
+        return 200;
+      }
+      if (streamScenario === 'truncated-expected') {
+        if (onHeaders) onHeaders({});
+        if (onData) onData(new TextEncoder().encode('PART').buffer);
+        return 200;
+      }
+      if (onHeaders) onHeaders({ 'content-length': '10' });
+      if (onData) onData(new TextEncoder().encode('0123456789').buffer);
+      return 200;
+    }
+  });
+  try {
+    await client.connect('https://env.test', 'code');
+    await new Promise(setImmediate);
+
+    streamScenario = 'http-403';
+    await assert.rejects(
+      client.downloadAttachmentToStream('a1', 'f.bin', 'application/octet-stream', () => {}, 1024, 4),
+      /403/
+    );
+
+    streamScenario = 'truncated-cl';
+    await assert.rejects(
+      client.downloadAttachmentToStream('a1', 'f.bin', 'application/octet-stream', () => {}, 1024, 20),
+      /不完整/
+    );
+
+    streamScenario = 'truncated-expected';
+    await assert.rejects(
+      client.downloadAttachmentToStream('a1', 'f.bin', 'application/octet-stream', () => {}, 1024, 20),
+      /不一致/
+    );
+
+    streamScenario = 'ok';
+    let received = '';
+    const total = await client.downloadAttachmentToStream(
+      'a1',
+      'f.bin',
+      'application/octet-stream',
+      (chunk) => { received += new TextDecoder().decode(chunk); },
+      1024,
+      10
+    );
+    assert.equal(total, 10);
+    assert.equal(received, '0123456789');
+  } finally {
+    client.disconnect();
+  }
 });

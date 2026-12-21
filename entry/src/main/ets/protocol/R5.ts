@@ -376,6 +376,50 @@ export function isTestChangedFile(path: string): boolean {
   return kind === 'tests' || kind === 'mocks';
 }
 
+export interface ChangedFileSummaryInput {
+  path: string;
+  additions: number;
+  deletions: number;
+}
+
+export interface ChangedFileBucket {
+  additions: number;
+  deletions: number;
+}
+
+export interface ChangedFilesSummary {
+  code: ChangedFileBucket;
+  tests: ChangedFileBucket;
+  mocks: ChangedFileBucket;
+  generated: ChangedFileBucket;
+  docs: ChangedFileBucket;
+}
+
+function emptyChangedFileBucket(): ChangedFileBucket {
+  return { additions: 0, deletions: 0 };
+}
+
+export function summarizeChangedFiles(files: readonly ChangedFileSummaryInput[]): ChangedFilesSummary {
+  const summary: ChangedFilesSummary = {
+    code: emptyChangedFileBucket(),
+    tests: emptyChangedFileBucket(),
+    mocks: emptyChangedFileBucket(),
+    generated: emptyChangedFileBucket(),
+    docs: emptyChangedFileBucket()
+  };
+  for (const file of files) {
+    const kind: ChangedFileKind = classifyChangedFile(file.path);
+    let bucket: ChangedFileBucket = summary.code;
+    if (kind === 'tests') bucket = summary.tests;
+    else if (kind === 'mocks') bucket = summary.mocks;
+    else if (kind === 'generated') bucket = summary.generated;
+    else if (kind === 'docs') bucket = summary.docs;
+    bucket.additions += file.additions;
+    bucket.deletions += file.deletions;
+  }
+  return summary;
+}
+
 export interface FilteredDiffFiles {
   files: DiffFile[];
   hiddenCount: number;
@@ -907,27 +951,29 @@ export function publishHostInput(cwd: string, provider: string): Object {
   return { cwd, provider: normalizedProvider };
 }
 
+const INVALID_PUBLISH_HOST_RESULT_ERROR = '服务端返回的发布主机格式无效，已阻止发布';
+
 export function parsePublishHostResult(value: Object | undefined): PublishHostLookupResult {
   if (value === undefined || value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return { supported: false, host: null };
+    throw new Error(INVALID_PUBLISH_HOST_RESULT_ERROR);
   }
   const row = value as Record<string, Object>;
-  if (row.supported === false) {
-    return { supported: false, host: null };
+  if (row.supported === false || (row.supported !== undefined && row.supported !== true)) {
+    throw new Error(INVALID_PUBLISH_HOST_RESULT_ERROR);
   }
   const rawHost: Object | undefined | null = row.host;
   if (rawHost === undefined) {
-    return { supported: false, host: null };
+    throw new Error(INVALID_PUBLISH_HOST_RESULT_ERROR);
   }
   if (rawHost === null) {
     return { supported: true, host: null };
   }
   if (typeof rawHost !== 'string' || GIT_CONTROL_CHARS.test(rawHost)) {
-    return { supported: false, host: null };
+    throw new Error(INVALID_PUBLISH_HOST_RESULT_ERROR);
   }
   const trimmed = rawHost.trim();
   if (!trimmed || trimmed.length > 256 || /\s/.test(trimmed)) {
-    return { supported: false, host: null };
+    throw new Error(INVALID_PUBLISH_HOST_RESULT_ERROR);
   }
   return { supported: true, host: trimmed };
 }

@@ -1419,3 +1419,182 @@ test('P0-08 Index.ets send() blocks departing/departed/provider-native subagent 
     assert.equal(mockClient.attachments.length, 1, `${scenario.label} must preserve attachments`);
   }
 });
+
+test('M2 CloudAuth race: signOut clear() or session switch during persistRotatedSessionToken() never backfills cachedTemplateToken and rejects in-flight getRelayToken()', async () => {
+  const key = 'pk_test_' + Buffer.from('clerk.m2race.test$').toString('base64');
+  const authConfig = {
+    clerk: {
+      publishableKey: key,
+      jwtTemplate: 't3-relay',
+      oauthClientId: '',
+      redirectUri: 't3code://app/'
+    },
+    relay: { url: 'https://relay.example.test' }
+  };
+  const makeJwt = (payload) =>
+    'eyJhbGciOiJSUzI1NiJ9.' + Buffer.from(JSON.stringify(payload)).toString('base64url') + '.sig';
+
+  const loadRealCloudAuth = async (httpHandler, storeOverrides = {}) => {
+    const store = {
+      value: storeOverrides.stored,
+      async load() { return this.value; },
+      async save(value) {
+        if (storeOverrides.onSave) await storeOverrides.onSave(value);
+        this.value = structuredClone(value);
+      },
+      async clear() { this.value = undefined; }
+    };
+    const ssoStore = {
+      value: undefined,
+      async load() { return this.value; },
+      async save(v) { this.value = structuredClone(v); },
+      async clear() { this.value = undefined; }
+    };
+    class AuthHttpFailure extends Error {
+      constructor(status, value = {}) {
+        super('http ' + status);
+        this.status = status;
+        this.value = value;
+      }
+    }
+    const authKey = '__m2CloudAuth_' + Math.random().toString(36).slice(2);
+    globalThis[authKey] = {
+      common: {},
+      http: { RequestMethod: { GET: 'GET', POST: 'POST', DELETE: 'DELETE' } },
+      failure: AuthHttpFailure,
+      cloudHttp: async (targetUrl, method, headers, body) => {
+        const res = await httpHandler(targetUrl, method, headers, body);
+        return { status: res.status || 200, value: res.value, headers: res.headers || {} };
+      }
+    };
+    const authSource = (await readFile(new URL('../entry/src/main/ets/services/CloudAuth.ets', import.meta.url), 'utf8'))
+      .replace("import { common } from '@kit.AbilityKit';", `const common = globalThis[${JSON.stringify(authKey)}].common;`)
+      .replace("import { http } from '@kit.NetworkKit';", `const http = globalThis[${JSON.stringify(authKey)}].http;`)
+      .replace("from '../protocol/Wire';", 'from ' + JSON.stringify(wireUrl) + ';')
+      .replace("from '../protocol/Cloud';", 'from ' + JSON.stringify(cloudUrl) + ';')
+      .replace("import { CloudSessionStore, PendingSsoStore } from '../storage/CloudStores';",
+        'const CloudSessionStore = Object; const PendingSsoStore = Object;')
+      .replace("import { CloudHttpFailure, CloudHttpResult, cloudHttp } from './CloudHttp';",
+        `const { CloudHttpFailure, cloudHttp } = { CloudHttpFailure: globalThis[${JSON.stringify(authKey)}].failure, cloudHttp: globalThis[${JSON.stringify(authKey)}].cloudHttp };`);
+    const mod = await import(data(compile(authSource) + '\n//' + Math.random()));
+    return {
+      auth: new mod.CloudAuth(authConfig, store, ssoStore),
+      store,
+      cleanup: () => { delete globalThis[authKey]; }
+    };
+  };
+
+  const sessionA = {
+    version: 2,
+    accountId: 'user_alice',
+    sessionId: 'sess_alice_1',
+    clientToken: 'tok_alice_1',
+    email: 'alice@example.test',
+    displayName: 'Alice',
+    publishableKey: key,
+    relayUrl: 'https://relay.example.test',
+    jwtTemplate: 't3-relay',
+    redirectUri: 't3code://app/'
+  };
+
+  // Scenario 1: clear(true) and clear(false) while persistRotatedSessionToken() awaits store.save()
+  for (const revokeRemote of [true, false]) {
+    let releaseRotatedSave;
+    let enteredRotatedSave = false;
+    const harness = await loadRealCloudAuth(
+      async (targetUrl) => {
+        if (targetUrl.includes('/tokens/t3-relay')) {
+          const exp = Math.floor(Date.now() / 1000) + 120;
+          return {
+            value: { object: 'token', jwt: makeJwt({ sub: 'user_alice', aud: 't3-code-relay', exp }) },
+            headers: { authorization: 'tok_alice_rotated' }
+          };
+        }
+        if (targetUrl.includes('/sessions/sess_alice_1/remove')) {
+          return { value: { response: { status: 'removed' } }, headers: {} };
+        }
+        throw new Error('unexpected ' + targetUrl);
+      },
+      {
+        stored: sessionA,
+        onSave: async (saved) => {
+          if (saved.clientToken === 'tok_alice_rotated') {
+            enteredRotatedSave = true;
+            await new Promise((resolve) => { releaseRotatedSave = resolve; });
+          }
+        }
+      }
+    );
+    try {
+      await harness.auth.persist(sessionA);
+      const pendingMint = harness.auth.getRelayToken();
+      while (!enteredRotatedSave) await new Promise((resolve) => setImmediate(resolve));
+
+      // User signs out while persistRotatedSessionToken is awaiting store.save
+      const clearPromise = harness.auth.clear(revokeRemote);
+      assert.equal(harness.auth.session, undefined, 'session must clear immediately on signOut');
+      assert.equal(harness.auth.cachedTemplateToken, undefined);
+
+      // Now rotated save finishes
+      releaseRotatedSave();
+      await assert.rejects(
+        pendingMint,
+        (err) => err instanceof cloud.CloudSessionExpiredError && /账号已切换|已退出/.test(err.message),
+        `revokeRemote=${revokeRemote}: stale getRelayToken must reject after signOut during persistRotatedSessionToken`
+      );
+      await clearPromise;
+      assert.equal(harness.auth.session, undefined, `revokeRemote=${revokeRemote}: session must stay empty`);
+      assert.equal(harness.auth.cachedTemplateToken, undefined, `revokeRemote=${revokeRemote}: cachedTemplateToken must NOT be backfilled after signOut`);
+    } finally {
+      harness.cleanup();
+    }
+  }
+
+  // Scenario 2: same-account re-login with a new sessionId during persistRotatedSessionToken()
+  let releaseSwitchSave;
+  let enteredSwitchSave = false;
+  const sessionA2 = {
+    ...sessionA,
+    sessionId: 'sess_alice_2',
+    clientToken: 'tok_alice_new_session'
+  };
+  const switchHarness = await loadRealCloudAuth(
+    async (targetUrl) => {
+      if (targetUrl.includes('/sessions/sess_alice_1/tokens/t3-relay')) {
+        const exp = Math.floor(Date.now() / 1000) + 120;
+        return {
+          value: { object: 'token', jwt: makeJwt({ sub: 'user_alice', aud: 't3-code-relay', exp, sid: 'sess_alice_1' }) },
+          headers: { authorization: 'tok_alice_1_rotated' }
+        };
+      }
+      throw new Error('unexpected ' + targetUrl);
+    },
+    {
+      stored: sessionA,
+      onSave: async (saved) => {
+        if (saved.clientToken === 'tok_alice_1_rotated') {
+          enteredSwitchSave = true;
+          await new Promise((resolve) => { releaseSwitchSave = resolve; });
+        }
+      }
+    }
+  );
+  try {
+    await switchHarness.auth.persist(sessionA);
+    const pendingOldSessionMint = switchHarness.auth.getRelayToken();
+    while (!enteredSwitchSave) await new Promise((resolve) => setImmediate(resolve));
+
+    // Switch to a brand-new sessionId for the same account while old rotated save is in flight
+    await switchHarness.auth.persist(sessionA2);
+    releaseSwitchSave();
+    await assert.rejects(
+      pendingOldSessionMint,
+      (err) => err instanceof cloud.CloudSessionExpiredError && /账号已切换|已退出/.test(err.message),
+      'getRelayToken must reject when sessionId changed during persistRotatedSessionToken'
+    );
+    assert.equal(switchHarness.auth.session?.sessionId, 'sess_alice_2');
+    assert.equal(switchHarness.auth.cachedTemplateToken, undefined, 'old session token must not pollute cache of new session');
+  } finally {
+    switchHarness.cleanup();
+  }
+});
