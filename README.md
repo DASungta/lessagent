@@ -14,8 +14,8 @@
 <p>
   <img src="https://img.shields.io/badge/HarmonyOS_API-20%2B-0C4146?style=flat-square" alt="HarmonyOS API 20+" />
   <img src="https://img.shields.io/badge/ArkTS_%2B_ArkUI-Native-166B64?style=flat-square" alt="ArkTS + ArkUI Native" />
-  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.21"><img src="https://img.shields.io/badge/Release-v0.1.21-22C9A8?style=flat-square" alt="Release v0.1.21" /></a>
-  <img src="https://img.shields.io/badge/Tests-1230_passing-16A34A?style=flat-square" alt="1230 Tests Passing" />
+  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.22"><img src="https://img.shields.io/badge/Release-v0.1.22-22C9A8?style=flat-square" alt="Release v0.1.22" /></a>
+  <img src="https://img.shields.io/badge/Tests-1580_passing-16A34A?style=flat-square" alt="1580 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -117,6 +117,14 @@
 
 ## 版本更新说明
 
+### `v0.1.22`（`versionCode: 23` · 2026-12-22 · GitHub Release / AGC 邀请测试）— 全面对齐上游 `73cfeaa`（5 阶段能力同步）、朗读回复与跨应用剪贴板修复
+- **同步引擎与连接基线（Phase 1–2）**：完整对齐上游 `73cfeaa` 协议契约（紧凑 Shell 编码、流式 `text-delta` 增量渲染、`hostPressure` 状态与多路由健康探测），加固大附件安全落盘恢复、Diff 缓存与行评论防错配及 PR 自动刷新草稿保护。
+- **跨机协作、T3 Connect 与安全治理（Phase 3）**：接入跨机器会话交接（Thread Handoff）、直连配对与多账号凭据隔离、中继主机请求、粘贴密钥拦截及「工具与 MCP」会话级工具开关与权威状态同步。
+- **语音升级、朗读回复与富媒体（Phase 4）**：新增消息长按「朗读消息（Read Aloud）」与底部朗读控制条（支持系统 CoreSpeech 与本地/OpenAI/OpenRouter/xAI 合成、倍速、跳过代码块与后台播放控制），支持 PCM16 语音与原生 CSV/RTF/EPUB 富媒体预览及预览截图引用计数保护。
+- **移动端日常研发工作台（Phase 5）**：新增会话分组（Thread Groups）、长按批量处理（Batch Triage 实时资格复核）、输入框 `@skill:` / `@pr:` 与当前项目优先提及、历史消息搜索分页定位与高亮、子智能体层级树、PR 合并队列与评审建议、多仓库/空仓库 Git 守卫、议题批量摘要及定时任务三态 `Gate Script` / `sendMode`。
+- **真机实测与体验修复**：修复 0 消息空会话同步完成后 ArkUI 仍停留在「正在同步会话…」的响应式缺陷；将对话回复、用户气泡、工具输出、侧聊与文件预览等 12 个组件统一升级为 `CopyOptions.LocalDevice`，彻底解决对话页划词复制无法在其他应用粘贴的问题（同时保留受保护议题页 `CopyOptions.None` 限制）。
+- **验证与打包**：全量 `1580/1580` 宿主单元测试与 `416` 条跨仓严格 Golden 向量全部通过，5 阶段均获独立只读终审放行，并在华为 Mate 60 Pro 真机完成 LAN DPoP 配对、流式对话、ArkWeb 交互、CoreSpeech 朗读、Push Kit、历史搜索与跨应用剪贴板实测；构建 `API 20+` 未签名侧载 HAP 与正式签名 `.app`。
+
 ### `v0.1.21`（`versionCode: 22` · 2026-12-18 · GitHub Release / AGC 邀请测试）— T3 Connect 多云环境中继令牌分片缺失修复与自愈
 - **安全存储分片串行化（`CloudStores.ets`）**：为 `ChunkedAssetStore` 新增按 `manifestAlias` 维度的模块级串行队列，串行化跨实例的 `load / save / clear` 操作，根治同时开启多个 T3 Connect 云环境并发刷新/重连时同一 `generation` 分片互相覆盖、回读校验失败并触发回滚删除导致「T3 Connect 中继令牌存储分片缺失」的竞态缺陷。
 - **可重建令牌缓存自动自愈**：区分存储数据损坏（`CloudAssetCorruptError`：分片缺失、清单无效、长度不一致）与设备锁屏访问受限，对 `RelayTokenStore`、`CloudEnvironmentTokenStore` 与 `PendingSsoStore` 在读取到已损坏分片/清单时自动清理并回退重新换取令牌（旧版本已损坏的本机缓存升级后可免退出自动恢复），同时保持锁屏与瞬态错误不误删凭据。
@@ -168,8 +176,8 @@
 
 ### 下载侧载安装包
 
-- **GitHub 正式版侧载包（推荐自签名安装）**：前往 [GitHub Releases (`v0.1.21`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.21) 下载预编译的 **未签名调试模式 HAP**（`lessagent-v0.1.21-unsigned.hap`，附 `.sha256` 校验文件，包名 `com.dasungta.lessagent`，兼容 `HarmonyOS API 20+`）。
-- **华为 AGC 邀请测试版本**：同步已构建 `v0.1.21`（`versionCode: 22`）`API 20+` 正式签名 `.app` 用于华为 AppGallery Connect 邀请测试分发。
+- **GitHub 正式版侧载包（推荐自签名安装）**：前往 [GitHub Releases (`v0.1.22`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.22) 下载预编译的 **未签名调试模式 HAP**（`lessagent-v0.1.22-unsigned.hap`，附 `.sha256` 校验文件，包名 `com.dasungta.lessagent`，兼容 `HarmonyOS API 20+`）。
+- **华为 AGC 邀请测试版本**：同步已构建 `v0.1.22`（`versionCode: 23`）`API 20+` 正式签名 `.app` 用于华为 AppGallery Connect 邀请测试分发。
 
 > **侧载说明**：出于系统安全机制，真机拒绝直接安装未签名包，而调试签名强绑定单台设备 UDID 与个人证书。下载未签名包后，请使用您自己的开发者账号注入调试签名后安装，或直接克隆源码在 DevEco Studio 中为 `com.dasungta.lessagent` 开启自动签名编译安装。
 
@@ -185,7 +193,7 @@
 git clone https://github.com/DASungta/lessagent.git
 cd lessagent
 
-# 运行全部宿主单元测试与主题对比度校验（1230/1230）
+# 运行全部宿主单元测试与主题对比度校验（1580/1580）
 node --experimental-strip-types --test tests/*.test.mjs
 
 # 构建 Debug HAP（可通过 DEVECO_HOME 指定 DevEco Studio 安装路径）
