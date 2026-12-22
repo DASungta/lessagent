@@ -83,17 +83,19 @@ export struct ReadAloudBar {
                 .flexShrink(0)
                 .accessibilityLevel('no')
             } else if (this.snapshot.phase === 'playing') {
-              Circle()
+              Row()
                 .width(7)
                 .height(7)
-                .fill($r('app.color.primary'))
+                .borderRadius(4)
+                .backgroundColor($r('app.color.primary'))
                 .flexShrink(0)
                 .accessibilityLevel('no')
             } else if (this.snapshot.phase === 'paused') {
-              Circle()
+              Row()
                 .width(7)
                 .height(7)
-                .fill($r('app.color.muted'))
+                .borderRadius(4)
+                .backgroundColor($r('app.color.muted'))
                 .flexShrink(0)
                 .accessibilityLevel('no')
             }

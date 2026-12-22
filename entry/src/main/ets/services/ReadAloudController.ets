@@ -12,7 +12,6 @@ import {
   VoiceCancelledError,
   VoiceHttpMethod
 } from '../protocol/VoiceProtocol';
-export type { ReadAloudHttpClient };
 import {
   buildSynthesisAudioUrl,
   clampReadAloudSpeed,
@@ -45,6 +44,8 @@ import {
   TIMINGS_POLL_TIMEOUT_MS
 } from '../protocol/ReadAloud';
 import { withDirectProxyPolicy } from './DirectHttpPolicy';
+
+export type { ReadAloudHttpClient };
 
 const ERRNO_ENOENT: number = 13900002;
 const MAX_AUDIO_TEMP_BYTES: number = 64 * 1024 * 1024;
