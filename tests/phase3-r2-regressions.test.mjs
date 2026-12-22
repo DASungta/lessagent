@@ -159,6 +159,10 @@ async function setupT3Client(options = {}) {
       createHttp: () => ({
         request: async (url, reqOpts) => {
           httpCalls.push({ url, method: reqOpts.method, body: reqOpts.extraData });
+          if (options.onHttpRequest) {
+            const custom = await options.onHttpRequest(url, reqOpts);
+            if (custom !== undefined) return custom;
+          }
           if (url.endsWith('/.well-known/t3/environment')) {
             return {
               responseCode: 200,
@@ -197,7 +201,7 @@ async function setupT3Client(options = {}) {
             };
           }
           if (url.endsWith('/oauth/token')) {
-            return { responseCode: 200, result: JSON.stringify({ access_token: 'tok-1', token_type: 'Bearer', expires_in: 3600 }) };
+            return { responseCode: 200, result: JSON.stringify({ access_token: 'tok-1', token_type: options.dpopSigner ? 'DPoP' : 'Bearer', expires_in: 3600 }) };
           }
           if (url.endsWith('/api/auth/websocket-ticket/rpc')) {
             return { responseCode: 200, result: JSON.stringify({ ticket: 'TICKET_R2' }) };
@@ -1503,7 +1507,8 @@ test('B-03 R3: openHandoffTarget writes unified threadDraftKey read by watch() a
 // Round 4 Adversarial Closure Tests (Astra R3 exact 4 repros)
 // ============================================================================
 
-test('H-01 R4 #1: Preempted manual add() and reconnect() race NEVER clears Connect route ownership', async () => {
+test('H-01 R4 #1 & R6: Immutable manual ref rotation + DPoP renewal CAS eliminate all preemption, renewal overwrite, addRoute readback, and reconnect sign-out races', async () => {
+  // 1. Preempted BEFORE store.save on manual route & isolated probe on Connect route
   const { reg, records, setOnConnectHook } = await setupRegistryHarness();
   await reg.setCloudAccount('acct-A', () => ({ accountId: 'acct-A', environmentId: 'env-1' }));
   const cloudId = await reg.addCloud('env-1', 'My Mac', 'https://relay.example.test', 'acct-A');
@@ -1511,130 +1516,175 @@ test('H-01 R4 #1: Preempted manual add() and reconnect() race NEVER clears Conne
   reg.clients.get(cloudId).directEndpointCandidates = [{ httpBaseUrl: 'http://192.168.1.90:3773', network: 'lan', label: 'LAN' }];
 
   const directId = await reg.pairDirectFromConnect(cloudId, 'http://192.168.1.90:3773');
-  const credRef = reg.entry(directId).credentialRef;
-  const originalToken = records.get(credRef).token;
+  const oldConnectRef = reg.entry(directId).credentialRef;
+  const originalToken = records.get(oldConnectRef).token;
 
-  // (a) Preempted BEFORE store.save: add(base, 'MANUAL') pauses before save while empty-code reconnect succeeds
-  let manualPaused = false;
-  setOnConnectHook(async ({ phase, client, code }) => {
-    if (phase === 'before-save' && code === 'MANUAL_RACE_ADD' && !manualPaused) {
-      manualPaused = true;
-      await client.connect('http://192.168.1.90:3773', '');
-    }
+  // (a) Probe failure during add(base, 'MANUAL') leaves oldConnectRef & pairedOver='t3-connect' 100% untouched, zero leaked temp ref
+  setOnConnectHook(async ({ code }) => {
+    if (code === 'FAIL_PROBE') throw new Error('simulated network fail');
   });
-  await assert.rejects(() => reg.add('http://192.168.1.90:3773', 'MANUAL_RACE_ADD', 'env-1'), /未更换凭据/);
-  assert.equal(reg.entry(directId).pairedOver, 't3-connect', 'before-save preempted add() MUST preserve Connect pairedOver');
-  assert.equal(reg.entry(directId).pairedAccountId, 'acct-A', 'before-save preempted add() MUST preserve pairedAccountId');
-  assert.equal(records.get(credRef).token, originalToken, 'credential unchanged when preempted before save');
+  await assert.rejects(() => reg.add('http://192.168.1.90:3773', 'FAIL_PROBE', 'env-1'), /simulated network fail/);
+  assert.equal(reg.entry(directId).credentialRef, oldConnectRef);
+  assert.equal(reg.entry(directId).pairedOver, 't3-connect');
+  assert.equal(records.get(oldConnectRef).token, originalToken);
+  assert.equal([...records.keys()].filter((k) => k.endsWith('-session')).length, 1, 'failed temp manualRef cleaned up');
 
-  // (b) Preempted BEFORE store.save on reconnect(directId, 'MANUAL')
-  let reconnectPaused = false;
-  setOnConnectHook(async ({ phase, client, code }) => {
-    if (phase === 'before-save' && code === 'MANUAL_RACE_RECONNECT' && !reconnectPaused) {
-      reconnectPaused = true;
-      await client.connect('http://192.168.1.90:3773', '');
+  // (b) Astra R5 #2: addRoute() readback failure after store.save() rolls back temp manualRef & preserves oldConnectRef as t3-connect
+  setOnConnectHook(null);
+  const origSession = reg.assets.session.bind(reg.assets);
+  let failReadbackOnce = true;
+  reg.assets.session = (alias) => {
+    const store = origSession(alias);
+    if (alias !== oldConnectRef) {
+      return {
+        load: async () => {
+          if (failReadbackOnce) {
+            failReadbackOnce = false;
+            throw new Error('simulated readback EIO');
+          }
+          return store.load();
+        },
+        save: (v) => store.save(v),
+        clear: () => store.clear()
+      };
     }
-  });
-  await assert.rejects(() => reg.reconnect(directId, 'MANUAL_RACE_RECONNECT'), /未更换凭据/);
-  assert.equal(reg.entry(directId).pairedOver, 't3-connect', 'before-save preempted reconnect() MUST preserve Connect pairedOver');
-  assert.equal(reg.entry(directId).pairedAccountId, 'acct-A', 'before-save preempted reconnect() MUST preserve pairedAccountId');
+    return store;
+  };
+  await assert.rejects(() => reg.addRoute(directId, 'http://192.168.1.90:3773', 'MANUAL_READBACK_FAIL'), /simulated readback EIO/);
+  reg.assets.session = origSession;
+  assert.equal(reg.entry(directId).credentialRef, oldConnectRef, 'oldConnectRef untouched after readback failure');
+  assert.equal(reg.entry(directId).pairedOver, 't3-connect', 'pairedOver stays t3-connect after readback failure');
+  assert.equal([...records.keys()].filter((k) => k.endsWith('-session')).length, 1, 'temp manualRef rolled back cleanly');
 
-  // (c) Two concurrent coded reconnects on the same URL: preempted first call rejects while winning second call clears ownership
+  // (c) Successful addRoute() rotates to a brand-new manualRef, deletes oldConnectRef, and survives sign-out
+  await reg.addRoute(directId, 'http://192.168.1.90:3773', 'MANUAL_ROUTE_OK');
+  const promotedRef = reg.entry(directId).credentialRef;
+  assert.notEqual(promotedRef, oldConnectRef, 'manual promotion rotates to distinct credentialRef');
+  assert.equal(reg.entry(directId).pairedOver, undefined);
+  assert.equal(reg.entry(directId).pairedAccountId, undefined);
+  assert.equal(records.has(oldConnectRef), false, 'old Connect ref retired & deleted');
+  assert.equal(records.get(promotedRef)?.token, 'tok-MANUAL_ROUTE_OK');
+
+  // (d) Concurrent coded reconnects on now-manual route: preempted first call rejects while winning second call persists
   let firstCodedPaused = false;
-  setOnConnectHook(async ({ phase, client, code }) => {
+  setOnConnectHook(async ({ phase, code }) => {
     if (phase === 'before-save' && code === 'CODED_FIRST' && !firstCodedPaused) {
       firstCodedPaused = true;
-      // Second coded reconnect preempts before first saves -> second succeeds and persists its cred
       await reg.reconnect(directId, 'CODED_SECOND');
     }
   });
   await assert.rejects(() => reg.reconnect(directId, 'CODED_FIRST'), /未更换凭据/);
-  assert.equal(records.get(credRef).token, 'tok-CODED_SECOND');
-  assert.equal(reg.entry(directId).pairedOver, undefined, 'winning second coded reconnect converted ownership to manual');
   setOnConnectHook(null);
+  assert.equal(records.get(promotedRef)?.token, 'tok-CODED_SECOND');
 
-  // (d) Preempted DURING store.save & AFTER store.save (recovery load window):
-  //     new manual cred WAS persisted -> ownership MUST convert to manual & survive sign-out!
-  const { reg: regAfter, records: recAfter, setOnAfterSaveHook: setHookAfter } = await setupRegistryHarness();
-  await regAfter.setCloudAccount('acct-A', () => ({ accountId: 'acct-A', environmentId: 'env-1' }));
-  const cAfter = await regAfter.addCloud('env-1', 'My Mac', 'https://relay.example.test', 'acct-A');
-  regAfter.clients.get(cAfter).ready = true;
-  regAfter.clients.get(cAfter).directEndpointCandidates = [
-    { httpBaseUrl: 'http://192.168.1.95:3773', network: 'lan', label: 'LAN1' },
-    { httpBaseUrl: 'http://192.168.1.96:3773', network: 'lan', label: 'LAN2' }
-  ];
-  const dAfter = await regAfter.pairDirectFromConnect(cAfter, 'http://192.168.1.95:3773');
-  const dAfterRef = regAfter.entry(dAfter).credentialRef;
-  let afterSavePreempted = false;
-  setHookAfter(async ({ phase, client, code }) => {
-    if (phase === 'after-save' && code === 'MANUAL_AFTER_SAVE' && !afterSavePreempted) {
-      afterSavePreempted = true;
-      // Concurrent empty-code reconnect succeeds right after store.save() persisted the new manual credential!
-      await client.connect('http://192.168.1.95:3773', '');
+  // (e) Astra R5 #3: reconnect(id, 'MANUAL') on Connect-paired route commits manualRef BEFORE live reconnect,
+  //     so concurrent sign-out during live client reconnect/recovery load PRESERVES the new manual session!
+  const { reg: regRec, records: recRec, setOnConnectHook: setHookRec } = await setupRegistryHarness();
+  await regRec.setCloudAccount('acct-A', () => ({ accountId: 'acct-A', environmentId: 'env-1' }));
+  const cRec = await regRec.addCloud('env-1', 'My Mac', 'https://relay.example.test', 'acct-A');
+  regRec.clients.get(cRec).ready = true;
+  regRec.clients.get(cRec).directEndpointCandidates = [{ httpBaseUrl: 'http://192.168.1.95:3773', network: 'lan', label: 'LAN' }];
+  const dRec = await regRec.pairDirectFromConnect(cRec, 'http://192.168.1.95:3773');
+  const oldRecRef = regRec.entry(dRec).credentialRef;
+  let signedOutDuringLiveReconnect = false;
+  setHookRec(async ({ code }) => {
+    // Live client reconnect runs with empty code AFTER atomic commit of manualRef!
+    if (!code && !signedOutDuringLiveReconnect) {
+      signedOutDuringLiveReconnect = true;
+      await regRec.setCloudAccount('', undefined);
     }
   });
-  await regAfter.add('http://192.168.1.95:3773', 'MANUAL_AFTER_SAVE', 'env-1');
-  setHookAfter(null);
-  assert.equal(recAfter.get(dAfterRef).token, 'tok-MANUAL_AFTER_SAVE', 'new manual credential persisted');
-  assert.equal(regAfter.entry(dAfter).pairedOver, undefined, 'after-save preempted add() MUST convert ownership to manual');
-  assert.equal(regAfter.entry(dAfter).pairedAccountId, undefined);
-  await regAfter.setCloudAccount('', undefined);
-  assert.equal(regAfter.entry(dAfter).base, 'http://192.168.1.95:3773', 'manually re-paired entry survives sign-out');
-  assert.equal(recAfter.get(dAfterRef)?.token, 'tok-MANUAL_AFTER_SAVE', 'persisted manual credential survives sign-out');
+  await regRec.reconnect(dRec, 'MANUAL_RECONNECT_OK');
+  setHookRec(null);
+  assert.equal(signedOutDuringLiveReconnect, true);
+  const newRecRef = regRec.entry(dRec).credentialRef;
+  assert.notEqual(newRecRef, oldRecRef);
+  assert.equal(regRec.entry(dRec).pairedOver, undefined);
+  assert.equal(recRec.has(oldRecRef), false, 'old Connect ref deleted');
+  assert.equal(recRec.get(newRecRef)?.token, 'tok-MANUAL_RECONNECT_OK', 'manual session survives sign-out during reconnect');
 
-  // (e) Preempted DURING async store.save() on real T3Client + recoveryStore.load() pause!
-  const realClient = await setupT3Client({ base: 'http://192.168.1.96:3773', environmentId: 'env-1' });
+  // (f) Sign-out BEFORE reconnect(id, 'MANUAL') probe commits: old Connect entry removed, reconnect rejects & cleans temp manualRef
+  const { reg: regPreSignOut, records: recPreSignOut, setOnConnectHook: setHookPre } = await setupRegistryHarness();
+  await regPreSignOut.setCloudAccount('acct-A', () => ({ accountId: 'acct-A', environmentId: 'env-1' }));
+  const cPre = await regPreSignOut.addCloud('env-1', 'My Mac', 'https://relay.example.test', 'acct-A');
+  regPreSignOut.clients.get(cPre).ready = true;
+  regPreSignOut.clients.get(cPre).directEndpointCandidates = [{ httpBaseUrl: 'http://192.168.1.97:3773', network: 'lan', label: 'LAN' }];
+  const dPre = await regPreSignOut.pairDirectFromConnect(cPre, 'http://192.168.1.97:3773');
+  let signedOutBeforeCommit = false;
+  setHookPre(async ({ code }) => {
+    if (code === 'MANUAL_TOO_LATE' && !signedOutBeforeCommit) {
+      signedOutBeforeCommit = true;
+      await regPreSignOut.setCloudAccount('', undefined);
+    }
+  });
+  await assert.rejects(() => regPreSignOut.reconnect(dPre, 'MANUAL_TOO_LATE'), /环境不存在/);
+  setHookPre(null);
+  assert.equal([...recPreSignOut.keys()].filter((k) => k.endsWith('-session')).length, 0, 'both old Connect ref and unused temp manualRef cleaned');
+
+  // (g) Astra R5 #1: Stale in-flight DPoP renewal on real T3Client CANNOT overwrite a newer manual session in store!
+  let releaseRenewalHttp;
+  let renewalStarted;
+  const renewalStartedPromise = new Promise((r) => { renewalStarted = r; });
+  const dpopClient = await setupT3Client({
+    base: 'http://192.168.1.96:3773',
+    environmentId: 'env-1',
+    dpopSigner: {
+      async prove(method, htu) { return 'dpop:' + method + ':' + htu; },
+      async thumbprint() { return 'thumb-r6'; }
+    },
+    onHttpRequest: async (url, opts) => {
+      if (url.endsWith('/oauth/token') && String(opts?.extraData || '').includes('old-connect-dpop-tok')) {
+        renewalStarted();
+        await new Promise((r) => { releaseRenewalHttp = r; });
+        return { responseCode: 200, result: JSON.stringify({ access_token: 'renewed-old-connect-tok', token_type: 'DPoP', expires_in: 3600 }) };
+      }
+      return undefined;
+    }
+  });
   try {
     const savedMap = new Map();
-    savedMap.set('http://192.168.1.96:3773', {
-      base: 'http://192.168.1.96:3773', environmentId: 'env-1', token: 'old-connect-tok', expiresAt: Date.now() + 600000
-    });
-    let preemptedOnRecovery = false;
-    realClient.client.store = {
-      async load(b) { return savedMap.get(b || 'http://192.168.1.96:3773'); },
-      async save(v) { savedMap.set(v.base, v); },
-      async clear() {}
+    const expiredConnectSession = {
+      base: 'http://192.168.1.96:3773',
+      environmentId: 'env-1',
+      token: 'old-connect-dpop-tok',
+      expiresAt: Date.now() - 1000,
+      kind: 'dpop'
     };
-    realClient.client.recoveryStore = {
-      async load() {
-        if (!preemptedOnRecovery) {
-          preemptedOnRecovery = true;
-          await realClient.client.connect('http://192.168.1.96:3773', '');
-        }
-        return undefined;
-      },
-      async save() {},
-      async clear() {}
+    savedMap.set('http://192.168.1.96:3773', expiredConnectSession);
+    dpopClient.client.store = {
+      async load(b) { return structuredClone(savedMap.get(b || 'http://192.168.1.96:3773')); },
+      async save(v) { savedMap.set(v.base, structuredClone(v)); },
+      async clear() { savedMap.delete('http://192.168.1.96:3773'); }
     };
-    const outcome = { credentialPersisted: false, persistedBase: '' };
-    await realClient.client.connect('http://192.168.1.96:3773', 'REAL_MANUAL_CODE', undefined, false, outcome);
-    assert.equal(outcome.credentialPersisted, true, 'real T3Client records credentialPersisted=true even when preempted during recoveryStore.load()');
-    assert.equal(outcome.persistedBase, 'http://192.168.1.96:3773');
-    assert.equal(savedMap.get('http://192.168.1.96:3773').token, 'tok-1');
+    dpopClient.client.saved = structuredClone(expiredConnectSession);
 
-    // (f) Preempted DURING async store.save() on real T3Client!
-    let preemptedDuringSave = false;
-    realClient.client.recoveryStore = { async load() { return undefined; }, async save() {}, async clear() {} };
-    realClient.client.store = {
-      async load(b) { return savedMap.get(b || 'http://192.168.1.96:3773'); },
-      async save(v) {
-        savedMap.set(v.base, v);
-        if (!preemptedDuringSave) {
-          preemptedDuringSave = true;
-          await realClient.client.connect('http://192.168.1.96:3773', '');
-        }
-      },
-      async clear() {}
-    };
-    const outcomeDuring = { credentialPersisted: false, persistedBase: '' };
-    await realClient.client.connect('http://192.168.1.96:3773', 'REAL_DURING_SAVE', undefined, false, outcomeDuring);
-    assert.equal(outcomeDuring.credentialPersisted, true, 'real T3Client records credentialPersisted=true even when preempted DURING store.save()');
-    assert.equal(outcomeDuring.persistedBase, 'http://192.168.1.96:3773');
+    // Start in-flight renewal of expired Connect DPoP token
+    const renewalPromise = dpopClient.client.ensureDirectDpopToken(expiredConnectSession, undefined, true);
+    await renewalStartedPromise;
+
+    // Meanwhile, manual re-pair writes brand-new manual session to store (even WITHOUT disconnecting generation!)
+    savedMap.set('http://192.168.1.96:3773', {
+      base: 'http://192.168.1.96:3773',
+      environmentId: 'env-1',
+      token: 'brand-new-manual-dpop-tok',
+      expiresAt: Date.now() + 3600000,
+      kind: 'dpop'
+    });
+
+    // Release the stale renewal HTTP response -> CAS guard MUST reject overwriting store!
+    releaseRenewalHttp();
+    await assert.rejects(() => renewalPromise, /凭据已更新或移除|连接已变更/);
+    assert.equal(
+      savedMap.get('http://192.168.1.96:3773').token,
+      'brand-new-manual-dpop-tok',
+      'stale Connect DPoP renewal MUST NOT overwrite newer manual credential in store'
+    );
   } finally {
-    realClient.client.disconnect('test-done', false, true);
+    dpopClient.client.disconnect('test-done', false, true);
   }
   for (const c of reg.clients.values()) c.disconnect();
-  for (const c of regAfter.clients.values()) c.disconnect();
+  for (const c of regRec.clients.values()) c.disconnect();
+  for (const c of regPreSignOut.clients.values()) c.disconnect();
 });
 
 test('H-01 R4 #2 & #3: Isolated pendingId recovery never blocks Account B login, directory EIO never corrupts store, and failed active-ref clear retries on reload', async () => {

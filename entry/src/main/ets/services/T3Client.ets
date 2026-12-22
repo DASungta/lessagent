@@ -1878,6 +1878,7 @@ export class T3Client implements VoiceHttpClient {
     persist: boolean = true): Promise<SavedSession> {
     const key = seed.base + '\n' + seed.environmentId;
     return this.withDirectDpopLock(key, async (): Promise<SavedSession> => {
+      const startGeneration = this.generation;
       let current: SavedSession = seed;
       if (persist && this.saved && this.saved.kind === 'dpop' &&
         this.saved.base === seed.base && this.saved.environmentId === seed.environmentId &&
@@ -1888,9 +1889,11 @@ export class T3Client implements VoiceHttpClient {
         current.expiresAt - DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS > Date.now()) {
         return current;
       }
+      let storedBeforeRenewal: SavedSession | undefined = undefined;
       if (persist && this.store) {
         try {
           const stored = await this.store.load(seed.base);
+          storedBeforeRenewal = stored;
           if (stored && stored.kind === 'dpop' &&
             stored.base === seed.base && stored.environmentId === seed.environmentId) {
             if (stored.token !== rejectedToken &&
@@ -1905,6 +1908,8 @@ export class T3Client implements VoiceHttpClient {
           }
         } catch (_) {}
       }
+      const renewedFromToken = current.token;
+      const expectedStoredToken = storedBeforeRenewal !== undefined ? storedBeforeRenewal.token : undefined;
       const proof = await this.signDirectDpopProof('POST', current.base + '/oauth/token');
       const headers: Record<string, string> = { 'DPoP': proof };
       const auth = record(await this.rawHttpJson(current.base, '/oauth/token',
@@ -1923,10 +1928,30 @@ export class T3Client implements VoiceHttpClient {
         expiresAt: Date.now() + auth.expires_in * 1000,
         kind: 'dpop'
       };
-      if (persist && this.store) await this.store.save(renewed);
-      if (persist && this.saved && this.saved.base === renewed.base &&
-        this.saved.environmentId === renewed.environmentId) {
-        this.saved = renewed;
+      if (persist) {
+        if (this.generation !== startGeneration) {
+          throw new Error('连接已变更，已放弃过期 DPoP 续期写入');
+        }
+        if (this.store) {
+          const latest = await this.store.load(renewed.base);
+          if (this.generation !== startGeneration) {
+            throw new Error('连接已变更，已放弃过期 DPoP 续期写入');
+          }
+          const matchesPriorStore = expectedStoredToken !== undefined
+            ? (latest !== undefined && latest.base === renewed.base &&
+              latest.environmentId === renewed.environmentId && latest.token === expectedStoredToken)
+            : latest === undefined;
+          if (!matchesPriorStore) {
+            throw new Error('凭据已更新或移除，已放弃过期 DPoP 续期写入');
+          }
+          await this.store.save(renewed);
+        }
+        if (this.saved && this.saved.base === renewed.base &&
+          this.saved.environmentId === renewed.environmentId &&
+          this.saved.token === renewedFromToken &&
+          this.generation === startGeneration) {
+          this.saved = renewed;
+        }
       }
       return renewed;
     });
