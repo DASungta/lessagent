@@ -1566,7 +1566,7 @@ test('B1 production settings wiring: VoiceSettingsPanel loads synthesis catalog,
   assert.ok(panelSrc.includes('selectReadAloudVoice('));
   assert.ok(panelSrc.includes('readAloudController.fetchCatalog('));
 
-  const start = panelSrc.indexOf('  private readAloudTargetEntry(');
+  const start = panelSrc.indexOf('  private defaultReadAloudEnvironment(');
   const end = panelSrc.indexOf('  @Builder\n  GrantedEnvironmentSection');
   assert.ok(start > 0 && end > start, 'locate VoiceSettingsPanel Read Aloud methods slice');
   const methodsSlice = panelSrc.slice(start, end);
@@ -1661,6 +1661,187 @@ test('B1 production settings wiring: VoiceSettingsPanel loads synthesis catalog,
   assert.equal(controller.getSettings().model, 'google/gemini-tts');
   panel.selectReadAloudVoice('kore');
   assert.equal(controller.getSettings().voice, 'kore');
+  controller.dispose();
+});
+
+test('R3 High 1 (B1): bound ReadAloud environment never silently drifts to another host when offline, and non-empty models + error blocks synthesis', async () => {
+  const panelSrc = await readFile(new URL('../entry/src/main/ets/components/VoiceSettingsPanel.ets', import.meta.url), 'utf8');
+  const start = panelSrc.indexOf('  private defaultReadAloudEnvironment(');
+  const end = panelSrc.indexOf('  @Builder\n  GrantedEnvironmentSection');
+  const methodsSlice = panelSrc.slice(start, end);
+
+  const av = createFakeAvPlayerAdapter();
+  const fs = createFakeFileStore();
+  const controller = new RC.ReadAloudController({ avPlayer: av.adapter, fileStore: fs.adapter, cacheDir: '/data/cache' });
+
+  const PanelKlass = new Function(
+    'readAloudController',
+    'asSpeechSynthesisProvider',
+    'isSpeechSynthesisProvider',
+    'resolveSynthesisModel',
+    'resolveSynthesisVoice',
+    'VoiceAbortController',
+    'VoiceCancelledError',
+    compile('return class { ' + methodsSlice + ' }')
+  )(
+    controller,
+    RA.asSpeechSynthesisProvider,
+    RA.isSpeechSynthesisProvider,
+    RA.resolveSynthesisModel,
+    RA.resolveSynthesisVoice,
+    VP.VoiceAbortController,
+    VP.VoiceCancelledError
+  );
+
+  const envA = { localId: 'loc-a', environmentId: 'env-a', label: 'Host A', enabled: true };
+  const envB = { localId: 'loc-b', environmentId: 'env-b', label: 'Host B', enabled: true };
+  const connA = createFakeHttpClient({
+    base: 'https://host-a.example.com',
+    environmentId: 'env-a',
+    handler: async (path) => {
+      if (path === '/api/voice/synthesis/openrouter/models') {
+        return {
+          defaultModel: 'openai/gpt-audio-mini',
+          apiKeyProvider: 'openrouter',
+          supportsModelSelection: true,
+          supportsVoiceSelection: true,
+          speedAppliedByProvider: false,
+          models: [{ id: 'openai/gpt-audio-mini', name: 'GPT Audio Mini', voices: ['alloy'] }]
+        };
+      }
+      if (path === '/api/voice/synthesis/openrouter/stream') return { token: 'tok-a' };
+      if (path === '/api/voice/synthesis/timings') return { words: [], done: true, durationSeconds: 1 };
+      throw new Error('unexpected A ' + path);
+    }
+  });
+  const connB = createFakeHttpClient({
+    base: 'https://host-b.example.com',
+    environmentId: 'env-b',
+    handler: async (path) => {
+      if (path === '/api/voice/synthesis/openrouter/models') {
+        return {
+          defaultModel: 'b/model',
+          apiKeyProvider: 'openrouter',
+          supportsModelSelection: true,
+          supportsVoiceSelection: true,
+          speedAppliedByProvider: false,
+          models: [{ id: 'b/model', name: 'B Model', voices: ['v'] }]
+        };
+      }
+      if (path === '/api/voice/synthesis/openrouter/stream') return { token: 'tok-b' };
+      if (path === '/api/voice/synthesis/timings') return { words: [], done: true, durationSeconds: 1 };
+      throw new Error('unexpected B ' + path);
+    }
+  });
+
+  const panel = Object.assign(new PanelKlass(), {
+    alive: true,
+    activeLocalId: 'loc-a',
+    readAloudSettings: controller.getSettings(),
+    readAloudEnvExpanded: false,
+    readAloudModelExpanded: false,
+    readAloudVoiceExpanded: false,
+    readAloudCatalogLoading: false,
+    readAloudCatalog: null,
+    readAloudCatalogError: '',
+    readAloudCatalogRev: 0,
+    readAloudCatalogAbort: undefined,
+    readAloudCatalogKey: '',
+    visibleEnvironments: () => [envA, envB],
+    entryByLocalId: (id) => (id === 'loc-a' ? envA : (id === 'loc-b' ? envB : undefined)),
+    grantedEntry: () => undefined,
+    clientForEntry: (entry) => {
+      if (!entry) return undefined;
+      const c = entry.localId === 'loc-a' ? connA.client : connB.client;
+      return c.ready ? c : undefined;
+    }
+  });
+
+  // 1) Select OpenRouter while Host A is active -> binds strictly to env-a
+  panel.selectReadAloudProvider('openrouter');
+  await settle();
+  await settle();
+  assert.equal(controller.getSettings().environmentId, 'env-a');
+  assert.equal(controller.getSettings().model, 'openai/gpt-audio-mini');
+
+  // 2) Host A goes offline while Host B stays connected (and even becomes activeLocalId)
+  connA.client.ready = false;
+  panel.activeLocalId = 'loc-b';
+  panel.syncReadAloudCatalogOnStateChange();
+  await settle();
+  await settle();
+  assert.equal(controller.getSettings().environmentId, 'env-a', 'offline bound env must NEVER drift to Host B');
+  assert.equal(connB.calls.length, 0, 'Host B must receive 0 catalog requests while bound to Host A');
+  assert.match(panel.readAloudCatalogError, /Host A.*未连接/);
+
+  // 3) Verify real Index.resolveReadAloudClient method returns undefined (never Host B) when bound env-a is offline
+  const indexSrc = await readFile(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
+  const idxStart = indexSrc.indexOf('  private resolveReadAloudClient(');
+  const idxEnd = indexSrc.indexOf('  private readMessageAloud(');
+  assert.ok(idxStart > 0 && idxEnd > idxStart);
+  const ResolveHost = new Function('client', compile('return class { ' + indexSrc.slice(idxStart, idxEnd) + ' }'))(connB.client);
+  const host = Object.assign(new ResolveHost(), {
+    ready: true,
+    registry: () => ({
+      directory: { entries: [envA, envB] },
+      clients: new Map([['loc-a', connA.client], ['loc-b', connB.client]])
+    })
+  });
+  assert.equal(host.resolveReadAloudClient('env-a'), undefined, 'Index must NEVER silently fall back to Host B');
+
+  // 4) Host A reconnects -> still bound to env-a; speak goes to A (1) and B (0)
+  connA.client.ready = true;
+  panel.syncReadAloudCatalogOnStateChange();
+  await settle();
+  const resolvedAfterReconnect = host.resolveReadAloudClient('env-a');
+  assert.equal(resolvedAfterReconnect, connA.client);
+  await controller.speak('msg-env-a', 'Private message for A.', { client: resolvedAfterReconnect });
+  await sleep(20);
+  assert.equal(connA.calls.filter((c) => c.path.endsWith('/stream')).length, 1);
+  assert.equal(connB.calls.filter((c) => c.path.endsWith('/stream')).length, 0);
+  controller.stop();
+  await settle();
+
+  // 5) Explicit user selection of Host B updates binding cleanly
+  panel.selectReadAloudEnvironment('env-b');
+  await settle();
+  await settle();
+  assert.equal(controller.getSettings().environmentId, 'env-b');
+  assert.equal(controller.getSettings().model, 'b/model');
+
+  // 6) Local catalog returning BOTH non-empty models AND non-empty error must refuse synthesis with 0 /stream calls
+  const localErrHttp = createFakeHttpClient({
+    base: 'https://host-local.example.com',
+    environmentId: 'env-local',
+    handler: async (path) => {
+      if (path === '/api/voice/synthesis/local/models') {
+        return {
+          defaultModel: 'kokoro',
+          apiKeyProvider: null,
+          supportsModelSelection: true,
+          supportsVoiceSelection: true,
+          speedAppliedByProvider: true,
+          error: 'Local synthesis runtime unavailable on this host.',
+          models: [{ id: 'kokoro', name: 'Kokoro', voices: ['af'] }]
+        };
+      }
+      throw new Error('must not reach ' + path);
+    }
+  });
+  controller.setSettings({
+    provider: 'local',
+    environmentId: 'env-local',
+    model: 'kokoro',
+    voice: '',
+    speed: 1,
+    language: 'auto',
+    skipCodeBlocks: true,
+    backgroundPlayback: true
+  });
+  await controller.speak('msg-local-err', 'Should fail on catalog error.', { client: localErrHttp.client });
+  assert.equal(controller.getSnapshot().phase, 'error');
+  assert.match(controller.getSnapshot().error, /Local synthesis runtime unavailable/);
+  assert.equal(localErrHttp.calls.filter((c) => c.path.endsWith('/stream')).length, 0);
   controller.dispose();
 });
 

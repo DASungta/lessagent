@@ -1405,7 +1405,7 @@ export class ReadAloudController {
     const span = this.tier2Spans[spanIndex];
     const provider = this.tier2Provider;
     const activeSettings = this.tier2Settings;
-    if (this.tier2Catalog.error && this.tier2Catalog.error.length > 0 && this.tier2Catalog.models.length === 0) {
+    if (this.tier2Catalog.error && this.tier2Catalog.error.length > 0) {
       this.failTier2(gen, this.tier2Catalog.error);
       return;
     }

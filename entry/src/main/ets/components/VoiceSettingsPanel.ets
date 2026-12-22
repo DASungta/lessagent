@@ -128,6 +128,7 @@ export struct VoiceSettingsPanel {
   @State private orSignInNotice: string = '';
   @State private readAloudSettings: ReadAloudSettings = readAloudController.getSettings();
   @State private readAloudProviderExpanded: boolean = false;
+  @State private readAloudEnvExpanded: boolean = false;
   @State private readAloudSpeedExpanded: boolean = false;
   @State private readAloudModelExpanded: boolean = false;
   @State private readAloudVoiceExpanded: boolean = false;
@@ -1485,6 +1486,30 @@ export struct VoiceSettingsPanel {
       if (isSpeechSynthesisProvider(this.readAloudSettings.provider)) {
         FormRow({
           kind: 'value',
+          label: '朗读环境',
+          subtitle: '指定执行服务端/云端朗读合成的环境；该环境离线时不会自动切换到其他环境',
+          value: this.readAloudEnvironmentLabel(),
+          valueMuted: true,
+          onTap: () => { this.readAloudEnvExpanded = !this.readAloudEnvExpanded; }
+        })
+        if (this.readAloudEnvExpanded) {
+          ForEach(this.visibleEnvironments(), (entry: EnvironmentEntry) => {
+            FormRow({
+              kind: 'choice',
+              label: entry.label,
+              subtitle: this.clientForEntry(entry) !== undefined ? '已连接' : '未连接',
+              checked: this.readAloudSettings.environmentId === entry.environmentId,
+              onTap: () => {
+                this.selectReadAloudEnvironment(entry.environmentId);
+                this.readAloudEnvExpanded = false;
+              }
+            })
+          }, (entry: EnvironmentEntry) => entry.localId + ':' + entry.environmentId + ':' +
+            String(this.readAloudSettings.environmentId === entry.environmentId) + ':' +
+            String(this.clientForEntry(entry) !== undefined) + ':' + this.envReactiveStamp())
+        }
+        FormRow({
+          kind: 'value',
           label: '朗读模型',
           subtitle: this.readAloudModelSubtitle(),
           value: this.readAloudModelLabel(),
@@ -1599,16 +1624,8 @@ export struct VoiceSettingsPanel {
     }
   }
 
-  private readAloudTargetEntry(): EnvironmentEntry | undefined {
+  private defaultReadAloudEnvironment(): EnvironmentEntry | undefined {
     const visible = this.visibleEnvironments();
-    const preferredEnvId = this.readAloudSettings.environmentId;
-    if (preferredEnvId) {
-      for (let i = 0; i < visible.length; i++) {
-        if (visible[i].environmentId === preferredEnvId && this.clientForEntry(visible[i]) !== undefined) {
-          return visible[i];
-        }
-      }
-    }
     const active = this.entryByLocalId(this.activeLocalId);
     if (active && this.clientForEntry(active) !== undefined) {
       return active;
@@ -1622,7 +1639,39 @@ export struct VoiceSettingsPanel {
         return visible[i];
       }
     }
-    return undefined;
+    if (active) return active;
+    if (granted) return granted;
+    return visible.length > 0 ? visible[0] : undefined;
+  }
+
+  private readAloudTargetEntry(): EnvironmentEntry | undefined {
+    const visible = this.visibleEnvironments();
+    const preferredEnvId = this.readAloudSettings.environmentId;
+    if (preferredEnvId) {
+      for (let i = 0; i < visible.length; i++) {
+        if (visible[i].environmentId === preferredEnvId) {
+          return visible[i];
+        }
+      }
+      return undefined;
+    }
+    return this.defaultReadAloudEnvironment();
+  }
+
+  private readAloudEnvironmentLabel(): string {
+    const preferredEnvId = this.readAloudSettings.environmentId;
+    if (preferredEnvId) {
+      const visible = this.visibleEnvironments();
+      for (let i = 0; i < visible.length; i++) {
+        if (visible[i].environmentId === preferredEnvId) {
+          const online = this.clientForEntry(visible[i]) !== undefined;
+          return online ? visible[i].label : (visible[i].label + '（未连接）');
+        }
+      }
+      return '原绑定环境（已移除）';
+    }
+    const fallback = this.defaultReadAloudEnvironment();
+    return fallback ? fallback.label : '未选择';
   }
 
   private stopReadAloudCatalogFetch(): void {
@@ -1651,16 +1700,19 @@ export struct VoiceSettingsPanel {
     envId: string,
     catalog: SpeechSynthesisCatalog
   ): void {
-    this.readAloudCatalog = catalog;
-    this.readAloudCatalogError = catalog.error ? catalog.error : '';
     const current = readAloudController.getSettings();
     if (current.provider !== provider) return;
+    // Never silently rewrite an explicit user-bound environment to another environment.
+    if (current.environmentId !== null && current.environmentId !== envId) return;
+    this.readAloudCatalog = catalog;
+    this.readAloudCatalogError = catalog.error ? catalog.error : '';
     const nextModel = resolveSynthesisModel(provider, current.model, catalog);
     const nextVoice = resolveSynthesisVoice(current.voice, nextModel, catalog);
-    if (nextModel !== current.model || nextVoice !== current.voice || current.environmentId !== envId) {
+    const nextEnvId = current.environmentId !== null ? current.environmentId : envId;
+    if (nextModel !== current.model || nextVoice !== current.voice || nextEnvId !== current.environmentId) {
       const reconciled: ReadAloudSettings = {
         provider: current.provider,
-        environmentId: envId,
+        environmentId: nextEnvId,
         model: nextModel,
         voice: nextVoice,
         speed: current.speed,
@@ -1682,12 +1734,19 @@ export struct VoiceSettingsPanel {
       this.readAloudCatalogKey = '';
       return;
     }
+    const preferredEnvId = this.readAloudSettings.environmentId;
     const entry = this.readAloudTargetEntry();
     const conn = this.clientForEntry(entry);
     if (!entry || !conn) {
       this.stopReadAloudCatalogFetch();
       this.readAloudCatalog = null;
-      this.readAloudCatalogError = '当前无已连接环境，无法加载朗读模型目录';
+      if (preferredEnvId) {
+        this.readAloudCatalogError = entry
+          ? ('所选朗读环境「' + entry.label + '」未连接，未自动切换到其他环境')
+          : '先前绑定的朗读环境不可用，请重新选择朗读环境';
+      } else {
+        this.readAloudCatalogError = '当前无已连接环境，无法加载朗读模型目录';
+      }
       this.readAloudCatalogKey = '';
       return;
     }
@@ -1728,12 +1787,14 @@ export struct VoiceSettingsPanel {
   private selectReadAloudProvider(provider: ReadAloudProvider): void {
     const current = readAloudController.getSettings();
     const providerChanged = provider !== current.provider;
-    const targetEntry = isSpeechSynthesisProvider(provider) ? this.readAloudTargetEntry() : undefined;
+    const boundEnvId = isSpeechSynthesisProvider(provider)
+      ? (current.environmentId !== null
+        ? current.environmentId
+        : (this.defaultReadAloudEnvironment()?.environmentId || null))
+      : null;
     const next: ReadAloudSettings = {
       provider,
-      environmentId: isSpeechSynthesisProvider(provider)
-        ? (targetEntry ? targetEntry.environmentId : current.environmentId)
-        : null,
+      environmentId: boundEnvId,
       model: providerChanged ? '' : current.model,
       voice: providerChanged ? '' : current.voice,
       speed: current.speed,
@@ -1744,12 +1805,36 @@ export struct VoiceSettingsPanel {
     readAloudController.setSettings(next);
     this.readAloudSettings = readAloudController.getSettings();
     if (providerChanged) {
+      this.readAloudEnvExpanded = false;
       this.readAloudModelExpanded = false;
       this.readAloudVoiceExpanded = false;
       this.readAloudCatalog = null;
       this.readAloudCatalogError = '';
       this.readAloudCatalogKey = '';
     }
+    this.refreshReadAloudCatalog(false);
+  }
+
+  private selectReadAloudEnvironment(environmentId: string): void {
+    const current = readAloudController.getSettings();
+    if (current.environmentId === environmentId) return;
+    const next: ReadAloudSettings = {
+      provider: current.provider,
+      environmentId,
+      model: '',
+      voice: '',
+      speed: current.speed,
+      language: current.language,
+      skipCodeBlocks: current.skipCodeBlocks,
+      backgroundPlayback: current.backgroundPlayback
+    };
+    readAloudController.setSettings(next);
+    this.readAloudSettings = readAloudController.getSettings();
+    this.readAloudModelExpanded = false;
+    this.readAloudVoiceExpanded = false;
+    this.readAloudCatalog = null;
+    this.readAloudCatalogError = '';
+    this.readAloudCatalogKey = '';
     this.refreshReadAloudCatalog(false);
   }
 

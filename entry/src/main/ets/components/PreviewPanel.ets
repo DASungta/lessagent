@@ -80,7 +80,7 @@ export struct PreviewPanel {
   private firstFrameTimer: number = 0;
   private firstFrameRetryTimer: number = 0;
   private retiredFrame: image.PixelMap | undefined = undefined;
-  private capturingFrame: image.PixelMap | undefined = undefined;
+  private pinnedFrames: Map<image.PixelMap, number> = new Map();
   private latestFrameSeq: number = 0;
   private latestFrameBytes: ArrayBuffer | undefined = undefined;
   private cachedFrameBytesSeq: number = 0;
@@ -148,6 +148,25 @@ export struct PreviewPanel {
       }
     }, 12000) as number;
   }
+  private pinFrame(pm: image.PixelMap): void {
+    const prev = this.pinnedFrames.get(pm) || 0;
+    this.pinnedFrames.set(pm, prev + 1);
+  }
+  private releaseIfUnpinned(pm: image.PixelMap | undefined): void {
+    if (!pm) return;
+    if ((this.pinnedFrames.get(pm) || 0) > 0) return;
+    if (pm === this.frame || pm === this.retiredFrame) return;
+    void pm.release().catch(() => {});
+  }
+  private unpinFrame(pm: image.PixelMap): void {
+    const next = (this.pinnedFrames.get(pm) || 0) - 1;
+    if (next > 0) {
+      this.pinnedFrames.set(pm, next);
+      return;
+    }
+    this.pinnedFrames.delete(pm);
+    this.releaseIfUnpinned(pm);
+  }
   private disconnect(keepFrame: boolean = false): void {
     this.generation++; this.busy = false;
     this.finishFirstFrameWait();
@@ -160,17 +179,22 @@ export struct PreviewPanel {
     this.viewportPending = true; this.viewport = { width: 0, height: 0 };
     this.expectedViewport = undefined; this.pendingAdjustment = ''; this.viewportLabel = '';
     this.capturing = false;
+    let evictedFrame: image.PixelMap | undefined = undefined;
     if (!keepFrame) {
       this.latestFrameSeq++;
-      if (this.frame && this.frame !== this.capturingFrame) void this.frame.release().catch(() => {});
+      evictedFrame = this.frame;
       this.frame = undefined; this.frameSkipped = false;
       this.latestFrameBytes = undefined;
       this.cachedFrameBytesSeq = 0;
       this.cachedFrameBytesSize = { width: 0, height: 0 };
       this.latestFrameSize = { width: 0, height: 0 };
     }
-    if (this.retiredFrame && this.retiredFrame !== this.capturingFrame) void this.retiredFrame.release().catch(() => {});
+    const evictedRetired = this.retiredFrame;
     this.retiredFrame = undefined;
+    this.releaseIfUnpinned(evictedFrame);
+    if (evictedRetired !== evictedFrame) {
+      this.releaseIfUnpinned(evictedRetired);
+    }
   }
   private async connect(expectedViewport?: PreviewViewport, adjustment: string = '', tolerance: number = 0,
     recoveringTabId: string = ''): Promise<void> {
@@ -223,8 +247,9 @@ export struct PreviewPanel {
         if (this.waitingForFrame) this.finishFirstFrameWait();
         if (matchesViewport) this.viewportLabel = this.viewport.width + ' × ' + this.viewport.height;
         else this.viewportLabel = '触控坐标待同步';
-        if (this.retiredFrame && this.retiredFrame !== this.capturingFrame) void this.retiredFrame.release().catch(() => {});
+        const evictedRetired = this.retiredFrame;
         this.retiredFrame = this.frame; this.frame = frame; this.frameCount++;
+        this.releaseIfUnpinned(evictedRetired);
         this.latestFrameSeq++;
         this.latestFrameSize = { width: size.width, height: size.height };
         this.latestFrameBytes = undefined;
@@ -712,12 +737,15 @@ export struct PreviewPanel {
     const pageUrl = this.address.trim();
     this.capturing = true;
     this.error = '';
+    if (this.status === '已将当前预览截图附加到草稿') {
+      this.status = '实时画面';
+    }
     let pinnedFrame: image.PixelMap | undefined = undefined;
     try {
       let jpegBytes: ArrayBuffer | undefined = hasMatchingCache ? this.latestFrameBytes : undefined;
       if (jpegBytes === undefined && frame !== undefined && packPixelMap !== undefined) {
         pinnedFrame = frame;
-        this.capturingFrame = frame;
+        this.pinFrame(frame);
         jpegBytes = await packPixelMap(frame);
         if (generation !== this.generation || !this.foreground || !this.isCurrent()) return;
         // Only populate frame cache if this encoded result still belongs to the active frameSeq.
@@ -748,12 +776,7 @@ export struct PreviewPanel {
       }
     } finally {
       if (pinnedFrame !== undefined) {
-        if (this.capturingFrame === pinnedFrame) {
-          this.capturingFrame = undefined;
-        }
-        if (pinnedFrame !== this.frame && pinnedFrame !== this.retiredFrame) {
-          void pinnedFrame.release().catch(() => {});
-        }
+        this.unpinFrame(pinnedFrame);
       }
       if (generation === this.generation) this.capturing = false;
     }

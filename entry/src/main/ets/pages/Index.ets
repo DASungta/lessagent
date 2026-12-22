@@ -7949,6 +7949,8 @@ struct Index {
           return conn;
         }
       }
+      // Strict environment binding: never silently fall back to another environment when the bound environment is offline.
+      return undefined;
     }
     return this.ready ? client : undefined;
   }
@@ -7978,8 +7980,14 @@ struct Index {
       readAloudController.setSettings(nextSettings);
     }
     const active = readAloudController.getSettings();
+    const targetClient = active.provider === 'system'
+      ? undefined
+      : this.resolveReadAloudClient(active.environmentId);
+    if (active.provider !== 'system' && active.environmentId !== null && targetClient === undefined) {
+      this.status = '所选朗读环境未连接，未向其他环境发送文本';
+    }
     const speakOptions: ReadAloudSpeakOptions = {
-      client: this.resolveReadAloudClient(active.environmentId)
+      client: targetClient
     };
     void readAloudController.speak(messageId, trimmed, speakOptions);
   }

@@ -631,6 +631,89 @@ test('H2 regression: async JPEG encode of frame A never pollutes frame B cache a
   panel.recordLatestFrameBytes(jpegA, 1);
   assert.equal(panel.cachedFrameBytesSeq, 2);
   assert.equal(panel.latestFrameBytes, jpegB);
+
+  // Repeat capture on same frame that fails resets previous success status instead of leaving stale success text
+  panel.status = '已将当前预览截图附加到草稿';
+  panel.onAttachCapture = async () => false;
+  await panel.captureCurrentFrame();
+  assert.notEqual(panel.status, '已将当前预览截图附加到草稿', 'failed repeat capture must clear stale success status');
+  assert.ok(panel.error.length > 0);
+});
+
+test('R3 High 2 (H2): frame-skip reconnect (disconnect(true)) + overlapping captures never prematurely or double release PixelMap', async () => {
+  const previewUrl = new URL('../entry/src/main/ets/protocol/Preview.ts', import.meta.url).href;
+  const rawPanel = await readFile(new URL('../entry/src/main/ets/components/PreviewPanel.ets', import.meta.url), 'utf8');
+  const panelBody = rawPanel.split('  build() {')[0] + '}';
+  const panelJs = panelBody
+    .replace("import { image } from '@kit.ImageKit';", '')
+    .replace("import { pasteboard } from '@kit.BasicServicesKit';", '')
+    .replace(/^import\s+[^\n]*?from\s+['"](?:\.\/ui\/|\.\.\/common\/Theme)[^'"]*['"];\n/gm, '')
+    .replace("import { PreviewStream } from '../services/PreviewStream';", 'class PreviewStream {}')
+    .replace("'../protocol/Preview'", JSON.stringify(previewUrl))
+    .replace(/@(?:Prop|State)\s+/g, '')
+    .replace(/@(?:StorageLink|Watch)\([^)]*\)\s*/g, '')
+    .replace('@Component\nexport struct PreviewPanel', 'export class PreviewPanel');
+  const { PreviewPanel } = await import(data(compile(panelJs)));
+
+  const panel = new PreviewPanel();
+  panel.isCurrent = () => true;
+  panel.foreground = true;
+  panel.address = 'http://localhost:5173/reconnect';
+  panel.viewport = { width: 800, height: 600 };
+  panel.onAttachCapture = async () => true;
+
+  let releasesA = 0;
+  let releasesB = 0;
+  const frameA = { id: 'A', release: async () => { releasesA += 1; } };
+  const frameB = { id: 'B', release: async () => { releasesB += 1; } };
+  const frameC = { id: 'C', release: async () => {} };
+  const jpegA = Uint8Array.from([0xff, 0xd8, 0xaa, 0xff, 0xd9]).buffer;
+
+  // Frame A is displayed; capture 1 begins encoding A and pauses
+  panel.frame = frameA;
+  panel.latestFrameSeq = 1;
+  panel.latestFrameSize = { width: 800, height: 600 };
+  let resolvePack1;
+  const cap1 = panel.captureCurrentFrame(() => new Promise((r) => { resolvePack1 = r; }));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(panel.pinnedFrames.get(frameA), 1);
+
+  // Oversized frame skip reconnect calls disconnect(true): keeps frame A, clears capturing
+  panel.disconnect(true);
+  assert.equal(panel.frame, frameA);
+  assert.equal(panel.capturing, false);
+  assert.equal(releasesA, 0, 'disconnect(true) must not release pinned frame A');
+
+  // Capture 2 starts on the same kept frame A while capture 1 is still encoding
+  let resolvePack2;
+  const cap2 = panel.captureCurrentFrame(() => new Promise((r) => { resolvePack2 = r; }));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(panel.pinnedFrames.get(frameA), 2);
+
+  // New frames B then C arrive, evicting frame A from both frame and retiredFrame
+  const evict1 = panel.retiredFrame;
+  panel.retiredFrame = panel.frame;
+  panel.frame = frameB;
+  panel.releaseIfUnpinned(evict1);
+  const evict2 = panel.retiredFrame;
+  panel.retiredFrame = panel.frame;
+  panel.frame = frameC;
+  panel.releaseIfUnpinned(evict2);
+  assert.equal(evict2, frameA);
+  assert.equal(releasesA, 0, 'frame A MUST NOT be released while captures 1 and 2 are encoding it');
+
+  // Capture 1 finishes first -> ref-count drops 2 -> 1, still must NOT release A
+  resolvePack1(jpegA);
+  await cap1;
+  assert.equal(panel.pinnedFrames.get(frameA), 1);
+  assert.equal(releasesA, 0, 'frame A MUST NOT be released until last capture completes');
+
+  // Capture 2 finishes -> ref-count drops 1 -> 0 -> frame A released EXACTLY ONCE
+  resolvePack2(jpegA);
+  await cap2;
+  assert.equal(panel.pinnedFrames.size, 0);
+  assert.equal(releasesA, 1, 'frame A must be released exactly once after all encodes finish');
+  assert.equal(releasesB, 0);
 });
 
 // ============================================================================
