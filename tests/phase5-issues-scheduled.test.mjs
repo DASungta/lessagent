@@ -392,11 +392,23 @@ test('GitCafe and open lowercase slugs are recognized cleanly in Issues.ts and S
 test('IssuesPanel refreshes summaries in 64-item batches, merges into rows, and displays GitCafe label', async () => {
   const Panel = await loadIssuesPanel();
   const batchSizes = [];
+  const authorizedSession = { accountId: 'acct-gitcafe', scopes: ['orchestration:read'] };
+  const authorizedClient = {
+    ready: true,
+    sessionAccess: authorizedSession,
+    config: { environment: { environmentId: 'env-1' } },
+    generationValue: () => 1,
+    supportsIssues: () => true,
+    canScope: () => true,
+    activeEnvironmentId: () => 'env-1'
+  };
   const panel = Object.assign(new Panel(), {
     alive: true,
     projectId: '',
     activeLocalId: 'loc-1',
     environments: [{ localId: 'loc-1', environmentId: 'env-1', label: 'Mac', enabled: true }],
+    connectionFor: (localId) => (localId === 'loc-1' ? authorizedClient : undefined),
+    connection: authorizedClient,
     projects: [],
     multiEnvironmentMode: false,
     sortOrder: 'updated',

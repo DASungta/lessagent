@@ -123,6 +123,18 @@ interface IssueSummaryBatchPair {
   summary: IssueSummaryEntry;
 }
 
+interface IssueSummaryLiveAuthSnapshot {
+  localId: string;
+  environmentId: string;
+  clientEnvironmentId: string;
+  client: T3Client;
+  generation: number;
+  sessionRef: Object | undefined;
+  sessionSig: string;
+  sessionPrincipal: string;
+  hadMeta: boolean;
+}
+
 interface IssueTargetFetchResult {
   target: IssueListTarget;
   result?: IssueListResult;
@@ -579,6 +591,7 @@ export struct IssuesPanel {
 
   private entriesByTarget: Map<string, IssueListEntry[]> = new Map();
   private summaryCache: Map<string, IssueSummaryEntry> = new Map();
+  private summaryCacheSessionRefs: Map<string, Object | undefined> = new Map();
   private cursorsByTarget: Map<string, Record<string, string>> = new Map();
   private trackersByTarget: Map<string, IssueTrackerSummary[]> = new Map();
   private errorsByTarget: Map<string, string[]> = new Map();
@@ -647,6 +660,9 @@ export struct IssuesPanel {
     this.summariesLoading = false;
     if (this.summaryCache !== undefined) {
       this.summaryCache.clear();
+    }
+    if (this.summaryCacheSessionRefs !== undefined) {
+      this.summaryCacheSessionRefs.clear();
     }
     this.filterCandidatesSeq += 1;
     this.filterAssigneeSearchSeq += 1;
@@ -1132,6 +1148,9 @@ export struct IssuesPanel {
       if (this.summaryCache !== undefined) {
         this.summaryCache.clear();
       }
+      if (this.summaryCacheSessionRefs !== undefined) {
+        this.summaryCacheSessionRefs.clear();
+      }
     }
 
     let filterCandidatesPurged = false;
@@ -1591,6 +1610,41 @@ export struct IssuesPanel {
     const currentTargets = this.listTargets(true);
     const principalLessChanged = this.hasPrincipalLessSessionRefChanged(currentTargets);
     const extraPruned = this.pruneInvalidOwnedFilterState();
+    const sig = this.targetsSignature(currentTargets);
+    const targetsDrifted = purged || principalLessChanged || sig !== this.lastTargetsSignature;
+    if (targetsDrifted) {
+      this.summariesSeq = (this.summariesSeq || 0) + 1;
+      this.summariesLoading = false;
+      if (this.summaryCache !== undefined) {
+        this.summaryCache.clear();
+      }
+      if (this.summaryCacheSessionRefs !== undefined) {
+        this.summaryCacheSessionRefs.clear();
+      }
+    }
+    if (this.selectedInitialSummaryOwner !== undefined) {
+      const owner = this.selectedInitialSummaryOwner;
+      const selLocal = this.selected?.localId || this.activeLocalId || '';
+      const ownerValid =
+        owner.client.ready === true &&
+        owner.client.supportsIssues() === true &&
+        owner.client.canScope('orchestration:read') === true &&
+        owner.client.generationValue() === owner.generation &&
+        this.sameSessionAccess(owner.client.sessionAccess, owner.sessionSig, owner.sessionRef, owner.sessionPrincipal) &&
+        this.isEnvCacheAuthorized(
+          selLocal,
+          owner.client,
+          owner.environmentId,
+          this.clientEnvironmentId(owner.client),
+          owner.generation,
+          owner.sessionSig,
+          owner.sessionRef
+        );
+      if (!ownerValid) {
+        this.selectedInitialSummary = undefined;
+        this.selectedInitialSummaryOwner = undefined;
+      }
+    }
     if (purged || extraPruned) {
       this.rebuildEntriesFromCache();
       this.listStaleWhileDetailOpen = true;
@@ -1600,8 +1654,7 @@ export struct IssuesPanel {
       this.listStaleWhileDetailOpen = true;
       return;
     }
-    const sig = this.targetsSignature(currentTargets);
-    if (purged || principalLessChanged || sig !== this.lastTargetsSignature) {
+    if (targetsDrifted) {
       void this.loadList(false);
     }
   }
@@ -1842,6 +1895,9 @@ export struct IssuesPanel {
     this.summariesSeq = (this.summariesSeq || 0) + 1;
     if (this.summaryCache !== undefined) {
       this.summaryCache.clear();
+    }
+    if (this.summaryCacheSessionRefs !== undefined) {
+      this.summaryCacheSessionRefs.clear();
     }
     const candKeysToDelete: string[] = [];
     this.envFilterCandidates.forEach((cached: IssueEnvFilterCandidatesCache, k: string) => {
@@ -2506,6 +2562,9 @@ export struct IssuesPanel {
       if (this.summaryCache !== undefined) {
         this.summaryCache.clear();
       }
+      if (this.summaryCacheSessionRefs !== undefined) {
+        this.summaryCacheSessionRefs.clear();
+      }
       this.inFlightListTargetSessionRefs.clear();
       this.lastLoadedTargetSessionRefs.clear();
       this.entriesByTarget.clear();
@@ -2570,6 +2629,9 @@ export struct IssuesPanel {
       this.summariesSeq = (this.summariesSeq || 0) + 1;
       if (this.summaryCache !== undefined) {
         this.summaryCache.clear();
+      }
+      if (this.summaryCacheSessionRefs !== undefined) {
+        this.summaryCacheSessionRefs.clear();
       }
     }
     const ownedPruned = this.pruneInvalidOwnedFilterState();
@@ -6043,6 +6105,181 @@ export struct IssuesPanel {
     return matchingKeys.length === 1 ? matchingKeys[0] : '';
   }
 
+  private hasSummaryAuthRuntime(): boolean {
+    return (
+      typeof this.isEnvCacheAuthorized === 'function' ||
+      typeof this.resolveStrictTargetClient === 'function' ||
+      typeof this.resolveClient === 'function'
+    );
+  }
+
+  private resolveLiveSummaryClient(localId: string, envId: string): T3Client | undefined {
+    const cleanLocal = localId.trim();
+    const cleanEnv = envId.trim();
+    if (cleanLocal.length > 0 && cleanEnv.length > 0 && typeof this.resolveStrictTargetClient === 'function') {
+      return this.resolveStrictTargetClient(cleanLocal, cleanEnv);
+    }
+    if (typeof this.resolveClient === 'function') {
+      const resolved = this.resolveClient(cleanLocal);
+      if (resolved !== undefined) return resolved;
+    }
+    if (this.connectionFor !== undefined && cleanLocal.length > 0) {
+      return this.connectionFor(cleanLocal);
+    }
+    if (cleanLocal.length === 0 || cleanLocal === (this.activeLocalId || '')) {
+      return this.connection;
+    }
+    return undefined;
+  }
+
+  private captureSummaryAuthSnapshot(
+    ownerKey: string,
+    localId: string,
+    envId: string
+  ): IssueSummaryLiveAuthSnapshot | undefined {
+    const meta = ownerKey ? this.targetMetaByKey.get(ownerKey) : undefined;
+    if (meta !== undefined) {
+      if (typeof this.isTargetMetaAuthorized === 'function' && !this.isTargetMetaAuthorized(meta)) {
+        return undefined;
+      }
+      const conn = this.resolveLiveSummaryClient(meta.localId, meta.environmentId);
+      if (
+        conn === undefined ||
+        conn.ready !== true ||
+        conn.supportsIssues() !== true ||
+        conn.canScope('orchestration:read') !== true ||
+        conn.generationValue() !== meta.generation
+      ) {
+        return undefined;
+      }
+      const sessionPrincipal = issueSessionPrincipalKey(conn.sessionAccess);
+      if (
+        typeof this.sameSessionAccess === 'function' &&
+        !this.sameSessionAccess(conn.sessionAccess, meta.sessionSig, meta.sessionRef, sessionPrincipal)
+      ) {
+        return undefined;
+      }
+      return {
+        localId: meta.localId,
+        environmentId: meta.environmentId,
+        clientEnvironmentId: meta.clientEnvironmentId,
+        client: conn,
+        generation: meta.generation,
+        sessionRef: meta.sessionRef,
+        sessionSig: meta.sessionSig,
+        sessionPrincipal,
+        hadMeta: true
+      };
+    }
+
+    const effectiveLocal = localId.trim() || (ownerKey === 'default' ? '' : ownerKey.trim());
+    const effectiveEnv = envId.trim();
+    const conn = this.resolveLiveSummaryClient(effectiveLocal, effectiveEnv);
+    if (
+      conn === undefined ||
+      conn.ready !== true ||
+      conn.supportsIssues() !== true ||
+      conn.canScope('orchestration:read') !== true
+    ) {
+      return undefined;
+    }
+    const liveClientEnvId = typeof this.clientEnvironmentId === 'function' ? this.clientEnvironmentId(conn) : '';
+    if (effectiveEnv.length > 0 && liveClientEnvId.length > 0 && liveClientEnvId !== effectiveEnv) {
+      return undefined;
+    }
+    const resolvedEnvId = effectiveEnv ||
+      (typeof this.environmentIdFor === 'function' ? this.environmentIdFor(effectiveLocal, conn) : '') ||
+      liveClientEnvId;
+    const sessionRef = conn.sessionAccess;
+    const sessionSig = issueSessionIdentityKey(sessionRef);
+    const sessionPrincipal = issueSessionPrincipalKey(sessionRef);
+    const generation = conn.generationValue();
+    if (
+      typeof this.isEnvCacheAuthorized === 'function' &&
+      !this.isEnvCacheAuthorized(
+        effectiveLocal,
+        conn,
+        resolvedEnvId,
+        liveClientEnvId,
+        generation,
+        sessionSig,
+        sessionRef
+      )
+    ) {
+      return undefined;
+    }
+    return {
+      localId: effectiveLocal,
+      environmentId: resolvedEnvId,
+      clientEnvironmentId: liveClientEnvId,
+      client: conn,
+      generation,
+      sessionRef,
+      sessionSig,
+      sessionPrincipal,
+      hadMeta: false
+    };
+  }
+
+  private isSummaryAuthSnapshotValid(
+    ownerKey: string,
+    snap: IssueSummaryLiveAuthSnapshot
+  ): boolean {
+    if (snap.hadMeta) {
+      const liveMeta = ownerKey ? this.targetMetaByKey.get(ownerKey) : undefined;
+      if (
+        liveMeta === undefined ||
+        liveMeta.localId !== snap.localId ||
+        liveMeta.environmentId !== snap.environmentId ||
+        liveMeta.generation !== snap.generation ||
+        liveMeta.sessionSig !== snap.sessionSig ||
+        liveMeta.sessionRef !== snap.sessionRef ||
+        (typeof this.isTargetMetaAuthorized === 'function' && !this.isTargetMetaAuthorized(liveMeta))
+      ) {
+        return false;
+      }
+    }
+    const liveConn = this.resolveLiveSummaryClient(snap.localId, snap.environmentId);
+    if (
+      liveConn === undefined ||
+      liveConn !== snap.client ||
+      liveConn.ready !== true ||
+      liveConn.supportsIssues() !== true ||
+      liveConn.canScope('orchestration:read') !== true ||
+      liveConn.generationValue() !== snap.generation
+    ) {
+      return false;
+    }
+    const liveClientEnvId = typeof this.clientEnvironmentId === 'function' ? this.clientEnvironmentId(liveConn) : '';
+    if (snap.clientEnvironmentId.length > 0 && liveClientEnvId !== snap.clientEnvironmentId) {
+      return false;
+    }
+    if (snap.environmentId.length > 0 && liveClientEnvId.length > 0 && liveClientEnvId !== snap.environmentId) {
+      return false;
+    }
+    if (
+      typeof this.sameSessionAccess === 'function' &&
+      !this.sameSessionAccess(liveConn.sessionAccess, snap.sessionSig, snap.sessionRef, snap.sessionPrincipal)
+    ) {
+      return false;
+    }
+    if (
+      typeof this.isEnvCacheAuthorized === 'function' &&
+      !this.isEnvCacheAuthorized(
+        snap.localId,
+        snap.client,
+        snap.environmentId,
+        snap.clientEnvironmentId,
+        snap.generation,
+        snap.sessionSig,
+        snap.sessionRef
+      )
+    ) {
+      return false;
+    }
+    return true;
+  }
+
   private cachedIssueSummary(
     tracker: string,
     host: string,
@@ -6059,8 +6296,25 @@ export struct IssuesPanel {
     if (cleanTarget.length > 0 || cleanProject.length > 0 || cleanSession.length > 0) {
       const meta = cleanTarget.length > 0 ? this.targetMetaByKey.get(cleanTarget) : undefined;
       if (meta !== undefined && !this.isTargetMetaAuthorized(meta)) return undefined;
-      const effectiveSession = cleanSession || (meta !== undefined ? meta.sessionSig : '');
+      let effectiveSession = cleanSession || (meta !== undefined ? meta.sessionSig : '');
+      let expectedSessionRef: Object | undefined = meta !== undefined ? meta.sessionRef : undefined;
+      let checkSessionRef = meta !== undefined;
+      if (cleanTarget.length > 0 && this.hasSummaryAuthRuntime()) {
+        const liveSnap = this.captureSummaryAuthSnapshot(cleanTarget, cleanTarget === 'default' ? '' : cleanTarget, '');
+        if (liveSnap === undefined) return undefined;
+        if (!effectiveSession) effectiveSession = liveSnap.sessionSig;
+        expectedSessionRef = liveSnap.sessionRef;
+        checkSessionRef = true;
+      }
       const exactKey = scopedCachedIssueKey(cleanTarget, effectiveSession, cleanProject, tracker, host, scope, key);
+      if (
+        checkSessionRef &&
+        this.summaryCacheSessionRefs !== undefined &&
+        this.summaryCacheSessionRefs.has(exactKey) &&
+        this.summaryCacheSessionRefs.get(exactKey) !== expectedSessionRef
+      ) {
+        return undefined;
+      }
       return this.summaryCache.get(exactKey);
     }
     if (this.entriesByTarget.size > 1 || this.targetMetaByKey.size > 1) {
@@ -6077,13 +6331,30 @@ export struct IssuesPanel {
     }
     const meta = soleTarget ? this.targetMetaByKey.get(soleTarget) : undefined;
     if (meta !== undefined && !this.isTargetMetaAuthorized(meta)) return undefined;
-    const expectedSession = meta !== undefined ? meta.sessionSig : '';
+    let expectedSession = meta !== undefined ? meta.sessionSig : '';
+    let expectedSessionRef: Object | undefined = meta !== undefined ? meta.sessionRef : undefined;
+    let checkSessionRef = meta !== undefined;
+    if (this.hasSummaryAuthRuntime()) {
+      const liveSnap = this.captureSummaryAuthSnapshot(soleTarget, soleTarget === 'default' ? '' : soleTarget, '');
+      if (liveSnap === undefined) return undefined;
+      if (!expectedSession) expectedSession = liveSnap.sessionSig;
+      expectedSessionRef = liveSnap.sessionRef;
+      checkSessionRef = true;
+    }
     const suffix = '\u0000' + canonicalCachedIssueKey(tracker, host, scope, key);
     const prefix = soleTarget + '\u0000' + expectedSession + '\u0000';
     let found: IssueSummaryEntry | undefined = undefined;
     this.summaryCache.forEach((val: IssueSummaryEntry, cacheKey: string) => {
       if (found !== undefined) return;
       if (cacheKey.startsWith(prefix) && cacheKey.endsWith(suffix)) {
+        if (
+          checkSessionRef &&
+          this.summaryCacheSessionRefs !== undefined &&
+          this.summaryCacheSessionRefs.has(cacheKey) &&
+          this.summaryCacheSessionRefs.get(cacheKey) !== expectedSessionRef
+        ) {
+          return;
+        }
         found = val;
       }
     });
@@ -6098,8 +6369,10 @@ export struct IssuesPanel {
     if (fetcher === undefined || !Array.isArray(refs) || refs.length === 0) {
       return [];
     }
+    const authRuntimeActive = this.hasSummaryAuthRuntime();
     const batchLimit = typeof ISSUE_SUMMARY_BATCH_LIMIT === 'number' ? ISSUE_SUMMARY_BATCH_LIMIT : 64;
     const groupedByOwner: Map<string, IssueSummaryRef[]> = new Map();
+    const ownerAuthByKey: Map<string, IssueSummaryLiveAuthSnapshot> = new Map();
     const ownerOrder: string[] = [];
     for (let i = 0; i < refs.length; i += 1) {
       const ref = refs[i];
@@ -6118,9 +6391,33 @@ export struct IssuesPanel {
         continue;
       }
       const meta = ownerKey ? this.targetMetaByKey.get(ownerKey) : undefined;
-      if (meta !== undefined && !this.isTargetMetaAuthorized(meta)) {
+      if (meta !== undefined && typeof this.isTargetMetaAuthorized === 'function' && !this.isTargetMetaAuthorized(meta)) {
         continue;
       }
+      const effectiveLocalId = (typeof ref.localId === 'string' && ref.localId.trim().length > 0)
+        ? ref.localId.trim()
+        : (meta !== undefined ? meta.localId : (ownerKey ? (this.targetLocalByKey.get(ownerKey) || (ownerKey === 'default' ? '' : ownerKey)) : ''));
+      const effectiveEnvId = (typeof ref.environmentId === 'string' && ref.environmentId.trim().length > 0)
+        ? ref.environmentId.trim()
+        : (meta !== undefined ? meta.environmentId : '');
+
+      let ownerAuth = ownerAuthByKey.get(ownerKey);
+      if (authRuntimeActive) {
+        if (ownerAuth === undefined) {
+          ownerAuth = this.captureSummaryAuthSnapshot(ownerKey, effectiveLocalId, effectiveEnvId);
+          if (ownerAuth === undefined) {
+            continue;
+          }
+          ownerAuthByKey.set(ownerKey, ownerAuth);
+        } else if (
+          effectiveEnvId.length > 0 &&
+          ownerAuth.environmentId.length > 0 &&
+          ownerAuth.environmentId !== effectiveEnvId
+        ) {
+          continue;
+        }
+      }
+
       const taggedRef: IssueSummaryRef = {
         projectId: ref.projectId,
         tracker: ref.tracker,
@@ -6128,14 +6425,10 @@ export struct IssuesPanel {
         key: ref.key
       };
       if (ref.host !== undefined && ref.host.length > 0) taggedRef.host = ref.host;
-      const effectiveLocalId = (typeof ref.localId === 'string' && ref.localId.trim().length > 0)
-        ? ref.localId.trim()
-        : (meta !== undefined ? meta.localId : (ownerKey ? (this.targetLocalByKey.get(ownerKey) || '') : ''));
-      const effectiveEnvId = (typeof ref.environmentId === 'string' && ref.environmentId.trim().length > 0)
-        ? ref.environmentId.trim()
-        : (meta !== undefined ? meta.environmentId : '');
-      if (effectiveLocalId.length > 0) taggedRef.localId = effectiveLocalId;
-      if (effectiveEnvId.length > 0) taggedRef.environmentId = effectiveEnvId;
+      const finalLocalId = ownerAuth !== undefined ? ownerAuth.localId : effectiveLocalId;
+      const finalEnvId = ownerAuth !== undefined ? ownerAuth.environmentId : effectiveEnvId;
+      if (finalLocalId.length > 0) taggedRef.localId = finalLocalId;
+      if (finalEnvId.length > 0) taggedRef.environmentId = finalEnvId;
 
       let bucket = groupedByOwner.get(ownerKey);
       if (bucket === undefined) {
@@ -6150,6 +6443,7 @@ export struct IssuesPanel {
     }
 
     const seq = (this.summariesSeq || 0) + 1;
+    const capturedDetailNavNonce = this.detailNavNonce;
     this.summariesSeq = seq;
     this.summariesLoading = true;
     const resolved: IssueSummaryEntry[] = [];
@@ -6161,9 +6455,11 @@ export struct IssuesPanel {
         }
         const ownerKey = ownerOrder[o];
         const ownerRefs = groupedByOwner.get(ownerKey) || [];
-        const capturedMeta = ownerKey ? this.targetMetaByKey.get(ownerKey) : undefined;
-        if (capturedMeta !== undefined && !this.isTargetMetaAuthorized(capturedMeta)) {
-          continue;
+        const capturedAuth = ownerAuthByKey.get(ownerKey);
+        if (authRuntimeActive) {
+          if (capturedAuth === undefined || !this.isSummaryAuthSnapshotValid(ownerKey, capturedAuth)) {
+            continue;
+          }
         }
         const batches = chunkSummaryRefsSafe(ownerRefs, batchLimit);
         const ownerResolved: IssueSummaryBatchPair[] = [];
@@ -6177,17 +6473,8 @@ export struct IssuesPanel {
           if (!this.alive || this.summariesSeq !== seq) {
             return [];
           }
-          if (capturedMeta !== undefined) {
-            const liveMeta = this.targetMetaByKey.get(ownerKey);
-            if (
-              liveMeta === undefined ||
-              liveMeta.localId !== capturedMeta.localId ||
-              liveMeta.environmentId !== capturedMeta.environmentId ||
-              liveMeta.generation !== capturedMeta.generation ||
-              liveMeta.sessionSig !== capturedMeta.sessionSig ||
-              liveMeta.sessionRef !== capturedMeta.sessionRef ||
-              !this.isTargetMetaAuthorized(liveMeta)
-            ) {
+          if (authRuntimeActive) {
+            if (capturedAuth === undefined || !this.isSummaryAuthSnapshotValid(ownerKey, capturedAuth)) {
               ownerResolved.length = 0;
               break;
             }
@@ -6208,10 +6495,13 @@ export struct IssuesPanel {
         if (ownerResolved.length === 0 || !this.alive || this.summariesSeq !== seq) {
           continue;
         }
+        if (authRuntimeActive && (capturedAuth === undefined || !this.isSummaryAuthSnapshotValid(ownerKey, capturedAuth))) {
+          continue;
+        }
         if (this.summaryCache === undefined) {
           this.summaryCache = new Map();
         }
-        const sessionSig = capturedMeta !== undefined ? capturedMeta.sessionSig : '';
+        const sessionSig = capturedAuth !== undefined ? capturedAuth.sessionSig : '';
         const byScopedKey: Map<string, IssueSummaryEntry> = new Map();
         for (let i = 0; i < ownerResolved.length; i += 1) {
           const pair = ownerResolved[i];
@@ -6226,6 +6516,12 @@ export struct IssuesPanel {
             summary.key
           );
           this.summaryCache.set(scopedKey, summary);
+          if (this.summaryCacheSessionRefs === undefined) {
+            this.summaryCacheSessionRefs = new Map();
+          }
+          if (capturedAuth !== undefined) {
+            this.summaryCacheSessionRefs.set(scopedKey, capturedAuth.sessionRef);
+          }
           byScopedKey.set(scopedKey, summary);
         }
         const existingEntries = ownerKey ? this.entriesByTarget.get(ownerKey) : undefined;
@@ -6278,11 +6574,16 @@ export struct IssuesPanel {
             mutatedEntries = true;
           }
         }
-        if (this.selected !== undefined && ownerKey) {
+        if (this.selected !== undefined && ownerKey && this.detailNavNonce === capturedDetailNavNonce) {
           const sel = this.selected;
           const selLocal = sel.localId || '';
-          const ownerLocal = capturedMeta !== undefined ? capturedMeta.localId : (this.targetLocalByKey.get(ownerKey) || (ownerKey === 'default' ? '' : ownerKey));
-          if (selLocal === ownerLocal) {
+          const selEnv = sel.environmentId || '';
+          const ownerLocal = capturedAuth !== undefined
+            ? capturedAuth.localId
+            : (this.targetLocalByKey.get(ownerKey) || (ownerKey === 'default' ? '' : ownerKey));
+          const ownerEnv = capturedAuth !== undefined ? capturedAuth.environmentId : '';
+          const envMatches = !ownerEnv || !selEnv || selEnv === ownerEnv;
+          if (selLocal === ownerLocal && envMatches) {
             const selLookupKey = scopedCachedIssueKey(
               ownerKey,
               sessionSig,
@@ -6317,8 +6618,16 @@ export struct IssuesPanel {
               if (sel.environmentId !== undefined) hydrated.environmentId = sel.environmentId;
               if (sel.environmentLabel !== undefined) hydrated.environmentLabel = sel.environmentLabel;
               this.selected = hydrated;
-              if (this.selectedInitialSummary === undefined) {
+              if (this.selectedInitialSummary === undefined && capturedAuth !== undefined) {
                 this.selectedInitialSummary = hydrated;
+                this.selectedInitialSummaryOwner = {
+                  client: capturedAuth.client,
+                  generation: capturedAuth.generation,
+                  environmentId: capturedAuth.environmentId || capturedAuth.clientEnvironmentId,
+                  sessionRef: capturedAuth.sessionRef,
+                  sessionSig: capturedAuth.sessionSig,
+                  sessionPrincipal: capturedAuth.sessionPrincipal
+                };
               }
             }
           }

@@ -6017,11 +6017,15 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
     const payload: CommandOutputPayload = { threadId: this.thread.threadId, itemId };
     return this.watchRpcStream('orchestration.subscribeCommandOutput', payload, onFrame);
   }
-  async loadOlderHistory(): Promise<boolean> {
+  async loadOlderHistory(throughEntryId: string = ''): Promise<boolean> {
     if (!this.ready || !this.thread || !this.thread.historyCursor || !this.thread.hasMoreHistory) return false;
     const state = this.thread;
-    const path = '/api/orchestration/threads/' + encodeURIComponent(state.threadId) +
+    const targetEntryId = throughEntryId.trim();
+    let path = '/api/orchestration/threads/' + encodeURIComponent(state.threadId) +
       '/history?cursor=' + encodeURIComponent(state.historyCursor);
+    if (targetEntryId.length > 0) {
+      path += '&throughEntryId=' + encodeURIComponent(targetEntryId);
+    }
     const protocolHeaders: Record<string, string> = { 'x-t3-orchestration-protocol': '2' };
     const value = record(await this.httpJson(this.activeBase(), path, http.RequestMethod.GET,
       '', this.saved?.token || '', false, !!this.cloud, 15000, protocolHeaders));

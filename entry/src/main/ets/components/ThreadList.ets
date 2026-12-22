@@ -286,18 +286,23 @@ export struct ThreadList {
           return false;
         }
         const succeededSet: Set<string> = new Set(outcome.succeededKeys);
+        const remaining: string[] = [];
+        for (let i = 0; i < this.selectedKeys.length; i += 1) {
+          const key = this.selectedKeys[i];
+          if (!succeededSet.has(key)) remaining.push(key);
+        }
         if (outcome.failedKeys.length > 0) {
-          const remaining: string[] = [];
-          for (let i = 0; i < this.selectedKeys.length; i += 1) {
-            const key = this.selectedKeys[i];
-            if (!succeededSet.has(key)) remaining.push(key);
-          }
           this.selectedKeys = remaining.length > 0 ? remaining : outcome.failedKeys.slice();
           this.selectionMode = true;
           return false;
         }
         if (outcome.succeededKeys.length === 0) {
           return false;
+        }
+        if (remaining.length > 0) {
+          this.selectedKeys = remaining;
+          this.selectionMode = true;
+          return true;
         }
       }
       this.exitSelectionMode();

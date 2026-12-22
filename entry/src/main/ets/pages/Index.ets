@@ -372,6 +372,8 @@ interface PendingSearchJumpEntry {
   entryId: string;
   query: string;
   seq: number;
+  inFlight: boolean;
+  searchCompleted: boolean;
   pagedOlder: boolean;
 }
 interface TerminalClosePayload { threadId: string; terminalId: string; deleteHistory: boolean; }
@@ -2179,6 +2181,8 @@ struct Index {
   }
 
   private resetChatSearch(): void {
+    this.pendingSearchJumpEntry = undefined;
+    this.searchJumpSeq += 1;
     this.chatSearchOpen = false;
     this.chatSearchFocused = false;
     this.chatSearchComposingText = false;
@@ -2220,6 +2224,8 @@ struct Index {
   }
 
   private updateChatSearch(value: string): void {
+    this.pendingSearchJumpEntry = undefined;
+    this.searchJumpSeq += 1;
     this.chatSearchQuery = value;
     this.recomputeChatSearchMatches(true);
     const trimmed = value.trim();
@@ -2262,9 +2268,46 @@ struct Index {
     return false;
   }
 
+  private async pageOlderHistoryForSearchEntry(
+    owner: T3Client,
+    threadId: string,
+    resolvedEntryId: string,
+    stillCurrent: () => boolean
+  ): Promise<boolean> {
+    if (!resolvedEntryId || !owner.thread || owner.thread.threadId !== threadId) return false;
+    const hasResolved = (): boolean => this.messages.some((m: ChatMessage) => m.id === resolvedEntryId);
+    let pages = 0;
+    while (pages < 50 && stillCurrent() && owner.thread && owner.thread.threadId === threadId &&
+      owner.thread.hasMoreHistory && !hasResolved()) {
+      const prevCount = this.messages.length;
+      const prevCursor = owner.thread.historyCursor;
+      pages += 1;
+      try {
+        const loaded = await owner.loadOlderHistory(resolvedEntryId);
+        if (!stillCurrent()) return false;
+        if (owner.thread && owner.thread.threadId === threadId) {
+          this.messages = owner.thread.messages.slice();
+          this.hasMoreHistory = owner.thread.hasMoreHistory;
+        }
+        if (!loaded) break;
+        const noProgress = this.messages.length === prevCount &&
+          (!owner.thread || owner.thread.historyCursor === prevCursor);
+        if (noProgress) break;
+      } catch (_) {
+        break;
+      }
+    }
+    return hasResolved();
+  }
+
   private applyPendingSearchJumpIfReady(currentThreadKey: string): void {
     const pending = this.pendingSearchJumpEntry;
     if (!pending || pending.threadKey !== currentThreadKey || this.draftMode) return;
+    if (pending.inFlight) return;
+    if (!this.chatSearchOpen || this.chatSearchQuery.trim() !== pending.query) {
+      this.pendingSearchJumpEntry = undefined;
+      return;
+    }
     if (this.scrollToResolvedSearchEntry(pending.entryId)) {
       this.pendingSearchJumpEntry = undefined;
       return;
@@ -2273,6 +2316,39 @@ struct Index {
       pending.pagedOlder = true;
       const localId = this.selectedLocalId;
       const threadId = this.threadId;
+      if (pending.searchCompleted && pending.entryId) {
+        const seq = pending.seq;
+        const owner = client;
+        const ownerGen = owner.generationValue();
+        pending.inFlight = true;
+        const stillCurrent = (): boolean => {
+          if (!this.alive || this.searchJumpSeq !== seq || this.draftMode) return false;
+          if (!this.chatSearchOpen || this.chatSearchQuery.trim() !== pending.query) return false;
+          if (this.threadId !== threadId) return false;
+          if (localId && this.selectedLocalId && this.selectedLocalId !== localId) return false;
+          if (owner !== client || owner.generationValue() !== ownerGen || !owner.ready) return false;
+          return true;
+        };
+        void this.pageOlderHistoryForSearchEntry(owner, threadId, pending.entryId, stillCurrent)
+          .then(() => {
+            if (!stillCurrent()) return;
+            if (this.scrollToResolvedSearchEntry(pending.entryId)) {
+              this.pendingSearchJumpEntry = undefined;
+            } else if (this.chatSearchMatches.length > 0) {
+              this.applyChatSearchMatch(0, true);
+              this.pendingSearchJumpEntry = undefined;
+            } else {
+              this.pendingSearchJumpEntry = undefined;
+              this.status = '未能在已加载的历史消息中定位到匹配项';
+            }
+          })
+          .finally(() => {
+            if (this.pendingSearchJumpEntry && this.pendingSearchJumpEntry.seq === seq) {
+              this.pendingSearchJumpEntry.inFlight = false;
+            }
+          });
+        return;
+      }
       const target: HistoricalMessageJumpTarget | undefined = pending.entryId
         ? {
             threadId,
@@ -2289,6 +2365,9 @@ struct Index {
     if (this.chatSearchMatches.length > 0) {
       this.applyChatSearchMatch(0, true);
       this.pendingSearchJumpEntry = undefined;
+    } else if (!this.hasMoreHistory) {
+      this.pendingSearchJumpEntry = undefined;
+      this.status = '未能在已加载的历史消息中定位到匹配项';
     }
   }
 
@@ -2308,6 +2387,7 @@ struct Index {
     const threadKey = (localId || this.selectedLocalId) + ':' + threadId;
     const stillCurrent = (): boolean => {
       if (!this.alive || this.searchJumpSeq !== seq || this.draftMode) return false;
+      if (!this.chatSearchOpen || this.chatSearchQuery.trim() !== cleanQuery) return false;
       if (this.threadId !== threadId) return false;
       if (localId && this.selectedLocalId && this.selectedLocalId !== localId) return false;
       if (owner !== client || owner.generationValue() !== ownerGen || !owner.ready) return false;
@@ -2323,71 +2403,66 @@ struct Index {
       entryId: resolvedEntryId,
       query: cleanQuery,
       seq,
+      inFlight: true,
+      searchCompleted: false,
       pagedOlder: false
     };
     try {
-      const rawResult = await owner.searchThreadMessages(threadId, cleanQuery, target);
-      if (!stillCurrent()) return false;
-      const row = optionalRecord(rawResult);
-      const matchObj = row ? optionalRecord(row.match) : undefined;
-      const serverEntryId = matchObj && typeof matchObj.entryId === 'string' ? matchObj.entryId.trim() : '';
-      if (serverEntryId) {
-        resolvedEntryId = serverEntryId;
-        if (this.pendingSearchJumpEntry && this.pendingSearchJumpEntry.seq === seq) {
-          this.pendingSearchJumpEntry.entryId = serverEntryId;
-        }
-      }
-    } catch (_) {
-      // Older servers without orchestration.searchThread fall back to local message matching.
-      if (!stillCurrent()) return false;
-    }
-
-    const hasResolvedMessage = (): boolean => {
-      if (!resolvedEntryId) return false;
-      return this.messages.some((m: ChatMessage) => m.id === resolvedEntryId);
-    };
-
-    if (this.messages.length === 0 && owner.thread && owner.thread.threadId === threadId && owner.thread.messages.length > 0) {
-      this.messages = owner.thread.messages.slice();
-      this.hasMoreHistory = owner.thread.hasMoreHistory;
-    }
-
-    if (resolvedEntryId && !hasResolvedMessage() && this.messages.length > 0 && owner.thread && owner.thread.threadId === threadId) {
-      if (this.pendingSearchJumpEntry && this.pendingSearchJumpEntry.seq === seq) {
-        this.pendingSearchJumpEntry.pagedOlder = true;
-      }
-      for (let page = 0; page < 5; page += 1) {
-        if (!stillCurrent() || !owner.thread || !owner.thread.hasMoreHistory || hasResolvedMessage()) break;
-        try {
-          const loaded = await owner.loadOlderHistory();
-          if (!stillCurrent()) return false;
-          if (owner.thread && owner.thread.threadId === threadId) {
-            this.messages = owner.thread.messages.slice();
-            this.hasMoreHistory = owner.thread.hasMoreHistory;
+      try {
+        const rawResult = await owner.searchThreadMessages(threadId, cleanQuery, target);
+        if (!stillCurrent()) return false;
+        const row = optionalRecord(rawResult);
+        const matchObj = row ? optionalRecord(row.match) : undefined;
+        const serverEntryId = matchObj && typeof matchObj.entryId === 'string' ? matchObj.entryId.trim() : '';
+        if (serverEntryId) {
+          resolvedEntryId = serverEntryId;
+          if (this.pendingSearchJumpEntry && this.pendingSearchJumpEntry.seq === seq) {
+            this.pendingSearchJumpEntry.entryId = serverEntryId;
           }
-          if (!loaded) break;
-        } catch (_) {
-          break;
         }
+      } catch (_) {
+        // Older servers without orchestration.searchThread fall back to local message matching.
+        if (!stillCurrent()) return false;
+      }
+      if (this.pendingSearchJumpEntry && this.pendingSearchJumpEntry.seq === seq) {
+        this.pendingSearchJumpEntry.searchCompleted = true;
+      }
+
+      if (this.messages.length === 0 && owner.thread && owner.thread.threadId === threadId && owner.thread.messages.length > 0) {
+        this.messages = owner.thread.messages.slice();
+        this.hasMoreHistory = owner.thread.hasMoreHistory;
+      }
+
+      if (resolvedEntryId && this.messages.length > 0 && owner.thread && owner.thread.threadId === threadId &&
+        !this.messages.some((m: ChatMessage) => m.id === resolvedEntryId)) {
+        if (this.pendingSearchJumpEntry && this.pendingSearchJumpEntry.seq === seq) {
+          this.pendingSearchJumpEntry.pagedOlder = true;
+        }
+        await this.pageOlderHistoryForSearchEntry(owner, threadId, resolvedEntryId, stillCurrent);
+      }
+
+      if (!stillCurrent()) return false;
+      if (this.messages.length === 0) {
+        // Initial thread snapshot has not arrived yet; keep pendingSearchJumpEntry armed for sync().
+        return false;
+      }
+      if (this.scrollToResolvedSearchEntry(resolvedEntryId)) {
+        this.pendingSearchJumpEntry = undefined;
+        return true;
+      }
+      if (this.chatSearchMatches.length > 0) {
+        this.applyChatSearchMatch(0, true);
+        this.pendingSearchJumpEntry = undefined;
+        return true;
+      }
+      this.pendingSearchJumpEntry = undefined;
+      this.status = '未能在已加载的历史消息中定位到匹配项';
+      return false;
+    } finally {
+      if (this.pendingSearchJumpEntry && this.pendingSearchJumpEntry.seq === seq) {
+        this.pendingSearchJumpEntry.inFlight = false;
       }
     }
-
-    if (!stillCurrent()) return false;
-    if (this.messages.length === 0) {
-      // Initial thread snapshot has not arrived yet; keep pendingSearchJumpEntry armed for sync().
-      return false;
-    }
-    if (this.scrollToResolvedSearchEntry(resolvedEntryId)) {
-      this.pendingSearchJumpEntry = undefined;
-      return true;
-    }
-    if (this.chatSearchMatches.length > 0) {
-      this.applyChatSearchMatch(0, true);
-      this.pendingSearchJumpEntry = undefined;
-      return true;
-    }
-    this.pendingSearchJumpEntry = undefined;
-    return false;
   }
 
   private recomputeChatSearchMatches(scrollToMatch: boolean): void {
@@ -3732,21 +3807,36 @@ struct Index {
     const reg = this.optionalRegistry();
     if (!reg) return undefined;
     const owner = reg.clients.get(item.localId);
-    if (!owner || !owner.ready) return undefined;
+    if (!owner || !owner.ready || !owner.shell.liveSynced || owner.shell.cursor < 0) {
+      return undefined;
+    }
     const liveEnvId = owner.activeEnvironmentId();
     if (item.environmentId && liveEnvId && liveEnvId !== item.environmentId) {
       return undefined;
     }
-    const liveRow = owner.shell.threads.find((t: ThreadView): boolean => t.id === item.id);
-    if (!liveRow) return undefined;
-    return scopedThreadView(
-      liveRow,
-      item.localId,
-      liveEnvId || item.environmentId,
-      item.environmentLabel,
-      item.projectLabel,
-      item.projectIcon
-    );
+    if (!owner.shell.threads.some((t: ThreadView): boolean => t.id === item.id)) {
+      return undefined;
+    }
+    const livePool: ScopedThread[] = [];
+    reg.clients.forEach((conn: T3Client, connLocalId: string) => {
+      if (!conn.ready || !conn.shell.liveSynced || conn.shell.cursor < 0) return;
+      const connEnvId = conn.activeEnvironmentId();
+      const rows = conn.shell.threads;
+      for (let i = 0; i < rows.length; i += 1) {
+        const row = rows[i];
+        const isTarget = connLocalId === item.localId && row.id === item.id;
+        livePool.push(scopedThreadView(
+          row,
+          connLocalId,
+          connEnvId || (isTarget ? item.environmentId : ''),
+          isTarget ? item.environmentLabel : '',
+          isTarget ? item.projectLabel : '',
+          isTarget ? item.projectIcon : undefined
+        ));
+      }
+    });
+    const aggregated = attachPendingSubagentRequests(livePool);
+    return aggregated.find((t: ScopedThread): boolean => t.localId === item.localId && t.id === item.id);
   }
 
   private async batchTriageThreads(

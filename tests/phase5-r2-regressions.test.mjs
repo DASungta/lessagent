@@ -270,8 +270,13 @@ async function loadIssuesPanelClass() {
   const methods = [
     '  private async loadList(',
     '  private async readListPage(',
+    '  private onRefreshTick(',
     '  private openReferencedIssue(',
     '  private resolveSummaryOwnerTargetKey(',
+    '  private hasSummaryAuthRuntime(',
+    '  private resolveLiveSummaryClient(',
+    '  private captureSummaryAuthSnapshot(',
+    '  private isSummaryAuthSnapshotValid(',
     '  private cachedIssueSummary(',
     '  private async refreshIssueSummaries('
   ].map((sig) => extractMethodSource(raw, sig)).join('\n');
@@ -279,6 +284,7 @@ async function loadIssuesPanelClass() {
     import {
       chunkIssueSummaryRefs, hasIssueCursors, ISSUE_SUMMARY_BATCH_LIMIT,
       issueErrorMessage, issueIdentityKey, issueRowIdentity, issueSafeWebUrl,
+      issueSessionIdentityKey, issueSessionPrincipalKey,
       issueTrackerLabel, mergeIssueEntries, tagIssueEntries
     } from ${JSON.stringify(issuesUrl)};
     ${helpersSrc}
@@ -372,6 +378,7 @@ test('H-01: mixed idle + preparing threads dispatches ZERO archive RPC for prepa
       sameThreadGroup: ThreadGroups.sameThreadGroup,
       buildThreadGroupSetCommand: ThreadGroups.buildThreadGroupSetCommand,
       scopedThreadView: Projects.scopedThreadView,
+      attachPendingSubagentRequests: Projects.attachPendingSubagentRequests,
       threadCanArchive: Projects.threadCanArchive,
       threadCanSnooze: Projects.threadCanSnooze,
       threadIsSettled: Projects.threadIsSettled
@@ -379,11 +386,13 @@ test('H-01: mixed idle + preparing threads dispatches ZERO archive RPC for prepa
   );
 
   const dispatches = [];
-  const makeFakeClient = (localId, envId, threads, onDispatch) => ({
+  const makeFakeClient = (localId, envId, threads, onDispatch, shellOpts = {}) => ({
     ready: true,
     activeEnvironmentId: () => envId,
     supports: () => true,
     shell: {
+      liveSynced: shellOpts.liveSynced ?? true,
+      cursor: shellOpts.cursor ?? 1,
       threads,
       rawThread: () => undefined
     },
@@ -429,6 +438,9 @@ test('H-01: mixed idle + preparing threads dispatches ZERO archive RPC for prepa
   assert.equal(list.batchCanArchive(list.selectedThreads()), true);
   assert.equal(await list.executeBatchAction('archive'), true);
   assert.deepEqual(dispatches, [{ localId: 'mac', type: 'thread.archive', threadId: '1' }]);
+  // Only succeeded key ('mac:1') is removed; ineligible/unarchived 'linux:2' remains selected
+  assert.equal(list.selectionMode, true);
+  assert.deepEqual(list.selectedKeys, ['linux:2']);
 
   // 2) Even if batchTriageThreads is called directly with mixed idle + preparing -> ZERO RPC for preparing
   dispatches.length = 0;
@@ -438,7 +450,17 @@ test('H-01: mixed idle + preparing threads dispatches ZERO archive RPC for prepa
   assert.deepEqual(directOutcome.skippedKeys, ['linux:2']);
   assert.deepEqual(directOutcome.failedKeys, []);
 
+  // 2B) Unsynced pre-reconnect cache (ready=true, liveSynced=false, cursor=-1) -> ZERO archive RPC
+  dispatches.length = 0;
+  registry.clients.set('mac', makeFakeClient('mac', 'env-mac', [macLive], undefined, { liveSynced: false, cursor: -1 }));
+  const unsyncedOutcome = await idx.batchTriageThreads([tIdle], 'archive');
+  assert.equal(dispatches.length, 0);
+  assert.deepEqual(unsyncedOutcome.succeededKeys, []);
+  assert.deepEqual(unsyncedOutcome.skippedKeys, ['mac:1']);
+  registry.clients.set('mac', makeFakeClient('mac', 'env-mac', [macLive]));
+
   // 3) Mid-batch state change: linux:2 transitions idle -> preparing while mac:1 is in flight -> ZERO archive RPC for linux:2
+  //    AND ThreadList keeps skipped 'linux:2' selected while removing succeeded 'mac:1'
   dispatches.length = 0;
   linuxLive.status = 'idle';
   linuxLive.activeRunId = '';
@@ -447,11 +469,32 @@ test('H-01: mixed idle + preparing threads dispatches ZERO archive RPC for prepa
     linuxLive.status = 'preparing';
     linuxLive.activeRunId = 'run-late-prep';
   }));
-  const midOutcome = await idx.batchTriageThreads([tIdle, t2IdleSnap], 'archive');
+  list.shelves = { pinned: [], active: [tIdle, t2IdleSnap], working: [], snoozed: [], settled: [], matches: [], workingShelfEnabled: true, workingCount: 0, snoozedCount: 0, settledCount: 0 };
+  list.exitSelectionMode();
+  list.enterSelectionMode(tIdle);
+  list.toggleThreadSelection(t2IdleSnap);
+  assert.equal(await list.executeBatchAction('archive'), true);
   assert.deepEqual(dispatches, [{ localId: 'mac', type: 'thread.archive', threadId: '1' }]);
-  assert.deepEqual(midOutcome.succeededKeys, ['mac:1']);
-  assert.deepEqual(midOutcome.skippedKeys, ['linux:2']);
-  assert.deepEqual(midOutcome.failedKeys, []);
+  assert.equal(list.selectionMode, true);
+  assert.deepEqual(list.selectedKeys, ['linux:2']);
+
+  // 3B) Mid-batch subagent approval request blocks snooze on parent thread via attachPendingSubagentRequests
+  dispatches.length = 0;
+  linuxLive.status = 'idle';
+  linuxLive.activeRunId = '';
+  const childApproval = makeThreadView('child-2', { status: 'waiting' });
+  childApproval.lineageParentThreadId = '2';
+  childApproval.lineageRelationship = 'subagent';
+  childApproval.pendingKind = 'approval';
+  childApproval.pendingApprovalCount = 1;
+  registry.clients.set('mac', makeFakeClient('mac', 'env-mac', [macLive], async () => {
+    registry.clients.get('linux').shell.threads.push(childApproval);
+  }));
+  const snoozeOutcome = await idx.batchTriageThreads([tIdle, t2IdleSnap], 'snooze');
+  assert.deepEqual(dispatches, [{ localId: 'mac', type: 'thread.snooze', threadId: '1' }]);
+  assert.deepEqual(snoozeOutcome.succeededKeys, ['mac:1']);
+  assert.deepEqual(snoozeOutcome.skippedKeys, ['linux:2']);
+  registry.clients.get('linux').shell.threads.length = 1;
 
   // 4) Partial failure preserves failed keys in ThreadList selection; busy preserves all selection
   dispatches.length = 0;
@@ -462,6 +505,7 @@ test('H-01: mixed idle + preparing threads dispatches ZERO archive RPC for prepa
     throw new Error('HTTP 500');
   }));
   list.shelves = { pinned: [], active: [tIdle, t2IdleSnap], working: [], snoozed: [], settled: [], matches: [], workingShelfEnabled: true, workingCount: 0, snoozedCount: 0, settledCount: 0 };
+  list.exitSelectionMode();
   list.enterSelectionMode(tIdle);
   list.toggleThreadSelection(t2IdleSnap);
 
@@ -506,8 +550,10 @@ test('B-01 #1 & D01: IssuesPanel triggers batch summaries on loadList & openRefe
     environmentLabel: extra.environmentLabel
   });
 
-  const sessionA = { scope: 'sessionA' };
-  const sessionB = { scope: 'sessionB' };
+  const sessionA = { accountId: 'acct-a', scopes: ['orchestration:read'] };
+  const sessionB = { accountId: 'acct-b', scopes: ['orchestration:read'] };
+  const sigA = Issues.issueSessionIdentityKey(sessionA);
+  const sigB = Issues.issueSessionIdentityKey(sessionB);
   const clientA = {
     ready: true,
     sessionAccess: sessionA,
@@ -593,8 +639,8 @@ test('B-01 #1 & D01: IssuesPanel triggers batch summaries on loadList & openRefe
       { localId: 'loc-b', environmentId: 'env-b', label: 'Host B' }
     ],
     listTargets: () => [
-      { key: 'loc-a', localId: 'loc-a', environmentId: 'env-a', clientEnvironmentId: 'env-a', label: 'Host A', client: clientA, generation: 1, sessionSig: 'sig-a', sessionPrincipal: 'p-a', sessionRef: sessionA, projectId: '' },
-      { key: 'loc-b', localId: 'loc-b', environmentId: 'env-b', clientEnvironmentId: 'env-b', label: 'Host B', client: clientB, generation: 2, sessionSig: 'sig-b', sessionPrincipal: 'p-b', sessionRef: sessionB, projectId: '' }
+      { key: 'loc-a', localId: 'loc-a', environmentId: 'env-a', clientEnvironmentId: 'env-a', label: 'Host A', client: clientA, generation: 1, sessionSig: sigA, sessionPrincipal: 'p-a', sessionRef: sessionA, projectId: '' },
+      { key: 'loc-b', localId: 'loc-b', environmentId: 'env-b', clientEnvironmentId: 'env-b', label: 'Host B', client: clientB, generation: 2, sessionSig: sigB, sessionPrincipal: 'p-b', sessionRef: sessionB, projectId: '' }
     ],
     resolveClient: (localId) => (localId === 'loc-a' ? clientA : localId === 'loc-b' ? clientB : undefined),
     resolveStrictTargetClient: (localId) => (localId === 'loc-a' ? clientA : localId === 'loc-b' ? clientB : undefined),
@@ -653,12 +699,12 @@ test('B-01 #1 & D01: IssuesPanel triggers batch summaries on loadList & openRefe
   assert.equal(panel.entriesByTarget.get('loc-a')[0].commentCount, 99);
   assert.equal(panel.entriesByTarget.get('loc-b')[0].title, 'EnvB Hydrated');
   assert.equal(panel.entriesByTarget.get('loc-b')[0].commentCount, 3);
-  assert.equal(panel.cachedIssueSummary('gitlab', 'gitlab.example.com', 'team/app', '42', 'loc-a', 'proj-shared', 'sig-a')?.title, 'EnvA Only Update');
-  assert.equal(panel.cachedIssueSummary('gitlab', 'gitlab.example.com', 'team/app', '42', 'loc-b', 'proj-shared', 'sig-b')?.title, 'EnvB Hydrated');
+  assert.equal(panel.cachedIssueSummary('gitlab', 'gitlab.example.com', 'team/app', '42', 'loc-a', 'proj-shared', sigA)?.title, 'EnvA Only Update');
+  assert.equal(panel.cachedIssueSummary('gitlab', 'gitlab.example.com', 'team/app', '42', 'loc-b', 'proj-shared', sigB)?.title, 'EnvB Hydrated');
   // Unscoped 4-arg lookup refuses to leak in multi-target mode
   assert.equal(panel.cachedIssueSummary('gitlab', 'gitlab.example.com', 'team/app', '42'), undefined);
 
-  // 3) openReferencedIssue triggers batch summary hydration for uncached GitLab ref
+  // 3) openReferencedIssue triggers batch summary hydration for uncached GitLab ref AND binds selectedInitialSummaryOwner
   panel.fetchIssueSummaries = async (refs) => refs.map((r) => ({
     ...makeEntry(r.key, 'Ref Issue 99 Hydrated', r.projectId),
     commentCount: 4
@@ -667,6 +713,51 @@ test('B-01 #1 & D01: IssuesPanel triggers batch summaries on loadList & openRefe
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(panel.selected?.title, 'Ref Issue 99 Hydrated');
   assert.equal(panel.selected?.commentCount, 4);
+  assert.equal(panel.selectedInitialSummary?.title, 'Ref Issue 99 Hydrated');
+  assert.equal(panel.selectedInitialSummaryOwner?.client, clientA);
+  assert.equal(panel.selectedInitialSummaryOwner?.sessionRef, sessionA);
+  assert.equal(panel.selectedInitialSummaryOwner?.sessionSig, sigA);
+
+  // 3B) Direct detail entry with EMPTY targetMetaByKey: Session A opens uncached ref -> switches to Session B -> A's late summary is DISCARDED
+  panel.targetMetaByKey.clear();
+  panel.entriesByTarget.clear();
+  panel.summaryCache.clear();
+  panel.summaryCacheSessionRefs = new Map();
+  panel.selected = undefined;
+  panel.selectedInitialSummary = undefined;
+  panel.selectedInitialSummaryOwner = undefined;
+  panel.hasPrincipalLessSessionRefChanged = () => false;
+  panel.lastTargetsSignature = 'loc-a,loc-b';
+  panel.isEnvCacheAuthorized = (_l, c, _e, _ce, gen, sSig, sRef) =>
+    c === clientA && c.generationValue() === gen && c.sessionAccess === sRef && Issues.issueSessionIdentityKey(c.sessionAccess) === sSig;
+  let releaseSessionA;
+  panel.fetchIssueSummaries = () => new Promise((resolve) => { releaseSessionA = resolve; });
+  panel.openReferencedIssue('loc-a', 'env-a', 'proj-shared', 'gitlab', 'team/app', '101', 'gitlab.example.com', 'https://gitlab.example.com/team/app/-/issues/101');
+  assert.ok(typeof releaseSessionA === 'function');
+  // Switch same client to Session B before Session A response arrives
+  clientA.sessionAccess = sessionB;
+  panel.onRefreshTick();
+  releaseSessionA([{ ...makeEntry('101', 'Leaked Session A Summary', 'proj-shared'), commentCount: 77 }]);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(panel.selected?.title, '');
+  assert.equal(panel.selectedInitialSummary, undefined);
+  assert.equal(panel.selectedInitialSummaryOwner, undefined);
+  assert.equal(panel.summaryCache.size, 0);
+
+  // 3C) Even WITHOUT onRefreshTick(), switching Session A -> Session B discards in-flight summary on return
+  clientA.sessionAccess = sessionA;
+  panel.selected = undefined;
+  let releaseSessionANoTick;
+  panel.fetchIssueSummaries = () => new Promise((resolve) => { releaseSessionANoTick = resolve; });
+  panel.openReferencedIssue('loc-a', 'env-a', 'proj-shared', 'gitlab', 'team/app', '102', 'gitlab.example.com', 'https://gitlab.example.com/team/app/-/issues/102');
+  clientA.sessionAccess = sessionB;
+  releaseSessionANoTick([{ ...makeEntry('102', 'Leaked Without Tick', 'proj-shared'), commentCount: 88 }]);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(panel.selected?.title, '');
+  assert.equal(panel.selectedInitialSummary, undefined);
+  assert.equal(panel.selectedInitialSummaryOwner, undefined);
+  assert.equal(panel.summaryCache.size, 0);
+  clientA.sessionAccess = sessionA;
 
   // 4) Index.fetchIssuesPanelSummaries refuses ambiguous projectId routing without localId
   const IndexHarness = await loadIndexMethodHarness(
@@ -1046,9 +1137,12 @@ test('B-01 #5: Workspace.searchDetailed preserves jump targets and Index.locateH
 
     const IndexHarness = await loadIndexMethodHarness(
       [
+        '  private resetChatSearch(',
+        '  private updateChatSearch(',
         '  private recomputeChatSearchMatches(',
         '  private applyChatSearchMatch(',
         '  private scrollToResolvedSearchEntry(',
+        '  private async pageOlderHistoryForSearchEntry(',
         '  private applyPendingSearchJumpIfReady(',
         '  private async locateHistoricalSearchMatch('
       ],
@@ -1111,6 +1205,103 @@ test('B-01 #5: Workspace.searchDetailed preserves jump targets and Index.locateH
     assert.equal(idx.pendingSearchJumpEntry, undefined);
     assert.equal(idx.chatSearchActiveMessageId, 'msg-old-7');
     assert.deepEqual(scrolledTo, [0]);
+
+    // R3-1: Query switch invalidates in-flight search so stale 'needle' never overwrites local 'latest'
+    let releaseStaleSearch;
+    let searchCount = 0;
+    liveClient.rpc.request = (method) => {
+      if (method === 'orchestration.searchThread') {
+        searchCount += 1;
+        return new Promise((resolve) => { releaseStaleSearch = resolve; });
+      }
+      return Promise.resolve({});
+    };
+    idx.messages = [recentMessage];
+    liveClient.thread.messages = [recentMessage];
+    idx.hasMoreHistory = true;
+    liveClient.thread.hasMoreHistory = true;
+    scrolledTo.length = 0;
+    idx.updateChatSearch('needle');
+    assert.equal(searchCount, 1);
+    // Simulate 12 sync updates while search is in flight -> ZERO duplicate RPCs!
+    for (let s = 0; s < 12; s += 1) {
+      idx.applyPendingSearchJumpIfReady('loc-1:thr-hist');
+    }
+    assert.equal(searchCount, 1, 'Sync storm during in-flight search must NOT spawn duplicate searchThread RPCs');
+    // User edits query to 'Latest' which matches locally -> invalidates stale 'needle'
+    idx.updateChatSearch('Latest');
+    assert.equal(idx.chatSearchActiveMessageId, 'msg-new-1');
+    const scrollsAfterLatest = scrolledTo.slice();
+    releaseStaleSearch({
+      snapshotSequence: 9,
+      totalMatches: 1,
+      activeIndex: 0,
+      match: { entryId: 'msg-old-7', runId: null, occurrence: 0 }
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(idx.chatSearchQuery, 'Latest');
+    assert.equal(idx.chatSearchActiveMessageId, 'msg-new-1');
+    assert.deepEqual(scrolledTo, scrollsAfterLatest);
+
+    // R3-2: Deep history (page 6) passes throughEntryId AND pages beyond 5 when server returns 1 page per call
+    const deepMessage = { id: 'msg-page-6', role: 'assistant', text: 'Deep needle on page 6', time: '' };
+    let pageCalls = 0;
+    const throughArgs = [];
+    liveClient.rpc.request = (method) => {
+      if (method === 'orchestration.searchThread') {
+        return Promise.resolve({
+          snapshotSequence: 10,
+          totalMatches: 1,
+          activeIndex: 0,
+          match: { entryId: 'msg-page-6', runId: null, occurrence: 0 }
+        });
+      }
+      return Promise.resolve({});
+    };
+    liveClient.loadOlderHistory = async (throughEntryId = '') => {
+      pageCalls += 1;
+      throughArgs.push(throughEntryId);
+      const synthetic = pageCalls === 6
+        ? deepMessage
+        : { id: 'msg-page-' + String(pageCalls), role: 'user', text: 'page ' + String(pageCalls), time: '' };
+      liveClient.thread.messages = [synthetic].concat(liveClient.thread.messages);
+      liveClient.thread.historyCursor = 'cur-' + String(pageCalls);
+      liveClient.thread.hasMoreHistory = pageCalls < 6;
+      return true;
+    };
+    idx.messages = [recentMessage];
+    liveClient.thread.messages = [recentMessage];
+    liveClient.thread.historyCursor = 'cur-0';
+    liveClient.thread.hasMoreHistory = true;
+    idx.hasMoreHistory = true;
+    scrolledTo.length = 0;
+    const deepFound = await idx.locateHistoricalSearchMatch('loc-1', 'thr-hist', 'Deep needle', undefined);
+    assert.equal(deepFound, true);
+    assert.equal(pageCalls, 6);
+    assert.equal(throughArgs[0], 'msg-page-6');
+    assert.equal(idx.chatSearchActiveMessageId, 'msg-page-6');
+    assert.equal(scrolledTo.length, 1);
+
+    // R3-3: Verify real T3Client.loadOlderHistory appends throughEntryId query parameter
+    const httpPaths = [];
+    const realHistoryClient = new T3Client();
+    realHistoryClient.ready = true;
+    realHistoryClient.thread = new Wire.ThreadState('thr-deep');
+    realHistoryClient.thread.historyCursor = 'cur-abc';
+    realHistoryClient.thread.hasMoreHistory = true;
+    realHistoryClient.activeBase = () => 'https://host.test';
+    realHistoryClient.httpJson = async (_base, reqPath) => {
+      httpPaths.push(reqPath);
+      return { items: [], nextCursor: '', hasMoreHistory: false };
+    };
+    try {
+      await realHistoryClient.loadOlderHistory('entry-page-6');
+      assert.equal(httpPaths.length, 1);
+      assert.ok(httpPaths[0].includes('cursor=cur-abc'));
+      assert.ok(httpPaths[0].includes('throughEntryId=entry-page-6'));
+    } finally {
+      realHistoryClient.disconnect('test-done', false, true);
+    }
   } finally {
     liveClient.disconnect('test-done', false, true);
   }
