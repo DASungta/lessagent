@@ -1682,9 +1682,181 @@ test('H-01 R4 #1 & R6: Immutable manual ref rotation + DPoP renewal CAS eliminat
   } finally {
     dpopClient.client.disconnect('test-done', false, true);
   }
+
+  // (h) Astra R6 P1 #1 & #2: Queued 2nd DPoP renewal inherits pre-lock generation & is aborted after rotation;
+  //     clearCachedSession() prevents stale longer-lived this.saved from hijacking fresh manualRef ticket!
+  let releaseFirstQueued;
+  let firstQueuedStarted;
+  const firstQueuedPromise = new Promise((r) => { firstQueuedStarted = r; });
+  let secondHttpCalls = 0;
+  const queuedClient = await setupT3Client({
+    base: 'http://192.168.1.98:3773',
+    environmentId: 'env-1',
+    dpopSigner: {
+      async prove(method, htu) { return 'dpop:' + method + ':' + htu; },
+      async thumbprint() { return 'thumb-r7'; }
+    },
+    onHttpRequest: async (url, opts) => {
+      if (url.endsWith('/oauth/token') && String(opts?.extraData || '').includes('queued-connect-tok')) {
+        secondHttpCalls += 1;
+        if (secondHttpCalls === 1) {
+          firstQueuedStarted();
+          await new Promise((r) => { releaseFirstQueued = r; });
+        }
+        return { responseCode: 200, result: JSON.stringify({ access_token: 'renewed-queued-' + secondHttpCalls, token_type: 'DPoP', expires_in: 7200 }) };
+      }
+      return undefined;
+    }
+  });
+  try {
+    const qMap = new Map();
+    const expiredQ = {
+      base: 'http://192.168.1.98:3773', environmentId: 'env-1',
+      token: 'queued-connect-tok', expiresAt: Date.now() - 1000, kind: 'dpop'
+    };
+    qMap.set('http://192.168.1.98:3773', expiredQ);
+    queuedClient.client.store = {
+      async load(b) { return structuredClone(qMap.get(b || 'http://192.168.1.98:3773')); },
+      async save(v) { qMap.set(v.base, structuredClone(v)); },
+      async clear() { qMap.delete('http://192.168.1.98:3773'); }
+    };
+    queuedClient.client.saved = structuredClone(expiredQ);
+
+    // Queue TWO concurrent renewals on the same old Connect generation
+    const r1 = queuedClient.client.ensureDirectDpopToken(expiredQ, undefined, true);
+    await firstQueuedPromise;
+    const r2 = queuedClient.client.ensureDirectDpopToken(expiredQ, undefined, true);
+
+    // Manual promotion rotates credential & disconnects old generation + clears cached session
+    qMap.set('http://192.168.1.98:3773', {
+      base: 'http://192.168.1.98:3773', environmentId: 'env-1',
+      token: 'manual-bearer-after-queue', expiresAt: Date.now() + 3600000
+    });
+    queuedClient.client.clearCachedSession();
+    queuedClient.client.disconnect('promoted', false, false);
+
+    // Release 1st renewal -> BOTH 1st AND queued 2nd renewal MUST reject without a 2nd HTTP renewal or store overwrite!
+    releaseFirstQueued();
+    await assert.rejects(() => r1, /连接已变更|凭据已更新/);
+    await assert.rejects(() => r2, /连接已变更|凭据已更新/);
+    assert.equal(secondHttpCalls, 1, 'queued 2nd renewal aborted immediately after pre-lock generation mismatch');
+    assert.equal(qMap.get('http://192.168.1.98:3773').token, 'manual-bearer-after-queue');
+
+    // Also verify clearCachedSession() + !this.ready ensures resolveDirectDpopSocketUrl uses fresh seed instead of stale longer this.saved
+    const freshSeed = {
+      base: 'http://192.168.1.98:3773', environmentId: 'env-1',
+      token: 'fresh-manual-dpop-seed', expiresAt: Date.now() + 1800000, kind: 'dpop'
+    };
+    queuedClient.client.saved = {
+      base: 'http://192.168.1.98:3773', environmentId: 'env-1',
+      token: 'stale-longer-connect-tok', expiresAt: Date.now() + 9999000, kind: 'dpop'
+    };
+    queuedClient.client.ready = false;
+    const resolved = await queuedClient.client.ensureDirectDpopToken(freshSeed, undefined, true);
+    assert.equal(resolved.token, 'fresh-manual-dpop-seed', 'disconnected stale this.saved MUST NOT override fresh manual seed');
+  } finally {
+    queuedClient.client.disconnect('test-done', false, true);
+  }
+
+  // (i) Astra R6 P1 #3 & #4 + P2 #1 & #2:
+  //     - Paused async save() on oldConnectRef serializes via withSessionLock before clear() so deleted ref never reappears
+  //     - Partial retiredCredentialRefs EIO keeps failed ref instead of wiping all retired refs
+  //     - add() while submitting refuses BEFORE rotating/disconnecting
+  //     - add() on alternate Connect route reconnects to that promoted manual route
+  const { reg: regLock, records: recLock } = await setupRegistryHarness();
+  await regLock.setCloudAccount('acct-A', () => ({ accountId: 'acct-A', environmentId: 'env-1' }));
+  const cLock = await regLock.addCloud('env-1', 'My Mac', 'https://relay.example.test', 'acct-A');
+  regLock.clients.get(cLock).ready = true;
+  regLock.clients.get(cLock).directEndpointCandidates = [
+    { httpBaseUrl: 'http://192.168.1.101:3773', network: 'lan', label: 'Primary' },
+    { httpBaseUrl: 'http://192.168.1.102:3773', network: 'lan', label: 'Alt' }
+  ];
+  const dLock = await regLock.pairDirectFromConnect(cLock, 'http://192.168.1.101:3773');
+  await regLock.pairDirectFromConnect(cLock, 'http://192.168.1.102:3773');
+  const primaryRef = regLock.entry(dLock).credentialRef;
+  const altRouteBefore = (regLock.entry(dLock).alternateRoutes || [])[0];
+  assert.ok(altRouteBefore, 'alternate Connect route present');
+
+  // P2 #1: add() while submitting rejects BEFORE any rotation, disconnect, or credential delete
+  const lockClient = regLock.clients.get(dLock);
+  lockClient.ready = true;
+  lockClient.submitting = true;
+  await assert.rejects(() => regLock.add(altRouteBefore.base, 'WHILE_SUBMITTING', 'env-1'), /请求正在提交/);
+  assert.equal(lockClient.ready, true, 'client stays connected when add() rejected while submitting');
+  assert.equal((regLock.entry(dLock).alternateRoutes || [])[0].credentialRef, altRouteBefore.credentialRef);
+  assert.equal((regLock.entry(dLock).alternateRoutes || [])[0].pairedOver, 't3-connect');
+  lockClient.submitting = false;
+
+  // P1 #3: Paused async save() on oldConnectRef via ScopedSession serializes with clear() so old ref NEVER resurrects!
+  const origLockSession = regLock.assets.session.bind(regLock.assets);
+  let releasePausedSave;
+  let pausedSaveEntered;
+  const pausedSaveEnteredPromise = new Promise((r) => { pausedSaveEntered = r; });
+  let pauseFirstSaveOnAlt = true;
+  regLock.assets.session = (alias) => {
+    const store = origLockSession(alias);
+    if (alias === altRouteBefore.credentialRef) {
+      return {
+        load: () => store.load(),
+        save: async (v) => {
+          if (pauseFirstSaveOnAlt) {
+            pauseFirstSaveOnAlt = false;
+            pausedSaveEntered();
+            await new Promise((r) => { releasePausedSave = r; });
+          }
+          await store.save(v);
+        },
+        clear: () => store.clear()
+      };
+    }
+    return store;
+  };
+  const pausedWrite = lockClient.store.save({
+    base: altRouteBefore.base, environmentId: 'env-1',
+    token: 'stale-resurrected-connect-tok', expiresAt: Date.now() + 999999, kind: 'dpop'
+  });
+  await pausedSaveEnteredPromise;
+  // Trigger manual promotion of altRouteBefore while pausedWrite is inside async save()
+  const promotePromise = regLock.add(altRouteBefore.base, 'MANUAL_ALT_PROMOTE', 'env-1');
+  await new Promise((r) => setTimeout(r, 15));
+  releasePausedSave();
+  await pausedWrite;
+  await promotePromise;
+  regLock.assets.session = origLockSession;
+  assert.equal(recLock.has(altRouteBefore.credentialRef), false, 'withSessionLock guarantees oldConnectRef is cleared AFTER paused save completes (never resurrects!)');
+  // P2 #2: Live client connected specifically to the promoted alternate manual route, NOT the other Connect primary route!
+  assert.equal(lockClient.connectedBase, altRouteBefore.base, 'add() reconnects directly to promoted alternate manual route');
+
+  // P1 #4: Partial retiredCredentialRefs EIO keeps only the failed ref so reload() retries and deletes it!
+  let failPrimaryClear = true;
+  regLock.assets.session = (alias) => {
+    const store = origLockSession(alias);
+    if (alias === primaryRef) {
+      return {
+        load: () => store.load(),
+        save: (v) => store.save(v),
+        clear: async () => {
+          if (failPrimaryClear) throw new Error('simulated primary clear EIO');
+          await store.clear();
+        }
+      };
+    }
+    return store;
+  };
+  await regLock.setCloudAccount('', undefined);
+  assert.equal(regLock.entry(dLock).base, altRouteBefore.base, 'promoted manual route survives sign-out');
+  assert.equal(lockClient.ready, true, 'live client stays online on promoted manual route after Connect primary removed');
+  assert.ok((regLock.entry(dLock).retiredCredentialRefs || []).includes(primaryRef), 'failed retired ref preserved in retiredCredentialRefs');
+  failPrimaryClear = false;
+  await regLock.reload();
+  regLock.assets.session = origLockSession;
+  assert.equal(recLock.has(primaryRef), false, 'reload() retried and deleted failed retired Connect ref');
+  assert.equal(regLock.entry(dLock).retiredCredentialRefs, undefined);
+
   for (const c of reg.clients.values()) c.disconnect();
   for (const c of regRec.clients.values()) c.disconnect();
   for (const c of regPreSignOut.clients.values()) c.disconnect();
+  for (const c of regLock.clients.values()) c.disconnect();
 });
 
 test('H-01 R4 #2 & #3: Isolated pendingId recovery never blocks Account B login, directory EIO never corrupts store, and failed active-ref clear retries on reload', async () => {

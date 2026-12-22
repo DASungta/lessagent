@@ -33,7 +33,15 @@ class ScopedSession implements SessionStorage {
     const entry = this.registry.entry(this.localId);
     const route = environmentRoutes(entry).find((route: DirectRoute) => route.base === value.base);
     if (!route || value.environmentId !== entry.environmentId) throw new Error('路径凭据身份不一致');
-    await this.registry.assets.session(route.credentialRef).save(value);
+    const routeRef = route.credentialRef;
+    await this.registry.withSessionLock(routeRef, async (): Promise<void> => {
+      const liveEntry = this.registry.entry(this.localId);
+      const liveRoute = environmentRoutes(liveEntry).find((r: DirectRoute) => r.base === value.base);
+      if (!liveRoute || liveRoute.credentialRef !== routeRef || value.environmentId !== liveEntry.environmentId) {
+        throw new Error('路径凭据已轮换或移除，已放弃过期写入');
+      }
+      await this.registry.assets.session(routeRef).save(value);
+    });
   }
   async clear(): Promise<void> { throw new Error('请通过环境管理移除连接'); }
 }
@@ -106,6 +114,19 @@ export class EnvironmentRegistry {
   private routeHealth: RouteHealthTracker = new RouteHealthTracker();
   private filesDir: string;
   private writes: Promise<void> = Promise.resolve();
+  private sessionOps: Map<string, Promise<void>> = new Map();
+  withSessionLock<T>(alias: string, action: () => Promise<T>): Promise<T> {
+    const prev = this.sessionOps.get(alias) || Promise.resolve();
+    const run = prev.then(action, action);
+    const tail = run.then((): void => {}, (): void => {});
+    this.sessionOps.set(alias, tail);
+    void tail.finally(() => {
+      if (this.sessionOps.get(alias) === tail) {
+        this.sessionOps.delete(alias);
+      }
+    });
+    return run;
+  }
   constructor(filesDir: string, assets: EnvironmentAssets = new ProtectedEnvironmentAssets(),
     legacySession: SessionStorage = new SessionStore(),
     legacyRecovery: RecoveryStorage = new SessionStore<RecoveryState>('t3-harmony-recovery-v1'),
@@ -245,20 +266,28 @@ export class EnvironmentRegistry {
     const entry = this.directory.entries.find((e: EnvironmentEntry) => e.localId === localId);
     if (!entry || entry.deleting || entry.credentialCleared !== true) return;
     for (const route of environmentRoutes(entry)) {
-      try { await this.assets.session(route.credentialRef).clear(); } catch (_) {}
+      try {
+        await this.withSessionLock(route.credentialRef, async (): Promise<void> => {
+          await this.assets.session(route.credentialRef).clear();
+        });
+      } catch (_) {}
     }
     const existingRetired = entry.retiredCredentialRefs || [];
     if (existingRetired.length === 0) return;
-    const stillRetired: string[] = [];
+    const cleared: string[] = [];
     for (const ref of existingRetired) {
-      try { await this.assets.session(ref).clear(); } catch (_) {
-        stillRetired.push(ref);
-      }
+      try {
+        await this.withSessionLock(ref, async (): Promise<void> => {
+          await this.assets.session(ref).clear();
+        });
+        cleared.push(ref);
+      } catch (_) {}
     }
-    if (stillRetired.length !== existingRetired.length) {
+    if (cleared.length > 0) {
       const next = this.copy();
       const edited = next.entries.find((e: EnvironmentEntry) => e.localId === localId) as EnvironmentEntry;
-      edited.retiredCredentialRefs = stillRetired.length > 0 ? stillRetired : undefined;
+      const remaining = (edited.retiredCredentialRefs || []).filter((ref: string) => !cleared.includes(ref));
+      edited.retiredCredentialRefs = remaining.length > 0 ? remaining : undefined;
       try { await this.commit(next); } catch (_) {}
     }
   }
@@ -349,6 +378,7 @@ export class EnvironmentRegistry {
         this.routeHealth.clearRoute(entry.localId, base);
       }
       if (client && removedBases.includes(client.connectedBase)) {
+        if (typeof client.clearCachedSession === 'function') client.clearCachedSession();
         client.disconnect('T3 Connect 配对路径已移除', false, false);
       }
       const next = this.copy();
@@ -547,7 +577,7 @@ export class EnvironmentRegistry {
   }
   async add(input: string, code: string, expectedEnvironmentId: string = ''): Promise<string> {
     let added = '';
-    let reconnectAfterPromotion = false;
+    let promotedBase = '';
     const pinnedEnvId = expectedEnvironmentId.trim();
     await this.write(async () => {
       const target = pairingTarget(input, code);
@@ -565,6 +595,9 @@ export class EnvironmentRegistry {
         const client = this.clients.get(entry.localId) || this.bind(entry);
         const matchedBefore = environmentRoutes(entry).find((route: DirectRoute) => route.base === target.base);
         if (manualCodeProvided && matchedBefore && isConnectPairedRoute(matchedBefore)) {
+          if (client.submitting) {
+            throw new Error('请求正在提交，请稍候再重连');
+          }
           // Rotate to a brand-new credentialRef via an isolated probe so old Connect credentials,
           // in-flight DPoP renewals, and sign-out cleanup can NEVER race with manual ownership takeover.
           const oldConnectRef = matchedBefore.credentialRef;
@@ -584,13 +617,18 @@ export class EnvironmentRegistry {
             committed = true;
           } finally {
             if (!committed) {
-              try { await replacement.store.clear(); } catch (_) {}
+              try {
+                await this.withSessionLock(replacement.credentialRef, async (): Promise<void> => {
+                  await replacement.store.clear();
+                });
+              } catch (_) {}
             }
           }
+          if (typeof client.clearCachedSession === 'function') client.clearCachedSession();
           client.disconnect('正在切换至手动直连凭据', false, false);
           try { await this.finishRetiredCredentials(entry.localId); } catch (_) {}
           added = entry.localId;
-          reconnectAfterPromotion = true;
+          promotedBase = target.base;
           return;
         }
         const outcome: ConnectOutcome = { credentialPersisted: false, persistedBase: '' };
@@ -647,8 +685,13 @@ export class EnvironmentRegistry {
         client.disconnect(); this.clients.delete(localId); await store.clear(); throw error as Error;
       }
     });
-    if (reconnectAfterPromotion) {
-      await this.reconnect(added, '', true);
+    if (promotedBase) {
+      const liveClient = this.clients.get(added);
+      if (liveClient) {
+        await liveClient.connect(promotedBase, '');
+        if (!liveClient.ready) throw new Error(liveClient.status);
+        this.routeHealth.recordSuccess(added, promotedBase);
+      }
     }
     this.notify();
     return added;
@@ -755,6 +798,9 @@ export class EnvironmentRegistry {
     const manualCodeProvided = code.trim().length > 0;
     for (const route of routes) {
       if (manualCodeProvided && isConnectPairedRoute(route)) {
+        if (client.submitting) {
+          throw new Error('请求正在提交，请稍候再重连');
+        }
         // Atomically rotate Connect-paired route to a fresh manual credentialRef BEFORE connecting live client,
         // eliminating all sign-out, recovery-load, and in-flight DPoP renewal races.
         const oldConnectRef = route.credentialRef;
@@ -772,14 +818,19 @@ export class EnvironmentRegistry {
             }
             await this.commit(next);
             committed = true;
+            if (typeof client.clearCachedSession === 'function') client.clearCachedSession();
+            client.disconnect('正在切换至手动直连凭据', false, false);
+            try { await this.finishRetiredCredentials(localId); } catch (_) {}
           });
         } finally {
           if (!committed) {
-            try { await replacement.store.clear(); } catch (_) {}
+            try {
+              await this.withSessionLock(replacement.credentialRef, async (): Promise<void> => {
+                await replacement.store.clear();
+              });
+            } catch (_) {}
           }
         }
-        client.disconnect('正在切换至手动直连凭据', false, false);
-        try { await this.finishRetiredCredentials(localId); } catch (_) {}
         await client.connect(route.base, '');
         if (client.ready) {
           this.routeHealth.recordSuccess(localId, route.base);
@@ -827,6 +878,7 @@ export class EnvironmentRegistry {
     const result = routes.slice(); result.splice(index < 0 ? result.length : index, 0, route); return result;
   }
   async addRoute(localId: string, input: string, code: string, requireDpop: boolean = false): Promise<void> {
+    let promotedBase = '';
     await this.write(async () => {
       const entry = this.entry(localId);
       if (entry.kind !== 'bearer') throw new Error('T3 Connect 环境不接受直连路径');
@@ -848,16 +900,22 @@ export class EnvironmentRegistry {
             throw new Error('连接路径状态已变更，请重试');
           }
           edited.enabled = true;
-          await this.commit(next);
-          committed = true;
-        } finally {
-          if (!committed) {
-            try { await replacement.store.clear(); } catch (_) {}
+            await this.commit(next);
+            committed = true;
+          } finally {
+            if (!committed) {
+              try {
+                await this.withSessionLock(replacement.credentialRef, async (): Promise<void> => {
+                  await replacement.store.clear();
+                });
+              } catch (_) {}
+            }
           }
-        }
-        owner?.disconnect('正在切换至手动直连凭据', false, false);
-        try { await this.finishRetiredCredentials(localId); } catch (_) {}
-        return;
+          if (owner && typeof owner.clearCachedSession === 'function') owner.clearCachedSession();
+          owner?.disconnect('正在切换至手动直连凭据', false, false);
+          try { await this.finishRetiredCredentials(localId); } catch (_) {}
+          promotedBase = target.base;
+          return;
       }
       const reference = existing?.credentialRef || 't3-v2-' + localId + '-route-' + util.generateRandomUUID() + '-session';
       const store = this.assets.session(reference); const probe = new T3Client();
@@ -887,7 +945,17 @@ export class EnvironmentRegistry {
         if (!committed && !existing) await store.clear();
       }
     });
-    if (!this.clients.get(localId)?.submitting) await this.reconnect(localId);
+    if (!this.clients.get(localId)?.submitting) {
+      if (promotedBase) {
+        const liveClient = this.clients.get(localId);
+        if (liveClient) {
+          await liveClient.connect(promotedBase, '');
+          if (liveClient.ready) this.routeHealth.recordSuccess(localId, promotedBase);
+        }
+      } else {
+        await this.reconnect(localId);
+      }
+    }
   }
   private checkDirectRouteConflict(expectedEnvironmentId: string, normalizedTarget: string): void {
     for (const entry of this.directory.entries) {
@@ -1032,6 +1100,10 @@ export class EnvironmentRegistry {
           resultLocalId = existingBearer.localId;
           shouldReconnectExisting = true;
           candidateClient.disconnect('已合并至已有直连环境', false, true);
+          const existingClient = this.clients.get(existingBearer.localId);
+          if (existingClient && typeof existingClient.clearCachedSession === 'function') {
+            existingClient.clearCachedSession();
+          }
           try { await tempStore.clear(); } catch (_) {}
           if (edited.retiredCredentialRefs?.length) {
             try { await this.finishRetiredCredentials(existingBearer.localId); } catch (_) {}
@@ -1122,9 +1194,29 @@ export class EnvironmentRegistry {
   private async finishRetiredCredentials(localId: string): Promise<void> {
     const entry = this.directory.entries.find((e: EnvironmentEntry) => e.localId === localId);
     if (!entry || entry.deleting || !entry.retiredCredentialRefs?.length) return;
-    for (const reference of entry.retiredCredentialRefs || []) await this.assets.session(reference).clear();
-    const next = this.copy(); const edited = next.entries.find((e: EnvironmentEntry) => e.localId === localId) as EnvironmentEntry;
-    edited.retiredCredentialRefs = undefined; await this.commit(next);
+    const toClear = entry.retiredCredentialRefs.slice();
+    const cleared: string[] = [];
+    let firstError: Error | undefined = undefined;
+    for (const reference of toClear) {
+      try {
+        await this.withSessionLock(reference, async (): Promise<void> => {
+          await this.assets.session(reference).clear();
+        });
+        cleared.push(reference);
+      } catch (error) {
+        if (!firstError) firstError = error as Error;
+      }
+    }
+    if (cleared.length > 0) {
+      const next = this.copy();
+      const edited = next.entries.find((e: EnvironmentEntry) => e.localId === localId);
+      if (edited && !edited.deleting) {
+        const remaining = (edited.retiredCredentialRefs || []).filter((ref: string) => !cleared.includes(ref));
+        edited.retiredCredentialRefs = remaining.length > 0 ? remaining : undefined;
+        await this.commit(next);
+      }
+    }
+    if (firstError) throw firstError;
   }
   async edit(localId: string, label: string, address: string): Promise<void> {
     let reconnect = false;
@@ -1218,8 +1310,16 @@ export class EnvironmentRegistry {
     const entry = this.directory.entries.find((e: EnvironmentEntry) => e.localId === localId);
     if (!entry?.deleting) throw new Error('环境未进入移除状态');
     for (const ref of entry.recovery) await this.assets.recovery(ref.alias).clear();
-    for (const route of environmentRoutes(entry)) await this.assets.session(route.credentialRef).clear();
-    for (const ref of entry.retiredCredentialRefs || []) await this.assets.session(ref).clear();
+    for (const route of environmentRoutes(entry)) {
+      await this.withSessionLock(route.credentialRef, async (): Promise<void> => {
+        await this.assets.session(route.credentialRef).clear();
+      });
+    }
+    for (const ref of entry.retiredCredentialRefs || []) {
+      await this.withSessionLock(ref, async (): Promise<void> => {
+        await this.assets.session(ref).clear();
+      });
+    }
     if (localId === 'legacy-v1') {
       await this.legacySession.clear();
       await this.legacyRecovery.clear();

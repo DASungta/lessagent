@@ -1876,11 +1876,14 @@ export class T3Client implements VoiceHttpClient {
 
   private async ensureDirectDpopToken(seed: SavedSession, rejectedToken?: string,
     persist: boolean = true): Promise<SavedSession> {
+    const startGeneration = this.generation;
     const key = seed.base + '\n' + seed.environmentId;
     return this.withDirectDpopLock(key, async (): Promise<SavedSession> => {
-      const startGeneration = this.generation;
+      if (persist && this.generation !== startGeneration) {
+        throw new Error('连接已变更，已放弃过期 DPoP 续期写入');
+      }
       let current: SavedSession = seed;
-      if (persist && this.saved && this.saved.kind === 'dpop' &&
+      if (persist && this.ready && this.saved && this.saved.kind === 'dpop' &&
         this.saved.base === seed.base && this.saved.environmentId === seed.environmentId &&
         (current.token === rejectedToken || this.saved.expiresAt >= current.expiresAt)) {
         current = this.saved;
@@ -1894,11 +1897,14 @@ export class T3Client implements VoiceHttpClient {
         try {
           const stored = await this.store.load(seed.base);
           storedBeforeRenewal = stored;
+          if (this.generation !== startGeneration) {
+            throw new Error('连接已变更，已放弃过期 DPoP 续期写入');
+          }
           if (stored && stored.kind === 'dpop' &&
             stored.base === seed.base && stored.environmentId === seed.environmentId) {
             if (stored.token !== rejectedToken &&
               stored.expiresAt - DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS > Date.now()) {
-              if (this.saved && this.saved.base === stored.base &&
+              if (this.ready && this.saved && this.saved.base === stored.base &&
                 this.saved.environmentId === stored.environmentId) {
                 this.saved = stored;
               }
@@ -1906,11 +1912,19 @@ export class T3Client implements VoiceHttpClient {
             }
             if (current.token === rejectedToken || stored.expiresAt > current.expiresAt) current = stored;
           }
-        } catch (_) {}
+        } catch (error) {
+          if (this.generation !== startGeneration) throw error as Error;
+        }
+      }
+      if (persist && this.generation !== startGeneration) {
+        throw new Error('连接已变更，已放弃过期 DPoP 续期写入');
       }
       const renewedFromToken = current.token;
       const expectedStoredToken = storedBeforeRenewal !== undefined ? storedBeforeRenewal.token : undefined;
       const proof = await this.signDirectDpopProof('POST', current.base + '/oauth/token');
+      if (persist && this.generation !== startGeneration) {
+        throw new Error('连接已变更，已放弃过期 DPoP 续期写入');
+      }
       const headers: Record<string, string> = { 'DPoP': proof };
       const auth = record(await this.rawHttpJson(current.base, '/oauth/token',
         http.RequestMethod.POST, tokenRenewalForm(current.token), '', false, 10000, headers));
@@ -1946,7 +1960,7 @@ export class T3Client implements VoiceHttpClient {
           }
           await this.store.save(renewed);
         }
-        if (this.saved && this.saved.base === renewed.base &&
+        if (this.ready && this.saved && this.saved.base === renewed.base &&
           this.saved.environmentId === renewed.environmentId &&
           this.saved.token === renewedFromToken &&
           this.generation === startGeneration) {
@@ -3772,8 +3786,13 @@ export class T3Client implements VoiceHttpClient {
     if (initialDelay > 0) this.cloudRenewal = setTimeout(renew, initialDelay) as number;
   }
 
+  clearCachedSession(): void {
+    this.saved = undefined;
+  }
+
   disconnect(message: string = '已断开；提交中的请求结果未知，请重连并同步会话', recover: boolean = false,
     clearShell: boolean = false, keepBackoff: boolean = false): void {
+    if (clearShell) this.saved = undefined;
     const wasReady = this.ready;
     const stayedStable = wasReady && this.connectedAt > 0 && (Date.now() - this.connectedAt) >= BACKOFF_RESET_AFTER_MS;
     if (stayedStable) this.retryFailureCount = 0;
