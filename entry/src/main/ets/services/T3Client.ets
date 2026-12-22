@@ -4,6 +4,7 @@ import {
   environmentHasTextGenerationModel,
   EnvironmentHttpError,
   parseEnvironmentHttpError,
+  ReadAloudHttpClient,
   VOICE_CONTROL_TIMEOUT_MS,
   VoiceAbortSignal,
   VoiceCancelledError,
@@ -533,7 +534,7 @@ export interface CloudTransport {
 export const ATTACHMENT_MEMORY_CAP_BYTES: number = 50 * 1024 * 1024;
 export const ATTACHMENT_STREAM_MAX_BYTES: number = 2 * 1024 * 1024 * 1024;
 
-export class T3Client implements VoiceHttpClient {
+export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
   status: string = '未连接';
   lastConnectionError: string = '';
   lastCredentialExchangeGeneration: number = 0;

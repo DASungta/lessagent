@@ -149,6 +149,20 @@ export interface VoiceHttpClient {
   voiceStreamUrl(signal?: VoiceAbortSignal): Promise<string>;
 }
 
+export interface ReadAloudHttpClient {
+  ready: boolean;
+  activeBase(): string;
+  activeEnvironmentId(): string;
+  generationValue(): number;
+  voiceHttpJson(
+    path: string,
+    method: VoiceHttpMethod,
+    body?: string,
+    timeoutMs?: number,
+    signal?: VoiceAbortSignal
+  ): Promise<Object>;
+}
+
 export interface VoiceGrantProvider {
   getAudioGrant(): VoiceGrant | null;
   getCleanupGrant(): string | null;

@@ -31,7 +31,8 @@ import { DevicePreviewChoice, DeviceStreamAccess, parseDeviceSession, safeDevice
 import { ComposerVoiceBanner, ComposerVoiceBar } from '../components/ComposerVoiceBar';
 import { FloatingVoicePill } from '../components/FloatingVoicePill';
 import { ReadAloudBar } from '../components/ReadAloudBar';
-import { readAloudController } from '../services/ReadAloudController';
+import { ReadAloudSettings } from '../protocol/ReadAloud';
+import { readAloudController, ReadAloudSpeakOptions } from '../services/ReadAloudController';
 import {
   ComposerVoiceSlotLayout,
   createInitialVoiceSessionSnapshot,
@@ -7942,7 +7943,7 @@ struct Index {
     }
     const current = readAloudController.getSettings();
     if (current.provider === 'off') {
-      readAloudController.setSettings({
+      const nextSettings: ReadAloudSettings = {
         provider: 'system',
         environmentId: current.environmentId,
         model: current.model,
@@ -7951,11 +7952,13 @@ struct Index {
         language: current.language,
         skipCodeBlocks: current.skipCodeBlocks,
         backgroundPlayback: current.backgroundPlayback
-      });
+      };
+      readAloudController.setSettings(nextSettings);
     }
-    void readAloudController.speak(messageId, trimmed, {
+    const speakOptions: ReadAloudSpeakOptions = {
       client: this.ready ? client : undefined
-    });
+    };
+    void readAloudController.speak(messageId, trimmed, speakOptions);
   }
 
   private async attachPreviewCapture(capture: PreviewCaptureAttachment): Promise<void> {

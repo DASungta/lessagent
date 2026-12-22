@@ -6,11 +6,13 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { optionalRecord, record, text } from '../protocol/Wire';
 import {
   EnvironmentHttpError,
+  ReadAloudHttpClient,
   VoiceAbortController,
   VoiceAbortSignal,
   VoiceCancelledError,
   VoiceHttpMethod
 } from '../protocol/VoiceProtocol';
+export type { ReadAloudHttpClient };
 import {
   buildSynthesisAudioUrl,
   clampReadAloudSpeed,
@@ -51,20 +53,6 @@ const MAX_CONSECUTIVE_TIMINGS_ERRORS: number = 3;
 
 export type ReadAloudPhase = 'idle' | 'loading' | 'playing' | 'paused' | 'error';
 export type ReadAloudTier = 'none' | 'system' | 'stream' | 'file';
-
-export interface ReadAloudHttpClient {
-  ready: boolean;
-  activeBase(): string;
-  activeEnvironmentId(): string;
-  generationValue(): number;
-  voiceHttpJson(
-    path: string,
-    method: VoiceHttpMethod,
-    body?: string,
-    timeoutMs?: number,
-    signal?: VoiceAbortSignal
-  ): Promise<Object>;
-}
 
 export interface ReadAloudSnapshot {
   phase: ReadAloudPhase;
@@ -488,21 +476,26 @@ class MediaKitAvPlayerAdapter implements AvPlayerAdapter {
   }
 }
 
+class DownloadErrorBox {
+  cancelled: boolean = false;
+  value: Error | undefined = undefined;
+}
+
 class MediaHttpAudioDownloader implements AudioDownloaderAdapter {
   async downloadStream(req: AudioDownloadRequest): Promise<number> {
     if (req.signal.aborted) {
       throw new VoiceCancelledError('已取消朗读音频下载');
     }
     const httpRequest = http.createHttp();
-    let chunkError: Error | undefined = undefined;
+    const chunkError = new DownloadErrorBox();
     const unsubscribeAbort = req.signal.onAbort(() => {
       try { httpRequest.destroy(); } catch (_) {}
     });
     try {
       httpRequest.on('dataReceive', (data: ArrayBuffer) => {
-        if (chunkError !== undefined) return;
+        if (chunkError.cancelled || chunkError.value !== undefined) return;
         if (req.signal.aborted) {
-          chunkError = new VoiceCancelledError('已取消朗读音频下载');
+          chunkError.cancelled = true;
           try { httpRequest.destroy(); } catch (_) {}
           return;
         }
@@ -510,7 +503,11 @@ class MediaHttpAudioDownloader implements AudioDownloaderAdapter {
         try {
           req.onChunk(data);
         } catch (err) {
-          chunkError = err instanceof Error ? err : new Error(String(err || '写入朗读临时文件失败'));
+          if (err instanceof VoiceCancelledError) {
+            chunkError.cancelled = true;
+          } else {
+            chunkError.value = err instanceof Error ? err : new Error(String(err || '写入朗读临时文件失败'));
+          }
           try { httpRequest.destroy(); } catch (_) {}
         }
       });
@@ -526,11 +523,13 @@ class MediaHttpAudioDownloader implements AudioDownloaderAdapter {
       };
       const options: http.HttpRequestOptions = withDirectProxyPolicy(req.url, baseOptions);
       const statusCode = await httpRequest.requestInStream(req.url, options);
-      if (chunkError !== undefined) throw chunkError;
+      if (chunkError.cancelled) throw new VoiceCancelledError('已取消朗读音频下载');
+      if (chunkError.value !== undefined) throw chunkError.value;
       if (req.signal.aborted) throw new VoiceCancelledError('已取消朗读音频下载');
       return statusCode;
     } catch (err) {
-      if (chunkError !== undefined) throw chunkError;
+      if (chunkError.cancelled) throw new VoiceCancelledError('已取消朗读音频下载');
+      if (chunkError.value !== undefined) throw chunkError.value;
       if (req.signal.aborted) throw new VoiceCancelledError('已取消朗读音频下载');
       throw err instanceof Error ? err : new Error('下载朗读音频失败');
     } finally {
