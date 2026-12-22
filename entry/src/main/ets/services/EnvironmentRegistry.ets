@@ -1,6 +1,6 @@
 import { util, url } from '@kit.ArkTS';
 import { directHostKind } from '../protocol/Hosts';
-import { T3Client, CloudTransport, RouteProbeResult } from './T3Client';
+import { T3Client, CloudTransport, ConnectOutcome, RouteProbeResult } from './T3Client';
 import { pruneIssueSavedViewsForRemovedEnvironment } from './WorkspacePrefs';
 import { SessionStore } from '../storage/SessionStore';
 import { EnvironmentStore, ProtectedEnvironmentAssets } from '../storage/EnvironmentStore';
@@ -494,17 +494,11 @@ export class EnvironmentRegistry {
     }
     return changed;
   }
-  private didExchangeCredentialForRoute(
-    client: T3Client,
-    prevExchangeGen: number,
+  private didPersistManualCredential(
+    outcome: ConnectOutcome,
     expectedBase: string
   ): boolean {
-    const exchangeGen = client.lastCredentialExchangeGeneration;
-    return client.ready &&
-      client.connectedBase === expectedBase &&
-      exchangeGen > prevExchangeGen &&
-      exchangeGen === client.generationValue() &&
-      client.lastCredentialExchangeBase === expectedBase;
+    return outcome.credentialPersisted && outcome.persistedBase === expectedBase;
   }
   async add(input: string, code: string, expectedEnvironmentId: string = ''): Promise<string> {
     let added = '';
@@ -525,25 +519,38 @@ export class EnvironmentRegistry {
         const client = this.clients.get(entry.localId) || this.bind(entry);
         const matchedBefore = environmentRoutes(entry).find((route: DirectRoute) => route.base === target.base);
         const expectedCredRef = matchedBefore ? matchedBefore.credentialRef : '';
-        const prevExchangeGen = client.lastCredentialExchangeGeneration;
+        const outcome: ConnectOutcome = { credentialPersisted: false, persistedBase: '' };
         // A known address may refresh its credential; its pinned identity and recovery aliases stay intact.
-        // Ownership converts to manual ONLY when THIS connect call actually completed a new OAuth exchange.
-        await client.connect(target.base, target.code);
-        if (!client.ready) throw new Error(client.status);
-        const exchangedNow = manualCodeProvided && this.didExchangeCredentialForRoute(client, prevExchangeGen, target.base);
-        if (manualCodeProvided && !exchangedNow) {
-          throw new Error('配对连接已被其他连接中断，未更换凭据，请重试');
+        // Ownership converts to manual strictly iff THIS connect call actually persisted a new credential to store.
+        let connectError: Error | undefined = undefined;
+        try {
+          await client.connect(target.base, target.code, undefined, false, outcome);
+        } catch (error) {
+          connectError = error as Error;
         }
+        const persistedNow = manualCodeProvided && this.didPersistManualCredential(outcome, target.base);
         const liveEntry = this.entry(entry.localId);
         const matchedRoute = environmentRoutes(liveEntry).find((route: DirectRoute) =>
           route.base === target.base && (!expectedCredRef || route.credentialRef === expectedCredRef));
-        const needsOwnershipUpdate = exchangedNow && isConnectPairedRoute(matchedRoute);
-        if (needsOwnershipUpdate || !liveEntry.enabled || this.directory.selectedLocalId !== liveEntry.localId) {
+        const needsOwnershipUpdate = persistedNow && isConnectPairedRoute(matchedRoute);
+        if (needsOwnershipUpdate) {
           const next = this.copy();
           const restored = next.entries.find((e: EnvironmentEntry) => e.localId === liveEntry.localId) as EnvironmentEntry;
-          if (needsOwnershipUpdate) {
-            this.clearConnectPairingOnRoute(restored, target.base, expectedCredRef);
+          this.clearConnectPairingOnRoute(restored, target.base, expectedCredRef);
+          if (!connectError && client.ready) {
+            restored.enabled = true;
+            next.selectedLocalId = liveEntry.localId;
           }
+          try { await this.commit(next); } catch (error) { client.disconnect('连接记录保存失败，请重试'); throw error as Error; }
+        }
+        if (connectError) throw connectError;
+        if (!client.ready) throw new Error(client.status);
+        if (manualCodeProvided && !persistedNow) {
+          throw new Error('配对连接已被其他连接中断，未更换凭据，请重试');
+        }
+        if (!needsOwnershipUpdate && (!liveEntry.enabled || this.directory.selectedLocalId !== liveEntry.localId)) {
+          const next = this.copy();
+          const restored = next.entries.find((e: EnvironmentEntry) => e.localId === liveEntry.localId) as EnvironmentEntry;
           restored.enabled = true; next.selectedLocalId = liveEntry.localId;
           try { await this.commit(next); } catch (error) { client.disconnect('连接记录保存失败，请重试'); throw error as Error; }
         }
@@ -691,27 +698,33 @@ export class EnvironmentRegistry {
     }
     const manualCodeProvided = code.trim().length > 0;
     for (const route of routes) {
-      const prevExchangeGen = client.lastCredentialExchangeGeneration;
-      await client.connect(route.base, code);
+      const outcome: ConnectOutcome = { credentialPersisted: false, persistedBase: '' };
+      let connectError: Error | undefined = undefined;
+      try {
+        await client.connect(route.base, code, undefined, false, outcome);
+      } catch (error) {
+        connectError = error as Error;
+      }
+      const persistedNow = manualCodeProvided && this.didPersistManualCredential(outcome, route.base);
+      if (persistedNow && isConnectPairedRoute(route)) {
+        const expectedCredRef = route.credentialRef;
+        await this.write(async () => {
+          const liveEntry = this.directory.entries.find((e: EnvironmentEntry) =>
+            e.localId === localId && !e.deleting && e.credentialCleared !== true);
+          if (!liveEntry) return;
+          const next = this.copy();
+          const edited = next.entries.find((e: EnvironmentEntry) => e.localId === localId) as EnvironmentEntry;
+          if (this.clearConnectPairingOnRoute(edited, route.base, expectedCredRef)) {
+            await this.commit(next);
+          }
+        });
+      }
+      if (connectError) throw connectError;
       if (client.ready) {
-        const exchangedNow = manualCodeProvided && this.didExchangeCredentialForRoute(client, prevExchangeGen, route.base);
-        if (manualCodeProvided && !exchangedNow) {
+        if (manualCodeProvided && !persistedNow) {
           throw new Error('配对连接已被其他连接中断，未更换凭据，请重试');
         }
         this.routeHealth.recordSuccess(localId, route.base);
-        if (exchangedNow && isConnectPairedRoute(route)) {
-          const expectedCredRef = route.credentialRef;
-          await this.write(async () => {
-            const liveEntry = this.directory.entries.find((e: EnvironmentEntry) =>
-              e.localId === localId && !e.deleting && e.credentialCleared !== true);
-            if (!liveEntry) return;
-            const next = this.copy();
-            const edited = next.entries.find((e: EnvironmentEntry) => e.localId === localId) as EnvironmentEntry;
-            if (this.clearConnectPairingOnRoute(edited, route.base, expectedCredRef)) {
-              await this.commit(next);
-            }
-          });
-        }
         return;
       }
       this.routeHealth.recordFailure(localId, route.base, client.status || '连接失败');
@@ -757,17 +770,29 @@ export class EnvironmentRegistry {
       probe.expectedEnvironmentId = entry.environmentId; probe.store = store;
       let committed = false;
       try {
-        const prevExchangeGen = probe.lastCredentialExchangeGeneration;
-        await probe.connect(target.base, target.code, undefined, requireDpop);
+        const outcome: ConnectOutcome = { credentialPersisted: false, persistedBase: '' };
+        let connectError: Error | undefined = undefined;
+        try {
+          await probe.connect(target.base, target.code, undefined, requireDpop, outcome);
+        } catch (error) {
+          connectError = error as Error;
+        }
+        const persistedNow = manualCodeProvided && this.didPersistManualCredential(outcome, target.base);
+        const convertExistingToManual = existing !== undefined && persistedNow && isConnectPairedRoute(existing);
+        if (convertExistingToManual && (connectError || !probe.ready)) {
+          const next = this.copy(); const edited = next.entries.find((e: EnvironmentEntry) => e.localId === localId) as EnvironmentEntry;
+          if (this.clearConnectPairingOnRoute(edited, target.base, existing.credentialRef)) {
+            await this.commit(next);
+          }
+        }
+        if (connectError) throw connectError;
         if (!probe.ready) throw new Error(probe.status);
-        const exchangedNow = manualCodeProvided && this.didExchangeCredentialForRoute(probe, prevExchangeGen, target.base);
-        if (manualCodeProvided && !exchangedNow) {
+        if (manualCodeProvided && !persistedNow) {
           throw new Error('配对连接已被其他连接中断，未更换凭据，请重试');
         }
         const saved = savedSession(await store.load() as SavedSession);
         if (saved.base !== target.base || saved.environmentId !== entry.environmentId) throw new Error('路径凭据回读身份不一致');
         if (requireDpop && saved.kind !== 'dpop') throw new Error('直连配对未返回 DPoP 密钥绑定凭据');
-        const convertExistingToManual = existing !== undefined && exchangedNow && isConnectPairedRoute(existing);
         if (!existing || convertExistingToManual || !entry.enabled) {
           const next = this.copy(); const edited = next.entries.find((e: EnvironmentEntry) => e.localId === localId) as EnvironmentEntry;
           if (!existing) {

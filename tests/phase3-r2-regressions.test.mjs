@@ -319,6 +319,7 @@ async function setupRegistryHarness() {
   const mintedCodes = [];
   const revokedIds = [];
   let onConnectHook = null;
+  let onAfterSaveHook = null;
   let directorySaveShouldFail = false;
 
   class Store {
@@ -380,9 +381,9 @@ async function setupRegistryHarness() {
         checkedAt: Date.now()
       };
     }
-    async connect(base, code, _prechecked, requireDpop = false) {
+    async connect(base, code, _prechecked, requireDpop = false, outcome = undefined) {
       const gen = ++this.generation;
-      if (onConnectHook) await onConnectHook({ client: this, base, code, requireDpop, generation: gen });
+      if (onConnectHook) await onConnectHook({ phase: 'before-save', client: this, base, code, requireDpop, generation: gen });
       if (gen !== this.generation) return;
       const envId = this.expectedEnvironmentId || 'env-1';
       this.validateIdentity(envId);
@@ -395,8 +396,13 @@ async function setupRegistryHarness() {
           expiresAt: Date.now() + 60000,
           kind: requireDpop ? 'dpop' : 'bearer'
         });
+        if (outcome) {
+          outcome.credentialPersisted = true;
+          outcome.persistedBase = base;
+        }
         credentialsChanged = true;
       }
+      if (onAfterSaveHook) await onAfterSaveHook({ phase: 'after-save', client: this, base, code, requireDpop, generation: gen });
       if (gen !== this.generation) return;
       if (credentialsChanged) {
         this.lastCredentialExchangeGeneration = gen;
@@ -444,6 +450,7 @@ async function setupRegistryHarness() {
     mintedCodes,
     revokedIds,
     setOnConnectHook: (fn) => { onConnectHook = fn; },
+    setOnAfterSaveHook: (fn) => { onAfterSaveHook = fn; },
     setDirectorySaveFail: (flag) => { directorySaveShouldFail = flag; }
   };
 }
@@ -1507,40 +1514,127 @@ test('H-01 R4 #1: Preempted manual add() and reconnect() race NEVER clears Conne
   const credRef = reg.entry(directId).credentialRef;
   const originalToken = records.get(credRef).token;
 
-  // (a) add(base, 'MANUAL') pauses inside connect() while concurrent empty-code reconnect() succeeds
-  let releaseManual;
+  // (a) Preempted BEFORE store.save: add(base, 'MANUAL') pauses before save while empty-code reconnect succeeds
   let manualPaused = false;
-  setOnConnectHook(async ({ client, code }) => {
-    if (code === 'MANUAL_RACE_ADD' && !manualPaused) {
+  setOnConnectHook(async ({ phase, client, code }) => {
+    if (phase === 'before-save' && code === 'MANUAL_RACE_ADD' && !manualPaused) {
       manualPaused = true;
-      // Concurrent empty-code connect on same client preempts this generation without exchanging OAuth!
       await client.connect('http://192.168.1.90:3773', '');
-      await new Promise((r) => { releaseManual = r; queueMicrotask(r); });
     }
   });
   await assert.rejects(() => reg.add('http://192.168.1.90:3773', 'MANUAL_RACE_ADD', 'env-1'), /未更换凭据/);
-  assert.equal(reg.entry(directId).pairedOver, 't3-connect', 'preempted add() MUST preserve Connect pairedOver');
-  assert.equal(reg.entry(directId).pairedAccountId, 'acct-A', 'preempted add() MUST preserve pairedAccountId');
-  assert.equal(records.get(credRef).token, originalToken, 'credential unchanged when preempted');
+  assert.equal(reg.entry(directId).pairedOver, 't3-connect', 'before-save preempted add() MUST preserve Connect pairedOver');
+  assert.equal(reg.entry(directId).pairedAccountId, 'acct-A', 'before-save preempted add() MUST preserve pairedAccountId');
+  assert.equal(records.get(credRef).token, originalToken, 'credential unchanged when preempted before save');
 
-  // (b) reconnect(directId, 'MANUAL') pauses while concurrent empty-code connect() succeeds
+  // (b) Preempted BEFORE store.save on reconnect(directId, 'MANUAL')
   let reconnectPaused = false;
-  setOnConnectHook(async ({ client, code }) => {
-    if (code === 'MANUAL_RACE_RECONNECT' && !reconnectPaused) {
+  setOnConnectHook(async ({ phase, client, code }) => {
+    if (phase === 'before-save' && code === 'MANUAL_RACE_RECONNECT' && !reconnectPaused) {
       reconnectPaused = true;
       await client.connect('http://192.168.1.90:3773', '');
     }
   });
   await assert.rejects(() => reg.reconnect(directId, 'MANUAL_RACE_RECONNECT'), /未更换凭据/);
-  assert.equal(reg.entry(directId).pairedOver, 't3-connect', 'preempted reconnect() MUST preserve Connect pairedOver');
-  assert.equal(reg.entry(directId).pairedAccountId, 'acct-A', 'preempted reconnect() MUST preserve pairedAccountId');
+  assert.equal(reg.entry(directId).pairedOver, 't3-connect', 'before-save preempted reconnect() MUST preserve Connect pairedOver');
+  assert.equal(reg.entry(directId).pairedAccountId, 'acct-A', 'before-save preempted reconnect() MUST preserve pairedAccountId');
+
+  // (c) Two concurrent coded reconnects on the same URL: preempted first call rejects while winning second call clears ownership
+  let firstCodedPaused = false;
+  setOnConnectHook(async ({ phase, client, code }) => {
+    if (phase === 'before-save' && code === 'CODED_FIRST' && !firstCodedPaused) {
+      firstCodedPaused = true;
+      // Second coded reconnect preempts before first saves -> second succeeds and persists its cred
+      await reg.reconnect(directId, 'CODED_SECOND');
+    }
+  });
+  await assert.rejects(() => reg.reconnect(directId, 'CODED_FIRST'), /未更换凭据/);
+  assert.equal(records.get(credRef).token, 'tok-CODED_SECOND');
+  assert.equal(reg.entry(directId).pairedOver, undefined, 'winning second coded reconnect converted ownership to manual');
   setOnConnectHook(null);
 
-  // Signing out Account A removes the entry & deletes credential so Account B NEVER inherits it
-  await reg.setCloudAccount('', undefined);
-  assert.equal(reg.directory.entries.some((e) => e.localId === directId), false);
-  assert.equal(records.has(credRef), false);
+  // (d) Preempted DURING store.save & AFTER store.save (recovery load window):
+  //     new manual cred WAS persisted -> ownership MUST convert to manual & survive sign-out!
+  const { reg: regAfter, records: recAfter, setOnAfterSaveHook: setHookAfter } = await setupRegistryHarness();
+  await regAfter.setCloudAccount('acct-A', () => ({ accountId: 'acct-A', environmentId: 'env-1' }));
+  const cAfter = await regAfter.addCloud('env-1', 'My Mac', 'https://relay.example.test', 'acct-A');
+  regAfter.clients.get(cAfter).ready = true;
+  regAfter.clients.get(cAfter).directEndpointCandidates = [
+    { httpBaseUrl: 'http://192.168.1.95:3773', network: 'lan', label: 'LAN1' },
+    { httpBaseUrl: 'http://192.168.1.96:3773', network: 'lan', label: 'LAN2' }
+  ];
+  const dAfter = await regAfter.pairDirectFromConnect(cAfter, 'http://192.168.1.95:3773');
+  const dAfterRef = regAfter.entry(dAfter).credentialRef;
+  let afterSavePreempted = false;
+  setHookAfter(async ({ phase, client, code }) => {
+    if (phase === 'after-save' && code === 'MANUAL_AFTER_SAVE' && !afterSavePreempted) {
+      afterSavePreempted = true;
+      // Concurrent empty-code reconnect succeeds right after store.save() persisted the new manual credential!
+      await client.connect('http://192.168.1.95:3773', '');
+    }
+  });
+  await regAfter.add('http://192.168.1.95:3773', 'MANUAL_AFTER_SAVE', 'env-1');
+  setHookAfter(null);
+  assert.equal(recAfter.get(dAfterRef).token, 'tok-MANUAL_AFTER_SAVE', 'new manual credential persisted');
+  assert.equal(regAfter.entry(dAfter).pairedOver, undefined, 'after-save preempted add() MUST convert ownership to manual');
+  assert.equal(regAfter.entry(dAfter).pairedAccountId, undefined);
+  await regAfter.setCloudAccount('', undefined);
+  assert.equal(regAfter.entry(dAfter).base, 'http://192.168.1.95:3773', 'manually re-paired entry survives sign-out');
+  assert.equal(recAfter.get(dAfterRef)?.token, 'tok-MANUAL_AFTER_SAVE', 'persisted manual credential survives sign-out');
+
+  // (e) Preempted DURING async store.save() on real T3Client + recoveryStore.load() pause!
+  const realClient = await setupT3Client({ base: 'http://192.168.1.96:3773', environmentId: 'env-1' });
+  try {
+    const savedMap = new Map();
+    savedMap.set('http://192.168.1.96:3773', {
+      base: 'http://192.168.1.96:3773', environmentId: 'env-1', token: 'old-connect-tok', expiresAt: Date.now() + 600000
+    });
+    let preemptedOnRecovery = false;
+    realClient.client.store = {
+      async load(b) { return savedMap.get(b || 'http://192.168.1.96:3773'); },
+      async save(v) { savedMap.set(v.base, v); },
+      async clear() {}
+    };
+    realClient.client.recoveryStore = {
+      async load() {
+        if (!preemptedOnRecovery) {
+          preemptedOnRecovery = true;
+          await realClient.client.connect('http://192.168.1.96:3773', '');
+        }
+        return undefined;
+      },
+      async save() {},
+      async clear() {}
+    };
+    const outcome = { credentialPersisted: false, persistedBase: '' };
+    await realClient.client.connect('http://192.168.1.96:3773', 'REAL_MANUAL_CODE', undefined, false, outcome);
+    assert.equal(outcome.credentialPersisted, true, 'real T3Client records credentialPersisted=true even when preempted during recoveryStore.load()');
+    assert.equal(outcome.persistedBase, 'http://192.168.1.96:3773');
+    assert.equal(savedMap.get('http://192.168.1.96:3773').token, 'tok-1');
+
+    // (f) Preempted DURING async store.save() on real T3Client!
+    let preemptedDuringSave = false;
+    realClient.client.recoveryStore = { async load() { return undefined; }, async save() {}, async clear() {} };
+    realClient.client.store = {
+      async load(b) { return savedMap.get(b || 'http://192.168.1.96:3773'); },
+      async save(v) {
+        savedMap.set(v.base, v);
+        if (!preemptedDuringSave) {
+          preemptedDuringSave = true;
+          await realClient.client.connect('http://192.168.1.96:3773', '');
+        }
+      },
+      async clear() {}
+    };
+    const outcomeDuring = { credentialPersisted: false, persistedBase: '' };
+    await realClient.client.connect('http://192.168.1.96:3773', 'REAL_DURING_SAVE', undefined, false, outcomeDuring);
+    assert.equal(outcomeDuring.credentialPersisted, true, 'real T3Client records credentialPersisted=true even when preempted DURING store.save()');
+    assert.equal(outcomeDuring.persistedBase, 'http://192.168.1.96:3773');
+  } finally {
+    realClient.client.disconnect('test-done', false, true);
+  }
   for (const c of reg.clients.values()) c.disconnect();
+  for (const c of regAfter.clients.values()) c.disconnect();
 });
 
 test('H-01 R4 #2 & #3: Isolated pendingId recovery never blocks Account B login, directory EIO never corrupts store, and failed active-ref clear retries on reload', async () => {

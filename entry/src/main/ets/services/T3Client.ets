@@ -424,6 +424,10 @@ export interface RouteProbeResult {
   error?: string;
   checkedAt: number;
 }
+export interface ConnectOutcome {
+  credentialPersisted: boolean;
+  persistedBase: string;
+}
 const SHELL_CACHE_CAPABILITIES: string[] = [
   'threadSettlement', 'threadSnooze', 'threadPinning', 'threadPinReorder',
   'threadActiveReorder', 'threadAutoSettleOptOut', 'threadTitleRegeneration',
@@ -2321,9 +2325,10 @@ export class T3Client implements VoiceHttpClient {
     const parsed = parseMoveWorkspaceResult(value);
     let projectChanged = false;
     if (target.type === 'project-directory') {
+      const hadProjectBefore = projectRootsBefore.has(parsed.projectId);
       const rootBefore = projectRootsBefore.get(parsed.projectId);
       const liveProj = this.shell.projects.find((proj: ProjectView) => proj.id === parsed.projectId);
-      const projectUpdatedByEvent = rootBefore !== undefined && liveProj !== undefined && liveProj.workspaceRoot !== rootBefore;
+      const projectUpdatedByEvent = liveProj !== undefined && (!hadProjectBefore || liveProj.workspaceRoot !== rootBefore);
       if (!projectUpdatedByEvent) {
         const updatedProjects: ProjectView[] = [];
         for (let i = 0; i < this.shell.projects.length; i += 1) {
@@ -2937,7 +2942,8 @@ export class T3Client implements VoiceHttpClient {
     address: string,
     credential: string = '',
     prechecked?: RouteProbeResult,
-    requireDpop: boolean = false
+    requireDpop: boolean = false,
+    outcome?: ConnectOutcome
   ): Promise<void> {
     if (this.cloud) return this.connectCloud();
     if ((this.mutating || this.launching) && (!this.awaitingResend || !!credential.trim())) {
@@ -3034,7 +3040,7 @@ export class T3Client implements VoiceHttpClient {
         if (generation !== this.generation) return;
         targetUrl = socketUrl(base, text(record(ticket).ticket), undefined, descriptorAckWindow);
       }
-      await this.finishConnection(targetUrl, environmentId, base, saved, generation, credentialsChanged, descriptorAckWindow);
+      await this.finishConnection(targetUrl, environmentId, base, saved, generation, credentialsChanged, descriptorAckWindow, outcome);
     } catch (error) {
       if (generation === this.generation) {
         const errMsg = (error as Error).message || '连接意外失败，正在重试';
@@ -3468,7 +3474,7 @@ export class T3Client implements VoiceHttpClient {
 
   private async finishConnection(target: string, environmentId: string, base: string,
     saved: SavedSession | undefined, generation: number, credentialsChanged: boolean = false,
-    ackWindow: number = 1): Promise<void> {
+    ackWindow: number = 1, outcome?: ConnectOutcome): Promise<void> {
     const socket = webSocket.createWebSocket();
     const rpc = new RpcClient(new NativeSender(socket), ackWindow);
     this.socket = socket;
@@ -3576,7 +3582,13 @@ export class T3Client implements VoiceHttpClient {
     this.cachedCapabilities = {};
     this.applyConfig(config);
     if (saved) {
-      if (this.store && credentialsChanged) await this.store.save(saved);
+      if (this.store && credentialsChanged) {
+        await this.store.save(saved);
+        if (outcome) {
+          outcome.credentialPersisted = true;
+          outcome.persistedBase = base;
+        }
+      }
       if (generation !== this.generation) return;
       this.saved = saved;
       if (credentialsChanged) {
