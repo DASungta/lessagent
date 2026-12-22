@@ -12493,10 +12493,17 @@ struct Index {
         }
       }
       if (!this.messages.length) {
-        if (!this.draftMode && (!this.ready || !client.thread || client.thread.cursor < 0)) {
+        if (!this.draftMode && (this.status === '正在同步会话' || !this.ready || !client.thread || client.thread.cursor < 0)) {
           ListItem() {
-            this.emptyState(client.threadSyncError ? client.threadSyncError : (this.ready ? '正在同步会话…' : '正在连接服务器…'),
-              this.status || '连接恢复后将自动加载最新消息。')
+            Column({ space: Space.xs }) {
+              Text(this.status === '无法同步消息' && client.threadSyncError
+                ? client.threadSyncError : (this.ready ? '正在同步会话…' : '正在连接服务器…'))
+                .fontSize(FontSize.title).fontWeight(Weight.bold).lineHeight(LineHeight.title)
+                .fontColor($r('app.color.ink')).textAlign(TextAlign.Center)
+              Text(this.status || '连接恢复后将自动加载最新消息。')
+                .fontSize(FontSize.body).lineHeight(LineHeight.body)
+                .fontColor($r('app.color.muted')).textAlign(TextAlign.Center)
+            }.width('100%').padding(Space.lg)
           }
         } else {
           ListItem() { this.emptyState(this.draftMode ? '新任务' : '开始对话', '描述你想完成的任务。') }
