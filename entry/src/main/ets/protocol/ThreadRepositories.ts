@@ -12,6 +12,8 @@ export interface WorkspaceFolder {
   path: string;
   state: string; // 'git' | 'plain' | 'missing'
   discovered?: boolean;
+  hasCommits?: boolean;
+  baseBranch?: string | null;
 }
 
 export interface WorkspaceScannedFolder {
@@ -32,6 +34,8 @@ export interface TaskFolderRepository {
   repositoryPath: string;
   worktreePath: string;
   name: string;
+  hasCommits?: boolean;
+  baseBranch?: string | null;
 }
 
 export interface TaskFolder {
@@ -56,6 +60,8 @@ export interface ThreadGitRepository {
   repositoryPath: string;
   name: string;
   cwd: string;
+  hasCommits?: boolean;
+  baseBranch?: string | null;
 }
 
 export interface PinnedThreadRepository {
@@ -68,6 +74,8 @@ export interface ThreadRepositorySection {
   name: string;
   cwd: string;
   origin: string; // 'pinned' | 'changed' | 'worktree' | 'tracked'
+  hasCommits?: boolean;
+  baseBranch?: string | null;
 }
 
 export interface ThreadRepositorySections {
@@ -79,6 +87,29 @@ export interface WorktreeRepositoryChoice {
   repositoryPath: string;
   name: string;
   relativePath?: string;
+  hasCommits?: boolean;
+  baseBranch?: string | null;
+}
+
+export interface RepositoryCommitHint {
+  hasCommits?: boolean;
+}
+
+export interface WorktreeSetupEventView {
+  attemptId: string;
+  threadId: string;
+  phase: string;
+  branch: string;
+  baseBranch?: string | null;
+  worktreePath: string;
+  error: string;
+  hasCommits?: boolean;
+}
+
+export interface WorktreeSetupMatchState {
+  threadId: string;
+  activeAttemptId: string;
+  latest: WorktreeSetupEventView | undefined;
 }
 
 export interface WorktreeRepositoryPath {
@@ -94,6 +125,22 @@ export interface WorktreeRepositorySelection {
 
 function optionalStr(value: Object | undefined): string {
   return typeof value === 'string' ? value.trim() : '';
+}
+
+function optionalBaseBranch(item: Record<string, Object>): string | null | undefined {
+  const raw = item.baseBranch !== undefined ? item.baseBranch : item.baseRef;
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (typeof raw !== 'string') return undefined;
+  if (/[\u0000-\u001f\u007f]/.test(raw)) return undefined;
+  const trimmed = raw.trim();
+  return trimmed ? trimmed : null;
+}
+
+/** Backward-compatible helper: omitted `hasCommits` defaults to true on older servers. */
+export function repositoryHasCommits(repo: RepositoryCommitHint | undefined): boolean {
+  if (repo === undefined) return true;
+  return repo.hasCommits !== false;
 }
 
 function safeFolderPath(value: Object | undefined): string {
@@ -130,6 +177,9 @@ export function parseWorkspaceFolders(value: Object): WorkspaceFolder[] {
     }
     const folder: WorkspaceFolder = { name, path: folderPath, state };
     if (item.discovered === true) folder.discovered = true;
+    if (typeof item.hasCommits === 'boolean') folder.hasCommits = item.hasCommits;
+    const baseBranch = optionalBaseBranch(item);
+    if (baseBranch !== undefined) folder.baseBranch = baseBranch;
     return folder;
   });
   const result: WorkspaceFolder[] = [];
@@ -184,7 +234,11 @@ export function parseTaskFolder(value: Object): TaskFolder {
     const worktreePath = safeFolderPath(item.worktreePath);
     const name = safeFolderName(item.name, repositoryPath);
     if (!repositoryPath || !worktreePath || !name) throw new Error('任务仓库项无效');
-    return { repositoryPath, worktreePath, name };
+    const repo: TaskFolderRepository = { repositoryPath, worktreePath, name };
+    if (typeof item.hasCommits === 'boolean') repo.hasCommits = item.hasCommits;
+    const baseBranch = optionalBaseBranch(item);
+    if (baseBranch !== undefined) repo.baseBranch = baseBranch;
+    return repo;
   });
   return {
     root,
@@ -363,12 +417,22 @@ export function threadGitRepositories(
   const reached: ThreadGitRepository[] = [];
   if (taskFolder !== undefined) {
     for (const repo of taskFolder.repositories) {
-      reached.push({ repositoryPath: repo.repositoryPath, name: repo.name, cwd: repo.worktreePath });
+      const entry: ThreadGitRepository = {
+        repositoryPath: repo.repositoryPath, name: repo.name, cwd: repo.worktreePath
+      };
+      if (repo.hasCommits !== undefined) entry.hasCommits = repo.hasCommits;
+      if (repo.baseBranch !== undefined) entry.baseBranch = repo.baseBranch;
+      reached.push(entry);
     }
   } else if (folders !== undefined) {
     for (const folder of folders) {
       if (folder.state === 'git' && folder.path !== threadCwd) {
-        reached.push({ repositoryPath: folder.path, name: folder.name, cwd: folder.path });
+        const entry: ThreadGitRepository = {
+          repositoryPath: folder.path, name: folder.name, cwd: folder.path
+        };
+        if (folder.hasCommits !== undefined) entry.hasCommits = folder.hasCommits;
+        if (folder.baseBranch !== undefined) entry.baseBranch = folder.baseBranch;
+        reached.push(entry);
       }
     }
   }
@@ -415,7 +479,12 @@ export function threadRepositorySections(
     }
     for (const repoPath of ordered) {
       const repo = byPath.get(repoPath)!;
-      sections.push({ key: repoPath, name: repo.name, cwd: repo.worktreePath, origin: 'worktree' });
+      const section: ThreadRepositorySection = {
+        key: repoPath, name: repo.name, cwd: repo.worktreePath, origin: 'worktree'
+      };
+      if (repo.hasCommits !== undefined) section.hasCommits = repo.hasCommits;
+      if (repo.baseBranch !== undefined) section.baseBranch = repo.baseBranch;
+      sections.push(section);
     }
     for (const scope of changed) {
       if (byPath.has(scope.repositoryPath)) continue;
@@ -492,6 +561,8 @@ export function worktreeRepositoryChoices(
     if (relative !== undefined && relative !== '' && isRelativePathInsideFolder(relative)) {
       choice.relativePath = relative;
     }
+    if (folder.hasCommits !== undefined) choice.hasCommits = folder.hasCommits;
+    if (folder.baseBranch !== undefined) choice.baseBranch = folder.baseBranch;
     result.push(choice);
   }
   return result;
@@ -546,4 +617,316 @@ export function filterPathsToRepositoryFolder<T>(
     }
     return owner === folder;
   });
+}
+
+function cloneTaskFolderRepository(repo: TaskFolderRepository): TaskFolderRepository {
+  const copy: TaskFolderRepository = {
+    repositoryPath: repo.repositoryPath,
+    worktreePath: repo.worktreePath,
+    name: repo.name
+  };
+  if (repo.hasCommits !== undefined) copy.hasCommits = repo.hasCommits;
+  if (repo.baseBranch !== undefined) copy.baseBranch = repo.baseBranch;
+  return copy;
+}
+
+/**
+ * Deduplicates task folder repositories by `repositoryPath` while preserving first-seen order
+ * and updating metadata from newer entries.
+ */
+export function normalizeTaskFolderRepositories(
+  repositories: TaskFolderRepository[]
+): TaskFolderRepository[] {
+  const order: string[] = [];
+  const byPath = new Map<string, TaskFolderRepository>();
+  for (const repo of repositories) {
+    const repositoryPath = safeFolderPath(repo.repositoryPath);
+    const worktreePath = safeFolderPath(repo.worktreePath);
+    const name = safeFolderName(repo.name, repositoryPath);
+    if (!repositoryPath || !worktreePath || !name) continue;
+    const normalized: TaskFolderRepository = { repositoryPath, worktreePath, name };
+    if (typeof repo.hasCommits === 'boolean') normalized.hasCommits = repo.hasCommits;
+    if (repo.baseBranch !== undefined) normalized.baseBranch = repo.baseBranch;
+    if (!byPath.has(repositoryPath)) order.push(repositoryPath);
+    byPath.set(repositoryPath, normalized);
+  }
+  const result: TaskFolderRepository[] = [];
+  for (const key of order) {
+    const entry = byPath.get(key);
+    if (entry !== undefined) result.push(entry);
+  }
+  return result;
+}
+
+/**
+ * Merges a refreshed task folder with the existing one so late-added repositories are appended
+ * cleanly without reshuffling existing repositories or dropping metadata.
+ */
+export function mergeTaskFolderRepositories(
+  current: TaskFolder | undefined,
+  incoming: TaskFolder | undefined
+): TaskFolder | undefined {
+  if (incoming === undefined) return undefined;
+  const incomingRepos = normalizeTaskFolderRepositories(incoming.repositories);
+  if (
+    current === undefined ||
+    current.root !== incoming.root ||
+    current.projectId !== incoming.projectId
+  ) {
+    return {
+      root: incoming.root,
+      projectId: incoming.projectId,
+      projectRoot: incoming.projectRoot,
+      anchor: incoming.anchor,
+      projectPath: incoming.projectPath,
+      projectIsWorktree: incoming.projectIsWorktree,
+      repositories: incomingRepos
+    };
+  }
+  const incomingByPath = new Map<string, TaskFolderRepository>();
+  for (const repo of incomingRepos) incomingByPath.set(repo.repositoryPath, repo);
+  const merged: TaskFolderRepository[] = [];
+  const seen = new Set<string>();
+  for (const existing of current.repositories) {
+    const updated = incomingByPath.get(existing.repositoryPath);
+    if (updated === undefined || seen.has(updated.repositoryPath)) continue;
+    seen.add(updated.repositoryPath);
+    const combined = cloneTaskFolderRepository(updated);
+    if (combined.hasCommits === undefined && existing.hasCommits !== undefined) {
+      combined.hasCommits = existing.hasCommits;
+    }
+    if (combined.baseBranch === undefined && existing.baseBranch !== undefined) {
+      combined.baseBranch = existing.baseBranch;
+    }
+    merged.push(combined);
+  }
+  for (const repo of incomingRepos) {
+    if (seen.has(repo.repositoryPath)) continue;
+    seen.add(repo.repositoryPath);
+    merged.push(cloneTaskFolderRepository(repo));
+  }
+  return {
+    root: incoming.root,
+    projectId: incoming.projectId,
+    projectRoot: incoming.projectRoot,
+    anchor: incoming.anchor,
+    projectPath: incoming.projectPath,
+    projectIsWorktree: incoming.projectIsWorktree,
+    repositories: merged
+  };
+}
+
+export function appendTaskFolderRepository(
+  taskFolder: TaskFolder,
+  repository: TaskFolderRepository
+): TaskFolder {
+  const nextRepos = normalizeTaskFolderRepositories(taskFolder.repositories.concat([repository]));
+  return {
+    root: taskFolder.root,
+    projectId: taskFolder.projectId,
+    projectRoot: taskFolder.projectRoot,
+    anchor: taskFolder.anchor,
+    projectPath: taskFolder.projectPath,
+    projectIsWorktree: taskFolder.projectIsWorktree,
+    repositories: nextRepos
+  };
+}
+
+export function lateAddedTaskFolderRepositories(
+  previous: TaskFolder | undefined,
+  next: TaskFolder | undefined
+): TaskFolderRepository[] {
+  if (next === undefined) return [];
+  const existing = new Set<string>(
+    previous !== undefined
+      ? previous.repositories.map((repo: TaskFolderRepository) => repo.repositoryPath)
+      : []
+  );
+  const added: TaskFolderRepository[] = [];
+  for (const repo of normalizeTaskFolderRepositories(next.repositories)) {
+    if (!existing.has(repo.repositoryPath)) added.push(repo);
+  }
+  return added;
+}
+
+export function mergeWorkspaceFolders(
+  current: WorkspaceFolder[],
+  incoming: WorkspaceFolder[]
+): WorkspaceFolder[] {
+  const byPath = new Map<string, WorkspaceFolder>();
+  const order: string[] = [];
+  for (const folder of current) {
+    if (!safeFolderPath(folder.path)) continue;
+    if (!byPath.has(folder.path)) order.push(folder.path);
+    byPath.set(folder.path, folder);
+  }
+  const incomingPaths = new Set<string>();
+  for (const folder of incoming) {
+    if (!safeFolderPath(folder.path)) continue;
+    incomingPaths.add(folder.path);
+    if (!byPath.has(folder.path)) order.push(folder.path);
+    byPath.set(folder.path, folder);
+  }
+  const result: WorkspaceFolder[] = [];
+  for (const folderPath of order) {
+    if (!incomingPaths.has(folderPath)) continue;
+    const item = byPath.get(folderPath);
+    if (item !== undefined) result.push(item);
+  }
+  return result;
+}
+
+/**
+ * Computes all repository sections (including hidden and tracked Git repositories)
+ * for repo switcher rendering and active-selection reconciliation.
+ */
+export function allThreadRepositorySections(
+  changed: ThreadRepositoryScope[],
+  pinned: PinnedThreadRepository[],
+  threadCwd: string,
+  taskFolder: TaskFolder | undefined,
+  reachesTracked: boolean = true,
+  folders?: WorkspaceFolder[]
+): ThreadRepositorySection[] {
+  const full = threadRepositorySections(changed, pinned, threadCwd, true, taskFolder, reachesTracked);
+  const combined = full.visible.slice();
+  if (taskFolder === undefined && reachesTracked && folders !== undefined) {
+    const seen = new Set<string>(combined.map((section: ThreadRepositorySection) => section.key));
+    if (threadCwd) seen.add(threadCwd);
+    const gitRepos = threadGitRepositories(changed, undefined, folders, threadCwd);
+    for (const repo of gitRepos) {
+      if (seen.has(repo.repositoryPath)) continue;
+      seen.add(repo.repositoryPath);
+      const section: ThreadRepositorySection = {
+        key: repo.repositoryPath,
+        name: repo.name,
+        cwd: repo.cwd,
+        origin: 'tracked'
+      };
+      if (repo.hasCommits !== undefined) section.hasCommits = repo.hasCommits;
+      if (repo.baseBranch !== undefined) section.baseBranch = repo.baseBranch;
+      combined.push(section);
+    }
+  }
+  return combined;
+}
+
+/**
+ * Reconciles the currently selected repository against the updated section list so newly
+ * discovered or late-added repositories never drop an active selection.
+ */
+export function reconcileActiveRepository(
+  active: ThreadRepositorySection | undefined,
+  sections: ThreadRepositorySection[]
+): ThreadRepositorySection | undefined {
+  if (active === undefined) return undefined;
+  const byKey = sections.find((section: ThreadRepositorySection) => section.key === active.key);
+  if (byKey !== undefined) return byKey;
+  const byCwd = sections.find((section: ThreadRepositorySection) => section.cwd === active.cwd);
+  if (byCwd !== undefined) return byCwd;
+  return undefined;
+}
+
+function safeAttemptId(value: Object | undefined | null): string {
+  if (typeof value !== 'string') return '';
+  if (/[\u0000-\u001f\u007f]/.test(value)) return '';
+  return value.trim();
+}
+
+export function extractWorktreeSetupAttemptId(value: Object | undefined | null): string {
+  if (value === undefined || value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return '';
+  }
+  const row = value as Record<string, Object>;
+  return safeAttemptId(row.attemptId);
+}
+
+export function parseWorktreeSetupEvent(
+  value: Object | undefined | null
+): WorktreeSetupEventView | undefined {
+  if (value === undefined || value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined;
+  }
+  const row = value as Record<string, Object>;
+  const phase = optionalStr(row.phase);
+  const attemptId = safeAttemptId(row.attemptId);
+  const threadId = optionalStr(row.threadId);
+  const branch = typeof row.branch === 'string' && !/[\u0000-\u001f\u007f]/.test(row.branch)
+    ? row.branch.trim() : '';
+  const worktreePath = safeFolderPath(row.worktreePath);
+  const error = typeof row.error === 'string' ? row.error.trim() : '';
+  if (!phase && !attemptId && !branch && !worktreePath && !error) return undefined;
+  const parsed: WorktreeSetupEventView = {
+    attemptId,
+    threadId,
+    phase,
+    branch,
+    worktreePath,
+    error
+  };
+  const baseBranch = optionalBaseBranch(row);
+  if (baseBranch !== undefined) parsed.baseBranch = baseBranch;
+  if (typeof row.hasCommits === 'boolean') parsed.hasCommits = row.hasCommits;
+  return parsed;
+}
+
+/**
+ * Matches a worktree setup event/result strictly by `attemptId` (and optionally `threadId`)
+ * so stale setup attempt events never overwrite a newer worktree setup run.
+ */
+export function worktreeSetupAttemptMatches(
+  event: Object | WorktreeSetupEventView | undefined | null,
+  expectedAttemptId: string | null | undefined,
+  expectedThreadId?: string
+): boolean {
+  const expectedAttempt = safeAttemptId(expectedAttemptId);
+  if (!expectedAttempt) return false;
+  if (event === undefined || event === null || typeof event !== 'object' || Array.isArray(event)) {
+    return false;
+  }
+  const row = event as Record<string, Object>;
+  const eventThreadId = optionalStr(row.threadId);
+  const wantedThreadId = expectedThreadId ? expectedThreadId.trim() : '';
+  if (wantedThreadId && eventThreadId && eventThreadId !== wantedThreadId) {
+    return false;
+  }
+  const eventAttemptId = safeAttemptId(row.attemptId);
+  return eventAttemptId.length > 0 && eventAttemptId === expectedAttempt;
+}
+
+export function beginWorktreeSetupAttempt(
+  threadId: string,
+  attemptId: string
+): WorktreeSetupMatchState {
+  return {
+    threadId: threadId.trim(),
+    activeAttemptId: safeAttemptId(attemptId),
+    latest: undefined
+  };
+}
+
+export function acceptWorktreeSetupEvent(
+  state: WorktreeSetupMatchState,
+  rawEvent: Object
+): WorktreeSetupMatchState {
+  const parsed = parseWorktreeSetupEvent(rawEvent);
+  if (parsed === undefined) return state;
+  if (state.threadId && parsed.threadId && parsed.threadId !== state.threadId) {
+    return state;
+  }
+  if (state.activeAttemptId) {
+    if (!worktreeSetupAttemptMatches(parsed, state.activeAttemptId, state.threadId)) {
+      return state;
+    }
+    return {
+      threadId: state.threadId || parsed.threadId,
+      activeAttemptId: state.activeAttemptId,
+      latest: parsed
+    };
+  }
+  return {
+    threadId: state.threadId || parsed.threadId,
+    activeAttemptId: parsed.attemptId,
+    latest: parsed
+  };
 }

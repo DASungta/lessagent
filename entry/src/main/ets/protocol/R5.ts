@@ -891,7 +891,9 @@ export function fileCommentContext(filePath: string, comment: string, contextId:
 export interface VcsChange { path: string; insertions: number; deletions: number; }
 export interface VcsView {
   isRepo: boolean;
+  hasCommits?: boolean;
   refName: string;
+  baseBranch?: string | null;
   headSha?: string;
   refsRevision?: string;
   hasPrimaryRemote: boolean;
@@ -920,11 +922,20 @@ export function emptyVcs(): VcsView {
     ahead: 0, behind: 0, rootPath: '', providerKind: '', prNumber: 0, prState: '', prTitle: '', prUrl: '' };
 }
 
+/** Backward-compatible check: older servers omit `hasCommits`, which defaults to true for a repo. */
+export function vcsHasCommits(vcs: VcsView | undefined): boolean {
+  if (!vcs || !vcs.isRepo) return false;
+  return vcs.hasCommits !== false;
+}
+
 function mergeVcs(current: VcsView, value: Record<string, Object>): VcsView {
   const workingTree = value.workingTree === undefined ? undefined : record(value.workingTree);
   const provider = value.sourceControlProvider === undefined || value.sourceControlProvider === null ?
     undefined : record(value.sourceControlProvider);
   const pr = value.pr === undefined || value.pr === null ? undefined : record(value.pr);
+  const branchChanges = value.branchChanges !== undefined && value.branchChanges !== null &&
+    typeof value.branchChanges === 'object' && !Array.isArray(value.branchChanges)
+    ? record(value.branchChanges) : undefined;
   const next: VcsView = {
     isRepo: value.isRepo === undefined ? current.isRepo : value.isRepo === true,
     refName: value.refName === null ? '' : (typeof value.refName === 'string' ? value.refName : current.refName),
@@ -948,10 +959,34 @@ function mergeVcs(current: VcsView, value: Record<string, Object>): VcsView {
     prTitle: pr === undefined ? current.prTitle : (typeof pr.title === 'string' ? pr.title : ''),
     prUrl: pr === undefined ? current.prUrl : (typeof pr.url === 'string' ? pr.url : '')
   };
+  if (typeof value.hasCommits === 'boolean') next.hasCommits = value.hasCommits;
+  else if (value.hasCommits === undefined && current.hasCommits !== undefined) next.hasCommits = current.hasCommits;
+  if (value.baseBranch === null) {
+    next.baseBranch = null;
+  } else if (typeof value.baseBranch === 'string') {
+    const trimmedBase = trimAsciiWhitespace(value.baseBranch);
+    next.baseBranch = trimmedBase ? trimmedBase : null;
+  } else if (branchChanges !== undefined) {
+    if (branchChanges.baseRef === null) next.baseBranch = null;
+    else if (typeof branchChanges.baseRef === 'string') {
+      const trimmedBaseRef = trimAsciiWhitespace(branchChanges.baseRef);
+      next.baseBranch = trimmedBaseRef ? trimmedBaseRef : null;
+    } else if (current.baseBranch !== undefined) {
+      next.baseBranch = current.baseBranch;
+    }
+  } else if (current.baseBranch !== undefined) {
+    next.baseBranch = current.baseBranch;
+  } else if (pr !== undefined) {
+    const prBase = typeof pr.baseRef === 'string' ? trimAsciiWhitespace(pr.baseRef) :
+      (typeof pr.baseBranch === 'string' ? trimAsciiWhitespace(pr.baseBranch) : '');
+    if (prBase) next.baseBranch = prBase;
+  }
   if (typeof value.headSha === 'string' && value.headSha.trim()) next.headSha = value.headSha.trim();
   else if (value.headSha === undefined && current.headSha) next.headSha = current.headSha;
   if (typeof value.refsRevision === 'string' && value.refsRevision.trim()) next.refsRevision = value.refsRevision.trim();
-  else if (value.refsRevision === undefined && current.refsRevision) next.refsRevision = current.refsRevision;
+  else if (typeof value.refsRevision === 'number' && Number.isSafeInteger(value.refsRevision) && value.refsRevision >= 0) {
+    next.refsRevision = String(value.refsRevision);
+  } else if (value.refsRevision === undefined && current.refsRevision) next.refsRevision = current.refsRevision;
   if (workingTree !== undefined) {
     if (workingTree.filesOmitted === true) next.filesOmitted = true;
     if (typeof workingTree.fileCount === 'number' && Number.isFinite(workingTree.fileCount)) {
@@ -966,6 +1001,178 @@ function mergeVcs(current: VcsView, value: Record<string, Object>): VcsView {
     if (current.filesDigest) next.filesDigest = current.filesDigest;
   }
   return next;
+}
+
+export const GIT_COMMAND_FAILURE_REASONS: readonly string[] = [
+  'authentication_failed',
+  'branch_already_exists',
+  'branch_checked_out_in_worktree',
+  'config_locked',
+  'host_key_unverified',
+  'not_a_repository',
+  'path_already_exists',
+  'push_hook_failed',
+  'push_rejected_by_remote',
+  'push_rejected_non_fast_forward',
+  'ref_name_conflict',
+  'ref_not_found',
+  'remote_unreachable',
+  'tag_would_be_clobbered'
+];
+
+export const GIT_MANAGER_FAILURE_REASONS: readonly string[] = [
+  'branch-missing',
+  'branch-not-checked-out',
+  'worktree-stale',
+  'head-moved',
+  'detached-head',
+  'head-is-base',
+  'not-pushed',
+  'unpushed-commits',
+  'push-failed',
+  'upstream-not-recorded',
+  'push-hooks-unreadable',
+  'private-unsupported',
+  'body-not-written'
+];
+
+export const SOURCE_CONTROL_FAILURE_REASONS: readonly string[] = [
+  'missing-tool',
+  'unauthenticated',
+  'forbidden',
+  'rate-limited',
+  'not-found',
+  'unreachable',
+  'invalid'
+];
+
+const GIT_ERROR_CODE_LABELS: Record<string, string> = {
+  // GitCommandFailureReason (packages/contracts/src/git.ts)
+  'authentication_failed': 'Git 认证失败，请检查凭据或 SSH 密钥配置',
+  'branch_already_exists': '同名分支已存在',
+  'branch_checked_out_in_worktree': '该分支已在其他工作树中检出',
+  'config_locked': 'Git 配置文件被锁定，请稍后重试',
+  'host_key_unverified': '远端主机 SSH 公钥未验证',
+  'not_a_repository': '目标目录不是有效的 Git 仓库',
+  'path_already_exists': '目标路径已存在',
+  'push_hook_failed': '推送钩子（pre-push）执行失败',
+  'push_rejected_by_remote': '远端仓库拒绝了本次推送',
+  'push_rejected_non_fast_forward': '远端存在更新的提交（非快进推送被拒绝），请先拉取合并后再推送',
+  'ref_name_conflict': '引用名称与现有分支或路径前缀冲突',
+  'ref_not_found': '找不到指定的分支或引用',
+  'remote_unreachable': '无法连接到远端仓库，请检查网络或远端配置',
+  'tag_would_be_clobbered': '远端标签发生冲突，推送被阻止',
+  // GitManagerFailureReason (packages/contracts/src/git.ts)
+  'branch-missing': '当前仓库尚无可用分支',
+  'branch-not-checked-out': '目标分支尚未检出',
+  'worktree-stale': '工作树状态已过期，请刷新后重试',
+  'head-moved': '当前分支指向已发生变化，请刷新核对后再操作',
+  'detached-head': '当前处于分离头指针（Detached HEAD）状态，请先切换到分支',
+  'head-is-base': '当前分支与基础分支一致，无法创建拉取请求',
+  'not-pushed': '当前分支尚未推送到远端',
+  'unpushed-commits': '存在尚未推送的本地提交',
+  'push-failed': '推送到远端失败',
+  'upstream-not-recorded': '尚未设置上游追踪分支',
+  'push-hooks-unreadable': '无法读取推送钩子配置',
+  'private-unsupported': '当前代码托管服务不支持创建私有拉取请求',
+  'body-not-written': '无法写入拉取请求说明内容',
+  // SourceControlFailureReason (packages/contracts/src/sourceControl.ts)
+  'missing-tool': '服务端未安装或未配置所需的代码托管工具',
+  'unauthenticated': '代码托管服务尚未登录或凭据已失效',
+  'forbidden': '当前账号没有执行该仓库操作的权限',
+  'rate-limited': '代码托管平台接口已触发限流，请稍后重试',
+  'not-found': '未找到对应的远端仓库或资源',
+  'unreachable': '无法访问代码托管服务，请检查网络连接',
+  'invalid': '代码托管请求参数无效'
+};
+
+function normalizeKnownGitErrorCode(raw: string): string {
+  const cleaned = raw.trim().toLowerCase();
+  if (!cleaned) return '';
+  if (GIT_ERROR_CODE_LABELS[cleaned] !== undefined) return cleaned;
+  return '';
+}
+
+function extractRawGitErrorText(error: Object | string | undefined | null): string {
+  if (error === undefined || error === null) return '';
+  if (typeof error === 'string') return error.trim();
+  if (error instanceof RpcFailure) {
+    const detail = typeof error.errorMessage === 'string' ? error.errorMessage.trim() : '';
+    if (detail) return detail;
+    return typeof error.message === 'string' ? error.message.trim() : '';
+  }
+  if (typeof error === 'object' && !Array.isArray(error)) {
+    const row = error as Record<string, Object>;
+    if (typeof row.errorMessage === 'string' && row.errorMessage.trim()) return row.errorMessage.trim();
+    if (typeof row.detail === 'string' && row.detail.trim()) return row.detail.trim();
+    if (typeof row.message === 'string' && row.message.trim()) return row.message.trim();
+  }
+  if (error instanceof Error) {
+    return typeof error.message === 'string' ? error.message.trim() : '';
+  }
+  return '';
+}
+
+export function parseGitErrorCode(error: Object | string | undefined | null): string {
+  if (error === undefined || error === null) return '';
+  if (error instanceof RpcFailure) {
+    const fromReason = normalizeKnownGitErrorCode(error.errorReason || '');
+    if (fromReason) return fromReason;
+  }
+  if (typeof error === 'object' && !Array.isArray(error)) {
+    const row = error as Record<string, Object>;
+    const candidateKeys: string[] = ['errorReason', 'reason', 'code'];
+    for (const key of candidateKeys) {
+      const value = row[key];
+      if (typeof value === 'string') {
+        const matched = normalizeKnownGitErrorCode(value);
+        if (matched) return matched;
+      }
+    }
+  }
+  const message = extractRawGitErrorText(error);
+  if (!message) return '';
+  const exact = normalizeKnownGitErrorCode(message);
+  if (exact) return exact;
+  // Match parenthesized reason suffixes such as `Git command failed ... (push_rejected_non_fast_forward)`.
+  const parenPattern = /\(([a-z][a-z0-9_-]{2,64})\)/gi;
+  let match = parenPattern.exec(message);
+  while (match !== null) {
+    const matched = normalizeKnownGitErrorCode(match[1]);
+    if (matched) return matched;
+    match = parenPattern.exec(message);
+  }
+  // Also match standalone token codes in error text.
+  const lower = message.toLowerCase();
+  for (const code of Object.keys(GIT_ERROR_CODE_LABELS)) {
+    if (code.includes('_') || code.includes('-')) {
+      const idx = lower.indexOf(code);
+      if (idx >= 0) {
+        const before = idx > 0 ? lower[idx - 1] : '';
+        const after = idx + code.length < lower.length ? lower[idx + code.length] : '';
+        const beforeBoundary = !before || !/[a-z0-9_-]/.test(before);
+        const afterBoundary = !after || !/[a-z0-9_-]/.test(after);
+        if (beforeBoundary && afterBoundary) return code;
+      }
+    }
+  }
+  return '';
+}
+
+export function gitErrorCodeLabel(code: string): string {
+  const normalized = normalizeKnownGitErrorCode(code);
+  return normalized ? GIT_ERROR_CODE_LABELS[normalized] : '';
+}
+
+export function formatGitError(error: Object | string | undefined | null, explicitCode?: string): string {
+  const code = explicitCode ? (normalizeKnownGitErrorCode(explicitCode) || parseGitErrorCode(error)) : parseGitErrorCode(error);
+  const raw = extractRawGitErrorText(error);
+  if (!code) return raw;
+  const label = gitErrorCodeLabel(code);
+  if (!label) return raw;
+  if (!raw || raw.toLowerCase() === code) return label;
+  if (raw.startsWith(label)) return raw;
+  return label + '（' + raw + '）';
 }
 
 export function applyVcsStatus(current: VcsView, value: Object): VcsView {
@@ -1229,6 +1436,282 @@ export function mergeRefPages(existing: RefView[], incoming: RefView[]): RefView
   return result;
 }
 
+export type PullRequestMergeQueueState =
+  'queued' | 'awaiting-checks' | 'mergeable' | 'unmergeable' | 'locked';
+
+export interface PullRequestMergeQueue {
+  state?: string;
+  position?: number | null;
+}
+
+export interface PullRequestMergeQueueRemoval {
+  id: string;
+  removedAt: string;
+  reason: string | null;
+}
+
+export type PullRequestReviewDecisionValue = 'approved' | 'changes-requested' | 'review-required';
+
+export interface PullRequestAutoMergeLike {
+  autoMergeEnabled?: boolean;
+  mergeQueue?: PullRequestMergeQueue;
+}
+
+export interface PullRequestReactionView {
+  content: string;
+  count: number;
+  actors: string[];
+  viewerHasReacted: boolean;
+}
+
+export function parsePullRequestMergeQueue(value: Object | undefined | null): PullRequestMergeQueue | undefined {
+  if (value === undefined || value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined;
+  }
+  const row = value as Record<string, Object>;
+  const rawState = typeof row.state === 'string' ? row.state.trim() : '';
+  let hasPosition = false;
+  let position: number | null | undefined = undefined;
+  if (row.position === null) {
+    position = null;
+  } else if (typeof row.position === 'number' && Number.isSafeInteger(row.position) && row.position >= 0) {
+    position = row.position;
+    hasPosition = true;
+  }
+  if (!rawState && !hasPosition) return undefined;
+  const entry: PullRequestMergeQueue = {};
+  if (rawState) entry.state = rawState;
+  if (position !== undefined) entry.position = position;
+  return entry;
+}
+
+export function prHasAutoMergeOrQueue(pr: PullRequestAutoMergeLike | undefined): boolean {
+  if (!pr) return false;
+  if (pr.autoMergeEnabled === true) return true;
+  if (pr.mergeQueue === undefined) return false;
+  const hasState = typeof pr.mergeQueue.state === 'string' && pr.mergeQueue.state.trim().length > 0;
+  const hasPosition = typeof pr.mergeQueue.position === 'number' &&
+    Number.isSafeInteger(pr.mergeQueue.position) && pr.mergeQueue.position >= 0;
+  return hasState || hasPosition;
+}
+
+export function mergeQueueBadgeLabel(mergeQueue: PullRequestMergeQueue | undefined): string {
+  if (!mergeQueue) return '';
+  const state = typeof mergeQueue.state === 'string' ? mergeQueue.state.trim().toLowerCase() : '';
+  const hasPosition = typeof mergeQueue.position === 'number' &&
+    Number.isSafeInteger(mergeQueue.position) && mergeQueue.position >= 0;
+  if (!state && !hasPosition) return '';
+  let base = '合并队列';
+  if (state === 'queued') base = '合并队列中';
+  else if (state === 'awaiting-checks') base = '队列等待检查';
+  else if (state === 'mergeable') base = '队列可合并';
+  else if (state === 'unmergeable') base = '队列不可合并';
+  else if (state === 'locked') base = '队列已锁定';
+  else if (state) base = '合并队列 · ' + state;
+  return hasPosition ? (base + ' #' + String(mergeQueue.position)) : base;
+}
+
+export function mergeQueueBadgeTone(
+  mergeQueue: PullRequestMergeQueue | undefined
+): 'info' | 'success' | 'warning' | 'danger' | 'neutral' {
+  if (!mergeQueue) return 'neutral';
+  const state = typeof mergeQueue.state === 'string' ? mergeQueue.state.trim().toLowerCase() : '';
+  if (state === 'mergeable') return 'success';
+  if (state === 'unmergeable') return 'danger';
+  if (state === 'locked') return 'warning';
+  if (state === 'queued' || state === 'awaiting-checks' || state) return 'info';
+  return 'info';
+}
+
+export function normalizePullRequestReviewDecision(value: Object | undefined | null): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'approved') return 'approved';
+  if (lower === 'changes-requested' || lower === 'changes_requested') return 'changes-requested';
+  if (lower === 'review-required' || lower === 'review_required') return 'review-required';
+  return trimmed;
+}
+
+export function reviewDecisionLabel(decision: string | null | undefined): string {
+  if (!decision) return '';
+  const normalized = normalizePullRequestReviewDecision(decision);
+  if (normalized === 'approved') return '已批准';
+  if (normalized === 'changes-requested') return '需修改';
+  if (normalized === 'review-required') return '待评审';
+  return typeof normalized === 'string' ? normalized : '';
+}
+
+export function reviewDecisionTone(
+  decision: string | null | undefined
+): 'success' | 'danger' | 'warning' | 'neutral' {
+  const normalized = normalizePullRequestReviewDecision(decision);
+  if (normalized === 'approved') return 'success';
+  if (normalized === 'changes-requested') return 'danger';
+  if (normalized === 'review-required') return 'warning';
+  return 'neutral';
+}
+
+export function parsePullRequestMergeQueueRemoval(
+  value: Object | undefined | null
+): PullRequestMergeQueueRemoval | undefined {
+  if (value === undefined || value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined;
+  }
+  const row = value as Record<string, Object>;
+  const id = typeof row.id === 'string' ? row.id.trim() : '';
+  const removedAt = typeof row.removedAt === 'string' && row.removedAt.trim()
+    ? row.removedAt.trim()
+    : (typeof row.at === 'string' ? row.at.trim() : '');
+  let reason: string | null = null;
+  if (typeof row.reason === 'string' && row.reason.trim()) {
+    reason = row.reason.trim();
+  } else if (typeof row.details === 'string' && row.details.trim()) {
+    reason = row.details.trim();
+  }
+  if (!id && !removedAt && reason === null) return undefined;
+  return { id, removedAt, reason };
+}
+
+export function mergeQueueRemovalMessage(removal: PullRequestMergeQueueRemoval | undefined): string {
+  if (!removal) return '';
+  let textOut = '已移出合并队列';
+  if (removal.reason) textOut += '：' + removal.reason;
+  if (removal.removedAt) textOut += '（' + removal.removedAt + '）';
+  return textOut;
+}
+
+export function isPullRequestStackDismissed(value: Object | undefined | null): boolean {
+  if (value === undefined || value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const row = value as Record<string, Object>;
+  if (row.stackDismissed === true) return true;
+  if (typeof row.source === 'string' && row.source.trim() === 'stack-dismissed') return true;
+  if (typeof row.stackState === 'string' && row.stackState.trim() === 'stack-dismissed') return true;
+  if (row.stack !== undefined && row.stack !== null && typeof row.stack === 'object' && !Array.isArray(row.stack)) {
+    const stack = row.stack as Record<string, Object>;
+    if (stack.dismissed === true) return true;
+    if (typeof stack.state === 'string' && stack.state.trim() === 'stack-dismissed') return true;
+  }
+  return false;
+}
+
+export function pullRequestReactionTargetKey(targetKind: string, targetId: string, content: string): string {
+  const id = targetId.trim();
+  const kind = targetKind.trim() || (id ? 'comment' : 'pr');
+  return kind + '\u0000' + id + '\u0000' + content.trim();
+}
+
+function parsePullRequestReactions(value: Object | undefined): PullRequestReactionView[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return compactArray(value, (entry: Object): PullRequestReactionView => {
+    const row = record(entry);
+    const content = typeof row.content === 'string' ? row.content.trim() : '';
+    if (!content) throw new Error('无效的 Reaction');
+    const count = typeof row.count === 'number' && Number.isSafeInteger(row.count) && row.count >= 0 ? row.count : 0;
+    return {
+      content,
+      count,
+      actors: textList(row.actors),
+      viewerHasReacted: row.viewerHasReacted === true
+    };
+  });
+}
+
+function optionalIsoString(value: Object | undefined | null): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+export interface PullRequestSummaryView {
+  provider: string;
+  projectId: string;
+  repository: string;
+  number: number;
+  title: string;
+  url: string;
+  state: string;
+  draft: boolean;
+  headBranch: string;
+  baseBranch: string;
+  closedAt: string | null;
+  mergedAt: string | null;
+  updatedAt: string;
+  observedAt?: number;
+  author: string;
+  additions?: number;
+  deletions?: number;
+  changedFiles?: number;
+  reviewDecision?: string | null;
+  checksState?: string | null;
+  mergeability?: string;
+  rebaseRequired?: boolean;
+  headSha?: string;
+  autoMergeEnabled?: boolean;
+  autoMergeMethod?: string;
+  mergeQueue?: PullRequestMergeQueue;
+  stackNumber?: number;
+  stackPosition?: number;
+  stackSize?: number;
+  stackBase?: string;
+  stackDismissed?: boolean;
+  pushedAt?: string;
+  stoppedAt?: string;
+}
+
+export function pullRequestSummary(value: Object): PullRequestSummaryView {
+  const row = record(value);
+  const stack = row.stack !== undefined && row.stack !== null && typeof row.stack === 'object' && !Array.isArray(row.stack)
+    ? record(row.stack) : undefined;
+  const parsed: PullRequestSummaryView = {
+    provider: typeof row.provider === 'string' ? row.provider : '',
+    projectId: text(row.projectId),
+    repository: text(row.repository),
+    number: Number(row.number),
+    title: text(row.title),
+    url: typeof row.url === 'string' ? row.url : '',
+    state: text(row.state),
+    draft: row.isDraft === true || row.draft === true,
+    headBranch: typeof row.headBranch === 'string' ? row.headBranch : '',
+    baseBranch: typeof row.baseBranch === 'string' ? row.baseBranch : '',
+    closedAt: typeof row.closedAt === 'string' && row.closedAt.trim() ? row.closedAt.trim() : null,
+    mergedAt: typeof row.mergedAt === 'string' && row.mergedAt.trim() ? row.mergedAt.trim() : null,
+    updatedAt: typeof row.updatedAt === 'string' ? row.updatedAt : '',
+    author: actor(row.author)
+  };
+  if (typeof row.observedAt === 'number' && Number.isFinite(row.observedAt)) parsed.observedAt = row.observedAt;
+  if (typeof row.additions === 'number' && Number.isFinite(row.additions)) parsed.additions = row.additions;
+  if (typeof row.deletions === 'number' && Number.isFinite(row.deletions)) parsed.deletions = row.deletions;
+  if (typeof row.changedFiles === 'number' && Number.isFinite(row.changedFiles)) parsed.changedFiles = row.changedFiles;
+  const decision = normalizePullRequestReviewDecision(row.reviewDecision);
+  if (decision !== undefined) parsed.reviewDecision = decision;
+  if (row.checksState === null) parsed.checksState = null;
+  else if (typeof row.checksState === 'string' && row.checksState.trim()) parsed.checksState = row.checksState.trim();
+  if (typeof row.mergeability === 'string' && row.mergeability.trim()) parsed.mergeability = row.mergeability.trim();
+  if (typeof row.rebaseRequired === 'boolean') parsed.rebaseRequired = row.rebaseRequired;
+  if (typeof row.headSha === 'string' && row.headSha.trim()) parsed.headSha = row.headSha.trim();
+  if (typeof row.autoMergeEnabled === 'boolean') parsed.autoMergeEnabled = row.autoMergeEnabled;
+  if (typeof row.autoMergeMethod === 'string' && row.autoMergeMethod.trim()) parsed.autoMergeMethod = row.autoMergeMethod.trim();
+  const mq = parsePullRequestMergeQueue(row.mergeQueue);
+  if (mq !== undefined) parsed.mergeQueue = mq;
+  if (stack !== undefined) {
+    const rawNum = stack.number !== undefined ? stack.number : stack.stackNumber;
+    if (typeof rawNum === 'number' && Number.isSafeInteger(rawNum) && rawNum > 0) parsed.stackNumber = rawNum;
+    if (typeof stack.position === 'number' && Number.isSafeInteger(stack.position) && stack.position > 0) parsed.stackPosition = stack.position;
+    if (typeof stack.size === 'number' && Number.isSafeInteger(stack.size) && stack.size > 0) parsed.stackSize = stack.size;
+    if (typeof stack.base === 'string' && stack.base.trim()) parsed.stackBase = stack.base.trim();
+  }
+  if (isPullRequestStackDismissed(row)) parsed.stackDismissed = true;
+  const pushedAt = optionalIsoString(row.pushedAt);
+  if (pushedAt) parsed.pushedAt = pushedAt;
+  const stoppedAt = optionalIsoString(row.stoppedAt);
+  if (stoppedAt) parsed.stoppedAt = stoppedAt;
+  return parsed;
+}
+
 export interface PullRequestRow {
   provider: string;
   host: string;
@@ -1253,6 +1736,12 @@ export interface PullRequestRow {
   stackSize: number;
   stackNumber?: number;
   stackBase?: string;
+  stackDismissed?: boolean;
+  mergeQueue?: PullRequestMergeQueue;
+  pushedAt?: string;
+  stoppedAt?: string;
+  viewer?: string;
+  visibility?: string;
   localId?: string;
   environmentLabel?: string;
 }
@@ -1443,6 +1932,12 @@ export function tagPullRequestRows(rows: PullRequestRow[], localId: string, envi
     if (row.stackBase !== undefined && row.stackBase.trim().length > 0) {
       tagged.stackBase = row.stackBase.trim();
     }
+    if (row.stackDismissed === true) tagged.stackDismissed = true;
+    if (row.mergeQueue !== undefined) tagged.mergeQueue = row.mergeQueue;
+    if (row.pushedAt) tagged.pushedAt = row.pushedAt;
+    if (row.stoppedAt) tagged.stoppedAt = row.stoppedAt;
+    if (row.viewer) tagged.viewer = row.viewer;
+    if (row.visibility) tagged.visibility = row.visibility;
     return tagged;
   });
 }
@@ -1525,6 +2020,7 @@ export function pullRequestRows(value: Object): { rows: PullRequestRow[]; errors
   const rows = compactArray(objects(result.entries), (entry: Object): PullRequestRow => {
     const row = record(entry);
     const stack = row.stack === undefined || row.stack === null ? undefined : record(row.stack);
+    const normalizedDecision = normalizePullRequestReviewDecision(row.reviewDecision);
     const parsed: PullRequestRow = {
       provider: text(row.provider),
       host: typeof row.host === 'string' ? row.host : '',
@@ -1535,7 +2031,7 @@ export function pullRequestRows(value: Object): { rows: PullRequestRow[]; errors
       additions: typeof row.additions === 'number' ? row.additions : 0,
       deletions: typeof row.deletions === 'number' ? row.deletions : 0,
       updatedAt: typeof row.updatedAt === 'string' ? row.updatedAt : '',
-      reviewDecision: typeof row.reviewDecision === 'string' ? row.reviewDecision : '',
+      reviewDecision: typeof normalizedDecision === 'string' ? normalizedDecision : '',
       checksState: typeof row.checksState === 'string' ? row.checksState : '',
       labels: compactArray(row.labels, (label: Object) => text(record(label).name)),
       stackPosition: stack === undefined ? 0 : Number(stack.position),
@@ -1550,6 +2046,15 @@ export function pullRequestRows(value: Object): { rows: PullRequestRow[]; errors
         parsed.stackBase = stack.base.trim();
       }
     }
+    const rowMergeQueue = parsePullRequestMergeQueue(row.mergeQueue);
+    if (rowMergeQueue !== undefined) parsed.mergeQueue = rowMergeQueue;
+    if (isPullRequestStackDismissed(row)) parsed.stackDismissed = true;
+    const rowPushedAt = optionalIsoString(row.pushedAt);
+    if (rowPushedAt) parsed.pushedAt = rowPushedAt;
+    const rowStoppedAt = optionalIsoString(row.stoppedAt);
+    if (rowStoppedAt) parsed.stoppedAt = rowStoppedAt;
+    if (typeof row.viewer === 'string' && row.viewer.trim()) parsed.viewer = row.viewer.trim();
+    if (typeof row.visibility === 'string' && row.visibility.trim()) parsed.visibility = row.visibility.trim();
     return parsed;
   });
   const errors = compactArray(result.errors, (error: Object) => text(record(error).message));
@@ -1688,6 +2193,33 @@ export interface PullRequestDetailStackView {
   size?: number;
   position?: number;
   base?: string;
+  dismissed?: boolean;
+  state?: string;
+}
+
+export interface PullRequestViewerPermissionsView {
+  actions: string[];
+  comment: boolean;
+  resolve: boolean;
+  verdicts: string[];
+  requestReviewers: boolean;
+  stackRebase?: boolean;
+  labels?: boolean;
+  editChangeRequest?: boolean;
+  maintainerEdits?: boolean;
+  approvalAdvisory?: boolean;
+  approvalAdvisoryNote?: string;
+}
+
+export interface PullRequestDetailCheckView {
+  name: string;
+  state: string;
+  url: string;
+  description: string;
+  required?: boolean;
+  placeholder?: boolean;
+  pushedAt?: string;
+  stoppedAt?: string;
 }
 
 export interface PullRequestDetailView {
@@ -1711,7 +2243,7 @@ export interface PullRequestDetailView {
   reviewVerdicts: string[];
   inlineComment: boolean;
   checksState: string;
-  checks: Array<{ name: string; state: string; url: string; description: string }>;
+  checks: PullRequestDetailCheckView[];
   reviewers: string[];
   labels: string[];
   viewer: string;
@@ -1719,6 +2251,12 @@ export interface PullRequestDetailView {
   autoMergeEnabled?: boolean;
   autoMergeMethod?: string;
   autoMergePlan?: PullRequestAutoMergePlanView;
+  mergeQueue?: PullRequestMergeQueue;
+  mergeQueueRemoval?: PullRequestMergeQueueRemoval;
+  reviewDecision?: string | null;
+  approvalAdvisory?: boolean;
+  approvalAdvisoryNote?: string;
+  viewerPermissions?: PullRequestViewerPermissionsView;
   viewedFilesSupported?: boolean;
   stacks?: boolean;
   stackActions?: boolean;
@@ -1727,9 +2265,34 @@ export interface PullRequestDetailView {
   stackSize?: number;
   stackPosition?: number;
   stackBase?: string;
+  stackDismissed?: boolean;
+  stackDismissedAt?: string;
   stack?: PullRequestDetailStackView;
   capabilities?: PullRequestCapabilitiesView;
+  createdAt?: string;
+  updatedAt?: string;
+  mergedAt?: string | null;
+  closedAt?: string | null;
+  pushedAt?: string;
+  stoppedAt?: string;
+  visibility?: string;
+  workflowApprovalsRequired?: number;
   activity: PullRequestActivityView;
+}
+
+export function pullRequestApprovalAdvisoryNotice(detail: PullRequestDetailView | undefined): string {
+  if (!detail) return '';
+  if (detail.approvalAdvisoryNote && detail.approvalAdvisoryNote.trim()) {
+    return detail.approvalAdvisoryNote.trim();
+  }
+  if (detail.viewerPermissions && detail.viewerPermissions.approvalAdvisoryNote &&
+    detail.viewerPermissions.approvalAdvisoryNote.trim()) {
+    return detail.viewerPermissions.approvalAdvisoryNote.trim();
+  }
+  if (detail.approvalAdvisory === true || detail.viewerPermissions?.approvalAdvisory === true) {
+    return '你的批准仅作参考，不会计入仓库要求的必需评审数。';
+  }
+  return '';
 }
 
 export interface PullRequestCheckView {
@@ -1737,28 +2300,51 @@ export interface PullRequestCheckView {
   status: string;
   url: string;
   description: string;
+  required?: boolean;
+  placeholder?: boolean;
+  pushedAt?: string;
+  stoppedAt?: string;
 }
 
 export interface PullRequestChecksView {
   state: string;
   checks: PullRequestCheckView[];
+  workflowApprovalsRequired?: number;
+  pushedAt?: string;
+  stoppedAt?: string;
 }
 
 export function pullRequestChecks(value: Object | null | undefined): PullRequestChecksView | undefined {
   if (value === undefined || value === null) return undefined;
   const row = record(value);
-  return {
+  const parsed: PullRequestChecksView = {
     state: typeof row.state === 'string' ? row.state : '',
     checks: compactArray(row.checks, (check: Object): PullRequestCheckView => {
       const item = record(check);
-      return {
+      const out: PullRequestCheckView = {
         name: typeof item.name === 'string' ? item.name : 'Check',
         status: typeof item.status === 'string' ? item.status : 'unknown',
         url: typeof item.url === 'string' ? item.url : '',
         description: typeof item.description === 'string' ? item.description : ''
       };
+      if (item.required === true) out.required = true;
+      if (item.placeholder === true) out.placeholder = true;
+      const itemPushedAt = optionalIsoString(item.pushedAt);
+      if (itemPushedAt) out.pushedAt = itemPushedAt;
+      const itemStoppedAt = optionalIsoString(item.stoppedAt);
+      if (itemStoppedAt) out.stoppedAt = itemStoppedAt;
+      return out;
     })
   };
+  if (typeof row.workflowApprovalsRequired === 'number' && Number.isSafeInteger(row.workflowApprovalsRequired) &&
+    row.workflowApprovalsRequired >= 0) {
+    parsed.workflowApprovalsRequired = row.workflowApprovalsRequired;
+  }
+  const pushedAt = optionalIsoString(row.pushedAt);
+  if (pushedAt) parsed.pushedAt = pushedAt;
+  const stoppedAt = optionalIsoString(row.stoppedAt);
+  if (stoppedAt) parsed.stoppedAt = stoppedAt;
+  return parsed;
 }
 
 export interface ReviewGuideFile {
@@ -1846,13 +2432,50 @@ export function pullRequestDetail(value: Object): PullRequestDetailView {
   const caps = row.capabilities === undefined ? {} : record(row.capabilities);
   const permissions = row.viewerPermissions === undefined ? {} : record(row.viewerPermissions);
   const review = caps.review === undefined || caps.review === null ? {} : record(caps.review);
-  const checks = compactArray(row.checks, (check: Object) => {
+  const checks = compactArray(row.checks, (check: Object): PullRequestDetailCheckView => {
     const item = record(check);
-    return { name: typeof item.name === 'string' ? item.name : (typeof item.title === 'string' ? item.title : 'Check'),
+    const out: PullRequestDetailCheckView = {
+      name: typeof item.name === 'string' ? item.name : (typeof item.title === 'string' ? item.title : 'Check'),
       state: typeof item.state === 'string' ? item.state :
         (typeof item.status === 'string' ? item.status : String(item.conclusion || 'unknown')),
-      url: typeof item.url === 'string' ? item.url : '', description: typeof item.description === 'string' ? item.description : '' };
+      url: typeof item.url === 'string' ? item.url : '',
+      description: typeof item.description === 'string' ? item.description : ''
+    };
+    if (item.required === true) out.required = true;
+    if (item.placeholder === true) out.placeholder = true;
+    const itemPushedAt = optionalIsoString(item.pushedAt);
+    if (itemPushedAt) out.pushedAt = itemPushedAt;
+    const itemStoppedAt = optionalIsoString(item.stoppedAt);
+    if (itemStoppedAt) out.stoppedAt = itemStoppedAt;
+    return out;
   });
+  const permissionVerdicts = compactArray(permissions.verdicts, (verdict: Object) => text(verdict));
+  const reviewVerdicts = review.verdicts !== undefined
+    ? compactArray(review.verdicts, (verdict: Object) => text(verdict))
+    : permissionVerdicts;
+  const actions = compactArray(permissions.actions, (action: Object) => text(action));
+  const viewerPerms: PullRequestViewerPermissionsView = {
+    actions,
+    comment: permissions.comment === true,
+    resolve: permissions.resolve === true,
+    verdicts: permissionVerdicts,
+    requestReviewers: permissions.requestReviewers === true
+  };
+  if (typeof permissions.stackRebase === 'boolean') viewerPerms.stackRebase = permissions.stackRebase;
+  if (typeof permissions.labels === 'boolean') viewerPerms.labels = permissions.labels;
+  if (typeof permissions.editChangeRequest === 'boolean') viewerPerms.editChangeRequest = permissions.editChangeRequest;
+  if (typeof permissions.maintainerEdits === 'boolean') viewerPerms.maintainerEdits = permissions.maintainerEdits;
+  let approvalAdvisory: boolean | undefined = undefined;
+  let approvalAdvisoryNote: string | undefined = undefined;
+  if (typeof permissions.approvalAdvisory === 'boolean') {
+    approvalAdvisory = permissions.approvalAdvisory;
+    viewerPerms.approvalAdvisory = permissions.approvalAdvisory;
+  } else if (typeof permissions.approvalAdvisory === 'string' && permissions.approvalAdvisory.trim()) {
+    approvalAdvisory = true;
+    approvalAdvisoryNote = permissions.approvalAdvisory.trim();
+    viewerPerms.approvalAdvisory = true;
+    viewerPerms.approvalAdvisoryNote = approvalAdvisoryNote;
+  }
   const detail: PullRequestDetailView = {
     number: Number(row.number), title: text(row.title), body: typeof row.body === 'string' ? row.body : '',
     url: text(row.url), state: text(row.state), draft: row.isDraft === true,
@@ -1861,9 +2484,9 @@ export function pullRequestDetail(value: Object): PullRequestDetailView {
     additions: Number(row.additions), deletions: Number(row.deletions), changedFiles: Number(row.changedFiles),
     mergeable: typeof row.mergeability === 'string' ? row.mergeability : String(row.mergeability || 'unknown'),
     mergeMethods: compactArray(caps.mergeMethods, (method: Object) => text(method)),
-    actions: compactArray(permissions.actions, (action: Object) => text(action)),
+    actions,
     comment: permissions.comment === true,
-    reviewVerdicts: compactArray(review.verdicts, (verdict: Object) => text(verdict)),
+    reviewVerdicts,
     inlineComment: review.inlineComment === true,
     checksState: typeof row.checksState === 'string' ? row.checksState : '',
     checks,
@@ -1884,6 +2507,42 @@ export function pullRequestDetail(value: Object): PullRequestDetailView {
     },
     activity: pullRequestActivity(row)
   };
+  if (row.viewerPermissions !== undefined && row.viewerPermissions !== null) {
+    detail.viewerPermissions = viewerPerms;
+  }
+  if (approvalAdvisory !== undefined) detail.approvalAdvisory = approvalAdvisory;
+  if (approvalAdvisoryNote !== undefined) detail.approvalAdvisoryNote = approvalAdvisoryNote;
+  const reviewDecision = normalizePullRequestReviewDecision(row.reviewDecision);
+  if (reviewDecision !== undefined) detail.reviewDecision = reviewDecision;
+  const mergeQueue = parsePullRequestMergeQueue(row.mergeQueue);
+  if (mergeQueue !== undefined) detail.mergeQueue = mergeQueue;
+  const mergeQueueRemoval = parsePullRequestMergeQueueRemoval(row.mergeQueueRemoval);
+  if (mergeQueueRemoval !== undefined) detail.mergeQueueRemoval = mergeQueueRemoval;
+  if (typeof row.workflowApprovalsRequired === 'number' && Number.isSafeInteger(row.workflowApprovalsRequired) &&
+    row.workflowApprovalsRequired >= 0) {
+    detail.workflowApprovalsRequired = row.workflowApprovalsRequired;
+  }
+  if (typeof row.visibility === 'string' && row.visibility.trim()) detail.visibility = row.visibility.trim();
+  const createdAt = optionalIsoString(row.createdAt);
+  if (createdAt) detail.createdAt = createdAt;
+  const updatedAt = optionalIsoString(row.updatedAt);
+  if (updatedAt) detail.updatedAt = updatedAt;
+  if (row.mergedAt === null) detail.mergedAt = null;
+  else {
+    const mergedAt = optionalIsoString(row.mergedAt);
+    if (mergedAt) detail.mergedAt = mergedAt;
+  }
+  if (row.closedAt === null) detail.closedAt = null;
+  else {
+    const closedAt = optionalIsoString(row.closedAt);
+    if (closedAt) detail.closedAt = closedAt;
+  }
+  const watchObj = row.watch !== undefined && row.watch !== null && typeof row.watch === 'object' && !Array.isArray(row.watch)
+    ? record(row.watch) : undefined;
+  const pushedAt = optionalIsoString(row.pushedAt);
+  if (pushedAt) detail.pushedAt = pushedAt;
+  const stoppedAt = optionalIsoString(row.stoppedAt) || (watchObj ? optionalIsoString(watchObj.stoppedAt) : '');
+  if (stoppedAt) detail.stoppedAt = stoppedAt;
   const stackObj = row.stack !== undefined && row.stack !== null && typeof row.stack === 'object' && !Array.isArray(row.stack)
     ? record(row.stack) : undefined;
   const rawStackNumber = stackObj !== undefined
@@ -1903,6 +2562,11 @@ export function pullRequestDetail(value: Object): PullRequestDetailView {
   const rawStackBase = stackObj !== undefined ? stackObj.base : row.stackBase;
   if (typeof rawStackBase === 'string' && rawStackBase.trim().length > 0) {
     detail.stackBase = rawStackBase.trim();
+  }
+  if (isPullRequestStackDismissed(row)) {
+    detail.stackDismissed = true;
+    const dismissedAt = optionalIsoString(row.stackDismissedAt) || (stackObj ? optionalIsoString(stackObj.dismissedAt) : '');
+    if (dismissedAt) detail.stackDismissedAt = dismissedAt;
   }
   const rawPlan = row.autoMergePlan !== undefined && row.autoMergePlan !== null &&
     typeof row.autoMergePlan === 'object' && !Array.isArray(row.autoMergePlan)
@@ -1930,12 +2594,22 @@ export interface PullRequestCommentView {
   author: string;
   body: string;
   createdAt: string;
+  kind?: string;
+  editedAt?: string;
+  path?: string;
+  reviewState?: string;
+  reactions?: PullRequestReactionView[];
+  canEdit?: boolean;
 }
 
 export interface PullRequestThreadCommentView {
   id: string;
   author: string;
   body: string;
+  createdAt?: string;
+  editedAt?: string;
+  reactions?: PullRequestReactionView[];
+  canEdit?: boolean;
 }
 
 export interface PullRequestThreadView {
@@ -1948,36 +2622,77 @@ export interface PullRequestThreadView {
 export interface PullRequestCommitView {
   sha: string;
   subject: string;
+  committedDate?: string;
+  pushedAt?: string;
 }
 
 export interface PullRequestActivityView {
   comments: PullRequestCommentView[];
   threads: PullRequestThreadView[];
   commits: PullRequestCommitView[];
+  reactions?: PullRequestReactionView[];
+  pushedAt?: string;
+  stoppedAt?: string;
 }
 
 export function pullRequestActivity(value: Object): PullRequestActivityView {
   const row = record(value);
-  return {
+  const out: PullRequestActivityView = {
     comments: compactArray(row.comments, (comment: Object): PullRequestCommentView => {
       const item = record(comment);
-      return { id: stringOr(item.id), author: actor(item.author), body: stringOr(item.body),
-        createdAt: typeof item.createdAt === 'string' ? item.createdAt : '' };
+      const parsed: PullRequestCommentView = {
+        id: stringOr(item.id), author: actor(item.author), body: stringOr(item.body),
+        createdAt: typeof item.createdAt === 'string' ? item.createdAt : ''
+      };
+      if (typeof item.kind === 'string' && item.kind.trim()) parsed.kind = item.kind.trim();
+      const editedAt = optionalIsoString(item.editedAt);
+      if (editedAt) parsed.editedAt = editedAt;
+      if (typeof item.path === 'string' && item.path.trim()) parsed.path = item.path.trim();
+      if (typeof item.reviewState === 'string' && item.reviewState.trim()) parsed.reviewState = item.reviewState.trim();
+      const reactions = parsePullRequestReactions(item.reactions);
+      if (reactions !== undefined && reactions.length > 0) parsed.reactions = reactions;
+      if (typeof item.canEdit === 'boolean') parsed.canEdit = item.canEdit;
+      return parsed;
     }),
     threads: compactArray(row.reviewThreads, (thread: Object): PullRequestThreadView => {
       const item = record(thread);
       return { id: stringOr(item.id), path: typeof item.path === 'string' ? item.path : '',
-        resolved: item.resolved === true,
+        resolved: item.resolved === true || item.isResolved === true,
         comments: compactArray(item.comments, (comment: Object): PullRequestThreadCommentView => {
           const entry = record(comment);
-          return { id: stringOr(entry.id), author: actor(entry.author), body: stringOr(entry.body) };
+          const parsedComment: PullRequestThreadCommentView = {
+            id: stringOr(entry.id), author: actor(entry.author), body: stringOr(entry.body)
+          };
+          const createdAt = optionalIsoString(entry.createdAt);
+          if (createdAt) parsedComment.createdAt = createdAt;
+          const editedAt = optionalIsoString(entry.editedAt);
+          if (editedAt) parsedComment.editedAt = editedAt;
+          const reactions = parsePullRequestReactions(entry.reactions);
+          if (reactions !== undefined && reactions.length > 0) parsedComment.reactions = reactions;
+          if (typeof entry.canEdit === 'boolean') parsedComment.canEdit = entry.canEdit;
+          return parsedComment;
         }) };
     }),
     commits: compactArray(row.commits, (commit: Object): PullRequestCommitView => {
       const item = record(commit);
-      return { sha: stringOr(item.sha), subject: typeof item.subject === 'string' ? item.subject : stringOr(item.message) };
+      const sha = stringOr(item.sha) || stringOr(item.oid);
+      const subject = typeof item.subject === 'string' ? item.subject :
+        (typeof item.messageHeadline === 'string' ? item.messageHeadline : stringOr(item.message));
+      const parsedCommit: PullRequestCommitView = { sha, subject };
+      const committedDate = optionalIsoString(item.committedDate);
+      if (committedDate) parsedCommit.committedDate = committedDate;
+      const commitPushedAt = optionalIsoString(item.pushedAt);
+      if (commitPushedAt) parsedCommit.pushedAt = commitPushedAt;
+      return parsedCommit;
     })
   };
+  const topReactions = parsePullRequestReactions(row.reactions);
+  if (topReactions !== undefined && topReactions.length > 0) out.reactions = topReactions;
+  const pushedAt = optionalIsoString(row.pushedAt);
+  if (pushedAt) out.pushedAt = pushedAt;
+  const stoppedAt = optionalIsoString(row.stoppedAt);
+  if (stoppedAt) out.stoppedAt = stoppedAt;
+  return out;
 }
 
 export function pullRequestPatch(value: Object): { patch: string; truncated: boolean; nextCursor: string } {
@@ -2303,7 +3018,7 @@ export function canEnableStackAutoMerge(
   stackFresh: boolean
 ): boolean {
   if (!detail) return false;
-  if (detail.autoMergeEnabled === true) return false;
+  if (prHasAutoMergeOrQueue(detail)) return false;
   if (detail.draft === true) return false;
   if (detail.state && detail.state !== 'open') return false;
   const supportsActions = detail.stackActions === true || detail.capabilities?.stackActions === true;
@@ -2698,6 +3413,18 @@ export interface LinkedPullRequestView {
   watching: boolean;
   stackPosition: number;
   stackSize: number;
+  stackDismissed?: boolean;
+  pushedAt?: string;
+  stoppedAt?: string;
+  mergeQueue?: PullRequestMergeQueue;
+  reviewDecision?: string | null;
+  autoMergeEnabled?: boolean;
+}
+
+export function visibleLinkedPullRequests(links: LinkedPullRequestView[]): LinkedPullRequestView[] {
+  return links.filter((link: LinkedPullRequestView) =>
+    link.stackDismissed !== true && link.source !== 'stack-dismissed'
+  );
 }
 
 export function linkedPullRequests(value: Object): LinkedPullRequestView[] {
@@ -2710,18 +3437,35 @@ export function linkedPullRequests(value: Object): LinkedPullRequestView[] {
     const stack = row.stack === undefined || row.stack === null ? undefined : record(row.stack);
     const layers = stack === undefined ? [] : compactObjects(stack.layers);
     const layer = layers.find((item: Record<string, Object>) => item.number === row.number);
-    return {
+    const source = text(row.source);
+    const view: LinkedPullRequestView = {
       host: text(row.host), repository: text(row.repository), number: Number(row.number),
-      url: text(row.url), source: text(row.source),
+      url: text(row.url), source,
       state: snapshot ? text(snapshot.state) : '',
       title: snapshot ? text(snapshot.title) : '',
       headBranch: snapshot ? text(snapshot.headBranch) : '',
       baseBranch: snapshot ? text(snapshot.baseBranch) : '',
       draft: snapshot !== undefined && snapshot.isDraft === true,
-      watching: watch !== undefined,
+      watching: watch !== undefined && !optionalIsoString(watch.stoppedAt),
       stackPosition: layer && typeof layer.position === 'number' ? layer.position : 0,
       stackSize: layers.length
     };
+    if (source === 'stack-dismissed' || isPullRequestStackDismissed(row)) {
+      view.stackDismissed = true;
+      view.watching = false;
+    }
+    const pushedAt = optionalIsoString(row.pushedAt) || (snapshot ? optionalIsoString(snapshot.pushedAt) : '');
+    if (pushedAt) view.pushedAt = pushedAt;
+    const stoppedAt = optionalIsoString(row.stoppedAt) || (watch ? optionalIsoString(watch.stoppedAt) : '');
+    if (stoppedAt) view.stoppedAt = stoppedAt;
+    const mq = parsePullRequestMergeQueue(snapshot ? snapshot.mergeQueue : row.mergeQueue);
+    if (mq !== undefined) view.mergeQueue = mq;
+    const decision = normalizePullRequestReviewDecision(snapshot ? snapshot.reviewDecision : row.reviewDecision);
+    if (decision !== undefined) view.reviewDecision = decision;
+    if (snapshot && typeof snapshot.autoMergeEnabled === 'boolean') {
+      view.autoMergeEnabled = snapshot.autoMergeEnabled;
+    }
+    return view;
   });
 }
 

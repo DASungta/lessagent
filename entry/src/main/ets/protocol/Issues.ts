@@ -1,8 +1,10 @@
-// Issue tracking protocol subset aligned with upstream packages/contracts/src/issue.ts (1cb7c46eac).
+// Issue tracking protocol subset aligned with upstream packages/contracts/src/issue.ts (73cfeaa6d59).
 import { compactArray, optionalRecord, record, RpcFailure } from './Wire';
 
 export const ISSUE_TRACKER_KIND_MAX: number = 64;
 export const ISSUE_TRACKER_ACCOUNT_ID_MAX: number = 64;
+export const ISSUE_SUMMARY_BATCH_LIMIT: number = 64;
+export const ISSUE_SUMMARY_KEY_MAX: number = 128;
 export const ISSUE_LIST_MAX_EXCLUDED_PROJECTS: number = 1000;
 export const ISSUE_LIST_MAX_LIMIT: number = 200;
 export const ISSUE_LIST_DEFAULT_LIMIT: number = 50;
@@ -55,6 +57,29 @@ export interface IssueRef {
   host?: string;
   scope: string;
   key: string;
+}
+
+export type IssueSummaryRef = IssueRef;
+
+export interface IssueSummaryEntry extends IssueSummary {
+  projectId?: string;
+  projectTitle?: string;
+  localId?: string;
+  environmentId?: string;
+  environmentLabel?: string;
+}
+
+export interface IssueSummaryError {
+  key: string;
+  message: string;
+  reason?: string;
+}
+
+export interface IssueSummariesResult {
+  summaries: IssueSummaryEntry[];
+  byKey: Record<string, IssueSummaryEntry>;
+  missing: string[];
+  errors: IssueSummaryError[];
 }
 
 export interface IssueScopeRef {
@@ -492,14 +517,18 @@ export function requireOpaqueValue(value: string, label: string, maxLen: number)
   return value;
 }
 
+export function isValidIssueTrackerKind(value: string): boolean {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= ISSUE_TRACKER_KIND_MAX &&
+    !CONTROL_CHAR_PATTERN.test(value) &&
+    ISSUE_TRACKER_KIND_PATTERN.test(value)
+  );
+}
+
 export function requireTrackerKind(value: string): string {
-  if (
-    typeof value !== 'string' ||
-    value.length === 0 ||
-    value.length > ISSUE_TRACKER_KIND_MAX ||
-    CONTROL_CHAR_PATTERN.test(value) ||
-    !ISSUE_TRACKER_KIND_PATTERN.test(value)
-  ) {
+  if (!isValidIssueTrackerKind(value)) {
     throw new Error('Issue Tracker 类型无效');
   }
   return value;
@@ -894,6 +923,200 @@ function parseIssueListProjectError(raw: Object): IssueListProjectError {
     projectTitle: nonEmptyVerbatim(row.projectTitle) ?? projectId,
     message
   };
+}
+
+export function parseIssueSummary(raw: Object): IssueSummaryEntry {
+  const row = record(raw);
+  const tracker = nonEmptyVerbatim(row.tracker);
+  const scope = nonEmptyVerbatim(row.scope);
+  const key = nonEmptyVerbatim(row.key);
+  const title = nonEmptyVerbatim(row.title);
+  if (tracker === null || scope === null || key === null || title === null) {
+    throw new Error('无效 Issue 摘要条目');
+  }
+  const createdAt = typeof row.createdAt === 'string' ? row.createdAt : '';
+  const updatedAt = typeof row.updatedAt === 'string' && row.updatedAt.length > 0 ? row.updatedAt : createdAt;
+  const entry: IssueSummaryEntry = {
+    tracker,
+    host: typeof row.host === 'string' ? row.host : '',
+    scope,
+    key,
+    displayKey: nonEmptyVerbatim(row.displayKey) ?? key,
+    title,
+    url: typeof row.url === 'string' ? row.url : '',
+    author: parseIssueActor(row.author),
+    state: parseIssueState(row.state),
+    createdAt,
+    updatedAt,
+    closedAt: nonEmptyVerbatim(row.closedAt),
+    assignees: compactArray(row.assignees, parseIssueActorStrict),
+    labels: compactArray(row.labels, parseIssueLabel),
+    commentCount: nonNegativeInt(row.commentCount, 0)
+  };
+  const projectId = nonEmptyVerbatim(row.projectId);
+  if (projectId !== null) entry.projectId = projectId;
+  const projectTitle = nonEmptyVerbatim(row.projectTitle);
+  if (projectTitle !== null) entry.projectTitle = projectTitle;
+  if (typeof row.localId === 'string' && row.localId.length > 0) entry.localId = row.localId;
+  if (typeof row.environmentId === 'string' && row.environmentId.length > 0) entry.environmentId = row.environmentId;
+  if (typeof row.environmentLabel === 'string' && row.environmentLabel.length > 0) {
+    entry.environmentLabel = row.environmentLabel;
+  }
+  return entry;
+}
+
+function parseIssueSummaryErrorEntry(raw: Object, fallbackKey?: string): IssueSummaryError | null {
+  const row = optionalRecord(raw);
+  if (row === undefined) {
+    if (typeof raw === 'string' && raw.trim().length > 0 && fallbackKey !== undefined && fallbackKey.trim().length > 0) {
+      return { key: fallbackKey.trim(), message: raw.trim() };
+    }
+    return null;
+  }
+  const key = nonEmptyVerbatim(row.key) ?? (fallbackKey !== undefined && fallbackKey.trim().length > 0 ? fallbackKey.trim() : null);
+  const message = nonEmptyVerbatim(row.message) ?? nonEmptyVerbatim(row.error) ?? nonEmptyVerbatim(row.detail);
+  if (key === null || message === null) return null;
+  const err: IssueSummaryError = { key: key.trim(), message: message.trim() };
+  const reason = nonEmptyVerbatim(row.reason);
+  if (reason !== null) err.reason = reason.trim();
+  return err;
+}
+
+export function parseIssueSummariesResult(
+  raw: Object | undefined,
+  requestedKeys?: string[]
+): IssueSummariesResult {
+  const summaries: IssueSummaryEntry[] = [];
+  const byKey: Record<string, IssueSummaryEntry> = {};
+  const missing: string[] = [];
+  const errors: IssueSummaryError[] = [];
+  const seenSummaryCanon: Set<string> = new Set();
+  const seenMissingCanon: Set<string> = new Set();
+  const seenErrorCanon: Set<string> = new Set();
+
+  const addSummary = (entry: IssueSummaryEntry): void => {
+    const canon = canonicalIssueKey(entry.key);
+    if (seenSummaryCanon.has(canon)) return;
+    seenSummaryCanon.add(canon);
+    summaries.push(entry);
+    byKey[entry.key] = entry;
+  };
+
+  const addMissing = (rawKey: string): void => {
+    const trimmed = rawKey.trim();
+    if (trimmed.length === 0) return;
+    const canon = canonicalIssueKey(trimmed);
+    if (seenSummaryCanon.has(canon) || seenMissingCanon.has(canon) || seenErrorCanon.has(canon)) return;
+    seenMissingCanon.add(canon);
+    missing.push(trimmed);
+  };
+
+  const addError = (err: IssueSummaryError): void => {
+    const canon = canonicalIssueKey(err.key);
+    if (seenErrorCanon.has(canon)) return;
+    seenErrorCanon.add(canon);
+    errors.push(err);
+  };
+
+  const consumeArray = (rawList: Object | undefined): void => {
+    const parsed = compactArray(rawList, parseIssueSummary);
+    for (let i = 0; i < parsed.length; i += 1) {
+      addSummary(parsed[i]);
+    }
+  };
+
+  const consumeRecordMap = (mapRow: Record<string, Object>): void => {
+    const keys = Object.keys(mapRow);
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      const val = mapRow[k];
+      if (val === null) {
+        addMissing(k);
+        continue;
+      }
+      const valRow = optionalRecord(val);
+      if (valRow === undefined) continue;
+      if (
+        nonEmptyVerbatim(valRow.tracker) === null &&
+        nonEmptyVerbatim(valRow.title) === null &&
+        (nonEmptyVerbatim(valRow.error) !== null || nonEmptyVerbatim(valRow.message) !== null)
+      ) {
+        const err = parseIssueSummaryErrorEntry(valRow, k);
+        if (err !== null) addError(err);
+        continue;
+      }
+      try {
+        addSummary(parseIssueSummary(valRow));
+      } catch (_) {
+        // Ignore malformed map entry while preserving valid sibling entries.
+      }
+    }
+  };
+
+  if (Array.isArray(raw)) {
+    consumeArray(raw);
+  } else {
+    const row = optionalRecord(raw);
+    if (row !== undefined) {
+      const hasEnvelope =
+        Object.prototype.hasOwnProperty.call(row, 'summaries') ||
+        Object.prototype.hasOwnProperty.call(row, 'entries') ||
+        Object.prototype.hasOwnProperty.call(row, 'items') ||
+        Object.prototype.hasOwnProperty.call(row, 'missing') ||
+        Object.prototype.hasOwnProperty.call(row, 'errors');
+      if (hasEnvelope) {
+        if (Array.isArray(row.summaries)) {
+          consumeArray(row.summaries);
+        } else {
+          const summaryMap = optionalRecord(row.summaries);
+          if (summaryMap !== undefined) {
+            consumeRecordMap(summaryMap);
+          }
+        }
+        if (Array.isArray(row.entries)) {
+          consumeArray(row.entries);
+        }
+        if (Array.isArray(row.items)) {
+          consumeArray(row.items);
+        }
+        if (Array.isArray(row.errors)) {
+          const rawErrors = row.errors as Object[];
+          for (let i = 0; i < rawErrors.length; i += 1) {
+            const parsedErr = parseIssueSummaryErrorEntry(rawErrors[i]);
+            if (parsedErr !== null) addError(parsedErr);
+          }
+        } else {
+          const errMap = optionalRecord(row.errors);
+          if (errMap !== undefined) {
+            const errKeys = Object.keys(errMap);
+            for (let i = 0; i < errKeys.length; i += 1) {
+              const parsedErr = parseIssueSummaryErrorEntry(errMap[errKeys[i]], errKeys[i]);
+              if (parsedErr !== null) addError(parsedErr);
+            }
+          }
+        }
+        if (Array.isArray(row.missing)) {
+          const rawMissing = row.missing as Object[];
+          for (let i = 0; i < rawMissing.length; i += 1) {
+            const item = rawMissing[i];
+            if (typeof item === 'string') addMissing(item);
+          }
+        }
+      } else {
+        consumeRecordMap(row);
+      }
+    }
+  }
+
+  if (requestedKeys !== undefined) {
+    for (let i = 0; i < requestedKeys.length; i += 1) {
+      if (typeof requestedKeys[i] === 'string') {
+        addMissing(requestedKeys[i]);
+      }
+    }
+  }
+
+  return { summaries, byKey, missing, errors };
 }
 
 function parseIssueListEntry(raw: Object): IssueListEntry {
@@ -1546,6 +1769,125 @@ export function issueListPayload(input: IssueListRequest): Record<string, Object
     payload.sort = input.sort;
   }
   return payload;
+}
+
+function summaryScopeGroupKey(ref: IssueScopeRef): string {
+  const hostNorm = ref.host !== undefined ? ref.host.trim().toLowerCase() : '';
+  return (
+    ref.projectId + '\u0000' +
+    ref.tracker.trim().toLowerCase() + '\u0000' +
+    hostNorm + '\u0000' +
+    ref.scope.trim().toLowerCase()
+  );
+}
+
+function requireSummaryKey(raw: string): string {
+  if (typeof raw !== 'string' || CONTROL_CHAR_PATTERN.test(raw)) {
+    throw new Error('Issue 摘要标识包含无效字符');
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > ISSUE_SUMMARY_KEY_MAX) {
+    throw new Error('Issue 摘要标识无效或过长');
+  }
+  return trimmed;
+}
+
+export function chunkIssueSummaryRefs(
+  refs: IssueSummaryRef[],
+  limit: number = ISSUE_SUMMARY_BATCH_LIMIT
+): IssueSummaryRef[][] {
+  if (!Array.isArray(refs) || refs.length === 0) return [];
+  if (typeof limit !== 'number' || !Number.isFinite(limit) || limit < 1) {
+    throw new Error('Issue 摘要分批上限必须为正整数');
+  }
+  const batchLimit = Math.min(Math.floor(limit), ISSUE_SUMMARY_BATCH_LIMIT);
+  const scopeOrder: string[] = [];
+  const buckets: Map<string, IssueSummaryRef[]> = new Map();
+  const seenKeysByScope: Map<string, Set<string>> = new Map();
+
+  for (let i = 0; i < refs.length; i += 1) {
+    const ref = refs[i];
+    if (
+      ref === undefined ||
+      ref === null ||
+      typeof ref.projectId !== 'string' || ref.projectId.trim().length === 0 ||
+      typeof ref.tracker !== 'string' || ref.tracker.trim().length === 0 ||
+      typeof ref.scope !== 'string' || ref.scope.trim().length === 0 ||
+      typeof ref.key !== 'string' || ref.key.trim().length === 0
+    ) {
+      continue;
+    }
+    const groupKey = summaryScopeGroupKey(ref);
+    let bucket = buckets.get(groupKey);
+    let seen = seenKeysByScope.get(groupKey);
+    if (bucket === undefined || seen === undefined) {
+      bucket = [];
+      seen = new Set<string>();
+      scopeOrder.push(groupKey);
+      buckets.set(groupKey, bucket);
+      seenKeysByScope.set(groupKey, seen);
+    }
+    const canonKey = canonicalIssueKey(ref.key);
+    if (seen.has(canonKey)) continue;
+    seen.add(canonKey);
+    bucket.push(ref);
+  }
+
+  const result: IssueSummaryRef[][] = [];
+  for (let i = 0; i < scopeOrder.length; i += 1) {
+    const bucket = buckets.get(scopeOrder[i]);
+    if (bucket === undefined) continue;
+    for (let offset = 0; offset < bucket.length; offset += batchLimit) {
+      result.push(bucket.slice(offset, offset + batchLimit));
+    }
+  }
+  return result;
+}
+
+export function issueSummariesPayload(scopeRef: IssueScopeRef, keys: string[]): Record<string, Object> {
+  if (!Array.isArray(keys) || keys.length === 0) {
+    throw new Error('批量摘要至少需要一个 Issue 标识');
+  }
+  const payload = issueScopeRefPayload(scopeRef);
+  const cleanKeys: string[] = [];
+  const seen: Set<string> = new Set();
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = requireSummaryKey(keys[i]);
+    const canon = canonicalIssueKey(key);
+    if (seen.has(canon)) continue;
+    seen.add(canon);
+    cleanKeys.push(key);
+  }
+  if (cleanKeys.length === 0 || cleanKeys.length > ISSUE_SUMMARY_BATCH_LIMIT) {
+    throw new Error('单次批量摘要最多支持 64 条 Issue');
+  }
+  payload.keys = cleanKeys;
+  return payload;
+}
+
+export function issueSummariesInput(refs: IssueSummaryRef[]): Record<string, Object> {
+  if (!Array.isArray(refs) || refs.length === 0) {
+    throw new Error('批量摘要至少需要一个 Issue 标识');
+  }
+  const first = refs[0];
+  const expectedScopeKey = summaryScopeGroupKey(first);
+  const keys: string[] = [];
+  for (let i = 0; i < refs.length; i += 1) {
+    const ref = refs[i];
+    if (summaryScopeGroupKey(ref) !== expectedScopeKey) {
+      throw new Error('单次批量摘要请求必须属于同一项目和范围');
+    }
+    keys.push(ref.key);
+  }
+  const scopeRef: IssueScopeRef = {
+    projectId: first.projectId,
+    tracker: first.tracker,
+    scope: first.scope
+  };
+  if (first.host !== undefined && first.host.length > 0) {
+    scopeRef.host = first.host;
+  }
+  return issueSummariesPayload(scopeRef, keys);
 }
 
 export function issueDetailPayload(ref: IssueRef, refresh?: boolean): Record<string, Object> {
@@ -2627,11 +2969,43 @@ export function issueAgentPrompt(task: IssueAgentTask, detail: IssueDetail): str
 }
 
 const GIT_HOST_ISSUE_TRACKERS: readonly string[] = [
-  'github', 'gitlab', 'azure-devops', 'forgejo', 'tanstack-source'
+  'github', 'gitlab', 'azure-devops', 'forgejo', 'gitea', 'gitcafe', 'tanstack-source'
 ];
+
+const KNOWN_ISSUE_TRACKER_LABELS: Record<string, string> = {
+  'github': 'GitHub',
+  'gitlab': 'GitLab',
+  'gitcafe': 'GitCafe',
+  'gitea': 'Gitea',
+  'forgejo': 'Forgejo',
+  'azure-devops': 'Azure DevOps',
+  'bitbucket': 'Bitbucket',
+  'linear': 'Linear',
+  'jira': 'Jira',
+  'tanstack-source': 'TanStack Source'
+};
 
 export function isGitHostIssueTracker(tracker: string): boolean {
   return typeof tracker === 'string' && GIT_HOST_ISSUE_TRACKERS.includes(tracker.trim().toLowerCase());
+}
+
+export function issueTrackerLabel(tracker: string): string {
+  if (typeof tracker !== 'string') return '';
+  const trimmed = tracker.trim();
+  if (trimmed.length === 0) return '';
+  const lower = trimmed.toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(KNOWN_ISSUE_TRACKER_LABELS, lower)) {
+    return KNOWN_ISSUE_TRACKER_LABELS[lower];
+  }
+  const parts = lower.split('-');
+  const words: string[] = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (part.length > 0) {
+      words.push(part.charAt(0).toUpperCase() + part.slice(1));
+    }
+  }
+  return words.length > 0 ? words.join(' ') : trimmed;
 }
 
 export function issueTrackerFlatAccounts(list: IssueTrackerConnectionList): IssueTrackerConnection[] {

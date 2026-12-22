@@ -13,7 +13,9 @@ import { providerCatalog, ProviderView, ProviderModelView } from '../protocol/Pr
 import { ScheduledTaskView, ScheduleDraft, readScheduledTasks, scheduledTaskInput, mutateScheduledTask,
   scheduledTaskModelReplacementNeedsConfirmation, readScheduledWorkspaceOptions, ScheduledWorkspaceOptions,
   ScheduledWorkspaceSelectionError, ScheduledWorkspaceStrategy,
-  scheduledTaskWorktreeBaseRef, reportedScheduledRunStatus } from '../protocol/ScheduledTasks';
+  scheduledTaskWorktreeBaseRef, reportedScheduledRunStatus,
+  ScheduledTaskSendMode, ScheduledTaskThreadMode, GateScriptEditState,
+  scheduledTaskThreadMode, scheduledTaskEffectiveSendMode } from '../protocol/ScheduledTasks';
 
 export function scheduleWeekdaySelection(current: string, day: number): string {
   const days = current ? current.split(',') : ['0', '1', '2', '3', '4', '5', '6'];
@@ -43,6 +45,10 @@ export struct ScheduledTasksPanel {
   @State unbindExistingThread: boolean = false;
   @State threadCandidates: ThreadView[] = [];
   @State draftThreadMode: string = 'new_thread';
+  @State draftSendMode: ScheduledTaskSendMode = 'queue';
+  @State gateScriptState: GateScriptEditState = 'unchanged';
+  @State gateScriptInput: string = '';
+  @State storedGateScript: string = '';
   @State targetConfirmation: string = '';
   @State workspaceType: string = 'root';
   @State workspaceBaseRef: string = '';
@@ -80,6 +86,7 @@ export struct ScheduledTasksPanel {
   private workspaceRefHint: string = '';
   private loadedOwner: T3Client | undefined = undefined;
   private loadedGeneration: number = -1;
+  private sendModeDirty: boolean = false;
 
   aboutToAppear(): void {
     this.alive = true;
@@ -153,7 +160,12 @@ export struct ScheduledTasksPanel {
     this.draftThreadId = '';
     this.unbindExistingThread = false;
     this.threadCandidates = [];
-    this.draftThreadMode = 'new_thread';
+    this.draftThreadMode = task ? this.resolveThreadMode(task.threadId, task.threadMode) : 'new_thread';
+    this.draftSendMode = task ? this.resolveEffectiveSendMode(task.threadId, task.threadMode, task.sendMode) : 'queue';
+    this.sendModeDirty = false;
+    this.storedGateScript = task?.gateScript || '';
+    this.gateScriptState = 'unchanged';
+    this.gateScriptInput = this.storedGateScript;
     this.targetConfirmation = '';
     this.editingModel = !task;
     this.modelConfirmation = '';
@@ -329,6 +341,8 @@ export struct ScheduledTasksPanel {
     this.resetWorkspace();
     this.draftThreadId = '';
     this.draftThreadMode = 'new_thread';
+    this.draftSendMode = 'queue';
+    this.sendModeDirty = false;
     this.threadCandidates = (this.connection?.shell.threads || [])
       .filter((thread: ThreadView) => this.isAvailableThread(thread))
       .sort((left: ThreadView, right: ThreadView): number => right.updatedAt.localeCompare(left.updatedAt));
@@ -371,6 +385,100 @@ export struct ScheduledTasksPanel {
       void this.loadWorkspaceOptions();
     }
   }
+  private resolveThreadMode(threadId: string | null, threadMode?: string): ScheduledTaskThreadMode {
+    if (typeof scheduledTaskThreadMode === 'function') {
+      return scheduledTaskThreadMode({ threadId, threadMode });
+    }
+    if (threadMode === 'new_thread' || threadMode === 'continue' || threadMode === 'fresh_session') {
+      return threadMode;
+    }
+    return threadId === null ? 'new_thread' : 'continue';
+  }
+  private resolveEffectiveSendMode(
+    threadId: string | null,
+    threadMode?: string,
+    sendMode?: string
+  ): ScheduledTaskSendMode {
+    if (typeof scheduledTaskEffectiveSendMode === 'function') {
+      return scheduledTaskEffectiveSendMode({ threadId, threadMode, sendMode });
+    }
+    if (this.resolveThreadMode(threadId, threadMode) !== 'continue') {
+      return 'queue';
+    }
+    return sendMode === 'auto' ? 'auto' : 'queue';
+  }
+  private effectiveDraftThreadMode(): ScheduledTaskThreadMode {
+    if (this.selected) {
+      const effectiveThreadId = this.unbindExistingThread ? null : this.selected.threadId;
+      return this.resolveThreadMode(effectiveThreadId, this.selected.threadMode);
+    }
+    return this.resolveThreadMode(this.draftThreadId || null, this.draftThreadMode);
+  }
+  private canEditSendMode(): boolean {
+    return this.effectiveDraftThreadMode() === 'continue';
+  }
+  private effectiveDraftSendMode(): ScheduledTaskSendMode {
+    const effectiveThreadId = this.selected
+      ? (this.unbindExistingThread ? null : this.selected.threadId)
+      : (this.draftThreadId || null);
+    return this.resolveEffectiveSendMode(effectiveThreadId, this.effectiveDraftThreadMode(), this.draftSendMode);
+  }
+  private selectSendMode(mode: ScheduledTaskSendMode): void {
+    if (!this.canEditSendMode() || !this.writable()) return;
+    if (mode !== 'queue' && mode !== 'auto') return;
+    this.draftSendMode = mode;
+    this.sendModeDirty = true;
+  }
+  private sendModeLabel(mode: string): string {
+    return mode === 'auto' ? '自动发送' : '排队发送';
+  }
+  private setGateScriptState(state: GateScriptEditState): void {
+    if (!this.writable()) return;
+    if (state === 'unchanged') {
+      this.gateScriptState = 'unchanged';
+      this.gateScriptInput = this.storedGateScript;
+      return;
+    }
+    if (state === 'clear') {
+      this.gateScriptState = 'clear';
+      this.gateScriptInput = '';
+      return;
+    }
+    this.gateScriptState = 'set';
+    if (this.gateScriptInput.length === 0 && this.storedGateScript.length > 0) {
+      this.gateScriptInput = this.storedGateScript;
+    }
+  }
+  private updateGateScriptText(value: string): void {
+    this.gateScriptInput = value;
+    const trimmed = value.trim();
+    if (trimmed.length === 0) {
+      if (this.storedGateScript.length === 0) {
+        this.gateScriptState = 'unchanged';
+      }
+      return;
+    }
+    if (this.storedGateScript.length > 0 && trimmed === this.storedGateScript.trim() && this.gateScriptState === 'unchanged') {
+      return;
+    }
+    this.gateScriptState = 'set';
+  }
+  private clearGateScript(): void {
+    this.setGateScriptState('clear');
+  }
+  private keepExistingGateScript(): void {
+    this.setGateScriptState('unchanged');
+  }
+  private gateScriptStatusLabel(): string {
+    if (this.gateScriptState === 'clear') return '将清除现有脚本';
+    if (this.gateScriptState === 'set') return this.storedGateScript.length > 0 ? '将替换为新脚本' : '将设置脚本';
+    return this.storedGateScript.length > 0 ? '保留现有脚本' : '未设置';
+  }
+  private gateScriptStatusTone(): BadgeTone {
+    if (this.gateScriptState === 'clear') return 'warning';
+    if (this.gateScriptState === 'set') return 'info';
+    return 'neutral';
+  }
   private runModeLabel(mode: string): string {
     return mode === 'continue' ? '继续同一会话' : mode === 'fresh_session' ? '同一会话内每次使用新上下文' : '每次新建会话';
   }
@@ -408,12 +516,18 @@ export struct ScheduledTasksPanel {
       const modelChanged = !!task && !effectiveThreadId && this.editingModel &&
         ((before?.instanceId || before?.provider) !== this.instanceId || before?.model !== this.model);
       const resetOptions = !!task && modelChanged && scheduledTaskModelReplacementNeedsConfirmation(task, this.instanceId, this.model);
+      const effectiveMode = this.resolveThreadMode(effectiveThreadId, task ? task.threadMode : this.draftThreadMode);
+      const effectiveSend = this.resolveEffectiveSendMode(effectiveThreadId, effectiveMode, this.draftSendMode);
+      const includeSendMode = this.sendModeDirty || (task !== undefined && task.sendMode !== undefined) || this.draftSendMode !== 'queue';
       const draft: ScheduleDraft = { title: this.titleInput, prompt: this.prompt, projectId: this.projectId,
         instanceId: target?.providerInstanceId || this.instanceId, model: target?.model || this.model,
         type: this.scheduleType, time: this.time, weekdays: this.weekdays, minutes: this.minutes,
         modelChanged, confirmModelOptionsReset: resetOptions, threadId: effectiveThreadId,
         unbindThread: unbinding,
         threadMode: this.draftThreadMode, supportsThreadModes: this.supportsThreadModes(),
+        sendMode: includeSendMode ? effectiveSend : undefined,
+        gateScriptState: this.gateScriptState,
+        gateScript: this.gateScriptInput,
         workspaceStrategy: this.draftWorkspace() };
       if ((!task && !target) || modelChanged) {
         if (!this.connection ||
@@ -426,11 +540,16 @@ export struct ScheduledTasksPanel {
         });
       }
       this.pending = scheduledTaskInput(draft, this.timeZone, task);
-      this.targetConfirmation = '目标：' + this.targetLabel(effectiveThreadId,
-        task ? task.threadMode || (task.threadId ? 'continue' : 'new_thread') : this.draftThreadMode) +
+      const gateSummary = this.gateScriptState === 'clear'
+        ? '\n前置脚本：将清除现有脚本'
+        : this.gateScriptState === 'set'
+          ? '\n前置脚本：' + this.gateScriptInput.trim()
+          : (this.storedGateScript.length > 0 ? '\n前置脚本：保留现有脚本' : '');
+      this.targetConfirmation = '目标：' + this.targetLabel(effectiveThreadId, effectiveMode) +
         (unbinding ? '（将解除当前会话绑定）' : '') +
         '\n调度：' + this.scheduleLabel(record(this.pending).schedule) +
-        '\n工作区：' + (effectiveThreadId ? '绑定会话的工作区' : this.workspaceSummary(record(this.pending).workspaceStrategy));
+        '\n工作区：' + (effectiveThreadId ? '绑定会话的工作区' : this.workspaceSummary(record(this.pending).workspaceStrategy)) +
+        '\n发送方式：' + this.sendModeLabel(effectiveSend) + gateSummary;
       this.modelConfirmation = !task ? (target ? '模型：' + this.modelLabel(target.providerInstanceId, target.model) + '\n运行时使用绑定会话的当前模型。' :
         '模型：' + this.modelLabel(this.instanceId, this.model) + '，使用默认选项。') :
         modelChanged ? '原模型：' + this.shownModel(task) + '\n新模型：' + this.modelLabel(this.instanceId, this.model) +
@@ -744,6 +863,46 @@ export struct ScheduledTasksPanel {
                 })
               }
 
+              Column({ space: 4 }) {
+                Row({ space: 8 }) {
+                  Text('发送方式').fontSize(FontSize.body).fontColor($r('app.color.ink')).flexShrink(0)
+                  Blank()
+                  if (this.canEditSendMode()) {
+                    Row({ space: 2 }) {
+                      Button('排队发送')
+                        .fontSize(FontSize.callout)
+                        .fontWeight(this.effectiveDraftSendMode() === 'queue' ? Weight.medium : Weight.regular)
+                        .fontColor(this.effectiveDraftSendMode() === 'queue' ? $r('app.color.ink') : $r('app.color.muted'))
+                        .backgroundColor(this.effectiveDraftSendMode() === 'queue' ? $r('app.color.card') : Color.Transparent)
+                        .borderRadius(7).constraintSize({ minHeight: 30 }).padding({ left: 10, right: 10 })
+                        .enabled(this.writable())
+                        .onClick(() => { this.selectSendMode('queue'); })
+                      Button('自动发送')
+                        .fontSize(FontSize.callout)
+                        .fontWeight(this.effectiveDraftSendMode() === 'auto' ? Weight.medium : Weight.regular)
+                        .fontColor(this.effectiveDraftSendMode() === 'auto' ? $r('app.color.ink') : $r('app.color.muted'))
+                        .backgroundColor(this.effectiveDraftSendMode() === 'auto' ? $r('app.color.card') : Color.Transparent)
+                        .borderRadius(7).constraintSize({ minHeight: 30 }).padding({ left: 10, right: 10 })
+                        .enabled(this.writable())
+                        .onClick(() => { this.selectSendMode('auto'); })
+                    }.padding(2).backgroundColor($r('app.color.group')).borderRadius(9)
+                  } else {
+                    Text('排队发送（固定）')
+                      .fontSize(FontSize.callout).fontColor($r('app.color.muted'))
+                  }
+                }.width('100%').alignItems(VerticalAlign.Center)
+                Text(this.canEditSendMode()
+                  ? '排队发送会等待当前回合结束；自动发送可按会话规则即时加入当前回合。'
+                  : '仅「继续同一会话」模式支持自动发送，其余模式固定使用排队发送（queue）。')
+                  .fontSize(FontSize.caption).fontColor($r('app.color.muted')).width('100%')
+              }
+              .width('100%')
+              .alignItems(HorizontalAlign.Start)
+              .padding({ left: 14, right: 14, top: Space.xs, bottom: Space.xs })
+              .constraintSize({ minHeight: Sizes.formRowMin })
+              .justifyContent(FlexAlign.Center)
+              .border({ width: { top: Sizes.hairline }, color: { top: $r('app.color.separator') } })
+
               if (this.editingModel && !this.hasBoundThread()) {
                 Row({ space: 10 }) {
                   Text('Provider').fontSize(FontSize.body).fontColor($r('app.color.ink')).flexShrink(0)
@@ -1017,6 +1176,113 @@ export struct ScheduledTasksPanel {
               }
             }
 
+            GroupCard({
+              title: '前置检查脚本（Gate Script）',
+              footnote: '运行前先执行此 Shell 命令；仅退出码为 0 时才启动任务。未改动时不会覆盖服务端已保存的脚本。'
+            }) {
+              Row({ space: 8 }) {
+                Text('脚本状态').fontSize(FontSize.body).fontColor($r('app.color.ink')).flexShrink(0)
+                Blank()
+                StatusBadge({
+                  text: this.gateScriptStatusLabel(),
+                  tone: this.gateScriptStatusTone()
+                })
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+              .padding({ left: 14, right: 14, top: Space.xs, bottom: Space.xs })
+              .constraintSize({ minHeight: Sizes.formRowMin })
+
+              if (this.storedGateScript.length > 0) {
+                Row({ space: 6 }) {
+                  AppButton({
+                    label: '保留原脚本',
+                    kind: this.gateScriptState === 'unchanged' ? 'primary' : 'secondary',
+                    compact: true,
+                    disabled: !this.writable(),
+                    onTap: () => { this.keepExistingGateScript(); }
+                  })
+                  AppButton({
+                    label: '替换为新脚本',
+                    kind: this.gateScriptState === 'set' ? 'primary' : 'secondary',
+                    compact: true,
+                    disabled: !this.writable(),
+                    onTap: () => { this.setGateScriptState('set'); }
+                  })
+                  AppButton({
+                    label: '清除脚本',
+                    kind: this.gateScriptState === 'clear' ? 'danger' : 'secondary',
+                    compact: true,
+                    disabled: !this.writable(),
+                    onTap: () => { this.clearGateScript(); }
+                  })
+                }
+                .width('100%')
+                .padding({ left: 14, right: 14, top: Space.xs, bottom: Space.xs })
+                .border({ width: { top: Sizes.hairline }, color: { top: $r('app.color.separator') } })
+
+                if (this.gateScriptState === 'unchanged') {
+                  Column({ space: 4 }) {
+                    Text(this.storedGateScript)
+                      .fontSize(FontSize.callout).lineHeight(LineHeight.callout)
+                      .fontColor($r('app.color.muted')).width('100%').wordBreak(WordBreak.BREAK_ALL)
+                    Text('当前保持不变：保存时不会发送 gateScript 字段。')
+                      .fontSize(FontSize.caption).fontColor($r('app.color.muted')).width('100%')
+                  }
+                  .width('100%')
+                  .alignItems(HorizontalAlign.Start)
+                  .padding({ left: 14, right: 14, top: Space.xs, bottom: Space.xs })
+                  .border({ width: { top: Sizes.hairline }, color: { top: $r('app.color.separator') } })
+                } else if (this.gateScriptState === 'clear') {
+                  Column({ space: 4 }) {
+                    Text('保存后将清除现有前置检查脚本。')
+                      .fontSize(FontSize.callout).lineHeight(LineHeight.callout)
+                      .fontColor($r('app.color.warning')).width('100%')
+                  }
+                  .width('100%')
+                  .alignItems(HorizontalAlign.Start)
+                  .padding({ left: 14, right: 14, top: Space.xs, bottom: Space.xs })
+                  .border({ width: { top: Sizes.hairline }, color: { top: $r('app.color.separator') } })
+                } else {
+                  Column({ space: 4 }) {
+                    TextArea({ text: this.gateScriptInput, placeholder: '输入新的 Shell 检查命令，例如 test -f .ready' })
+                      .width('100%').constraintSize({ minHeight: 72 }).fontSize(FontSize.body).lineHeight(LineHeight.body)
+                      .fontColor($r('app.color.ink')).placeholderColor($r('app.color.placeholder'))
+                      .backgroundColor(Color.Transparent).padding(0)
+                      .accessibilityText('前置检查脚本')
+                      .onChange((v: string) => { this.updateGateScriptText(v); })
+                  }
+                  .width('100%')
+                  .padding({ left: 14, right: 14, top: Space.xs, bottom: Space.xs })
+                  .border({ width: { top: Sizes.hairline }, color: { top: $r('app.color.separator') } })
+                }
+              } else {
+                Column({ space: Space.xs }) {
+                  TextArea({ text: this.gateScriptInput, placeholder: '可选：运行前执行的 Shell 检查命令（退出码为 0 才执行）' })
+                    .width('100%').constraintSize({ minHeight: 72 }).fontSize(FontSize.body).lineHeight(LineHeight.body)
+                    .fontColor($r('app.color.ink')).placeholderColor($r('app.color.placeholder'))
+                    .backgroundColor(Color.Transparent).padding(0)
+                    .accessibilityText('前置检查脚本')
+                    .onChange((v: string) => { this.updateGateScriptText(v); })
+                  if (this.gateScriptState === 'set' || this.gateScriptInput.length > 0) {
+                    Row() {
+                      AppButton({
+                        label: '清空输入',
+                        kind: 'text',
+                        compact: true,
+                        disabled: !this.writable(),
+                        onTap: () => { this.keepExistingGateScript(); }
+                      })
+                    }.width('100%')
+                  }
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
+                .padding({ left: 14, right: 14, top: Space.xs, bottom: Space.xs })
+                .border({ width: { top: Sizes.hairline }, color: { top: $r('app.color.separator') } })
+              }
+            }
+
           } else if (this.selected) {
             GroupCard() {
               Column({ space: Space.xs }) {
@@ -1055,9 +1321,23 @@ export struct ScheduledTasksPanel {
               FormRow({
                 kind: 'multiline',
                 label: '会话与工作区',
-                value: this.targetLabel(this.selected.threadId, this.selected.threadMode || (this.selected.threadId ? 'continue' : 'new_thread')) +
+                value: this.targetLabel(this.selected.threadId, this.resolveThreadMode(this.selected.threadId, this.selected.threadMode)) +
                   ' · ' + this.workspaceLabel(this.selected)
               })
+              FormRow({
+                kind: 'value',
+                label: '发送方式',
+                value: this.sendModeLabel(this.resolveEffectiveSendMode(this.selected.threadId, this.selected.threadMode, this.selected.sendMode)),
+                valueMuted: true,
+                chevron: false
+              })
+              if (this.selected.gateScript) {
+                FormRow({
+                  kind: 'multiline',
+                  label: '前置检查脚本',
+                  value: this.selected.gateScript
+                })
+              }
               if (this.selected.nextRunAt) {
                 FormRow({ kind: 'value', label: '下次运行', value: this.selected.nextRunAt, valueMuted: true, chevron: false })
               }

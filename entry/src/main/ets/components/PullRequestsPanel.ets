@@ -31,15 +31,17 @@ import { buildStackMergeHeads, canEnableStackAutoMerge, collectPullRequestStackN
   DiffHunk, DiffRow, DisableAutoMergeTargetResolution, evaluatePullRequestStackScope, filterDiffTestFiles,
   firstPullRequestCursor, hasPullRequestCursors, isIncompletePullRequestStack, isPullRequestFileViewed,
   isStalePullRequestHeadError, LabelCandidateView, MAX_CONFIRMED_PULL_REQUEST_STACKS, mergePullRequestRows,
-  normalizePullRequestCursors, orderParsedDiffFilesForReview, parseDiff, parsePullRequestStack, pinPullRequestMutation,
+  mergeQueueBadgeLabel, mergeQueueBadgeTone, mergeQueueRemovalMessage, normalizePullRequestCursors,
+  orderParsedDiffFilesForReview, parseDiff, parsePullRequestStack, pinPullRequestMutation, prHasAutoMergeOrQueue,
   PullRequestActionExtra, PullRequestAgentTask, PullRequestAgentTaskOption, pullRequestAgentPrompt,
-  pullRequestAgentTaskOptions, PullRequestDetailView, pullRequestErrorDetail, PullRequestGuideView,
-  pullRequestHasConflictingStackNumbers, pullRequestKnownInStack, PullRequestListFilterOptions, PullRequestMutationPin,
-  PullRequestPage, pullRequestPatch, pullRequestPinMatches, PullRequestProjectChoice, pullRequestProjectChoices,
-  PullRequestProjectSource, pullRequestRef, PullRequestRow, PullRequestSavedView, pullRequestSavedViewSignature,
-  pullRequestStackCacheKey, PullRequestStackHead, PullRequestStackInfo, PullRequestStackLayer,
-  PullRequestStackMembershipInput, PullRequestStackScope, pullRequestStateLabel, readConfirmedPullRequestStack,
-  resolveDisableAutoMergeTarget, ReviewerCandidateView, reviewCommentDraft, ReviewGuideExcerpt, ReviewGuideFile,
+  pullRequestAgentTaskOptions, pullRequestApprovalAdvisoryNotice, PullRequestDetailView, pullRequestErrorDetail,
+  PullRequestGuideView, pullRequestHasConflictingStackNumbers, pullRequestKnownInStack, PullRequestListFilterOptions,
+  PullRequestMutationPin, PullRequestPage, pullRequestPatch, pullRequestPinMatches, PullRequestProjectChoice,
+  pullRequestProjectChoices, PullRequestProjectSource, pullRequestReactionTargetKey, pullRequestRef, PullRequestRow,
+  PullRequestSavedView, pullRequestSavedViewSignature, pullRequestStackCacheKey, PullRequestStackHead,
+  PullRequestStackInfo, PullRequestStackLayer, PullRequestStackMembershipInput, PullRequestStackScope,
+  pullRequestStateLabel, readConfirmedPullRequestStack, resolveDisableAutoMergeTarget, reviewDecisionLabel,
+  reviewDecisionTone, ReviewerCandidateView, reviewCommentDraft, ReviewGuideExcerpt, ReviewGuideFile,
   ReviewGuideNote, ReviewGuideStop, PullRequestActivityView, PullRequestCommentView, PullRequestThreadCommentView,
   PullRequestThreadView, PullRequestCheckView, singlePullRequestMergeAllowed, tagPullRequestRows,
   updateConfirmedPullRequestStackCache } from '../protocol/R5';
@@ -169,8 +171,11 @@ export struct PullRequestsPanel {
   @State reviewedHeadSha: string = '';
   @State draftsStaleHead: boolean = false;
   @State aboutWorkflowRuns: WorkflowRunNode[] = [];
+  @State reactingTargetsTick: number = 0;
 
   private alive: boolean = false;
+  private reactingTargets: Set<string> = new Set<string>();
+  private reactionGeneration: number = 0;
   private readRevision: number = 0;
   private aboutWorkflowGen: number = 0;
   private aboutWorkflowLoadedKey: string = '';
@@ -208,6 +213,7 @@ export struct PullRequestsPanel {
     this.alive = false;
     this.stopPullRequestRefreshSubscriptions();
     this.readRevision++;
+    this.clearReactingTargets();
     this.invalidateAboutWorkflowRuns();
     this.detailConnection = undefined;
     this.detailExpectedEnvId = '';
@@ -866,6 +872,12 @@ export struct PullRequestsPanel {
     this.editDirty = false;
   }
 
+  private clearReactingTargets(): void {
+    this.reactionGeneration += 1;
+    this.reactingTargets.clear();
+    this.reactingTargetsTick = Number.isFinite(this.reactingTargetsTick) ? this.reactingTargetsTick + 1 : 1;
+  }
+
   private markStackConflict(environmentId: string, prKey: string): void {
     const key = pullRequestStackCacheKey(environmentId, prKey);
     if (!key) return;
@@ -1003,6 +1015,7 @@ export struct PullRequestsPanel {
     this.syncPullRequestRefreshSubscriptions();
     if (isDifferentPr) {
       this.clearReviewDrafts();
+      this.clearReactingTargets();
       this.tab = 'overview';
     } else {
       this.lineStart = -1;
@@ -1446,6 +1459,7 @@ export struct PullRequestsPanel {
     this.loadedEnvironmentId = '';
     this.finishDetailRead();
     this.clearReviewDrafts();
+    this.clearReactingTargets();
     this.selected = undefined; this.detail = undefined; this.activity = undefined;
     this.patchFiles = []; this.panelMode = ''; this.notice = ''; this.error = '';
     this.guide = undefined; this.guideError = ''; this.guideBusy = false;
@@ -1537,7 +1551,8 @@ export struct PullRequestsPanel {
   }
 
   private autoMergeBlockedReason(): string {
-    if (!this.detail || this.detail.autoMergeEnabled || !this.detail.actions.includes('enable-auto-merge')) return '';
+    if (!this.detail || this.detail.autoMergeEnabled || this.detail.mergeQueue !== undefined ||
+      !this.detail.actions.includes('enable-auto-merge')) return '';
     if (this.hasStack()) {
       if (!this.supportsStackActions() || !this.supportsStackAutoMerge()) {
         return '当前服务端或仓库不支持 Stack 自动合并。';
@@ -1641,7 +1656,8 @@ export struct PullRequestsPanel {
   }
 
   private canTriggerAutoMerge(): boolean {
-    if (!this.detail || this.busy || this.detail.autoMergeEnabled || !this.detail.actions.includes('enable-auto-merge')) {
+    if (!this.detail || this.busy || this.detail.autoMergeEnabled || this.detail.mergeQueue !== undefined ||
+      !this.detail.actions.includes('enable-auto-merge')) {
       return false;
     }
     if (this.hasStack()) {
@@ -1950,9 +1966,14 @@ export struct PullRequestsPanel {
     const verdictLabel = verdict === 'approve' ? '批准' : verdict === 'request-changes' ? '请求修改' : '评论';
     const shaPart = '，审阅提交：' + this.shortSha(pin.expectedHeadSha);
     const draftPart = '，行内草稿 ' + this.drafts.length + ' 条';
+    const isAdvisoryApprove = verdict === 'approve' &&
+      (this.detail.approvalAdvisory === true || this.detail.viewerPermissions?.approvalAdvisory === true);
+    const advisoryPart = isAdvisoryApprove
+      ? ('\n注意：' + (this.detail.approvalAdvisoryNote || '你的批准仅作参考，不会计入仓库要求的必需评审数。'))
+      : '';
     AlertDialog.show({
       title: '提交评审？',
-      message: '结论：' + verdictLabel + shaPart + draftPart,
+      message: '结论：' + verdictLabel + shaPart + draftPart + advisoryPart,
       primaryButton: { value: '取消', action: () => {} },
       secondaryButton: {
         value: '确认提交',
@@ -2325,17 +2346,102 @@ export struct PullRequestsPanel {
     finally { this.busy = false; }
   }
 
-  private async react(subjectId: string, content: string): Promise<void> {
+  private reactionKey(targetKind: string, subjectId: string, content: string): string {
+    return pullRequestReactionTargetKey(targetKind, subjectId, content);
+  }
+
+  private isReactionInFlight(targetKind: string, subjectId: string, content: string): boolean {
+    const _tick = this.reactingTargetsTick;
+    return _tick >= 0 && this.reactingTargets.has(this.reactionKey(targetKind, subjectId, content));
+  }
+
+  private async react(subjectId: string, content: string, targetKind: string = ''): Promise<void> {
     const connection = this.activeDetailClient();
-    if (!connection || this.busy) return;
-    this.busy = true;
+    const row = this.selected;
+    if (!this.alive || !connection || !row) return;
+    const effectiveKind = targetKind.trim() || (subjectId.trim() ? 'comment' : 'pr');
+    const targetKey = this.reactionKey(effectiveKind, subjectId, content);
+    if (this.reactingTargets.has(targetKey)) return;
+
+    const reactionGen = this.reactionGeneration;
+    const connGen = connection.generationValue();
+    const prKey = this.currentPrKey();
+    const envId = this.currentEnvId();
+    const ref = this.ref();
+
+    this.reactingTargets.add(targetKey);
+    this.reactingTargetsTick = Number.isFinite(this.reactingTargetsTick) ? this.reactingTargetsTick + 1 : 1;
+
+    const isCurrent = (): boolean =>
+      this.alive &&
+      this.reactionGeneration === reactionGen &&
+      this.activeDetailClient() === connection &&
+      connection.generationValue() === connGen &&
+      this.currentPrKey() === prKey &&
+      this.currentEnvId() === envId;
+
     try {
-      await connection.setPullRequestReaction(this.ref(), subjectId, content);
+      await connection.setPullRequestReaction(ref, subjectId, content);
+      if (!isCurrent()) return;
       this.notice = 'Reaction 已提交';
-      const row = this.selected;
-      if (row) await this.open(row);
-    } catch (reason) { this.error = 'Reaction 失败：' + (reason as Error).message; }
-    finally { this.busy = false; }
+      if (this.selected && this.currentPrKey() === prKey && !this.readingDetail && !this.busy) {
+        await this.open(row, this.detailConnection, this.detailExpectedEnvId || undefined, true);
+      }
+    } catch (reason) {
+      if (isCurrent()) {
+        this.error = 'Reaction 失败：' + (reason as Error).message;
+      }
+    } finally {
+      if (this.reactionGeneration === reactionGen) {
+        this.reactingTargets.delete(targetKey);
+        this.reactingTargetsTick = Number.isFinite(this.reactingTargetsTick) ? this.reactingTargetsTick + 1 : 1;
+      }
+    }
+  }
+
+  private detailHasAutoMergeOrQueue(): boolean {
+    return prHasAutoMergeOrQueue(this.detail);
+  }
+
+  private mergeQueueBadgeText(): string {
+    return mergeQueueBadgeLabel(this.detail?.mergeQueue);
+  }
+
+  private mergeQueueTone(): BadgeTone {
+    return mergeQueueBadgeTone(this.detail?.mergeQueue);
+  }
+
+  private reviewDecisionBadgeText(): string {
+    return reviewDecisionLabel(this.detail?.reviewDecision);
+  }
+
+  private reviewDecisionBadgeTone(): BadgeTone {
+    return reviewDecisionTone(this.detail?.reviewDecision);
+  }
+
+  private approvalAdvisoryText(): string {
+    return pullRequestApprovalAdvisoryNotice(this.detail);
+  }
+
+  private mergeQueueRemovalText(): string {
+    return mergeQueueRemovalMessage(this.detail?.mergeQueueRemoval);
+  }
+
+  private detailTimelineMeta(): string {
+    const parts: string[] = [];
+    const pushedAt = this.detail?.pushedAt || this.activity?.pushedAt || '';
+    const stoppedAt = this.detail?.stoppedAt || this.activity?.stoppedAt || '';
+    if (pushedAt) parts.push('最近推送：' + pushedAt);
+    if (stoppedAt) parts.push('已停止：' + stoppedAt);
+    return parts.join(' · ');
+  }
+
+  private rowMergeQueueText(row: PullRequestRow): string {
+    return mergeQueueBadgeLabel(row.mergeQueue);
+  }
+
+  private rowReviewDecisionText(row: PullRequestRow): string {
+    return reviewDecisionLabel(row.reviewDecision);
   }
 
   private async resolveThread(threadId: string, resolved: boolean): Promise<void> {
@@ -3012,6 +3118,26 @@ export struct PullRequestsPanel {
                     tone: row.state === 'merged' ? 'info' : row.state === 'open' ? 'success' : 'neutral'
                   })
                 }.width('100%').alignItems(VerticalAlign.Center)
+                if (this.rowReviewDecisionText(row) || this.rowMergeQueueText(row)) {
+                  Flex({ wrap: FlexWrap.Wrap }) {
+                    if (this.rowReviewDecisionText(row)) {
+                      Column() {
+                        StatusBadge({
+                          text: this.rowReviewDecisionText(row),
+                          tone: reviewDecisionTone(row.reviewDecision)
+                        })
+                      }.margin({ right: 6, bottom: 2 })
+                    }
+                    if (this.rowMergeQueueText(row)) {
+                      Column() {
+                        StatusBadge({
+                          text: this.rowMergeQueueText(row),
+                          tone: mergeQueueBadgeTone(row.mergeQueue)
+                        })
+                      }.margin({ right: 6, bottom: 2 })
+                    }
+                  }.width('100%')
+                }
                 if (row.labels.length) {
                   Text(row.labels.join(' · ')).fontSize(FontSize.badge).fontColor($r('app.color.primary_text')).width('100%')
                 }
@@ -3056,9 +3182,16 @@ export struct PullRequestsPanel {
   private checkList(): PullRequestCheckView[] {
     if (this.liveChecks.length) return this.liveChecks;
     if (!this.detail) return [];
-    return this.detail.checks.map((check): PullRequestCheckView => ({
-      name: check.name, status: check.state, url: check.url, description: check.description
-    }));
+    return this.detail.checks.map((check): PullRequestCheckView => {
+      const out: PullRequestCheckView = {
+        name: check.name, status: check.state, url: check.url, description: check.description
+      };
+      if (check.required === true) out.required = true;
+      if (check.placeholder === true) out.placeholder = true;
+      if (check.pushedAt) out.pushedAt = check.pushedAt;
+      if (check.stoppedAt) out.stoppedAt = check.stoppedAt;
+      return out;
+    });
   }
 
   private checksState(): string {
@@ -3133,6 +3266,29 @@ export struct PullRequestsPanel {
                 this.detail.headBranch + ' → ' + this.detail.baseBranch + ' · +' + this.detail.additions +
                 ' -' + this.detail.deletions + ' · ' + this.detail.changedFiles + ' 文件')
                 .fontSize(FontSize.caption).lineHeight(LineHeight.caption).fontColor($r('app.color.muted')).width('100%')
+              if (this.reviewDecisionBadgeText() || this.mergeQueueBadgeText() || this.detail.stackDismissed === true) {
+                Flex({ wrap: FlexWrap.Wrap }) {
+                  if (this.reviewDecisionBadgeText()) {
+                    Column() {
+                      StatusBadge({ text: this.reviewDecisionBadgeText(), tone: this.reviewDecisionBadgeTone() })
+                    }.margin({ right: 6, bottom: 4 })
+                  }
+                  if (this.mergeQueueBadgeText()) {
+                    Column() {
+                      StatusBadge({ text: this.mergeQueueBadgeText(), tone: this.mergeQueueTone() })
+                    }.margin({ right: 6, bottom: 4 })
+                  }
+                  if (this.detail.stackDismissed === true) {
+                    Column() {
+                      StatusBadge({ text: '已忽略 Stack 关联', tone: 'neutral' })
+                    }.margin({ right: 6, bottom: 4 })
+                  }
+                }.width('100%')
+              }
+              if (this.detailTimelineMeta()) {
+                Text(this.detailTimelineMeta())
+                  .fontSize(FontSize.caption).lineHeight(LineHeight.caption).fontColor($r('app.color.muted')).width('100%')
+              }
               if (this.detail.labels.length) {
                 Flex({ wrap: FlexWrap.Wrap }) {
                   ForEach(this.detail.labels, (label: string) => {
@@ -3168,8 +3324,17 @@ export struct PullRequestsPanel {
                     tone: check.status.toLowerCase().includes('pass') || check.status === 'success' ? 'success'
                       : check.status.toLowerCase().includes('fail') || check.status === 'failure' ? 'danger' : 'neutral'
                   })
-                  Text(check.name).fontSize(FontSize.callout).fontColor($r('app.color.ink')).layoutWeight(1).maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Column({ space: 2 }) {
+                    Text(check.name).fontSize(FontSize.callout).fontColor($r('app.color.ink')).width('100%').maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    if (check.pushedAt || check.stoppedAt) {
+                      Text((check.pushedAt ? '推送 ' + check.pushedAt : '') +
+                        (check.pushedAt && check.stoppedAt ? ' · ' : '') +
+                        (check.stoppedAt ? '停止 ' + check.stoppedAt : ''))
+                        .fontSize(FontSize.badge).fontColor($r('app.color.muted')).width('100%').maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }
+                  }.layoutWeight(1).alignItems(HorizontalAlign.Start)
                   if (check.url) {
                     AppButton({ label: '打开', kind: 'text', compact: true, onTap: () => this.onCopy(check.url) })
                   }
@@ -3186,6 +3351,16 @@ export struct PullRequestsPanel {
             Column({ space: Space.xs }) {
               if (this.detail.autoMergeEnabled) {
                 StatusBadge({ text: this.autoMergeStatusBadgeText(), tone: 'info' })
+              }
+              if (this.mergeQueueBadgeText()) {
+                StatusBadge({ text: this.mergeQueueBadgeText(), tone: this.mergeQueueTone() })
+              }
+              if (this.mergeQueueRemovalText()) {
+                Column({ space: 2 }) {
+                  Text(this.mergeQueueRemovalText())
+                    .fontSize(FontSize.caption).fontColor($r('app.color.danger')).width('100%')
+                }.width('100%').padding(Space.xs).backgroundColor($r('app.color.danger_bg')).borderRadius(Radius.tool)
+                  .alignItems(HorizontalAlign.Start)
               }
               if (this.stackLookupNotice()) {
                 Column({ space: Space.xs }) {
@@ -3233,7 +3408,7 @@ export struct PullRequestsPanel {
                     }
                     this.editing = true;
                   })
-                if (!this.detail.autoMergeEnabled && this.detail.actions.includes('enable-auto-merge')) {
+                if (!this.detailHasAutoMergeOrQueue() && this.detail.actions.includes('enable-auto-merge')) {
                   if (this.hasStack()) {
                     if (this.isStackAutoMergeAction()) {
                       Button(this.stackAutoMergeButtonLabel()).fontSize(FontSize.callout).fontWeight(Weight.medium)
@@ -3634,8 +3809,10 @@ export struct PullRequestsPanel {
                     ForEach([['thumbs-up', '👍'], ['heart', '❤️'], ['laugh', '😄']], (entry: string[]) => {
                       Button(entry[1]).fontSize(FontSize.callout).backgroundColor($r('app.color.group'))
                         .borderRadius(Radius.badge).constraintSize({ minHeight: 32 }).padding({ left: 10, right: 10 })
-                        .onClick(() => { void this.react(comment.id, entry[0]); })
-                    }, (entry: string[]) => entry[0])
+                        .enabled(!this.isReactionInFlight('comment', comment.id, entry[0]))
+                        .opacity(this.isReactionInFlight('comment', comment.id, entry[0]) ? 0.5 : 1)
+                        .onClick(() => { void this.react(comment.id, entry[0], 'comment'); })
+                    }, (entry: string[]) => entry[0] + ':' + (this.isReactionInFlight('comment', comment.id, entry[0]) ? '1' : '0'))
                   }.width('100%')
                 }.width('100%').padding(14).alignItems(HorizontalAlign.Start)
               }
@@ -3731,9 +3908,19 @@ export struct PullRequestsPanel {
               TextArea({ placeholder: '审阅说明（可留空）', text: this.reviewBody }).constraintSize({ minHeight: 100 }).width('100%')
                 .fontSize(FontSize.body).fontColor($r('app.color.ink')).backgroundColor($r('app.color.group'))
                 .borderRadius(Radius.tool).padding(Space.xs).onChange((value: string) => { this.reviewBody = value; })
+              if (this.approvalAdvisoryText() && this.detail.reviewVerdicts.includes('approve')) {
+                Column({ space: 4 }) {
+                  StatusBadge({ text: '批准仅作参考', tone: 'warning' })
+                  Text(this.approvalAdvisoryText())
+                    .fontSize(FontSize.caption).lineHeight(LineHeight.caption).fontColor($r('app.color.muted')).width('100%')
+                }.width('100%').padding(Space.xs).backgroundColor($r('app.color.group')).borderRadius(Radius.tool)
+                  .alignItems(HorizontalAlign.Start)
+              }
               Flex({ wrap: FlexWrap.Wrap }) {
                 ForEach(this.detail.reviewVerdicts, (verdict: string) => {
-                  Button(verdict === 'approve' ? '批准' : verdict === 'request-changes' ? '请求修改' : '评论')
+                  Button(verdict === 'approve'
+                    ? (this.approvalAdvisoryText() ? '批准（仅参考）' : '批准')
+                    : verdict === 'request-changes' ? '请求修改' : '评论')
                     .fontSize(FontSize.callout).fontWeight(Weight.medium)
                     .backgroundColor(verdict === 'approve' ? $r('app.color.prominent') : $r('app.color.group'))
                     .fontColor(verdict === 'approve' ? $r('app.color.on_prominent') : $r('app.color.ink'))
@@ -3741,7 +3928,7 @@ export struct PullRequestsPanel {
                     .padding({ left: Space.sm, right: Space.sm }).margin({ right: 6, bottom: 6 })
                     .enabled(!this.busy && !(this.draftsStaleHead && this.drafts.length > 0))
                     .onClick(() => { this.confirmSubmitReview(verdict); })
-                }, (verdict: string) => verdict)
+                }, (verdict: string) => verdict + ':' + (this.approvalAdvisoryText() ? 'adv' : 'std'))
               }.width('100%')
             }.width('100%').padding(14).alignItems(HorizontalAlign.Start)
           }

@@ -1,7 +1,84 @@
-import { record } from './Wire';
+import { optionalRecord, record } from './Wire';
 import { WorktreeSettingsConnection, worktreeSettingLocked } from './WorktreeSettings';
 
 const SETTINGS_KEYS = ['defaultAutoPull', 'ghqCloneLayout', 'addProjectBaseDirectory', 'removeAgentCreditsOnMerge'];
+const SOURCE_CONTROL_PROVIDER_KIND_PATTERN = /^[a-z][a-z0-9-]*$/;
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
+
+export const SOURCE_CONTROL_PROVIDER_KIND_MAX: number = 64;
+export const KNOWN_SOURCE_CONTROL_PROVIDERS: readonly string[] = [
+  'github',
+  'gitlab',
+  'gitcafe',
+  'gitea',
+  'forgejo',
+  'bitbucket',
+  'azure-devops',
+  'tanstack-source'
+];
+
+const SOURCE_CONTROL_PROVIDER_LABELS: Record<string, string> = {
+  'github': 'GitHub',
+  'gitlab': 'GitLab',
+  'gitcafe': 'GitCafe',
+  'gitea': 'Gitea',
+  'forgejo': 'Forgejo',
+  'bitbucket': 'Bitbucket',
+  'azure-devops': 'Azure DevOps',
+  'tanstack-source': 'TanStack Source'
+};
+
+export interface SourceControlProviderInfo {
+  kind: string;
+  name: string;
+  baseUrl: string;
+}
+
+export function isValidSourceControlProviderKind(value: string): boolean {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= SOURCE_CONTROL_PROVIDER_KIND_MAX &&
+    !CONTROL_CHAR_PATTERN.test(value) &&
+    SOURCE_CONTROL_PROVIDER_KIND_PATTERN.test(value)
+  );
+}
+
+export function parseSourceControlProviderKind(raw: Object | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  return isValidSourceControlProviderKind(raw) ? raw : null;
+}
+
+export function sourceControlProviderLabel(kind: string): string {
+  if (typeof kind !== 'string') return '';
+  const trimmed = kind.trim();
+  if (trimmed.length === 0) return '';
+  const lower = trimmed.toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(SOURCE_CONTROL_PROVIDER_LABELS, lower)) {
+    return SOURCE_CONTROL_PROVIDER_LABELS[lower];
+  }
+  const parts = lower.split('-');
+  const words: string[] = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (part.length > 0) {
+      words.push(part.charAt(0).toUpperCase() + part.slice(1));
+    }
+  }
+  return words.length > 0 ? words.join(' ') : trimmed;
+}
+
+export function parseSourceControlProviderInfo(raw: Object | undefined): SourceControlProviderInfo | null {
+  const row = optionalRecord(raw);
+  if (row === undefined) return null;
+  const kind = parseSourceControlProviderKind(row.kind);
+  if (kind === null) return null;
+  const rawName = typeof row.name === 'string' ? row.name.trim() : '';
+  const name = rawName.length > 0 ? rawName : sourceControlProviderLabel(kind);
+  const baseUrl = typeof row.baseUrl === 'string' ? row.baseUrl : '';
+  return { kind, name, baseUrl };
+}
+
 export interface SourceControlField { key: string; value: string | boolean | undefined; locked: boolean; }
 export interface SourceControlSettings {
   environmentId: string;

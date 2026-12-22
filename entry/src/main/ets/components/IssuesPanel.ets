@@ -1,6 +1,7 @@
 import { FontSize, LineHeight, Radius, Sizes, Space, Weight } from '../common/Theme';
 import { EnvironmentEntry } from '../protocol/Environment';
 import {
+  chunkIssueSummaryRefs,
   filterIssueEntriesFallback,
   findIssueSavedViewLabelOwners,
   hasIssueCursors,
@@ -12,6 +13,7 @@ import {
   ISSUE_LIST_DEFAULT_LIMIT,
   ISSUE_LIST_MAX_LABELS,
   ISSUE_SAVED_VIEW_MAX_NAME,
+  ISSUE_SUMMARY_BATCH_LIMIT,
   IssueAssigneeCandidate,
   issueAssigneesAfterPicks,
   IssueCandidates,
@@ -40,8 +42,11 @@ import {
   issueSessionIdentityKey,
   issueSessionPrincipalKey,
   issueStatusPresentation,
+  IssueSummaryEntry,
+  IssueSummaryRef,
   IssueTemplate,
   IssueTemplateList,
+  issueTrackerLabel,
   IssueTrackerSummary,
   mergeIssueCandidates,
   mergeIssueEntries,
@@ -306,6 +311,80 @@ function canonicalCachedIssueKey(tracker: string, host: string, scope: string, k
   return issueRowIdentity(fallbackEntry);
 }
 
+const FALLBACK_TRACKER_LABELS: Record<string, string> = {
+  'github': 'GitHub',
+  'gitlab': 'GitLab',
+  'gitcafe': 'GitCafe',
+  'gitea': 'Gitea',
+  'forgejo': 'Forgejo',
+  'azure-devops': 'Azure DevOps',
+  'bitbucket': 'Bitbucket',
+  'linear': 'Linear',
+  'jira': 'Jira',
+  'tanstack-source': 'TanStack Source'
+};
+
+function resolveTrackerDisplayLabel(tracker: string): string {
+  if (typeof issueTrackerLabel === 'function') {
+    return issueTrackerLabel(tracker);
+  }
+  if (typeof tracker !== 'string') return '';
+  const trimmed = tracker.trim();
+  if (trimmed.length === 0) return '';
+  const lower = trimmed.toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(FALLBACK_TRACKER_LABELS, lower)) {
+    return FALLBACK_TRACKER_LABELS[lower];
+  }
+  const parts = lower.split('-');
+  const words: string[] = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (part.length > 0) {
+      words.push(part.charAt(0).toUpperCase() + part.slice(1));
+    }
+  }
+  return words.length > 0 ? words.join(' ') : trimmed;
+}
+
+function chunkSummaryRefsSafe(refs: IssueSummaryRef[], limit: number): IssueSummaryRef[][] {
+  if (typeof chunkIssueSummaryRefs === 'function') {
+    return chunkIssueSummaryRefs(refs, limit);
+  }
+  if (!Array.isArray(refs) || refs.length === 0) return [];
+  const batchLimit = Math.min(Math.max(1, Math.floor(limit)), 64);
+  const scopeOrder: string[] = [];
+  const buckets: Map<string, IssueSummaryRef[]> = new Map();
+  const seenByScope: Map<string, Set<string>> = new Map();
+  for (let i = 0; i < refs.length; i += 1) {
+    const ref = refs[i];
+    if (!ref || !ref.projectId || !ref.tracker || !ref.scope || !ref.key) continue;
+    const scopeKey = ref.projectId + '\u0000' + ref.tracker.trim().toLowerCase() + '\u0000' +
+      (ref.host !== undefined ? ref.host.trim().toLowerCase() : '') + '\u0000' + ref.scope.trim().toLowerCase();
+    let bucket = buckets.get(scopeKey);
+    let seen = seenByScope.get(scopeKey);
+    if (bucket === undefined || seen === undefined) {
+      bucket = [];
+      seen = new Set<string>();
+      scopeOrder.push(scopeKey);
+      buckets.set(scopeKey, bucket);
+      seenByScope.set(scopeKey, seen);
+    }
+    const canon = ref.key.trim().toLowerCase();
+    if (seen.has(canon)) continue;
+    seen.add(canon);
+    bucket.push(ref);
+  }
+  const out: IssueSummaryRef[][] = [];
+  for (let i = 0; i < scopeOrder.length; i += 1) {
+    const bucket = buckets.get(scopeOrder[i]);
+    if (bucket === undefined) continue;
+    for (let offset = 0; offset < bucket.length; offset += batchLimit) {
+      out.push(bucket.slice(offset, offset + batchLimit));
+    }
+  }
+  return out;
+}
+
 @Component
 export struct IssuesPanel {
   controller: IssuesPanelController | undefined = undefined;
@@ -347,6 +426,7 @@ export struct IssuesPanel {
     clientGen: number,
     error: Object
   ) => void = () => {};
+  fetchIssueSummaries: ((refs: IssueSummaryRef[]) => Promise<IssueSummaryEntry[]>) | undefined = undefined;
 
   @State stateFilter: IssueListState = 'open';
   @State involvementFilter: IssueInvolvement = 'all';
@@ -370,6 +450,7 @@ export struct IssuesPanel {
   @State partialErrors: string[] = [];
   @State loading: boolean = false;
   @State loadingMore: boolean = false;
+  @State summariesLoading: boolean = false;
   @State error: string = '';
   @State hasMorePages: boolean = false;
 
@@ -435,6 +516,7 @@ export struct IssuesPanel {
   private detailController: IssueDetailPanelController = new IssueDetailPanelController();
   private alive: boolean = false;
   private listSeq: number = 0;
+  private summariesSeq: number = 0;
   private filterCandidatesSeq: number = 0;
   private filterAssigneeSearchSeq: number = 0;
   private createMetaSeq: number = 0;
@@ -473,6 +555,7 @@ export struct IssuesPanel {
   private createMetaAttemptedSessionRef: Object | undefined = undefined;
 
   private entriesByTarget: Map<string, IssueListEntry[]> = new Map();
+  private summaryCache: Map<string, IssueSummaryEntry> = new Map();
   private cursorsByTarget: Map<string, Record<string, string>> = new Map();
   private trackersByTarget: Map<string, IssueTrackerSummary[]> = new Map();
   private errorsByTarget: Map<string, string[]> = new Map();
@@ -537,6 +620,11 @@ export struct IssuesPanel {
       this.controller.handleBack = (): boolean => false;
     }
     this.listSeq += 1;
+    this.summariesSeq = (this.summariesSeq || 0) + 1;
+    this.summariesLoading = false;
+    if (this.summaryCache !== undefined) {
+      this.summaryCache.clear();
+    }
     this.filterCandidatesSeq += 1;
     this.filterAssigneeSearchSeq += 1;
     this.createMetaSeq += 1;
@@ -1017,6 +1105,10 @@ export struct IssuesPanel {
 
     if (purged) {
       this.error = '';
+      this.summariesSeq = (this.summariesSeq || 0) + 1;
+      if (this.summaryCache !== undefined) {
+        this.summaryCache.clear();
+      }
     }
 
     let filterCandidatesPurged = false;
@@ -1724,6 +1816,10 @@ export struct IssuesPanel {
       this.targetLocalByKey.delete(k);
       this.targetMetaByKey.delete(k);
     }
+    this.summariesSeq = (this.summariesSeq || 0) + 1;
+    if (this.summaryCache !== undefined) {
+      this.summaryCache.clear();
+    }
     const candKeysToDelete: string[] = [];
     this.envFilterCandidates.forEach((cached: IssueEnvFilterCandidatesCache, k: string) => {
       if (cached.localId === targetLocalId) {
@@ -1883,9 +1979,13 @@ export struct IssuesPanel {
             seenTrackerKey.add(nKey);
             const envLabel = this.environmentLabelFor(this.targetLocalByKey.get(targetKey) || '');
             const prefix = this.multiEnvironmentMode && envLabel ? envLabel + ' · ' : '';
+            const trackerLabel = resolveTrackerDisplayLabel(t.tracker);
+            const hostText = trackerLabel.length > 0 && t.host.toLowerCase() !== trackerLabel.toLowerCase()
+              ? trackerLabel + ' · ' + t.host
+              : t.host;
             notices.push({
               key: nKey,
-              text: prefix + t.host + '：' + (t.detail || '该追踪器尚未完成配置。')
+              text: prefix + hostText + '：' + (t.detail || '该追踪器尚未完成配置。')
             });
           }
         }
@@ -2378,6 +2478,11 @@ export struct IssuesPanel {
     this.lastTargetsSignature = this.targetsSignature(targets);
     if (targets.length === 0) {
       this.listSeq += 1;
+      this.summariesSeq = (this.summariesSeq || 0) + 1;
+      this.summariesLoading = false;
+      if (this.summaryCache !== undefined) {
+        this.summaryCache.clear();
+      }
       this.inFlightListTargetSessionRefs.clear();
       this.lastLoadedTargetSessionRefs.clear();
       this.entriesByTarget.clear();
@@ -2437,6 +2542,12 @@ export struct IssuesPanel {
     if (this.pruneUnauthorizedCaches()) {
       cacheInvalidated = true;
       ownerPurged = true;
+    }
+    if (ownerPurged) {
+      this.summariesSeq = (this.summariesSeq || 0) + 1;
+      if (this.summaryCache !== undefined) {
+        this.summaryCache.clear();
+      }
     }
     const ownedPruned = this.pruneInvalidOwnedFilterState();
     if (ownerPurged) {
@@ -5801,8 +5912,123 @@ export struct IssuesPanel {
     }
   }
 
+  private trackerDisplayLabel(tracker: string): string {
+    return resolveTrackerDisplayLabel(tracker);
+  }
+
+  private cachedIssueSummary(tracker: string, host: string, scope: string, key: string): IssueSummaryEntry | undefined {
+    if (this.summaryCache === undefined) return undefined;
+    return this.summaryCache.get(canonicalCachedIssueKey(tracker, host, scope, key));
+  }
+
+  private async refreshIssueSummaries(refs: IssueSummaryRef[]): Promise<IssueSummaryEntry[]> {
+    const fetcher = this.fetchIssueSummaries;
+    if (fetcher === undefined || !Array.isArray(refs) || refs.length === 0) {
+      return [];
+    }
+    const batchLimit = typeof ISSUE_SUMMARY_BATCH_LIMIT === 'number' ? ISSUE_SUMMARY_BATCH_LIMIT : 64;
+    const batches = chunkSummaryRefsSafe(refs, batchLimit);
+    if (batches.length === 0) {
+      return [];
+    }
+    const seq = (this.summariesSeq || 0) + 1;
+    this.summariesSeq = seq;
+    this.summariesLoading = true;
+    const resolved: IssueSummaryEntry[] = [];
+    try {
+      for (let i = 0; i < batches.length; i += 1) {
+        if (!this.alive || this.summariesSeq !== seq) {
+          return [];
+        }
+        const batchResult = await fetcher(batches[i]);
+        if (!this.alive || this.summariesSeq !== seq) {
+          return [];
+        }
+        if (Array.isArray(batchResult)) {
+          for (let j = 0; j < batchResult.length; j += 1) {
+            const item = batchResult[j];
+            if (item !== undefined && item !== null && typeof item.key === 'string' && item.key.trim().length > 0) {
+              resolved.push(item);
+            }
+          }
+        }
+      }
+      if (resolved.length > 0 && this.alive && this.summariesSeq === seq) {
+        if (this.summaryCache === undefined) {
+          this.summaryCache = new Map();
+        }
+        const byIdentity: Map<string, IssueSummaryEntry> = new Map();
+        for (let i = 0; i < resolved.length; i += 1) {
+          const summary = resolved[i];
+          const idKey = canonicalCachedIssueKey(summary.tracker, summary.host || '', summary.scope, summary.key);
+          this.summaryCache.set(idKey, summary);
+          byIdentity.set(idKey, summary);
+        }
+        let mutatedEntries = false;
+        this.entriesByTarget.forEach((entries: IssueListEntry[], targetKey: string) => {
+          const meta = this.targetMetaByKey.get(targetKey);
+          if (meta !== undefined && !this.isTargetMetaAuthorized(meta)) return;
+          let targetChanged = false;
+          const nextEntries: IssueListEntry[] = [];
+          for (let i = 0; i < entries.length; i += 1) {
+            const existing = entries[i];
+            const idKey = canonicalCachedIssueKey(existing.tracker, existing.host || '', existing.scope, existing.key);
+            const updated = byIdentity.get(idKey);
+            if (
+              updated !== undefined &&
+              (updated.projectId === undefined || updated.projectId === existing.projectId)
+            ) {
+              const mergedEntry: IssueListEntry = {
+                tracker: updated.tracker,
+                host: updated.host || existing.host,
+                scope: updated.scope,
+                key: updated.key,
+                displayKey: updated.displayKey || existing.displayKey,
+                title: updated.title,
+                url: updated.url || existing.url,
+                author: updated.author,
+                state: updated.state,
+                createdAt: updated.createdAt || existing.createdAt,
+                updatedAt: updated.updatedAt || existing.updatedAt,
+                closedAt: updated.closedAt,
+                assignees: updated.assignees,
+                labels: updated.labels,
+                commentCount: updated.commentCount,
+                projectId: existing.projectId,
+                projectTitle: updated.projectTitle || existing.projectTitle
+              };
+              if (existing.localId !== undefined) mergedEntry.localId = existing.localId;
+              if (existing.environmentId !== undefined) mergedEntry.environmentId = existing.environmentId;
+              if (existing.environmentLabel !== undefined) mergedEntry.environmentLabel = existing.environmentLabel;
+              nextEntries.push(mergedEntry);
+              targetChanged = true;
+            } else {
+              nextEntries.push(existing);
+            }
+          }
+          if (targetChanged) {
+            this.entriesByTarget.set(targetKey, nextEntries);
+            mutatedEntries = true;
+          }
+        });
+        if (mutatedEntries) {
+          this.rebuildEntriesFromCache();
+        }
+      }
+      return resolved;
+    } finally {
+      if (this.alive && this.summariesSeq === seq) {
+        this.summariesLoading = false;
+      }
+    }
+  }
+
   private entryMetaText(entry: IssueListEntry): string {
     const parts: string[] = [];
+    const trackerText = resolveTrackerDisplayLabel(entry.tracker);
+    if (trackerText.length > 0) {
+      parts.push(trackerText);
+    }
     if (entry.assignees.length > 0) {
       const names: string[] = [];
       for (let i = 0; i < entry.assignees.length && i < 2; i += 1) {

@@ -3,12 +3,82 @@ import { TaskSettings, validateTaskSettings } from './Composer';
 import { BranchView, branches } from './R4';
 import { samePath } from './Projects';
 
+export type ScheduledTaskSendMode = 'queue' | 'auto';
+export type ScheduledTaskThreadMode = 'new_thread' | 'continue' | 'fresh_session';
+export type GateScriptEditState = 'unchanged' | 'set' | 'clear';
+
+export const SCHEDULED_TASK_SEND_MODES: readonly ScheduledTaskSendMode[] = ['queue', 'auto'];
+export const SCHEDULED_TASK_THREAD_MODES: readonly ScheduledTaskThreadMode[] = ['new_thread', 'continue', 'fresh_session'];
+
+const WEBHOOK_DEDUPE_PLACEHOLDER_PATTERN = /\{\{([^{}]*)\}\}/g;
+const WEBHOOK_DEDUPE_EXPR_PATTERN = /^(?:(?:body|headers|query)(?:\.\s*[^.\s][^.]*)*|request)$/;
+
+export function isWebhookDedupeTemplate(template: string): boolean {
+  if (typeof template !== 'string') return false;
+  const placeholders = new RegExp(WEBHOOK_DEDUPE_PLACEHOLDER_PATTERN.source, 'g');
+  let matchCount = 0;
+  let match: RegExpExecArray | null = placeholders.exec(template);
+  while (match !== null) {
+    matchCount += 1;
+    const expression = match[1] !== undefined ? match[1].trim() : '';
+    if (!WEBHOOK_DEDUPE_EXPR_PATTERN.test(expression)) {
+      return false;
+    }
+    match = placeholders.exec(template);
+  }
+  if (matchCount === 0) return false;
+  const remainder = template.replace(new RegExp(WEBHOOK_DEDUPE_PLACEHOLDER_PATTERN.source, 'g'), '');
+  return !remainder.includes('{{') && !remainder.includes('}}');
+}
+
+export interface ScheduledTaskThreadModeInput {
+  threadId: string | null;
+  threadMode?: ScheduledTaskThreadMode | string;
+}
+
+export interface ScheduledTaskSendModeInput {
+  threadId: string | null;
+  threadMode?: ScheduledTaskThreadMode | string;
+  sendMode?: ScheduledTaskSendMode | string;
+}
+
+/** Servers before thread modes omit it; their bound tasks continue the conversation. */
+export function scheduledTaskThreadMode(task: ScheduledTaskThreadModeInput): ScheduledTaskThreadMode {
+  if (task.threadMode === 'new_thread' || task.threadMode === 'continue' || task.threadMode === 'fresh_session') {
+    return task.threadMode;
+  }
+  return task.threadId === null ? 'new_thread' : 'continue';
+}
+
+/** The mode a run sends with. Only a continuing conversation has a turn to join; the rest queue. */
+export function scheduledTaskEffectiveSendMode(task: ScheduledTaskSendModeInput): ScheduledTaskSendMode {
+  if (scheduledTaskThreadMode(task) !== 'continue') {
+    return 'queue';
+  }
+  return task.sendMode === 'auto' ? 'auto' : 'queue';
+}
+
+export function resolveGateScriptInput(state: GateScriptEditState, script?: string): string | null | undefined {
+  if (state === 'unchanged') return undefined;
+  if (state === 'clear') return null;
+  if (state === 'set') {
+    const trimmed = typeof script === 'string' ? script.trim() : '';
+    if (trimmed.length === 0) {
+      throw new Error('前置检查脚本不能为空');
+    }
+    return trimmed;
+  }
+  throw new Error('前置检查脚本编辑状态无效');
+}
+
 export interface ScheduledTaskView {
   id: string; title: string; prompt: string; enabled: boolean; schedule: Object;
   projectId: string; threadId: string | null; threadMode?: string;
+  sendMode?: ScheduledTaskSendMode;
   workspaceStrategy: Object; modelSelection: Object; runtimeMode: string; interactionMode: string;
   updatedAt: string; nextRunAt: string; lastRunStatus: string;
   lastRunQueued?: boolean; lastRunInProgress?: boolean;
+  gateScript?: string;
   blocked: boolean; creationSource?: string;
 }
 
@@ -60,6 +130,9 @@ export interface ScheduleDraft {
   type: string; time: string; weekdays: string; minutes: string;
   modelChanged?: boolean; confirmModelOptionsReset?: boolean;
   threadId?: string | null; unbindThread?: boolean; threadMode?: string; supportsThreadModes?: boolean;
+  sendMode?: ScheduledTaskSendMode;
+  gateScriptState?: GateScriptEditState;
+  gateScript?: string;
   workspaceStrategy?: ScheduledWorkspaceStrategy;
 }
 function required(value: Object): string {
@@ -98,7 +171,9 @@ export function scheduleSnapshot(value: Object): ScheduledTaskSnapshot {
       if (seen.includes(id) || typeof row.enabled !== 'boolean') continue;
       const view: ScheduledTaskView = { id, title: required(row.title), prompt: required(row.prompt), enabled: row.enabled,
         schedule: record(row.schedule), projectId: required(row.projectId), threadId: row.threadId === null ? null : required(row.threadId),
-        threadMode: row.threadMode === undefined ? undefined : text(row.threadMode), workspaceStrategy: record(row.workspaceStrategy),
+        threadMode: row.threadMode === undefined ? undefined : text(row.threadMode),
+        sendMode: row.sendMode === 'auto' ? 'auto' : 'queue',
+        workspaceStrategy: record(row.workspaceStrategy),
         modelSelection: record(row.modelSelection), runtimeMode: required(row.runtimeMode), interactionMode: required(row.interactionMode),
         updatedAt: required(row.updatedAt), nextRunAt: typeof row.nextRunAt === 'string' ? row.nextRunAt : '',
         lastRunStatus: required(row.lastRunStatus), blocked: typeof row.blockedByPolicy === 'string',
@@ -108,6 +183,9 @@ export function scheduleSnapshot(value: Object): ScheduledTaskSnapshot {
       }
       if (typeof row.lastRunInProgress === 'boolean') {
         view.lastRunInProgress = row.lastRunInProgress;
+      }
+      if (typeof row.gateScript === 'string' && row.gateScript.trim().length > 0) {
+        view.gateScript = row.gateScript.trim();
       }
       seen.push(id);
       tasks.push(view);
@@ -309,7 +387,7 @@ export function scheduledTaskInput(draft: ScheduleDraft, timeZone: string, exist
   const unbinding = !!existing && existing.threadId !== null && draft.unbindThread === true;
   const threadId = existing ? (unbinding ? null : existing.threadId) : draft.threadId == null ? null : required(draft.threadId);
   if (threadId !== null && draft.workspaceStrategy !== undefined) throw new Error('绑定会话使用自己的工作区');
-  const input: Record<string, Object> = {
+  const input: Record<string, Object | null> = {
     title: required(draft.title), prompt: required(draft.prompt), enabled: existing ? existing.enabled : false,
     projectId: existing ? existing.projectId : required(draft.projectId),
     threadId,
@@ -319,16 +397,35 @@ export function scheduledTaskInput(draft: ScheduleDraft, timeZone: string, exist
     runtimeMode: existing ? existing.runtimeMode : 'approval-required', interactionMode: existing ? existing.interactionMode : 'default',
     schedule: scheduleFromFields(draft.type, draft.time, draft.weekdays, draft.minutes)
   };
+  let effectiveMode: ScheduledTaskThreadMode;
   if (existing) {
     if (!['fixed_time', 'interval', 'once'].includes(String(record(existing.schedule).type))) throw new Error('此调度类型请使用原客户端编辑');
     input.id = existing.id; input.requireExisting = true;
     if (unbinding) input.unbindThread = true;
     if (existing.threadMode !== undefined) input.threadMode = existing.threadMode;
     if (existing.creationSource !== undefined) input.creationSource = existing.creationSource;
+    effectiveMode = scheduledTaskThreadMode({ threadId, threadMode: existing.threadMode });
   } else {
     const mode = creationThreadMode(threadId, draft.threadMode, draft.supportsThreadModes === true);
     if (draft.supportsThreadModes === true) input.threadMode = mode;
     input.creationSource = 'mobile';
+    effectiveMode = scheduledTaskThreadMode({ threadId, threadMode: mode });
+  }
+  if (draft.sendMode !== undefined) {
+    if (draft.sendMode !== 'queue' && draft.sendMode !== 'auto') {
+      throw new Error('发送方式无效');
+    }
+    input.sendMode = scheduledTaskEffectiveSendMode({
+      threadId,
+      threadMode: effectiveMode,
+      sendMode: draft.sendMode
+    });
+  }
+  if (draft.gateScriptState !== undefined) {
+    const gateValue = resolveGateScriptInput(draft.gateScriptState, draft.gateScript);
+    if (gateValue !== undefined) {
+      input['gateScript'] = gateValue;
+    }
   }
   return input;
 }
@@ -369,6 +466,24 @@ export async function mutateScheduledTask(connection: ScheduleConnection, enviro
       }
       if (unbinding && connection.canScope('orchestration:operate') !== true) {
         throw new Error('没有任务操作权限');
+      }
+      if (payload.sendMode !== undefined) {
+        if (payload.sendMode !== 'queue' && payload.sendMode !== 'auto') {
+          throw new Error('发送方式无效');
+        }
+        const effectiveMode = scheduledTaskThreadMode({
+          threadId: payload.threadId === null ? null : String(payload.threadId),
+          threadMode: current.threadMode
+        });
+        if (effectiveMode !== 'continue' && payload.sendMode !== 'queue') {
+          throw new Error('仅继续同一会话模式支持自动发送');
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(payload, 'gateScript')) {
+        const rawGate = payload['gateScript'];
+        if (rawGate !== null && (typeof rawGate !== 'string' || rawGate.trim().length === 0)) {
+          throw new Error('前置检查脚本无效');
+        }
       }
       if (JSON.stringify(payload.workspaceStrategy) !== JSON.stringify(current.workspaceStrategy)) {
         if (current.threadId !== null && !unbinding) throw new Error('绑定会话使用自己的工作区');
@@ -417,6 +532,24 @@ export async function mutateScheduledTask(connection: ScheduleConnection, enviro
       }
     }
     creationThreadMode(threadId, payload.threadMode, supports);
+    if (payload.sendMode !== undefined) {
+      if (payload.sendMode !== 'queue' && payload.sendMode !== 'auto') {
+        throw new Error('发送方式无效');
+      }
+      const effectiveMode = scheduledTaskThreadMode({
+        threadId,
+        threadMode: payload.threadMode === undefined ? undefined : text(payload.threadMode)
+      });
+      if (effectiveMode !== 'continue' && payload.sendMode !== 'queue') {
+        throw new Error('仅继续同一会话模式支持自动发送');
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(payload, 'gateScript')) {
+      const rawGate = payload['gateScript'];
+      if (rawGate !== null && (typeof rawGate !== 'string' || rawGate.trim().length === 0)) {
+        throw new Error('前置检查脚本无效');
+      }
+    }
     checkContext();
     const workspace = scheduledWorkspace(payload.workspaceStrategy);
     const cwd = await verifyScheduleDestination(connection, environmentId, payload);
@@ -437,6 +570,19 @@ export async function mutateScheduledTask(connection: ScheduleConnection, enviro
   if (action === 'delete') { if (saved) throw new Error('删除尚未确认'); }
   else {
     if (!saved || saved.enabled !== payload.enabled) throw new Error('任务状态尚未确认');
+    const hasGateScriptPayload = Object.prototype.hasOwnProperty.call(payload, 'gateScript');
+    const gateScriptMismatch = hasGateScriptPayload && (
+      payload['gateScript'] === null
+        ? saved !== undefined && saved.gateScript !== undefined
+        : saved !== undefined && saved.gateScript !== String(payload['gateScript']).trim()
+    );
+    const sendModeMismatch = payload.sendMode !== undefined && saved !== undefined && (
+      scheduledTaskEffectiveSendMode(saved) !== scheduledTaskEffectiveSendMode({
+        threadId: saved.threadId,
+        threadMode: saved.threadMode,
+        sendMode: String(payload.sendMode)
+      })
+    );
     if (action === 'upsert' && (saved.title !== payload.title || saved.prompt !== payload.prompt ||
       saved.projectId !== payload.projectId || saved.threadId !== payload.threadId || saved.runtimeMode !== payload.runtimeMode ||
       saved.interactionMode !== payload.interactionMode || JSON.stringify(saved.modelSelection) !== JSON.stringify(payload.modelSelection) ||
@@ -445,6 +591,8 @@ export async function mutateScheduledTask(connection: ScheduleConnection, enviro
       (!expected && payload.threadMode === undefined && saved.threadMode !== undefined &&
         saved.threadMode !== (payload.threadId === null ? 'new_thread' : 'continue')) ||
       (payload.creationSource !== undefined && saved.creationSource !== payload.creationSource) ||
+      sendModeMismatch ||
+      gateScriptMismatch ||
       JSON.stringify(saved.schedule) !== JSON.stringify(payload.schedule))) throw new Error('保存尚未确认');
   }
   return after;

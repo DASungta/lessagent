@@ -4,16 +4,23 @@ import { AppButton } from './ui/AppButton';
 import { StatusBadge } from './ui/StatusBadge';
 import { FontSize, LineHeight, Radius, Sizes, Space, Weight } from '../common/Theme';
 import { T3Client } from '../services/T3Client';
-import { FrozenGitActionContext as BaseFrozenGitActionContext, RefPage, RefView, VcsChange, VcsView, emptyVcs, gitCommitDraftKey, mergeRefPages,
-  pullRequestStateLabel, shouldClearCommitMessage } from '../protocol/R5';
+import { FrozenGitActionContext as BaseFrozenGitActionContext, RefPage, RefView, VcsChange, VcsView, emptyVcs,
+  formatGitError, gitCommitDraftKey, mergeRefPages, pullRequestStateLabel, shouldClearCommitMessage,
+  vcsHasCommits } from '../protocol/R5';
 import { ProjectView } from '../protocol/Projects';
 import {
   PinnedThreadRepository,
   TaskFolder,
+  TaskFolderRepository,
   ThreadRepositorySection,
   WorkspaceFolder,
+  allThreadRepositorySections,
+  lateAddedTaskFolderRepositories,
+  mergeTaskFolderRepositories,
+  mergeWorkspaceFolders,
   otherTaskFolderRepositories,
   pinThreadRepository,
+  reconcileActiveRepository,
   threadChangedRepositories,
   threadGitRepositories,
   threadRepositorySections,
@@ -39,6 +46,76 @@ function saveRetainedCommitMessage(key: string, value: string): void {
     if (oldest === undefined) break;
     retainedCommitMessages.delete(oldest);
   }
+}
+
+function extractGitErrorReasonCode(reason: Object | undefined): string {
+  if (reason === undefined || reason === null || typeof reason !== 'object' || Array.isArray(reason)) {
+    return '';
+  }
+  const row = reason as Record<string, Object>;
+  const keys: string[] = ['errorReason', 'reason', 'code'];
+  for (const key of keys) {
+    const val = row[key];
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  return '';
+}
+
+function appendGitErrorReasonHint(message: string, reason: Object | undefined): string {
+  const base = (message || '').trim();
+  const code = extractGitErrorReasonCode(reason);
+  if (!code) return base;
+  if (!base) return '(' + code + ')';
+  if (base.toLowerCase().includes(code.toLowerCase())) return base;
+  return base + ' (' + code + ')';
+}
+
+function mergeTaskFolderPreservingOrder(
+  current: TaskFolder | undefined,
+  incoming: TaskFolder | undefined
+): TaskFolder | undefined {
+  if (incoming === undefined) return undefined;
+  if (current === undefined || current.root !== incoming.root || current.projectId !== incoming.projectId) {
+    return incoming;
+  }
+  const byPath = new Map<string, TaskFolderRepository>();
+  for (const repo of incoming.repositories) {
+    if (repo.repositoryPath) byPath.set(repo.repositoryPath, repo);
+  }
+  const merged: TaskFolderRepository[] = [];
+  const seen = new Set<string>();
+  for (const existing of current.repositories) {
+    const updated = byPath.get(existing.repositoryPath);
+    if (updated !== undefined && !seen.has(updated.repositoryPath)) {
+      seen.add(updated.repositoryPath);
+      merged.push(updated);
+    }
+  }
+  for (const repo of incoming.repositories) {
+    if (repo.repositoryPath && !seen.has(repo.repositoryPath)) {
+      seen.add(repo.repositoryPath);
+      merged.push(repo);
+    }
+  }
+  return {
+    root: incoming.root,
+    projectId: incoming.projectId,
+    projectRoot: incoming.projectRoot,
+    anchor: incoming.anchor,
+    projectPath: incoming.projectPath,
+    projectIsWorktree: incoming.projectIsWorktree,
+    repositories: merged
+  };
+}
+
+function reconcileSelectedSection(
+  active: ThreadRepositorySection | undefined,
+  sections: ThreadRepositorySection[]
+): ThreadRepositorySection | undefined {
+  if (active === undefined) return undefined;
+  const byKey = sections.find((section: ThreadRepositorySection) => section.key === active.key);
+  if (byKey !== undefined) return byKey;
+  return sections.find((section: ThreadRepositorySection) => section.cwd === active.cwd);
 }
 
 interface FrozenGitActionContext extends BaseFrozenGitActionContext {
@@ -134,10 +211,10 @@ export struct GitPanel {
       try {
         const tf = await conn.getTaskFolder(this.worktreePath);
         if (gen !== this.loadGeneration) return;
-        this.taskFolder = tf;
+        this.taskFolder = mergeTaskFolderPreservingOrder(this.taskFolder, tf);
       } catch (_) {
         if (gen !== this.loadGeneration) return;
-        this.taskFolder = undefined;
+        if (this.taskFolder === undefined) this.taskFolder = undefined;
       }
     }
     if (this.projectId && conn.canReadFiles()) {
@@ -147,8 +224,33 @@ export struct GitPanel {
         this.folders = list;
       } catch (_) {
         if (gen !== this.loadGeneration) return;
-        this.folders = [];
+        if (this.folders.length === 0) this.folders = [];
       }
+    }
+    if (this.activeRepo !== undefined) {
+      const allDerived = threadRepositorySections(
+        changed,
+        this.pinnedRepos,
+        this.cwd,
+        true,
+        this.taskFolder,
+        this.reachesTracked()
+      ).visible.slice();
+      if (this.taskFolder === undefined && this.reachesTracked()) {
+        const seen = new Set<string>(allDerived.map((section: ThreadRepositorySection) => section.key));
+        if (this.cwd) seen.add(this.cwd);
+        for (const repo of threadGitRepositories(changed, undefined, this.folders, this.cwd)) {
+          if (seen.has(repo.repositoryPath)) continue;
+          seen.add(repo.repositoryPath);
+          const sec: ThreadRepositorySection = {
+            key: repo.repositoryPath, name: repo.name, cwd: repo.cwd, origin: 'tracked'
+          };
+          if (repo.hasCommits !== undefined) sec.hasCommits = repo.hasCommits;
+          if (repo.baseBranch !== undefined) sec.baseBranch = repo.baseBranch;
+          allDerived.push(sec);
+        }
+      }
+      this.activeRepo = reconcileSelectedSection(this.activeRepo, allDerived);
     }
     this.syncRepoStreams();
   }
@@ -178,7 +280,12 @@ export struct GitPanel {
       for (const repo of gitRepos) {
         if (seen.has(repo.repositoryPath)) continue;
         seen.add(repo.repositoryPath);
-        combined.push({ key: repo.repositoryPath, name: repo.name, cwd: repo.cwd, origin: 'tracked' });
+        const section: ThreadRepositorySection = {
+          key: repo.repositoryPath, name: repo.name, cwd: repo.cwd, origin: 'tracked'
+        };
+        if (repo.hasCommits !== undefined) section.hasCommits = repo.hasCommits;
+        if (repo.baseBranch !== undefined) section.baseBranch = repo.baseBranch;
+        combined.push(section);
       }
     }
     return combined;
@@ -319,7 +426,7 @@ export struct GitPanel {
       this.branchTotalCount = page.totalCount;
     } catch (reason) {
       if (seq !== this.branchReqSeq || cwd !== this.targetCwd()) return;
-      this.error = (reason as Error).message;
+      this.error = appendGitErrorReasonHint((reason as Error).message, reason as Object);
     }
   }
 
@@ -339,7 +446,7 @@ export struct GitPanel {
       this.branchTotalCount = page.totalCount;
     } catch (reason) {
       if (seq !== this.branchReqSeq || cwd !== this.targetCwd()) return;
-      this.error = (reason as Error).message;
+      this.error = appendGitErrorReasonHint((reason as Error).message, reason as Object);
     } finally {
       if (seq === this.branchReqSeq) this.branchesLoadingMore = false;
     }
@@ -347,6 +454,9 @@ export struct GitPanel {
 
   private summaryFor(vcs: VcsView): string {
     if (!vcs.isRepo) return '不是 Git 仓库';
+    if (vcs.hasCommits === false) {
+      return vcs.files.length ? ('尚无提交 · ' + vcs.files.length + ' 个文件待提交') : '尚无提交（空仓库）';
+    }
     const parts: string[] = [];
     parts.push(vcs.files.length ? vcs.files.length + ' 个文件已改动' : '工作区干净');
     if (vcs.ahead > 0) parts.push('领先 ' + vcs.ahead);
@@ -380,6 +490,10 @@ export struct GitPanel {
     if (!connection || this.busy) return;
     const vcs = this.targetStatus();
     if (!vcs.isRepo) { this.error = '不是 Git 仓库'; return; }
+    if ((action === 'push' || action === 'create_pr') && vcs.hasCommits === false) {
+      this.error = '该仓库尚无提交记录，请先创建首次提交。';
+      return;
+    }
     if ((action === 'commit' || action === 'commit_push' || action === 'commit_push_pr') &&
       !this.commitMessage.trim()) { this.error = '请输入提交信息'; return; }
     const isPushAction = action === 'push' || action === 'commit_push' || action === 'commit_push_pr';
@@ -503,7 +617,8 @@ export struct GitPanel {
       } catch (_) {}
     } catch (reason) {
       if (isSameGeneration()) {
-        this.error = 'Git 操作失败：' + (reason as Error).message + '。不会自动重试，请核对仓库状态。';
+        this.error = 'Git 操作失败：' + appendGitErrorReasonHint((reason as Error).message, reason as Object) +
+          '。不会自动重试，请核对仓库状态。';
         this.notice = '';
       }
     } finally { this.busy = false; }
@@ -545,7 +660,7 @@ export struct GitPanel {
         this.applyRefreshedStatus(cwd, refreshed);
       } catch (_) {}
     } catch (reason) {
-      this.error = '拉取失败：' + (reason as Error).message + '。不会自动重试。';
+      this.error = '拉取失败：' + appendGitErrorReasonHint((reason as Error).message, reason as Object) + '。不会自动重试。';
       this.notice = '';
     } finally { this.busy = false; }
   }
@@ -560,6 +675,9 @@ export struct GitPanel {
       const refreshed = await connection.refreshVcs(cwd);
       this.applyRefreshedStatus(cwd, refreshed);
       if (!this.activeRepo && this.isMultiRepo()) {
+        if (connection.canReadFiles()) {
+          await this.loadRepositories();
+        }
         for (const section of this.repoSections()) {
           if (section.cwd && section.cwd !== this.cwd) {
             try {
@@ -570,7 +688,9 @@ export struct GitPanel {
         }
       }
     } catch (reason) {
-      if (this.activeRepo || !this.isMultiRepo()) this.error = (reason as Error).message;
+      if (this.activeRepo || !this.isMultiRepo()) {
+        this.error = appendGitErrorReasonHint((reason as Error).message, reason as Object);
+      }
     } finally { if (showBusy) this.busy = false; }
   }
 
@@ -627,7 +747,7 @@ export struct GitPanel {
           typeof connection.generationValue === 'function' && connection.generationValue() !== expectedGeneration) {
           return;
         }
-        this.error = '切换分支失败：' + reason.message + '。不会自动重试。';
+        this.error = '切换分支失败：' + appendGitErrorReasonHint(reason.message, reason as Object) + '。不会自动重试。';
         this.notice = '';
       })
       .finally(() => { this.busy = false; });
@@ -656,12 +776,20 @@ export struct GitPanel {
       this.repoPickerOpen = false;
       this.error = '';
       try {
-        this.taskFolder = await conn.addTaskFolderRepository(this.threadId, repo.repositoryPath);
+        const previousTaskFolder = this.taskFolder;
+        const updatedTaskFolder = await conn.addTaskFolderRepository(this.threadId, repo.repositoryPath);
+        const merged = mergeTaskFolderRepositories(previousTaskFolder, updatedTaskFolder);
+        const newlyAdded = lateAddedTaskFolderRepositories(previousTaskFolder, merged);
+        this.taskFolder = merged;
         this.showAllRepos = true;
+        if (this.activeRepo !== undefined) {
+          this.activeRepo = reconcileActiveRepository(this.activeRepo, this.switcherSections());
+        }
         this.syncRepoStreams();
-        this.notice = '已为仓库「' + repo.name + '」创建工作树';
+        const addedLabel = newlyAdded.length > 0 ? newlyAdded[newlyAdded.length - 1].name : repo.name;
+        this.notice = '已为仓库「' + addedLabel + '」创建工作树';
       } catch (reason) {
-        this.error = '无法添加仓库工作树：' + (reason as Error).message;
+        this.error = '无法添加仓库工作树：' + formatGitError(reason as Object);
       } finally {
         this.addingRepoName = '';
       }
@@ -672,16 +800,123 @@ export struct GitPanel {
     this.syncRepoStreams();
   }
 
+  private displayedError(): string {
+    return this.error ? formatGitError(this.error) : '';
+  }
+
+  private isEmptyRepo(vcs: VcsView): boolean {
+    return vcs.isRepo && !vcsHasCommits(vcs);
+  }
+
+  private targetBaseBranch(): string {
+    const fromVcs = this.targetStatus().baseBranch;
+    if (typeof fromVcs === 'string' && fromVcs.trim()) return fromVcs.trim();
+    const fromSection = this.activeRepo?.baseBranch;
+    if (typeof fromSection === 'string' && fromSection.trim()) return fromSection.trim();
+    return '';
+  }
+
+  private repoBaseBranch(section: ThreadRepositorySection): string {
+    const fromVcs = this.repoStatuses[section.cwd]?.baseBranch;
+    if (typeof fromVcs === 'string' && fromVcs.trim()) return fromVcs.trim();
+    if (typeof section.baseBranch === 'string' && section.baseBranch.trim()) return section.baseBranch.trim();
+    return '';
+  }
+
+  private repoIsEmpty(section: ThreadRepositorySection): boolean {
+    const vcs = this.repoStatuses[section.cwd];
+    if (vcs && vcs.isRepo) return !vcsHasCommits(vcs);
+    return section.hasCommits === false;
+  }
+
+  private switcherSections(): ThreadRepositorySection[] {
+    const changed = threadChangedRepositories(this.checkpoints, this.checkpointScopes);
+    const mergedFolders = mergeWorkspaceFolders(this.folders, this.folders);
+    return allThreadRepositorySections(
+      changed,
+      this.pinnedRepos,
+      this.cwd,
+      this.taskFolder,
+      this.reachesTracked(),
+      mergedFolders
+    );
+  }
+
+  private switchToRootRepository(): void {
+    this.activeRepo = undefined;
+    this.view = 'overview';
+    this.error = '';
+    this.notice = '';
+    this.refs = [];
+    this.branchQuery = '';
+    this.branchNextCursor = null;
+    this.branchTotalCount = 0;
+    this.branchesLoadingMore = false;
+    this.hydrateCommitMessage(this.cwd);
+    void this.loadRefs();
+  }
+
+  private switchRepository(section: ThreadRepositorySection | undefined): void {
+    if (section === undefined) {
+      this.switchToRootRepository();
+      return;
+    }
+    if (this.activeRepo && this.activeRepo.key === section.key && this.activeRepo.cwd === section.cwd) {
+      return;
+    }
+    this.openRepository(section);
+  }
+
+  @Builder
+  repoSwitcherBar() {
+    if (this.isMultiRepo() && this.switcherSections().length > 0) {
+      Scroll() {
+        Row({ space: Space.xs }) {
+          if (this.status.isRepo || !this.activeRepo) {
+            Button(this.project?.label || '主工作区', { type: ButtonType.Normal })
+              .fontSize(FontSize.caption)
+              .fontWeight(!this.activeRepo ? Weight.semibold : Weight.medium)
+              .height(30).padding({ left: 10, right: 10 })
+              .backgroundColor(!this.activeRepo ? $r('app.color.info_bg') : $r('app.color.card'))
+              .fontColor(!this.activeRepo ? $r('app.color.primary_text') : $r('app.color.ink'))
+              .border({
+                width: Sizes.hairline,
+                color: !this.activeRepo ? $r('app.color.primary') : $r('app.color.border'),
+                radius: Radius.full
+              })
+              .borderRadius(Radius.full)
+              .onClick(() => { this.switchToRootRepository(); })
+          }
+          ForEach(this.switcherSections(), (section: ThreadRepositorySection) => {
+            Button(section.name, { type: ButtonType.Normal })
+              .fontSize(FontSize.caption)
+              .fontWeight(this.activeRepo?.key === section.key ? Weight.semibold : Weight.medium)
+              .height(30).padding({ left: 10, right: 10 })
+              .backgroundColor(this.activeRepo?.key === section.key ? $r('app.color.info_bg') : $r('app.color.card'))
+              .fontColor(this.activeRepo?.key === section.key ? $r('app.color.primary_text') : $r('app.color.ink'))
+              .border({
+                width: Sizes.hairline,
+                color: this.activeRepo?.key === section.key ? $r('app.color.primary') : $r('app.color.border'),
+                radius: Radius.full
+              })
+              .borderRadius(Radius.full)
+              .onClick(() => { this.switchRepository(section); })
+          }, (section: ThreadRepositorySection) => section.key + ':' + (this.activeRepo?.key === section.key ? '1' : '0'))
+        }.alignItems(VerticalAlign.Center)
+      }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).align(Alignment.Start).width('100%')
+    }
+  }
+
   @Builder
   header() {
     TopBar({
       title: this.view === 'commit' ? '提交' : this.view === 'branches' ? '分支' :
         this.activeRepo ? this.activeRepo.name : 'Git',
       subtitle: this.activeRepo
-        ? ((this.targetStatus().refName || 'Detached HEAD') + ' · ' + this.activeRepo.cwd)
+        ? ((this.targetStatus().refName || (this.isEmptyRepo(this.targetStatus()) ? '尚无提交' : 'Detached HEAD')) + ' · ' + this.activeRepo.cwd)
         : (this.isMultiRepo() && !this.status.isRepo
           ? (this.repoSections().length + ' 个关联仓库 · ' + this.cwd)
-          : ((this.status.refName || 'Detached HEAD') + ' · ' + this.cwd)),
+          : ((this.status.refName || (this.isEmptyRepo(this.status) ? '尚无提交' : 'Detached HEAD')) + ' · ' + this.cwd)),
       showBack: true,
       showOrientationToggle: true,
       closeStyle: this.view === 'overview' && !this.activeRepo,
@@ -721,7 +956,25 @@ export struct GitPanel {
           Text('目标仓库：' + this.targetName() + (this.targetStatus().refName ? (' · ' + this.targetStatus().refName) : ''))
             .fontSize(FontSize.caption).fontColor($r('app.color.primary_text')).fontWeight(Weight.medium).width('100%')
         }
+        if (this.isEmptyRepo(this.targetStatus()) || this.targetBaseBranch()) {
+          Flex({ wrap: FlexWrap.Wrap }) {
+            if (this.isEmptyRepo(this.targetStatus())) {
+              Column() {
+                StatusBadge({ text: '空仓库 · 尚无提交', tone: 'warning' })
+              }.margin({ right: 6, bottom: 2 })
+            }
+            if (this.targetBaseBranch()) {
+              Column() {
+                StatusBadge({ text: '基线 ' + this.targetBaseBranch(), tone: 'neutral' })
+              }.margin({ right: 6, bottom: 2 })
+            }
+          }.width('100%')
+        }
         Text(this.summaryFor(this.targetStatus())).fontSize(FontSize.body).fontWeight(Weight.medium).fontColor($r('app.color.ink')).width('100%')
+        if (this.isEmptyRepo(this.targetStatus())) {
+          Text('该仓库还没有任何提交记录，创建首次提交后即可推送或拉取。')
+            .fontSize(FontSize.caption).lineHeight(LineHeight.caption).fontColor($r('app.color.muted')).width('100%')
+        }
         if (this.targetStatus().insertions > 0 || this.targetStatus().deletions > 0) {
           Row({ space: Space.xs }) {
             if (this.targetStatus().insertions > 0) {
@@ -752,14 +1005,14 @@ export struct GitPanel {
           Column() {
             AppButton({
               label: '推送', kind: 'secondary', compact: true, fill: true,
-              disabled: this.busy,
+              disabled: this.busy || this.isEmptyRepo(this.targetStatus()),
               onTap: () => { void this.run('push'); }
             })
           }.layoutWeight(1)
           Column() {
             AppButton({
               label: '拉取', kind: 'secondary', compact: true, fill: true,
-              disabled: this.busy || !this.targetStatus().hasPrimaryRemote,
+              disabled: this.busy || !this.targetStatus().hasPrimaryRemote || this.isEmptyRepo(this.targetStatus()),
               onTap: () => { void this.pull(); }
             })
           }.layoutWeight(1)
@@ -785,8 +1038,13 @@ export struct GitPanel {
                     Text(section.name)
                       .fontSize(FontSize.body).fontWeight(Weight.medium).fontColor($r('app.color.ink'))
                       .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-                    if (this.repoStatuses[section.cwd]?.refName) {
+                    if (this.repoIsEmpty(section)) {
+                      StatusBadge({ text: '空仓库', tone: 'warning' })
+                    } else if (this.repoStatuses[section.cwd]?.refName) {
                       StatusBadge({ text: this.repoStatuses[section.cwd].refName, tone: 'info' })
+                    }
+                    if (this.repoBaseBranch(section)) {
+                      StatusBadge({ text: '基线 ' + this.repoBaseBranch(section), tone: 'neutral' })
                     }
                   }.width('100%').alignItems(VerticalAlign.Center)
                   Row({ space: Space.xs }) {
@@ -866,6 +1124,7 @@ export struct GitPanel {
   @Builder
   overview() {
     Column({ space: Space.sm }) {
+      this.repoSwitcherBar()
       if (this.activeRepo) {
         this.statusCard()
         if (this.activeRepo.origin === 'pinned') {
@@ -920,7 +1179,7 @@ export struct GitPanel {
           }
         }
       }
-      if (this.error) { Text(this.error).fontSize(FontSize.callout).fontColor($r('app.color.danger')).width('100%') }
+      if (this.error) { Text(this.displayedError()).fontSize(FontSize.callout).fontColor($r('app.color.danger')).width('100%') }
       if (this.notice) { Text(this.notice).fontSize(FontSize.callout).fontColor($r('app.color.primary_text')).width('100%') }
     }.width('100%').padding({ left: Space.sm, right: Space.sm, bottom: Space.lg }).alignItems(HorizontalAlign.Start)
   }
@@ -971,7 +1230,7 @@ export struct GitPanel {
         disabled: this.busy || !this.commitMessage.trim(),
         onTap: () => { void this.run('commit_push_pr'); }
       })
-      if (this.error) { Text(this.error).fontSize(FontSize.callout).fontColor($r('app.color.danger')).width('100%') }
+      if (this.error) { Text(this.displayedError()).fontSize(FontSize.callout).fontColor($r('app.color.danger')).width('100%') }
       if (this.notice) { Text(this.notice).fontSize(FontSize.callout).fontColor($r('app.color.primary_text')).width('100%') }
     }.width('100%').padding({ left: Space.sm, right: Space.sm, bottom: Space.lg }).alignItems(HorizontalAlign.Start)
   }
@@ -1069,7 +1328,7 @@ export struct GitPanel {
         .backgroundColor($r('app.color.card')).borderRadius(Radius.card).clip(true)
         .divider({ strokeWidth: Sizes.hairline, color: $r('app.color.separator') })
 
-      if (this.error) { Text(this.error).fontSize(FontSize.callout).fontColor($r('app.color.danger')).width('100%') }
+      if (this.error) { Text(this.displayedError()).fontSize(FontSize.callout).fontColor($r('app.color.danger')).width('100%') }
       if (this.notice) { Text(this.notice).fontSize(FontSize.callout).fontColor($r('app.color.primary_text')).width('100%') }
     }.width('100%').padding({ left: Space.sm, right: Space.sm, top: Space.xxs, bottom: Space.sm }).layoutWeight(1)
   }
