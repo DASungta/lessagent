@@ -184,8 +184,15 @@ export struct SettingsPanel {
   private canOperateThreadTools(): boolean {
     const conn = this.currentConnection();
     const tid = this.resolvedToolsThreadId(conn);
-    return this.scheduledConnectionKey.length >= 0 && tid.length > 0 && this.connectionReady &&
-      conn !== undefined && conn.ready && conn.canScope('orchestration:operate') === true;
+    if (this.scheduledConnectionKey.length < 0 || !tid || !this.connectionReady || !conn ||
+      !conn.ready || conn.canScope('orchestration:operate') !== true) {
+      return false;
+    }
+    const hasAuthoritativeThread = conn.thread !== undefined && conn.thread.threadId === tid &&
+      conn.thread.cursor >= 0;
+    if (hasAuthoritativeThread) return true;
+    const currentScopeKey = this.activeLocalId + ':' + String(conn.generationValue()) + ':' + tid;
+    return !this.toolsLoading && this.toolsList !== undefined && this.toolsListScopeKey === currentScopeKey;
   }
 
   private async loadMcpTools(): Promise<void> {
@@ -205,6 +212,11 @@ export struct SettingsPanel {
     const connGen = conn.generationValue();
     const targetThreadId = this.resolvedToolsThreadId(conn);
     const targetProjectId = this.resolvedToolsProjectId(conn);
+    const nextScopeKey = targetLocalId + ':' + String(connGen) + ':' + targetThreadId;
+    if (this.toolsListScopeKey !== nextScopeKey) {
+      this.toolsList = undefined;
+      this.toolsListScopeKey = '';
+    }
     this.toolsLoading = true;
     try {
       const gatewayPromise = conn.mcpGatewayServers().catch(() => undefined);
@@ -254,7 +266,7 @@ export struct SettingsPanel {
       throw new Error('此连接没有修改会话工具开关的权限');
     }
     const hasAuthoritativeThread = conn.thread !== undefined && conn.thread.threadId === tid &&
-      (conn.thread.cursor >= 0 || Object.keys(conn.thread.details).length > 0);
+      conn.thread.cursor >= 0;
     const threadBelongsToConn = hasAuthoritativeThread ||
       conn.shell.threads.some((t) => t.id === tid) ||
       conn.shell.archived.some((t) => t.id === tid);
@@ -264,13 +276,18 @@ export struct SettingsPanel {
     const connGen = conn.generationValue();
     // When an authoritative ThreadState projection is present, trust it exclusively so revoked overrides
     // from another client are never resurrected from a stale `toolsList`.
+    // When neither an authoritative ThreadState nor a matching completed tools.list exists for THIS
+    // (activeLocalId, connGen, tid), fail closed so we never overwrite another thread's overrides.
+    const currentScopeKey = targetLocalId + ':' + String(connGen) + ':' + tid;
+    const hasMatchingToolsList = !this.toolsLoading && this.toolsList !== undefined &&
+      this.toolsListScopeKey === currentScopeKey;
+    if (!hasAuthoritativeThread && !hasMatchingToolsList) {
+      throw new Error('当前会话工具配置正在加载，请稍后再试');
+    }
     const currentOverrides: ThreadToolOverrides = hasAuthoritativeThread
       ? parseThreadToolOverrides(conn.thread?.details.toolOverrides)
       : parseThreadToolOverrides(undefined);
-    const currentScopeKey = targetLocalId + ':' + String(connGen) + ':' + tid;
-    const fallbackToolsList = !hasAuthoritativeThread && this.toolsListScopeKey === currentScopeKey
-      ? this.toolsList
-      : undefined;
+    const fallbackToolsList = hasAuthoritativeThread ? undefined : this.toolsList;
     const nextOverrides = updateThreadToolOverrides(
       currentOverrides,
       kind,

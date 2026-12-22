@@ -319,6 +319,7 @@ async function setupRegistryHarness() {
   const mintedCodes = [];
   const revokedIds = [];
   let onConnectHook = null;
+  let directorySaveShouldFail = false;
 
   class Store {
     constructor(alias) { this.alias = alias; }
@@ -328,7 +329,10 @@ async function setupRegistryHarness() {
   }
   class Directory {
     async load() { return structuredClone(directory); }
-    async save(v) { directory = structuredClone(v); }
+    async save(v) {
+      if (directorySaveShouldFail) throw new Error('simulated directory EIO');
+      directory = structuredClone(v);
+    }
   }
   class ShellCache {
     async loadAll() { return {}; }
@@ -347,8 +351,12 @@ async function setupRegistryHarness() {
     server = 'Host';
     environmentLabel = 'My Mac';
     connectedBase = '';
+    generation = 0;
+    lastCredentialExchangeGeneration = 0;
+    lastCredentialExchangeBase = '';
     directEndpointCandidates = [];
     validateIdentity = () => {};
+    generationValue() { return this.generation; }
     shell = { projects: [], threads: [], archived: [], hasSnapshot: false, liveSynced: false };
     shellSynced = false;
     canDirectPairFromConnect() { return this.ready && !!this.cloud && this.directEndpointCandidates.length > 0; }
@@ -373,10 +381,13 @@ async function setupRegistryHarness() {
       };
     }
     async connect(base, code, _prechecked, requireDpop = false) {
-      if (onConnectHook) await onConnectHook({ client: this, base, code, requireDpop });
+      const gen = ++this.generation;
+      if (onConnectHook) await onConnectHook({ client: this, base, code, requireDpop, generation: gen });
+      if (gen !== this.generation) return;
       const envId = this.expectedEnvironmentId || 'env-1';
       this.validateIdentity(envId);
-      if (this.store && code) {
+      let credentialsChanged = false;
+      if (this.store && code && code.trim()) {
         await this.store.save({
           base,
           environmentId: envId,
@@ -384,6 +395,12 @@ async function setupRegistryHarness() {
           expiresAt: Date.now() + 60000,
           kind: requireDpop ? 'dpop' : 'bearer'
         });
+        credentialsChanged = true;
+      }
+      if (gen !== this.generation) return;
+      if (credentialsChanged) {
+        this.lastCredentialExchangeGeneration = gen;
+        this.lastCredentialExchangeBase = base;
       }
       this.connectedBase = base;
       this.ready = true;
@@ -426,7 +443,8 @@ async function setupRegistryHarness() {
     records,
     mintedCodes,
     revokedIds,
-    setOnConnectHook: (fn) => { onConnectHook = fn; }
+    setOnConnectHook: (fn) => { onConnectHook = fn; },
+    setDirectorySaveFail: (flag) => { directorySaveShouldFail = flag; }
   };
 }
 
@@ -1472,4 +1490,224 @@ test('B-03 R3: openHandoffTarget writes unified threadDraftKey read by watch() a
   assert.match(indexSrc, /this\.selectedLocalId !== cardLocalId \|\|\s*this\.threadId !== cardThreadId/);
   assert.match(indexSrc, /this\.pinnedHandoffRequestCard\(req, client, client\.generationValue\(\), this\.selectedLocalId, this\.threadId\)/);
   assert.equal(TH.planHandoffDraftTransfer('departed', 'x', 1).needsTargetReupload, true);
+});
+
+// ============================================================================
+// Round 4 Adversarial Closure Tests (Astra R3 exact 4 repros)
+// ============================================================================
+
+test('H-01 R4 #1: Preempted manual add() and reconnect() race NEVER clears Connect route ownership', async () => {
+  const { reg, records, setOnConnectHook } = await setupRegistryHarness();
+  await reg.setCloudAccount('acct-A', () => ({ accountId: 'acct-A', environmentId: 'env-1' }));
+  const cloudId = await reg.addCloud('env-1', 'My Mac', 'https://relay.example.test', 'acct-A');
+  reg.clients.get(cloudId).ready = true;
+  reg.clients.get(cloudId).directEndpointCandidates = [{ httpBaseUrl: 'http://192.168.1.90:3773', network: 'lan', label: 'LAN' }];
+
+  const directId = await reg.pairDirectFromConnect(cloudId, 'http://192.168.1.90:3773');
+  const credRef = reg.entry(directId).credentialRef;
+  const originalToken = records.get(credRef).token;
+
+  // (a) add(base, 'MANUAL') pauses inside connect() while concurrent empty-code reconnect() succeeds
+  let releaseManual;
+  let manualPaused = false;
+  setOnConnectHook(async ({ client, code }) => {
+    if (code === 'MANUAL_RACE_ADD' && !manualPaused) {
+      manualPaused = true;
+      // Concurrent empty-code connect on same client preempts this generation without exchanging OAuth!
+      await client.connect('http://192.168.1.90:3773', '');
+      await new Promise((r) => { releaseManual = r; queueMicrotask(r); });
+    }
+  });
+  await assert.rejects(() => reg.add('http://192.168.1.90:3773', 'MANUAL_RACE_ADD', 'env-1'), /未更换凭据/);
+  assert.equal(reg.entry(directId).pairedOver, 't3-connect', 'preempted add() MUST preserve Connect pairedOver');
+  assert.equal(reg.entry(directId).pairedAccountId, 'acct-A', 'preempted add() MUST preserve pairedAccountId');
+  assert.equal(records.get(credRef).token, originalToken, 'credential unchanged when preempted');
+
+  // (b) reconnect(directId, 'MANUAL') pauses while concurrent empty-code connect() succeeds
+  let reconnectPaused = false;
+  setOnConnectHook(async ({ client, code }) => {
+    if (code === 'MANUAL_RACE_RECONNECT' && !reconnectPaused) {
+      reconnectPaused = true;
+      await client.connect('http://192.168.1.90:3773', '');
+    }
+  });
+  await assert.rejects(() => reg.reconnect(directId, 'MANUAL_RACE_RECONNECT'), /未更换凭据/);
+  assert.equal(reg.entry(directId).pairedOver, 't3-connect', 'preempted reconnect() MUST preserve Connect pairedOver');
+  assert.equal(reg.entry(directId).pairedAccountId, 'acct-A', 'preempted reconnect() MUST preserve pairedAccountId');
+  setOnConnectHook(null);
+
+  // Signing out Account A removes the entry & deletes credential so Account B NEVER inherits it
+  await reg.setCloudAccount('', undefined);
+  assert.equal(reg.directory.entries.some((e) => e.localId === directId), false);
+  assert.equal(records.has(credRef), false);
+  for (const c of reg.clients.values()) c.disconnect();
+});
+
+test('H-01 R4 #2 & #3: Isolated pendingId recovery never blocks Account B login, directory EIO never corrupts store, and failed active-ref clear retries on reload', async () => {
+  const { reg, records, setDirectorySaveFail } = await setupRegistryHarness();
+  await reg.setCloudAccount('acct-A', () => ({ accountId: 'acct-A', environmentId: 'env-1' }));
+  const cloudId = await reg.addCloud('env-1', 'My Mac', 'https://relay.example.test', 'acct-A');
+  reg.clients.get(cloudId).ready = true;
+  reg.clients.get(cloudId).directEndpointCandidates = [{ httpBaseUrl: 'http://192.168.1.91:3773', network: 'lan', label: 'LAN' }];
+
+  const directId = await reg.pairDirectFromConnect(cloudId, 'http://192.168.1.91:3773');
+  const credRef = reg.entry(directId).credentialRef;
+  await reg.saveRecovery(directId, {
+    base: 'http://192.168.1.91:3773',
+    environmentId: 'env-1',
+    threadId: 'thread-r4-pending',
+    pendingId: 'cmd-r4-pending',
+    pendingKind: 'message'
+  });
+  const recoveryAlias = reg.entry(directId).recovery[0].alias;
+
+  // #3a: Directory save EIO during sign-out isolation MUST NOT delete active credential or corrupt reload()!
+  setDirectorySaveFail(true);
+  await assert.rejects(() => reg.setCloudAccount('', undefined), /simulated directory EIO/);
+  setDirectorySaveFail(false);
+  assert.ok(records.has(credRef), 'credential NOT deleted when directory commit failed');
+  await reg.reload();
+  assert.equal(reg.initialized, true, 'reload succeeds cleanly without directory corruption after commit EIO');
+  assert.ok(records.has(credRef));
+
+  // #3b: Active credential clear EIO after commit STILL commits credentialCleared=true, then retries & clears on reload()!
+  const origSession = reg.assets.session.bind(reg.assets);
+  let failClear = true;
+  reg.assets.session = (alias) => {
+    const store = origSession(alias);
+    if (alias === credRef) {
+      return {
+        load: () => store.load(),
+        save: (v) => store.save(v),
+        clear: async () => {
+          if (failClear) throw new Error('simulated active cred clear EIO');
+          await store.clear();
+        }
+      };
+    }
+    return store;
+  };
+  await reg.setCloudAccount('', undefined);
+  assert.equal(reg.directory.entries.find((e) => e.localId === directId)?.credentialCleared, true);
+  assert.equal(records.has(credRef), true, 'cred temporarily remained due to EIO');
+  failClear = false;
+  await reg.reload();
+  reg.assets.session = origSession;
+  assert.equal(records.has(credRef), false, 'reload() retried and cleared the failed active-route credential');
+  assert.ok(records.has(recoveryAlias), 'pendingId recovery record still preserved after retry');
+
+  // #2: Account B login cleanup flow (removeCloudAccount with allowPreservedDirectRecovery=true & CloudManager accountIds check)
+  // MUST succeed both before and after reload()!
+  const cloudSrc = await readFile(new URL('../entry/src/main/ets/services/CloudManager.ets', import.meta.url), 'utf8');
+  assert.match(cloudSrc, /if \(entry\.deleting \|\| entry\.credentialCleared === true\) continue;/);
+  assert.match(cloudSrc, /if \(account !== keepAccountId\) await this\.cleanupAccount\(account, true\);/);
+  // Account A's own explicit removeCloudAccount still reports warning once, while foreign account B cleanup succeeds cleanly
+  await assert.rejects(() => reg.removeCloudAccount('acct-A', false), /已清理过期直连凭据并保留恢复记录/);
+  await reg.removeCloudAccount('acct-A', true);
+  await reg.setCloudAccount('acct-B', () => ({ accountId: 'acct-B', environmentId: 'env-B' }));
+  const cloudB = await reg.addCloud('env-B', 'Box B', 'https://relay.example.test', 'acct-B');
+  assert.ok(cloudB);
+  assert.equal(reg.directory.selectedLocalId, cloudB);
+  await reg.reload();
+  await reg.removeCloudAccount('acct-A', true);
+  await reg.setCloudAccount('acct-B', () => ({ accountId: 'acct-B', environmentId: 'env-B' }));
+  assert.equal(reg.entryVisible(reg.directory.entries.find((e) => e.localId === directId)), false);
+  for (const c of reg.clients.values()) c.disconnect();
+});
+
+test('B-01 R4 #4: Non-authoritative loading window fails closed with 0 frames so Thread B overrides are never wiped', async () => {
+  const { ThreadState } = await import(wireUrl);
+  const envB = await setupT3Client({
+    environmentId: 'env-B',
+    label: 'Env B',
+    threads: [{ id: 't-b', projectId: 'proj-1', title: 'Thread B', status: 'idle', updatedAt: '2026-01-01T00:00:00.000Z' }]
+  });
+  try {
+    // Thread B has not received its snapshot yet (cursor = -1, details = {}) AND tools.list is still loading
+    const unreadyThread = new ThreadState('t-b');
+    assert.equal(unreadyThread.cursor, -1);
+    envB.client.thread = unreadyThread;
+
+    const settingsSrc = await readFile(new URL('../entry/src/main/ets/components/SettingsPanel.ets', import.meta.url), 'utf8');
+    const startIdx = settingsSrc.indexOf('  private currentConnection():');
+    const endIdx = settingsSrc.indexOf('  private voiceDestinationSummary():');
+    const extracted =
+      `import { parseThreadToolOverrides, updateThreadToolOverrides } from ${JSON.stringify(agentToolsUrl)};\n` +
+      'export class ToolsHarnessR4 {\n' +
+      '  activeLocalId = "loc-B"; activeThreadId = "t-b"; activeProjectId = "proj-1"; activeProjectLabel = "P1";\n' +
+      '  connection = undefined; connectionReady = true; scheduledConnectionKey = "k"; section = "tools";\n' +
+      '  connectionFor = () => undefined;\n' +
+      '  toolsLoading = true; toolsGateway = undefined; toolsProjectGateway = undefined;\n' +
+      '  toolsList = { mcpServers: [], skills: [{ name: "review", description: "", providers: [], settingsEnabled: true, enabled: true }] };\n' +
+      '  toolsListScopeKey = "loc-A:1:t-a"; toolsAgentServers = []; toolsDismissed = []; toolsLoadGen = 0; alive = true;\n' +
+      settingsSrc.slice(startIdx, endIdx).replace(/\bprivate\s+/g, '') +
+      '\n}\n';
+    const harnessMod = await import(data(compile(extracted) + '\n//' + (++moduleSeq)));
+    const panel = new harnessMod.ToolsHarnessR4();
+    panel.connection = envB.client;
+    panel.connectionFor = () => envB.client;
+
+    // 1. Stale toolsList from Thread A while Thread B is loading -> UI disabled & toggle rejects with 0 frames!
+    assert.equal(panel.canOperateThreadTools(), false, 'UI must block thread tool toggle while snapshot & toolsList are unready');
+    await assert.rejects(() => panel.toggleThreadTool('skill', 'review', false), /正在加载/);
+    assert.equal(envB.frames.filter((f) => f.tag === 'orchestration.dispatchCommand').length, 0, '0 wire frames sent during loading window');
+
+    // 2. Even if toolsLoading=false, mismatched toolsListScopeKey STILL fails closed with 0 frames!
+    panel.toolsLoading = false;
+    assert.equal(panel.canOperateThreadTools(), false);
+    await assert.rejects(() => panel.toggleThreadTool('skill', 'review', false), /正在加载/);
+    assert.equal(envB.frames.filter((f) => f.tag === 'orchestration.dispatchCommand').length, 0);
+
+    // 3. Once tools.list finishes for Thread B's exact scope (preserving Thread B's sensitive=false), write succeeds cleanly!
+    panel.toolsList = {
+      mcpServers: [{ name: 'sensitive', summary: 'Sensitive', definedBy: 'settings', settingsEnabled: true, enabled: false }],
+      skills: [{ name: 'review', description: 'Review', providers: [], settingsEnabled: true, enabled: true }]
+    };
+    panel.toolsListScopeKey = 'loc-B:' + String(envB.client.generationValue()) + ':t-b';
+    assert.equal(panel.canOperateThreadTools(), true);
+    await panel.toggleThreadTool('skill', 'review', false);
+    const frames = envB.frames.filter((f) => f.tag === 'orchestration.dispatchCommand');
+    assert.equal(frames.length, 1);
+    assert.deepEqual(frames[0].payload.toolOverrides, {
+      mcpServers: { sensitive: false },
+      skills: { review: false }
+    });
+
+    // 4. Reconnect resetForReconnect() sets cursor=-1 while keeping stale details -> MUST NOT treat stale details as authoritative!
+    unreadyThread.apply({
+      kind: 'snapshot',
+      snapshotSequence: 5,
+      projection: {
+        thread: { id: 't-b', projectId: 'proj-1', toolOverrides: { mcpServers: { 'stale-old': true } } },
+        messages: []
+      }
+    });
+    unreadyThread.resetForReconnect();
+    assert.equal(unreadyThread.cursor, -1);
+    assert.ok(Object.keys(unreadyThread.details).length > 0, 'stale details remain after resetForReconnect()');
+
+    // (a) Before fresh tools.list completes (toolsLoading=true), toggle is blocked with 0 extra frames
+    panel.toolsLoading = true;
+    assert.equal(panel.canOperateThreadTools(), false, 'resetForReconnect cursor=-1 with loading tools MUST block write');
+    await assert.rejects(() => panel.toggleThreadTool('skill', 'review', true), /正在加载/);
+    assert.equal(envB.frames.filter((f) => f.tag === 'orchestration.dispatchCommand').length, 1);
+
+    // (b) Once fresh tools.list completes for current scope (where stale-old was removed), write uses fresh tools.list, NOT stale details!
+    panel.toolsLoading = false;
+    panel.toolsList = {
+      mcpServers: [{ name: 'sensitive', summary: 'Sensitive', definedBy: 'settings', settingsEnabled: true, enabled: false }],
+      skills: [{ name: 'review', description: 'Review', providers: [], settingsEnabled: true, enabled: true }]
+    };
+    panel.toolsListScopeKey = 'loc-B:' + String(envB.client.generationValue()) + ':t-b';
+    await panel.toggleThreadTool('skill', 'review', false);
+    const framesAfterReconnect = envB.frames.filter((f) => f.tag === 'orchestration.dispatchCommand');
+    assert.equal(framesAfterReconnect.length, 2);
+    assert.deepEqual(framesAfterReconnect[1].payload.toolOverrides, {
+      mcpServers: { sensitive: false },
+      skills: { review: false }
+    });
+    assert.equal(framesAfterReconnect[1].payload.toolOverrides.mcpServers['stale-old'], undefined, 'stale pre-reconnect details MUST NOT clobber fresh tools.list');
+  } finally {
+    envB.client.disconnect('test-done', false, true);
+  }
 });

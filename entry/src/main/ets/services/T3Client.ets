@@ -536,6 +536,8 @@ export const ATTACHMENT_STREAM_MAX_BYTES: number = 2 * 1024 * 1024 * 1024;
 export class T3Client implements VoiceHttpClient {
   status: string = '未连接';
   lastConnectionError: string = '';
+  lastCredentialExchangeGeneration: number = 0;
+  lastCredentialExchangeBase: string = '';
   networkOffline: boolean = false;
   expectedEnvironmentId: string = '';
   recoveryBase: string = '';
@@ -2310,38 +2312,47 @@ export class T3Client implements VoiceHttpClient {
     const projectIdBefore = threadBefore !== undefined ? threadBefore.details['projectId'] : undefined;
     const worktreePathBefore = threadBefore !== undefined ? threadBefore.details['worktreePath'] : undefined;
     const workspaceRootBefore = threadBefore !== undefined ? threadBefore.details['workspaceRoot'] : undefined;
+    const projectRootsBefore: Map<string, string> = new Map();
+    for (let i = 0; i < this.shell.projects.length; i += 1) {
+      projectRootsBefore.set(this.shell.projects[i].id, this.shell.projects[i].workspaceRoot);
+    }
     const value = await rpc.request('threads.moveWorkspace', payload, undefined, 20000, false);
     if (rpc !== this.rpc) throw new Error('连接已变更');
     const parsed = parseMoveWorkspaceResult(value);
     let projectChanged = false;
     if (target.type === 'project-directory') {
-      const updatedProjects: ProjectView[] = [];
-      for (let i = 0; i < this.shell.projects.length; i += 1) {
-        const proj = this.shell.projects[i];
-        if (proj.id === parsed.projectId && proj.workspaceRoot !== parsed.cwd) {
-          updatedProjects.push({
-            defaultThreadEnvMode: proj.defaultThreadEnvMode,
-            defaultModelSelection: proj.defaultModelSelection,
-            id: proj.id,
-            label: proj.label,
-            projectId: proj.projectId,
-            workspaceRoot: parsed.cwd,
-            repository: proj.repository,
-            trackedFolders: proj.trackedFolders,
-            projectIcon: proj.projectIcon,
-            pinnedAt: proj.pinnedAt,
-            archivedAt: proj.archivedAt,
-            createdAt: proj.createdAt,
-            updatedAt: proj.updatedAt,
-            hasCustomTitle: proj.hasCustomTitle
-          });
-          projectChanged = true;
-        } else {
-          updatedProjects.push(proj);
+      const rootBefore = projectRootsBefore.get(parsed.projectId);
+      const liveProj = this.shell.projects.find((proj: ProjectView) => proj.id === parsed.projectId);
+      const projectUpdatedByEvent = rootBefore !== undefined && liveProj !== undefined && liveProj.workspaceRoot !== rootBefore;
+      if (!projectUpdatedByEvent) {
+        const updatedProjects: ProjectView[] = [];
+        for (let i = 0; i < this.shell.projects.length; i += 1) {
+          const proj = this.shell.projects[i];
+          if (proj.id === parsed.projectId && proj.workspaceRoot !== parsed.cwd) {
+            updatedProjects.push({
+              defaultThreadEnvMode: proj.defaultThreadEnvMode,
+              defaultModelSelection: proj.defaultModelSelection,
+              id: proj.id,
+              label: proj.label,
+              projectId: proj.projectId,
+              workspaceRoot: parsed.cwd,
+              repository: proj.repository,
+              trackedFolders: proj.trackedFolders,
+              projectIcon: proj.projectIcon,
+              pinnedAt: proj.pinnedAt,
+              archivedAt: proj.archivedAt,
+              createdAt: proj.createdAt,
+              updatedAt: proj.updatedAt,
+              hasCustomTitle: proj.hasCustomTitle
+            });
+            projectChanged = true;
+          } else {
+            updatedProjects.push(proj);
+          }
         }
-      }
-      if (projectChanged) {
-        this.shell.projects = updatedProjects;
+        if (projectChanged) {
+          this.shell.projects = updatedProjects;
+        }
       }
     }
     let notified = false;
@@ -3568,6 +3579,10 @@ export class T3Client implements VoiceHttpClient {
       if (this.store && credentialsChanged) await this.store.save(saved);
       if (generation !== this.generation) return;
       this.saved = saved;
+      if (credentialsChanged) {
+        this.lastCredentialExchangeGeneration = generation;
+        this.lastCredentialExchangeBase = base;
+      }
     } else {
       this.saved = undefined;
     }

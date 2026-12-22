@@ -87,7 +87,7 @@ function deviceIdentity(filesDir: string): string {
 function accountIds(): string[] {
   const result: string[] = [];
   for (const entry of environments?.directory.entries || []) {
-    if (entry.deleting) continue;
+    if (entry.deleting || entry.credentialCleared === true) continue;
     if (entry.kind === 'cloud' && entry.cloudAccountId && !result.includes(entry.cloudAccountId)) {
       result.push(entry.cloudAccountId);
     }
@@ -537,13 +537,13 @@ export class CloudManager {
     if (failure) throw new Error(failure);
   }
 
-  private async cleanupAccount(accountId: string): Promise<void> {
+  private async cleanupAccount(accountId: string, allowPreservedDirectRecovery: boolean = false): Promise<void> {
     const ids: string[] = [];
     for (const entry of environments?.directory.entries || []) {
       if (entry.kind === 'cloud' && entry.cloudAccountId === accountId) ids.push(entry.environmentId);
     }
     let failure: Error | undefined = undefined;
-    try { await environments?.removeCloudAccount(accountId); }
+    try { await environments?.removeCloudAccount(accountId, allowPreservedDirectRecovery); }
     catch (error) { failure = error as Error; }
     try { await new RelayTokenStore().clear(); } catch (_) {}
     for (const environmentId of ids) {
@@ -554,7 +554,7 @@ export class CloudManager {
 
   private async cleanupForeignAccounts(keepAccountId: string): Promise<void> {
     for (const account of accountIds()) {
-      if (account !== keepAccountId) await this.cleanupAccount(account);
+      if (account !== keepAccountId) await this.cleanupAccount(account, true);
     }
   }
 

@@ -20,6 +20,8 @@ async function setup(){
  class Assets{session(alias){return new Store(alias)}recovery(alias){return new Store(alias)}}
  class Client {
   ready=false;mutationPending=false;status='offline';server='test';validateIdentity=()=>{};
+  generation=0;lastCredentialExchangeGeneration=0;lastCredentialExchangeBase='';
+  generationValue(){return this.generation}
   shell={projects:[],threads:[],archived:[],hasSnapshot:false,liveSynced:false};
   shellSynced=false;
   onShellUpdated=undefined;
@@ -32,7 +34,7 @@ async function setup(){
    if(expectedEnvironmentId&&expectedEnvironmentId!==identity)return {ok:false,base,error:'identity',checkedAt:Date.now()};
    return {ok:true,base,descriptor:{environmentId:identity,label:'Test',serverVersion:'test',orchestrationProtocolVersion:2},checkedAt:Date.now()};
   }
-  async connect(base,code){attempts.push(base);try{if(offline.has(base))throw Error('offline');if(this.expectedEnvironmentId&&this.expectedEnvironmentId!==identity)throw Error('identity');this.validateIdentity(identity);if(code==='bad')throw Error('invalid');const saved=code?{base,environmentId:identity,token:'synthetic-'+identity,expiresAt:1}:await this.store.load(base);if(!saved)throw Error('missing');await this.store.save(saved);this.connectedBase=base;this.ready=true}catch(e){this.ready=false;this.status=e.message}}
+  async connect(base,code){attempts.push(base);const gen=++this.generation;try{if(offline.has(base))throw Error('offline');if(this.expectedEnvironmentId&&this.expectedEnvironmentId!==identity)throw Error('identity');this.validateIdentity(identity);if(code==='bad')throw Error('invalid');const saved=code?{base,environmentId:identity,token:'synthetic-'+identity,expiresAt:1}:await this.store.load(base);if(!saved)throw Error('missing');await this.store.save(saved);if(code&&String(code).trim()){this.lastCredentialExchangeGeneration=gen;this.lastCredentialExchangeBase=base}this.connectedBase=base;this.ready=true}catch(e){this.ready=false;this.status=e.message}}
   async verifyIdentity(){if(this.expectedEnvironmentId!==identity)throw Error('identity')}
   enterBackground(){backgrounds.push(this.connectedBase||this.expectedEnvironmentId||'unknown')}
   async resume(){}
