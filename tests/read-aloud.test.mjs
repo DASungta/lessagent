@@ -1,0 +1,1272 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { compile, data, voiceProtocolUrl } from './load-core.mjs';
+
+const wireUrl = new URL('../entry/src/main/ets/protocol/Wire.ts', import.meta.url).href;
+const hostsUrl = data(compile(await readFile(new URL('../entry/src/main/ets/protocol/Hosts.ts', import.meta.url), 'utf8')));
+
+const readAloudSource = (await readFile(new URL('../entry/src/main/ets/protocol/ReadAloud.ts', import.meta.url), 'utf8'))
+  .replace("'./Wire'", JSON.stringify(wireUrl));
+const readAloudUrl = data(compile(readAloudSource));
+const RA = await import(readAloudUrl);
+const VP = await import(voiceProtocolUrl);
+
+const controllerRawSource = await readFile(
+  new URL('../entry/src/main/ets/services/ReadAloudController.ets', import.meta.url),
+  'utf8'
+);
+const barRawSource = await readFile(
+  new URL('../entry/src/main/ets/components/ReadAloudBar.ets', import.meta.url),
+  'utf8'
+);
+const directPolicySource = (await readFile(
+  new URL('../entry/src/main/ets/services/DirectHttpPolicy.ets', import.meta.url),
+  'utf8'
+))
+  .replace("import { http } from '@kit.NetworkKit';\n", '')
+  .replace("'../protocol/Hosts'", JSON.stringify(hostsUrl));
+const directPolicyUrl = data(compile(directPolicySource));
+
+const mockNetworkState = {
+  requests: [],
+  nextHandler: null
+};
+
+const mockKitUrls = {
+  coreSpeech: data(`
+    export const textToSpeech = {
+      async createEngine() { throw new Error('use injected SystemTtsAdapter'); }
+    };
+  `),
+  media: data(`
+    export const media = {
+      PlaybackSpeed: {
+        SPEED_FORWARD_0_75_X: 0,
+        SPEED_FORWARD_1_00_X: 1,
+        SPEED_FORWARD_1_25_X: 2,
+        SPEED_FORWARD_1_75_X: 3,
+        SPEED_FORWARD_2_00_X: 4,
+        SPEED_FORWARD_0_50_X: 5,
+        SPEED_FORWARD_1_50_X: 6
+      },
+      async createAVPlayer() { throw new Error('use injected AvPlayerAdapter'); }
+    };
+  `),
+  coreFile: data(`
+    export const fileIo = {
+      OpenMode: { READ_ONLY: 0, WRITE_ONLY: 1, READ_WRITE: 2, CREATE: 64, TRUNC: 512, NOFOLLOW: 131072 },
+      lstatSync() { throw new Error('use injected ReadAloudFileStoreAdapter'); },
+      statSync() { throw new Error('use injected ReadAloudFileStoreAdapter'); },
+      mkdirSync() { throw new Error('use injected ReadAloudFileStoreAdapter'); },
+      openSync() { throw new Error('use injected ReadAloudFileStoreAdapter'); },
+      writeSync() { throw new Error('use injected ReadAloudFileStoreAdapter'); },
+      closeSync() {},
+      unlinkSync() {},
+      listFileSync() { return []; }
+    };
+  `),
+  network: data(`
+    export const http = {
+      RequestMethod: { GET: 'GET', POST: 'POST' },
+      HttpDataType: { STRING: 0, OBJECT: 1, ARRAY_BUFFER: 2 },
+      createHttp() {
+        const listeners = {};
+        let destroyed = false;
+        const req = {
+          on(ev, cb) { listeners[ev] = cb; },
+          off(ev) { delete listeners[ev]; },
+          destroy() { destroyed = true; },
+          async requestInStream(url, options) {
+            const hook = globalThis.__readAloudMockHttp;
+            if (!hook) throw new Error('no mock http handler');
+            return await hook(url, options, listeners, () => destroyed);
+          }
+        };
+        return req;
+      }
+    };
+  `),
+  basicServices: data(`export class BusinessError extends Error {}`)
+};
+
+const controllerPatchedSource = controllerRawSource
+  .replace("'@kit.CoreSpeechKit'", JSON.stringify(mockKitUrls.coreSpeech))
+  .replace("'@kit.MediaKit'", JSON.stringify(mockKitUrls.media))
+  .replace("'@kit.CoreFileKit'", JSON.stringify(mockKitUrls.coreFile))
+  .replace("'@kit.NetworkKit'", JSON.stringify(mockKitUrls.network))
+  .replace("'@kit.BasicServicesKit'", JSON.stringify(mockKitUrls.basicServices))
+  .replace("'../protocol/Wire'", JSON.stringify(wireUrl))
+  .replace("'../protocol/VoiceProtocol'", JSON.stringify(voiceProtocolUrl))
+  .replace("'../protocol/ReadAloud'", JSON.stringify(readAloudUrl))
+  .replace("'./DirectHttpPolicy'", JSON.stringify(directPolicyUrl));
+
+const controllerUrl = data(compile(controllerPatchedSource));
+const RC = await import(controllerUrl);
+
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// --- Test Fakes ---
+
+function createFakeSystemTts() {
+  let callbacks = null;
+  const calls = [];
+  const adapter = {
+    async init(language, backgroundPlayback, cb) {
+      calls.push({ op: 'init', language, backgroundPlayback });
+      callbacks = cb;
+    },
+    speak(utterance, options) {
+      calls.push({ op: 'speak', utterance, options });
+    },
+    stop() {
+      calls.push({ op: 'stop' });
+    },
+    shutdown() {
+      calls.push({ op: 'shutdown' });
+    }
+  };
+  return {
+    adapter,
+    calls,
+    emitStart(requestId) { callbacks?.onStart(requestId); },
+    emitComplete(requestId, type = 1) { callbacks?.onComplete(requestId, type); },
+    emitStop(requestId) { callbacks?.onStop(requestId); },
+    emitError(requestId, code, message) { callbacks?.onError(requestId, code, message); },
+    lastSpeak() {
+      for (let i = calls.length - 1; i >= 0; i--) {
+        if (calls[i].op === 'speak') return calls[i];
+      }
+      return undefined;
+    }
+  };
+}
+
+function createFakeAvPlayerAdapter(behavior = {}) {
+  const instances = [];
+  const adapter = {
+    async create(callbacks) {
+      const idx = instances.length;
+      const inst = {
+        idx,
+        url: '',
+        fdSrc: null,
+        speeds: [],
+        prepared: 0,
+        played: 0,
+        paused: 0,
+        stopped: 0,
+        released: 0,
+        callbacks,
+        setUrl(url) {
+          this.url = url;
+          queueMicrotask(() => {
+            if (this.released > 0) return;
+            if (behavior.failStreamAt === idx) {
+              callbacks.onError(5400106, 'stream open failed');
+              return;
+            }
+            callbacks.onStateChange('initialized');
+          });
+        },
+        setFdSrc(fd, offset, length) {
+          this.fdSrc = { fd, offset, length };
+          queueMicrotask(() => {
+            if (this.released > 0) return;
+            if (behavior.failFileAt === idx) {
+              callbacks.onError(5400106, 'fd decode failed');
+              return;
+            }
+            callbacks.onStateChange('initialized');
+          });
+        },
+        async prepare() {
+          this.prepared += 1;
+          if (behavior.failPrepareAt === idx) {
+            throw new Error('prepare failed');
+          }
+          queueMicrotask(() => {
+            if (this.released > 0) return;
+            callbacks.onStateChange('prepared');
+          });
+        },
+        async play() {
+          this.played += 1;
+          queueMicrotask(() => {
+            if (this.released > 0) return;
+            callbacks.onStateChange('playing');
+          });
+        },
+        async pause() {
+          this.paused += 1;
+          queueMicrotask(() => {
+            if (this.released > 0) return;
+            callbacks.onStateChange('paused');
+          });
+        },
+        async stop() {
+          this.stopped += 1;
+        },
+        setSpeed(speed) {
+          this.speeds.push(speed);
+        },
+        async release() {
+          this.released += 1;
+        }
+      };
+      instances.push(inst);
+      return inst;
+    }
+  };
+  return { adapter, instances };
+}
+
+function createFakeFileStore() {
+  let nextFd = 100;
+  const dirs = new Set();
+  const files = new Map(); // path -> Uint8Array
+  const openFds = new Map(); // fd -> { path, mode }
+  const closedFds = [];
+  const unlinkedPaths = [];
+
+  const adapter = {
+    ensureDir(dirPath) {
+      dirs.add(dirPath);
+    },
+    openForWrite(filePath) {
+      const fd = nextFd++;
+      files.set(filePath, new Uint8Array(0));
+      openFds.set(fd, { path: filePath, mode: 'w' });
+      return fd;
+    },
+    writeSync(fd, chunk) {
+      const entry = openFds.get(fd);
+      if (!entry || entry.mode !== 'w') throw new Error('EBADF');
+      const existing = files.get(entry.path) || new Uint8Array(0);
+      const incoming = new Uint8Array(chunk);
+      const merged = new Uint8Array(existing.byteLength + incoming.byteLength);
+      merged.set(existing, 0);
+      merged.set(incoming, existing.byteLength);
+      files.set(entry.path, merged);
+      return incoming.byteLength;
+    },
+    openForRead(filePath) {
+      const data = files.get(filePath);
+      if (!data) throw new Error('ENOENT');
+      const fd = nextFd++;
+      openFds.set(fd, { path: filePath, mode: 'r' });
+      return { path: filePath, fd, size: data.byteLength };
+    },
+    closeFd(fd) {
+      if (openFds.has(fd)) {
+        openFds.delete(fd);
+        closedFds.push(fd);
+      }
+    },
+    unlink(filePath) {
+      if (files.has(filePath)) {
+        files.delete(filePath);
+        unlinkedPaths.push(filePath);
+      }
+    },
+    listOwnedFiles(dirPath) {
+      const prefix = dirPath + '/';
+      const matched = [];
+      for (const fullPath of files.keys()) {
+        if (!fullPath.startsWith(prefix)) continue;
+        const name = fullPath.slice(prefix.length);
+        if (!name.includes('/') && RA.isOwnedReadAloudTempName(name)) {
+          matched.push(fullPath);
+        }
+      }
+      return matched;
+    }
+  };
+
+  return {
+    adapter,
+    dirs,
+    files,
+    openFds,
+    closedFds,
+    unlinkedPaths,
+    seedFile(filePath, bytes) {
+      files.set(filePath, bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+    }
+  };
+}
+
+function createFakeHttpClient(options = {}) {
+  const calls = [];
+  let gen = options.generation ?? 1;
+  let ready = options.ready ?? true;
+  const client = {
+    get ready() { return ready; },
+    set ready(v) { ready = v; },
+    activeBase() { return options.base || 'https://host.example.com'; },
+    activeEnvironmentId() { return options.environmentId || 'env-1'; },
+    generationValue() { return gen; },
+    bumpGeneration() { gen += 1; },
+    async voiceHttpJson(path, method, body, timeoutMs, signal) {
+      const parsedBody = body ? JSON.parse(body) : undefined;
+      calls.push({ path, method, body: parsedBody, timeoutMs, signal });
+      if (options.handler) {
+        return await options.handler(path, method, parsedBody, timeoutMs, signal, calls);
+      }
+      if (path.endsWith('/stream')) {
+        return { token: options.token || 'tok-abc-123' };
+      }
+      if (path === '/api/voice/synthesis/timings') {
+        return { words: [], done: true, durationSeconds: 2.5 };
+      }
+      throw new Error('unexpected path ' + path);
+    }
+  };
+  return { client, calls };
+}
+
+// --- 1. Protocol Tests (ReadAloud.ts) ---
+
+test('parseReadAloudSettings maps legacy openai/chatgpt to off, clamps speed, defaults backgroundPlayback=true', () => {
+  assert.deepEqual(RA.parseReadAloudSettings(undefined), {
+    provider: 'off',
+    environmentId: null,
+    model: '',
+    voice: '',
+    speed: 1,
+    language: 'auto',
+    skipCodeBlocks: true,
+    backgroundPlayback: true
+  });
+
+  const openaiLegacy = RA.parseReadAloudSettings({ provider: 'openai', speed: 0.2, skipCodeBlocks: false });
+  assert.equal(openaiLegacy.provider, 'off');
+  assert.equal(openaiLegacy.speed, 0.7);
+  assert.equal(openaiLegacy.skipCodeBlocks, false);
+  assert.equal(openaiLegacy.backgroundPlayback, true);
+
+  const chatgptLegacy = RA.parseReadAloudSettings({ provider: 'chatgpt', speed: 3.0, backgroundPlayback: false });
+  assert.equal(chatgptLegacy.provider, 'off');
+  assert.equal(chatgptLegacy.speed, 1.5);
+  assert.equal(chatgptLegacy.backgroundPlayback, false);
+
+  const valid = RA.parseReadAloudSettings({
+    provider: 'elevenlabs',
+    environmentId: 'env-9',
+    model: 'eleven_v2',
+    voice: 'rachel',
+    speed: 1.25,
+    language: 'zh-CN',
+    skipCodeBlocks: true,
+    backgroundPlayback: false
+  });
+  assert.deepEqual(valid, {
+    provider: 'elevenlabs',
+    environmentId: 'env-9',
+    model: 'eleven_v2',
+    voice: 'rachel',
+    speed: 1.25,
+    language: 'zh-CN',
+    skipCodeBlocks: true,
+    backgroundPlayback: false
+  });
+
+  const badSpeed = RA.parseReadAloudSettings({ provider: 'xai', speed: Number.NaN, language: 'x' });
+  assert.equal(badSpeed.provider, 'xai');
+  assert.equal(badSpeed.speed, 1);
+  assert.equal(badSpeed.language, 'auto');
+});
+
+test('parseSpeechSynthesisCatalog and speechSpeedAppliedByProvider honor per-model overrides', () => {
+  const catalog = RA.parseSpeechSynthesisCatalog({
+    defaultModel: 'm-default',
+    apiKeyProvider: 'xai',
+    supportsModelSelection: true,
+    supportsVoiceSelection: true,
+    speedAppliedByProvider: false,
+    wordTimings: 'provider',
+    wordTimingModel: { state: 'downloadable', size: 12345 },
+    models: [
+      { id: 'm-default', name: 'Default', voices: ['v1'], speedAppliedByProvider: true },
+      { id: 'm-inherit', name: 'Inherit', voices: ['v2'] },
+      { id: 'm-local', name: 'Local', voices: ['v3'], install: { state: 'installed', size: 1000 }, speedAppliedByProvider: false }
+    ]
+  });
+
+  assert.equal(catalog.defaultModel, 'm-default');
+  assert.equal(catalog.wordTimings, 'provider');
+  assert.equal(catalog.wordTimingModel?.state, 'downloadable');
+  assert.equal(RA.speechSpeedAppliedByProvider(catalog, 'm-default'), true);
+  assert.equal(RA.speechSpeedAppliedByProvider(catalog, 'm-inherit'), false);
+  assert.equal(RA.speechSpeedAppliedByProvider(catalog, 'm-local'), false);
+  assert.equal(RA.speechSpeedAppliedByProvider(catalog, 'unknown'), false);
+
+  const providerAppliedCatalog = RA.parseSpeechSynthesisCatalog({
+    defaultModel: 'a',
+    apiKeyProvider: 'elevenlabs',
+    supportsModelSelection: true,
+    supportsVoiceSelection: true,
+    speedAppliedByProvider: true,
+    models: [{ id: 'a', name: 'A', voices: [], speedAppliedByProvider: false }]
+  });
+  assert.equal(RA.speechSpeedAppliedByProvider(providerAppliedCatalog, 'a'), false);
+  assert.equal(RA.speechSpeedAppliedByProvider(providerAppliedCatalog, 'other'), true);
+});
+
+test('resolveEffectivePlaybackRate, needsClientSpeedAdjustment, and buildSynthesisAudioUrl', () => {
+  assert.equal(RA.resolveEffectivePlaybackRate(1.25, true), 1);
+  assert.equal(RA.needsClientSpeedAdjustment(1.25, true), false);
+  assert.equal(RA.resolveEffectivePlaybackRate(1.25, false), 1.25);
+  assert.equal(RA.needsClientSpeedAdjustment(1.25, false), true);
+  assert.equal(RA.needsClientSpeedAdjustment(1, false), false);
+
+  assert.equal(
+    RA.buildSynthesisAudioUrl('https://host.example.com/', 'tok/1+2'),
+    'https://host.example.com/api/voice/synthesis/audio?token=tok%2F1%2B2'
+  );
+  assert.throws(() => RA.buildSynthesisAudioUrl('https://host.example.com', ''));
+  assert.throws(() => RA.buildSynthesisAudioUrl('https://host.example.com', '   '));
+  assert.throws(() => RA.buildSynthesisAudioUrl('https://host.example.com', 'abc\r\ndef'));
+  assert.throws(() => RA.buildSynthesisAudioUrl('https://host.example.com', 'abc\ndef'));
+  assert.throws(() => RA.buildSynthesisAudioUrl('https://host.example.com', 'abc\u0000def'));
+  assert.throws(() => RA.buildSynthesisAudioUrl('ftp://invalid', 'tok'));
+});
+
+test('extractReadAloudSpeech handles markdown, skips/keeps code blocks, always skips mermaid, and chunks surrogate-safely', () => {
+  const md = [
+    '# Heading Title',
+    '',
+    'Hello **bold** and *italic* with `foo_bar_baz` and [Docs](https://example.com/docs) ![img](a.png) and <span>HTML</span>.',
+    '',
+    '> [!NOTE]',
+    '> Quoted line<br/>Second break',
+    '',
+    '| Name | Score |',
+    '| --- | --- |',
+    '| Alice | 98 |',
+    '',
+    '```mermaid',
+    'graph TD; A-->B;',
+    '```',
+    '',
+    '```ts',
+    'const answer = 42;',
+    '```',
+    '',
+    '- First bullet',
+    '- [x] Done task'
+  ].join('\n');
+
+  const skipped = RA.extractReadAloudSpeech(md, true);
+  assert.ok(skipped.text.includes('Heading Title.'));
+  assert.ok(skipped.text.includes('Hello bold and italic with foo_bar_baz and Docs and HTML.'));
+  assert.ok(!skipped.text.includes('https://example.com/docs'));
+  assert.ok(!skipped.text.includes('a.png'));
+  assert.ok(!skipped.text.includes('[!NOTE]'));
+  assert.ok(skipped.text.includes('Quoted line.'));
+  assert.ok(skipped.text.includes('Second break.'));
+  assert.ok(skipped.text.includes('Name, Score.'));
+  assert.ok(skipped.text.includes('Alice, 98.'));
+  assert.ok(!skipped.text.includes('graph TD'));
+  assert.ok(!skipped.text.includes('const answer = 42'));
+  assert.ok(skipped.text.includes('First bullet.'));
+  assert.ok(skipped.text.includes('Done task.'));
+  for (const span of skipped.sentences) {
+    assert.equal(skipped.text.slice(span.start, span.end), span.text);
+  }
+
+  const kept = RA.extractReadAloudSpeech(md, false);
+  assert.ok(kept.text.includes('const answer = 42;'), 'non-mermaid code block kept when skipCodeBlocks=false');
+  assert.ok(!kept.text.includes('graph TD'), 'mermaid diagram is ALWAYS skipped even when skipCodeBlocks=false');
+
+  // Surrogate-pair boundary safety at CORE_SPEECH_MAX_CHUNK_CHARS (10000) and SPEECH_SYNTHESIS_MAX_TEXT (32000).
+  const atBoundary10k = 'a'.repeat(RA.CORE_SPEECH_MAX_CHUNK_CHARS - 1) + '😀' + 'b'.repeat(50);
+  const extractedLong = RA.extractReadAloudSpeech(atBoundary10k, true);
+  assert.ok(extractedLong.sentences.length >= 2);
+  for (const s of extractedLong.sentences) {
+    assert.ok(s.text.length <= RA.CORE_SPEECH_MAX_CHUNK_CHARS);
+    const lastCode = s.text.charCodeAt(s.text.length - 1);
+    const firstCode = s.text.charCodeAt(0);
+    assert.equal(lastCode >= 0xd800 && lastCode <= 0xdbff, false, 'must not end with unpaired high surrogate');
+    assert.equal(firstCode >= 0xdc00 && firstCode <= 0xdfff, false, 'must not start with unpaired low surrogate');
+  }
+
+  const atBoundary32k = 'x'.repeat(RA.SPEECH_SYNTHESIS_MAX_TEXT - 1) + '😀' + 'y'.repeat(100);
+  const spans32k = RA.splitReadAloudSpans(atBoundary32k, RA.SPEECH_SYNTHESIS_MAX_TEXT);
+  assert.equal(spans32k.length, 2);
+  assert.equal(spans32k[0].text.length, RA.SPEECH_SYNTHESIS_MAX_TEXT - 1);
+  assert.ok(spans32k[1].text.startsWith('😀'));
+  assert.equal(spans32k[0].text + spans32k[1].text, atBoundary32k);
+});
+
+test('findActiveWordIndex and formatSpeechSynthesisError cover all edge cases and 8 reasons', () => {
+  const words = [
+    { start: 0, end: 5, startSeconds: 0.2, endSeconds: 0.5 },
+    { start: 6, end: 11, startSeconds: 0.6, endSeconds: 1.0 },
+    { start: 12, end: 16, startSeconds: 1.2, endSeconds: 1.6 }
+  ];
+  assert.equal(RA.findActiveWordIndex([], 0.5), -1);
+  assert.equal(RA.findActiveWordIndex(words, -0.1), -1);
+  assert.equal(RA.findActiveWordIndex(words, 0.1), -1);
+  assert.equal(RA.findActiveWordIndex(words, 0.2), 0);
+  assert.equal(RA.findActiveWordIndex(words, 0.55), 0);
+  assert.equal(RA.findActiveWordIndex(words, 0.6), 1);
+  assert.equal(RA.findActiveWordIndex(words, 1.35), 2);
+  assert.equal(RA.findActiveWordIndex(words, 5.0), 2);
+
+  const reasons = [
+    'missing-key',
+    'key-changed',
+    'unreadable-key',
+    'rejected-key',
+    'rate-limit',
+    'unavailable',
+    'model-unavailable',
+    'missing-model'
+  ];
+  const seen = new Set();
+  for (const reason of reasons) {
+    const msg = RA.formatSpeechSynthesisError('xai', reason);
+    assert.ok(msg.length > 0, `reason ${reason} must return non-empty message`);
+    assert.ok(/[\u4e00-\u9fff]/.test(msg), `reason ${reason} must be localized Chinese`);
+    seen.add(msg);
+  }
+  assert.equal(seen.size, 8, 'all 8 upstream reasons produce distinct messages');
+});
+
+// --- 2. Static API 20 Compatibility Guards ---
+
+test('ReadAloudController and ReadAloudBar contain zero API > 20 calls (no CoreSpeech pause/resume, no maxRedirects, no setPlaybackRate)', () => {
+  assert.equal(/engine\.pause\s*\(/.test(controllerRawSource), false, 'NEVER call API 26 TextToSpeechEngine.pause()');
+  assert.equal(/engine\.resume\s*\(/.test(controllerRawSource), false, 'NEVER call API 26 TextToSpeechEngine.resume()');
+  assert.equal(/createMediaSourceWithFd/.test(controllerRawSource), false, 'NEVER call API 26 createMediaSourceWithFd');
+  assert.equal(/maxRedirects/.test(controllerRawSource), false, 'NEVER use API 23 HttpRequestOptions.maxRedirects');
+  assert.equal(/setPlaybackRate/.test(controllerRawSource), false, 'use API 12+ setSpeed(PlaybackSpeed)');
+  assert.equal(/@Builder[\s\S]{0,40}private\s+/.test(barRawSource), false, 'no private @Builder in ReadAloudBar');
+  assert.equal(RC.mapPlaybackSpeedToEnum(0.75), 0);
+  assert.equal(RC.mapPlaybackSpeedToEnum(1), 1);
+  assert.equal(RC.mapPlaybackSpeedToEnum(1.25), 2);
+  assert.equal(RC.mapPlaybackSpeedToEnum(1.5), 6);
+});
+
+// --- 3. Tier 1 System TTS Tests ---
+
+test('Tier 1 System TTS: sentence-by-sentence playback, pause uses stop() (never pause/resume), resume continues from sentenceIndex, prev/next & idle shutdown', async () => {
+  const tts = createFakeSystemTts();
+  const controller = new RC.ReadAloudController({
+    systemTts: tts.adapter,
+    idleCleanupTimeoutMs: 30
+  });
+  controller.setSettings({
+    provider: 'system',
+    environmentId: null,
+    model: '',
+    voice: '',
+    speed: 1,
+    language: 'zh-CN',
+    skipCodeBlocks: true,
+    backgroundPlayback: true
+  });
+
+  const snapshots = [];
+  const unsubscribe = controller.subscribe((s) => snapshots.push(s));
+
+  await controller.speak('msg-1', '第一句。第二句！第三句？');
+  assert.equal(controller.getSnapshot().phase, 'playing');
+  assert.equal(controller.getSnapshot().tier, 'system');
+  assert.equal(controller.getSnapshot().sentenceCount, 3);
+  assert.equal(controller.getSnapshot().sentenceIndex, 0);
+  assert.equal(controller.getSnapshot().activeText, '第一句。');
+
+  const req0 = tts.lastSpeak().options.requestId;
+  assert.match(req0, /^[a-zA-Z0-9]+$/, 'CoreSpeechKit requestId must be alphanumeric only');
+
+  // Synthesis complete (type=0) must NOT advance early.
+  tts.emitComplete(req0, 0);
+  assert.equal(controller.getSnapshot().sentenceIndex, 0);
+
+  // Playback complete (type=1) advances to sentence 1.
+  tts.emitComplete(req0, 1);
+  assert.equal(controller.getSnapshot().sentenceIndex, 1);
+  assert.equal(controller.getSnapshot().activeText, '第二句！');
+
+  // Pause must call stop(), NEVER pause(), and remember sentenceIndex=1.
+  const stopsBeforePause = tts.calls.filter((c) => c.op === 'stop').length;
+  controller.pause();
+  assert.equal(controller.getSnapshot().phase, 'paused');
+  assert.equal(controller.getSnapshot().sentenceIndex, 1);
+  assert.equal(tts.calls.filter((c) => c.op === 'stop').length, stopsBeforePause + 1);
+
+  // Wait past idleCleanupTimeoutMs while paused -> engine automatically shuts down.
+  await sleep(60);
+  assert.equal(tts.calls.filter((c) => c.op === 'shutdown').length, 1);
+  assert.equal(controller.getSnapshot().phase, 'paused');
+
+  // Resume re-initializes engine and speaks from remembered sentenceIndex=1.
+  await controller.resume();
+  assert.equal(controller.getSnapshot().phase, 'playing');
+  assert.equal(controller.getSnapshot().sentenceIndex, 1);
+  assert.equal(tts.lastSpeak().utterance, '第二句！');
+  assert.equal(tts.calls.filter((c) => c.op === 'init').length, 2);
+
+  // Next / Prev step cleanly.
+  assert.equal(controller.nextSentence(), true);
+  assert.equal(controller.getSnapshot().sentenceIndex, 2);
+  assert.equal(tts.lastSpeak().utterance, '第三句？');
+  assert.equal(controller.nextSentence(), false);
+
+  assert.equal(controller.prevSentence(), true);
+  assert.equal(controller.getSnapshot().sentenceIndex, 1);
+  assert.equal(tts.lastSpeak().utterance, '第二句！');
+
+  // Cycling speed restarts active sentence with new speed.
+  assert.equal(controller.cycleSpeed(), 1.25);
+  assert.equal(tts.lastSpeak().options.speed, 1.25);
+  assert.equal(tts.lastSpeak().utterance, '第二句！');
+
+  // Complete sentence 1 -> sentence 2 -> idle -> idle shutdown fires.
+  tts.emitComplete(tts.lastSpeak().options.requestId, 1);
+  assert.equal(controller.getSnapshot().sentenceIndex, 2);
+  tts.emitComplete(tts.lastSpeak().options.requestId, 1);
+  assert.equal(controller.getSnapshot().phase, 'idle');
+  assert.equal(controller.getSnapshot().tier, 'none');
+
+  await sleep(60);
+  assert.equal(tts.calls.filter((c) => c.op === 'shutdown').length, 2);
+  assert.ok(snapshots.length > 0);
+  unsubscribe();
+  controller.dispose();
+});
+
+// --- 4. Tier 2A Stream + Timings Polling Tests ---
+
+test('Tier 2A Stream: single POST /stream, AVPlayer stream playback, /timings polling & activeWordIndex updates', async () => {
+  const av = createFakeAvPlayerAdapter();
+  const fs = createFakeFileStore();
+  let timingsPollCount = 0;
+  const httpMock = createFakeHttpClient({
+    base: 'https://host.example.com',
+    handler: async (path, method, body) => {
+      if (path === '/api/voice/synthesis/xai/stream') {
+        assert.equal(method, 'POST');
+        assert.equal(body.speed, 1);
+        return { token: 'stream-tok-1' };
+      }
+      if (path === '/api/voice/synthesis/timings') {
+        timingsPollCount += 1;
+        assert.equal(body.token, 'stream-tok-1');
+        if (timingsPollCount === 1) {
+          assert.equal(body.after, 0);
+          assert.equal(body.levelsAfter, 0);
+          return {
+            words: [
+              { start: 0, end: 5, startSeconds: 0.1, endSeconds: 0.5 },
+              { start: 6, end: 11, startSeconds: 0.6, endSeconds: 1.0 }
+            ],
+            levels: [{ seconds: 0.2, level: 0.7 }],
+            done: false
+          };
+        }
+        assert.equal(body.after, 2);
+        assert.equal(body.levelsAfter, 1);
+        return {
+          words: [{ start: 13, end: 18, startSeconds: 1.2, endSeconds: 1.8 }],
+          done: true,
+          durationSeconds: 2.0
+        };
+      }
+      throw new Error('unexpected ' + path);
+    }
+  });
+
+  const controller = new RC.ReadAloudController({
+    avPlayer: av.adapter,
+    fileStore: fs.adapter,
+    cacheDir: '/tmp/test-cache',
+    timingsPollDelayMs: 5
+  });
+  controller.setSettings({
+    provider: 'xai',
+    environmentId: 'env-1',
+    model: 'grok-tts',
+    voice: 'eve',
+    speed: 1,
+    language: 'en',
+    skipCodeBlocks: true,
+    backgroundPlayback: true
+  });
+
+  await controller.speak('msg-stream', 'Hello world.\nNext line.', {
+    client: httpMock.client,
+    speedAppliedByProvider: false
+  });
+  await sleep(30);
+
+  const streamPosts = httpMock.calls.filter((c) => c.path.endsWith('/stream'));
+  assert.equal(streamPosts.length, 1);
+  assert.equal(av.instances.length, 1);
+  assert.equal(av.instances[0].url, 'https://host.example.com/api/voice/synthesis/audio?token=stream-tok-1');
+  assert.equal(controller.getSnapshot().tier, 'stream');
+  assert.equal(controller.getSnapshot().phase, 'playing');
+  assert.equal(timingsPollCount, 2);
+  assert.equal(controller.getSnapshot().durationSeconds, 2.0);
+  assert.equal(controller.getWords().length, 3);
+
+  // Advance playback time -> activeWordIndex & activeText follow the spoken word/sentence.
+  av.instances[0].callbacks.onTimeUpdate(700);
+  assert.equal(controller.getSnapshot().activeWordIndex, 1);
+  assert.equal(controller.getSnapshot().activeText, 'Hello world.');
+
+  av.instances[0].callbacks.onTimeUpdate(1300);
+  assert.equal(controller.getSnapshot().activeWordIndex, 2);
+  assert.equal(controller.getSnapshot().activeText, 'Next line.');
+
+  // Pause & resume on Tier 2A.
+  controller.pause();
+  await settle();
+  assert.equal(controller.getSnapshot().phase, 'paused');
+  assert.equal(av.instances[0].paused, 1);
+
+  await controller.resume();
+  await settle();
+  assert.equal(controller.getSnapshot().phase, 'playing');
+  assert.equal(av.instances[0].played, 2);
+
+  // Complete -> idle & released.
+  av.instances[0].callbacks.onStateChange('completed');
+  await settle();
+  assert.equal(controller.getSnapshot().phase, 'idle');
+  assert.equal(av.instances[0].released, 1);
+  controller.dispose();
+});
+
+// --- 5. Tier 2B Speed Adjustment & Fallback WITHOUT Double-Billing ---
+
+test('Tier 2B on client speed adjustment (effectiveRate != 1): single POST /stream, temp file fd://, setSpeed, cleanup on complete', async () => {
+  const av = createFakeAvPlayerAdapter();
+  const fs = createFakeFileStore();
+  const httpMock = createFakeHttpClient({ base: 'https://host.example.com', token: 'speed-tok-1' });
+  const downloadedUrls = [];
+  const downloader = {
+    async downloadStream(req) {
+      downloadedUrls.push(req.url);
+      req.onChunk(new Uint8Array([0x49, 0x44, 0x33, 0x01]).buffer);
+      req.onChunk(new Uint8Array([0xaa, 0xbb]).buffer);
+      return 200;
+    }
+  };
+
+  const controller = new RC.ReadAloudController({
+    avPlayer: av.adapter,
+    downloader,
+    fileStore: fs.adapter,
+    cacheDir: '/data/cache',
+    timingsPollDelayMs: 5
+  });
+  controller.setSettings({
+    provider: 'openrouter',
+    environmentId: 'env-1',
+    model: 'or-tts',
+    voice: 'alloy',
+    speed: 1.25,
+    language: 'auto',
+    skipCodeBlocks: true,
+    backgroundPlayback: true
+  });
+
+  await controller.speak('msg-speed', 'Speed adjusted sentence.', {
+    client: httpMock.client,
+    speedAppliedByProvider: false
+  });
+  await sleep(20);
+
+  // Assert strictly 1 billing POST to /stream.
+  const streamPosts = httpMock.calls.filter((c) => c.path.endsWith('/stream'));
+  assert.equal(streamPosts.length, 1);
+  assert.deepEqual(downloadedUrls, ['https://host.example.com/api/voice/synthesis/audio?token=speed-tok-1']);
+  assert.equal(controller.getSnapshot().tier, 'file');
+  assert.equal(controller.getSnapshot().phase, 'playing');
+  assert.equal(av.instances.length, 1);
+  assert.equal(av.instances[0].url, '');
+  assert.ok(av.instances[0].fdSrc);
+  assert.equal(av.instances[0].fdSrc.offset, 0);
+  assert.equal(av.instances[0].fdSrc.length, 6);
+  assert.deepEqual(av.instances[0].speeds, [1.25]);
+  assert.equal(fs.files.size, 1);
+  assert.equal(fs.openFds.size, 1);
+
+  // Live speed change in Tier 2B updates AVPlayer speed immediately without re-POSTing.
+  controller.setSpeed(1.5);
+  assert.deepEqual(av.instances[0].speeds, [1.25, 1.5]);
+  assert.equal(httpMock.calls.filter((c) => c.path.endsWith('/stream')).length, 1);
+
+  // Playback completion closes fd and unlinks temp file.
+  av.instances[0].callbacks.onStateChange('completed');
+  await settle();
+  assert.equal(controller.getSnapshot().phase, 'idle');
+  assert.equal(av.instances[0].released, 1);
+  assert.equal(fs.openFds.size, 0, 'fd must be closed on completion');
+  assert.equal(fs.files.size, 0, 'temp file must be unlinked on completion');
+  assert.equal(fs.unlinkedPaths.length, 1);
+  controller.dispose();
+});
+
+test('Tier 2B fallback on Tier 2A stream error reuses SAME token/audioUrl with ZERO second POST /stream (no double-billing)', async () => {
+  const av = createFakeAvPlayerAdapter({ failStreamAt: 0 });
+  const fs = createFakeFileStore();
+  const httpMock = createFakeHttpClient({ base: 'http://192.168.1.50:3773', token: 'once-only-tok' });
+  const downloadedUrls = [];
+  const downloader = {
+    async downloadStream(req) {
+      downloadedUrls.push(req.url);
+      req.onChunk(new Uint8Array([1, 2, 3, 4, 5]).buffer);
+      return 200;
+    }
+  };
+
+  const controller = new RC.ReadAloudController({
+    avPlayer: av.adapter,
+    downloader,
+    fileStore: fs.adapter,
+    cacheDir: '/data/cache',
+    timingsPollDelayMs: 5
+  });
+  controller.setSettings({
+    provider: 'elevenlabs',
+    environmentId: 'env-1',
+    model: 'eleven_v2',
+    voice: 'rachel',
+    speed: 1,
+    language: 'auto',
+    skipCodeBlocks: true,
+    backgroundPlayback: true
+  });
+
+  await controller.speak('msg-fallback', 'Stream fails then falls back to file.', {
+    client: httpMock.client,
+    speedAppliedByProvider: true
+  });
+  await sleep(30);
+
+  // CRITICAL: POST /stream count MUST be 1!
+  const streamPosts = httpMock.calls.filter((c) => c.path.endsWith('/stream'));
+  assert.equal(streamPosts.length, 1, 'fallback MUST NOT re-POST /stream');
+  assert.equal(av.instances.length, 2, 'instance 0 tried stream, instance 1 plays fd://');
+  assert.equal(av.instances[0].released, 1);
+  assert.deepEqual(downloadedUrls, ['http://192.168.1.50:3773/api/voice/synthesis/audio?token=once-only-tok']);
+  assert.equal(controller.getSnapshot().tier, 'file');
+  assert.equal(controller.getSnapshot().phase, 'playing');
+  assert.equal(av.instances[1].fdSrc.length, 5);
+  assert.equal(fs.files.size, 1);
+
+  // Stop cleans up player, fd, and temp file.
+  controller.stop();
+  await settle();
+  assert.equal(controller.getSnapshot().phase, 'idle');
+  assert.equal(av.instances[1].released, 1);
+  assert.equal(fs.openFds.size, 0);
+  assert.equal(fs.files.size, 0);
+  controller.dispose();
+});
+
+test('Temp file cleanup on Tier 2B AVPlayer error, download cancellation, non-200 HTTP, and sweepOrphanTempFiles', async () => {
+  // 1) AVPlayer error during Tier 2B cleans up fd and temp file.
+  const avFail = createFakeAvPlayerAdapter({ failFileAt: 0 });
+  const fs1 = createFakeFileStore();
+  const http1 = createFakeHttpClient({ token: 'tok-err' });
+  const controller1 = new RC.ReadAloudController({
+    avPlayer: avFail.adapter,
+    downloader: {
+      async downloadStream(req) {
+        req.onChunk(new Uint8Array([9, 8, 7]).buffer);
+        return 200;
+      }
+    },
+    fileStore: fs1.adapter,
+    cacheDir: '/data/cache',
+    timingsPollDelayMs: 5
+  });
+  controller1.setSettings({
+    provider: 'local',
+    environmentId: 'env-1',
+    model: 'kokoro',
+    voice: 'v1',
+    speed: 1.5,
+    language: 'auto',
+    skipCodeBlocks: true,
+    backgroundPlayback: true
+  });
+  await controller1.speak('msg-err', 'Error test.', { client: http1.client, speedAppliedByProvider: false });
+  await sleep(20);
+  assert.equal(controller1.getSnapshot().phase, 'error');
+  assert.equal(fs1.openFds.size, 0, 'fd closed on Tier 2B error');
+  assert.equal(fs1.files.size, 0, 'temp file unlinked on Tier 2B error');
+  controller1.dispose();
+
+  // 2) Cancellation mid-download closes write fd and unlinks partial temp file.
+  const fs2 = createFakeFileStore();
+  let resumeDownload;
+  const controller2 = new RC.ReadAloudController({
+    avPlayer: createFakeAvPlayerAdapter().adapter,
+    downloader: {
+      async downloadStream(req) {
+        req.onChunk(new Uint8Array([1, 2]).buffer);
+        await new Promise((resolve) => {
+          resumeDownload = resolve;
+          req.signal.onAbort(() => resolve());
+        });
+        return 200;
+      }
+    },
+    fileStore: fs2.adapter,
+    cacheDir: '/data/cache',
+    timingsPollDelayMs: 5
+  });
+  controller2.setSettings({
+    provider: 'xai',
+    environmentId: 'env-1',
+    model: 'm',
+    voice: 'v',
+    speed: 1.25,
+    language: 'auto',
+    skipCodeBlocks: true,
+    backgroundPlayback: true
+  });
+  const pendingSpeak = controller2.speak('msg-cancel', 'Cancel during download.', {
+    client: createFakeHttpClient({ token: 'tok-cancel' }).client,
+    speedAppliedByProvider: false
+  });
+  await sleep(15);
+  assert.equal(fs2.files.size, 1, 'partial temp file exists while downloading');
+  controller2.stop();
+  resumeDownload?.();
+  await pendingSpeak;
+  await settle();
+  assert.equal(controller2.getSnapshot().phase, 'idle');
+  assert.equal(fs2.openFds.size, 0, 'write fd closed on cancel');
+  assert.equal(fs2.files.size, 0, 'partial temp file unlinked on cancel');
+  controller2.dispose();
+
+  // 3) Non-200 HTTP download unlinks temp file and transitions to error.
+  const fsHttpErr = createFakeFileStore();
+  const controllerHttpErr = new RC.ReadAloudController({
+    avPlayer: createFakeAvPlayerAdapter().adapter,
+    downloader: {
+      async downloadStream(req) {
+        req.onChunk(new Uint8Array([1, 2]).buffer);
+        return 502;
+      }
+    },
+    fileStore: fsHttpErr.adapter,
+    cacheDir: '/data/cache',
+    timingsPollDelayMs: 5
+  });
+  controllerHttpErr.setSettings({
+    provider: 'xai',
+    environmentId: 'env-1',
+    model: 'm',
+    voice: 'v',
+    speed: 1.25,
+    language: 'auto',
+    skipCodeBlocks: true,
+    backgroundPlayback: true
+  });
+  await controllerHttpErr.speak('msg-502', 'Server error download.', {
+    client: createFakeHttpClient({ token: 'tok-502' }).client,
+    speedAppliedByProvider: false
+  });
+  await settle();
+  assert.equal(controllerHttpErr.getSnapshot().phase, 'error');
+  assert.match(controllerHttpErr.getSnapshot().error, /502/);
+  assert.equal(fsHttpErr.openFds.size, 0, 'write fd closed on non-200');
+  assert.equal(fsHttpErr.files.size, 0, 'temp file unlinked on non-200');
+  controllerHttpErr.dispose();
+
+  // 4) sweepOrphanTempFiles removes owned ra-*.mp3 files and preserves unrelated files.
+  const fs3 = createFakeFileStore();
+  fs3.seedFile('/data/cache/read-aloud/ra-old-1.mp3', [1, 2, 3]);
+  fs3.seedFile('/data/cache/read-aloud/ra-old_2.mp3', [4, 5]);
+  fs3.seedFile('/data/cache/read-aloud/keep-other.txt', [6, 7]);
+  const removed = RC.sweepOrphanTempFiles('/data/cache', fs3.adapter);
+  assert.equal(removed, 2);
+  assert.equal(fs3.files.has('/data/cache/read-aloud/ra-old-1.mp3'), false);
+  assert.equal(fs3.files.has('/data/cache/read-aloud/ra-old_2.mp3'), false);
+  assert.equal(fs3.files.has('/data/cache/read-aloud/keep-other.txt'), true);
+});
+
+// --- 6. Direct Proxy Policy Verification on Real Default Downloader ---
+
+test('default MediaHttpAudioDownloader applies withDirectProxyPolicy (bypasses proxy on LAN, keeps default on public)', async () => {
+  const seenOptions = [];
+  globalThis.__readAloudMockHttp = async (url, options, listeners) => {
+    seenOptions.push({ url, options });
+    listeners.dataReceive?.(new Uint8Array([0x11, 0x22, 0x33]).buffer);
+    return 200;
+  };
+  try {
+    const fs = createFakeFileStore();
+    const av = createFakeAvPlayerAdapter();
+    const controller = new RC.ReadAloudController({
+      avPlayer: av.adapter,
+      fileStore: fs.adapter,
+      cacheDir: '/data/cache',
+      timingsPollDelayMs: 5
+    });
+    controller.setSettings({
+      provider: 'local',
+      environmentId: 'env-1',
+      model: 'local-1',
+      voice: 'v',
+      speed: 1.25,
+      language: 'auto',
+      skipCodeBlocks: true,
+      backgroundPlayback: true
+    });
+
+    await controller.speak('msg-lan', 'LAN host download.', {
+      client: createFakeHttpClient({ base: 'http://192.168.1.20:3773', token: 'lan-tok' }).client,
+      speedAppliedByProvider: false
+    });
+    await sleep(20);
+    assert.equal(seenOptions.length, 1);
+    assert.equal(seenOptions[0].options.usingProxy, false, 'LAN host must bypass system proxy');
+    controller.stop();
+    await settle();
+
+    await controller.speak('msg-pub', 'Public host download.', {
+      client: createFakeHttpClient({ base: 'https://cloud.example.com', token: 'pub-tok' }).client,
+      speedAppliedByProvider: false
+    });
+    await sleep(20);
+    assert.equal(seenOptions.length, 2);
+    assert.equal(seenOptions[1].options.usingProxy, undefined, 'public host must keep default proxy');
+    controller.stop();
+    await settle();
+    controller.dispose();
+  } finally {
+    delete globalThis.__readAloudMockHttp;
+  }
+});
+
+// --- 7. Audio Focus Hook, Background Policy, Generation Isolation, Structured Errors ---
+
+test('audio focus hook fires on speak/resume and stopForVoiceInput stops playback & cleans temp file', async () => {
+  const av = createFakeAvPlayerAdapter();
+  const fs = createFakeFileStore();
+  let hookCalls = 0;
+  const controller = new RC.ReadAloudController({
+    avPlayer: av.adapter,
+    downloader: {
+      async downloadStream(req) {
+        req.onChunk(new Uint8Array([7, 7, 7]).buffer);
+        return 200;
+      }
+    },
+    fileStore: fs.adapter,
+    cacheDir: '/data/cache',
+    timingsPollDelayMs: 5
+  });
+  controller.setOnStartHook(() => { hookCalls += 1; });
+  controller.setSettings({
+    provider: 'xai',
+    environmentId: 'env-1',
+    model: 'm',
+    voice: 'v',
+    speed: 1.25,
+    language: 'auto',
+    skipCodeBlocks: true,
+    backgroundPlayback: true
+  });
+
+  await controller.speak('msg-focus', 'Focus check.', {
+    client: createFakeHttpClient({ token: 'focus-tok' }).client,
+    speedAppliedByProvider: false
+  });
+  await sleep(20);
+  assert.equal(hookCalls, 1);
+  assert.equal(fs.files.size, 1);
+
+  controller.pause();
+  await settle();
+  await controller.resume();
+  await settle();
+  assert.equal(hookCalls, 2, 'resume also invokes onStartHook');
+
+  controller.stopForVoiceInput();
+  await settle();
+  assert.equal(controller.getSnapshot().phase, 'idle');
+  assert.equal(fs.openFds.size, 0);
+  assert.equal(fs.files.size, 0);
+  controller.dispose();
+});
+
+test('setForeground(false) respects backgroundPlayback setting and cleans Tier 2B temp file when disallowed', async () => {
+  const tts = createFakeSystemTts();
+  const av = createFakeAvPlayerAdapter();
+  const fs = createFakeFileStore();
+  const controller = new RC.ReadAloudController({
+    systemTts: tts.adapter,
+    avPlayer: av.adapter,
+    downloader: {
+      async downloadStream(req) {
+        req.onChunk(new Uint8Array([1, 2, 3]).buffer);
+        return 200;
+      }
+    },
+    fileStore: fs.adapter,
+    cacheDir: '/data/cache',
+    timingsPollDelayMs: 5
+  });
+
+  // backgroundPlayback: true -> stays playing
+  controller.setSettings({
+    provider: 'system',
+    environmentId: null,
+    model: '',
+    voice: '',
+    speed: 1,
+    language: 'zh-CN',
+    skipCodeBlocks: true,
+    backgroundPlayback: true
+  });
+  await controller.speak('msg-bg-1', '后台继续朗读。');
+  controller.setForeground(false);
+  assert.equal(controller.getSnapshot().phase, 'playing');
+
+  // backgroundPlayback: false -> Tier 1 pauses cleanly
+  controller.setSettings({
+    provider: 'system',
+    environmentId: null,
+    model: '',
+    voice: '',
+    speed: 1,
+    language: 'zh-CN',
+    skipCodeBlocks: true,
+    backgroundPlayback: false
+  });
+  controller.setForeground(true);
+  controller.setForeground(false);
+  assert.equal(controller.getSnapshot().phase, 'paused');
+
+  // backgroundPlayback: false -> Tier 2B stops and cleans temp file
+  controller.setForeground(true);
+  controller.setSettings({
+    provider: 'xai',
+    environmentId: 'env-1',
+    model: 'm',
+    voice: 'v',
+    speed: 1.25,
+    language: 'auto',
+    skipCodeBlocks: true,
+    backgroundPlayback: false
+  });
+  await controller.speak('msg-bg-2', 'Background stop cleanup.', {
+    client: createFakeHttpClient({ token: 'bg-tok' }).client,
+    speedAppliedByProvider: false
+  });
+  await sleep(20);
+  assert.equal(controller.getSnapshot().phase, 'playing');
+  assert.equal(fs.files.size, 1);
+
+  controller.setForeground(false);
+  await settle();
+  assert.equal(controller.getSnapshot().phase, 'idle');
+  assert.equal(fs.openFds.size, 0);
+  assert.equal(fs.files.size, 0);
+  controller.dispose();
+});
+
+test('generation isolation ignores stale synthesis/timings responses and formats EnvironmentHttpError reasons', async () => {
+  const av = createFakeAvPlayerAdapter();
+  const fs = createFakeFileStore();
+  let resolveStaleStream;
+  let resolveStaleTimings;
+  let streamCall = 0;
+
+  const httpMock = createFakeHttpClient({
+    handler: async (path) => {
+      if (path.endsWith('/stream')) {
+        streamCall += 1;
+        if (streamCall === 1) {
+          return await new Promise((resolve) => { resolveStaleStream = () => resolve({ token: 'stale-tok' }); });
+        }
+        if (streamCall === 2) {
+          return { token: 'fresh-tok' };
+        }
+        throw new VP.EnvironmentHttpError(422, 'SpeechSynthesisError', 'rejected-key', 'bad key', '{}', 'xai');
+      }
+      if (path === '/api/voice/synthesis/timings') {
+        return await new Promise((resolve) => {
+          resolveStaleTimings = () => resolve({
+            words: [{ start: 0, end: 4, startSeconds: 0.1, endSeconds: 0.5 }],
+            done: true,
+            durationSeconds: 9.9
+          });
+        });
+      }
+      throw new Error('unexpected ' + path);
+    }
+  });
+
+  const controller = new RC.ReadAloudController({
+    avPlayer: av.adapter,
+    fileStore: fs.adapter,
+    cacheDir: '/data/cache',
+    timingsPollDelayMs: 5
+  });
+  controller.setSettings({
+    provider: 'xai',
+    environmentId: 'env-1',
+    model: 'grok-tts',
+    voice: 'eve',
+    speed: 1,
+    language: 'auto',
+    skipCodeBlocks: true,
+    backgroundPlayback: true
+  });
+
+  // Start call 1, stop before it resolves, then resolve stale response -> must be ignored.
+  const firstSpeak = controller.speak('msg-stale', 'Stale text.', {
+    client: httpMock.client,
+    speedAppliedByProvider: true
+  });
+  await settle();
+  controller.stop();
+  resolveStaleStream();
+  await firstSpeak;
+  await settle();
+  assert.equal(controller.getSnapshot().phase, 'idle');
+  assert.equal(av.instances.length, 0, 'stale synthesis response must never create AVPlayer');
+
+  // Start call 2, stop before timings resolves, then resolve stale timings -> must be ignored.
+  await controller.speak('msg-fresh', 'Fresh text.', {
+    client: httpMock.client,
+    speedAppliedByProvider: true
+  });
+  await settle();
+  assert.equal(av.instances.length, 1);
+  controller.stop();
+  await settle();
+  resolveStaleTimings();
+  await settle();
+  assert.equal(controller.getSnapshot().phase, 'idle');
+  assert.equal(controller.getSnapshot().durationSeconds, 0);
+  assert.equal(controller.getWords().length, 0);
+
+  // Call 3 fails with structured EnvironmentHttpError -> localized Chinese message.
+  await controller.speak('msg-rejected', 'Key rejected.', {
+    client: httpMock.client,
+    speedAppliedByProvider: true
+  });
+  assert.equal(controller.getSnapshot().phase, 'error');
+  assert.equal(controller.getSnapshot().error, RA.formatSpeechSynthesisError('xai', 'rejected-key'));
+
+  // Stale AVPlayer callbacks from call 2 must never mutate call 3's state.
+  av.instances[0].callbacks.onTimeUpdate(500);
+  av.instances[0].callbacks.onStateChange('playing');
+  av.instances[0].callbacks.onStateChange('completed');
+  assert.equal(controller.getSnapshot().phase, 'error');
+  assert.equal(controller.getSnapshot().messageId, 'msg-rejected');
+  controller.dispose();
+});

@@ -176,13 +176,25 @@ export function listEntriesInput(cwd: string, directoryPath: string): Object {
 }
 
 const MIME: Record<string, string> = {
-  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
-  svg: 'image/svg+xml', bmp: 'image/bmp', ico: 'image/x-icon',
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', jfif: 'image/jpeg', gif: 'image/gif',
+  webp: 'image/webp', apng: 'image/apng', avif: 'image/avif', heic: 'image/heic', heif: 'image/heif',
+  svg: 'image/svg+xml', bmp: 'image/bmp', ico: 'image/x-icon', tif: 'image/tiff', tiff: 'image/tiff',
   mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', m4v: 'video/x-m4v',
-  mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/mp4', ogg: 'audio/ogg',
-  pdf: 'application/pdf', zip: 'application/zip', gz: 'application/gzip',
+  mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/mp4', ogg: 'audio/ogg', oga: 'audio/ogg',
+  opus: 'audio/ogg', flac: 'audio/flac', aac: 'audio/aac', aiff: 'audio/aiff', weba: 'audio/webm',
+  pdf: 'application/pdf', epub: 'application/epub+zip', zip: 'application/zip', gz: 'application/gzip',
+  woff: 'font/woff', woff2: 'font/woff2', ttf: 'font/ttf', otf: 'font/otf',
+  ipynb: 'application/x-ipynb+json',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  odt: 'application/vnd.oasis.opendocument.text',
+  ods: 'application/vnd.oasis.opendocument.spreadsheet',
+  odp: 'application/vnd.oasis.opendocument.presentation',
   csv: 'text/csv', tsv: 'text/tab-separated-values', rtf: 'application/rtf',
-  md: 'text/markdown', markdown: 'text/markdown', json: 'application/json', jsonc: 'application/json',
+  md: 'text/markdown', markdown: 'text/markdown', mdx: 'text/markdown',
+  mmd: 'text/vnd.mermaid', mermaid: 'text/vnd.mermaid',
+  json: 'application/json', jsonc: 'application/json',
   ts: 'text/typescript', tsx: 'text/typescript', js: 'text/javascript', jsx: 'text/javascript',
   css: 'text/css', html: 'text/html', htm: 'text/html', xml: 'text/xml', yaml: 'text/yaml', yml: 'text/yaml',
   toml: 'text/toml', sh: 'text/x-sh', py: 'text/x-python', go: 'text/x-go', rs: 'text/x-rust',
@@ -201,6 +213,7 @@ export function isImage(path: string): boolean { return mimeType(path).startsWit
 export function isVideo(path: string): boolean { return mimeType(path).startsWith('video/'); }
 export function isAudio(path: string): boolean { return mimeType(path).startsWith('audio/'); }
 export function isPdf(path: string): boolean { return mimeType(path) === 'application/pdf'; }
+export function isEpub(path: string): boolean { return mimeType(path) === 'application/epub+zip'; }
 export function isZip(path: string): boolean { return mimeType(path) === 'application/zip'; }
 export function isDelimited(path: string): boolean {
   const mime = mimeType(path);

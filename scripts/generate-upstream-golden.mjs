@@ -2945,6 +2945,298 @@ async function generatePhase3Vectors(ctx) {
   };
 }
 
+async function generatePhase4Vectors(ctx) {
+  const Schema = await import(
+    pathToFileURL(
+      path.resolve(
+        ctx.upstreamRepo,
+        'packages',
+        'contracts',
+        'node_modules',
+        'effect',
+        'dist',
+        'Schema.js',
+      ),
+    ).href
+  );
+  const delimitedPreview = await ctx.importUpstream('packages/shared/src/delimitedPreview.ts');
+  const mediaPreview = await ctx.importUpstream('packages/shared/src/mediaPreview.ts');
+  const filePreview = await ctx.importUpstream('packages/shared/src/filePreview.ts');
+  const readAloudContracts = await ctx.importUpstream('packages/contracts/src/readAloud.ts');
+  const speechContracts = await ctx.importUpstream('packages/contracts/src/speech.ts');
+  const speechShared = await ctx.importUpstream('packages/shared/src/speech.ts');
+
+  const delimiterCases = [
+    { id: 'csv-ext', file: { name: 'report.csv' } },
+    { id: 'tsv-ext', file: { name: 'report.tsv' } },
+    { id: 'csv-mime', file: { name: 'data.bin', mimeType: 'text/csv; charset=utf-8' } },
+    { id: 'excel-csv', file: { name: 'sheet.csv', mimeType: 'application/vnd.ms-excel' } },
+    { id: 'excel-xls-rejected', file: { name: 'sheet.xls', mimeType: 'application/vnd.ms-excel' } },
+    { id: 'tsv-mime', file: { name: 'rows.txt', mimeType: 'text/tab-separated-values' } },
+    { id: 'pdf-null', file: { name: 'doc.pdf', mimeType: 'application/pdf' } },
+  ];
+  const fileDelimiter = delimiterCases.map((c) => ({
+    id: c.id,
+    file: c.file,
+    expected: delimitedPreview.filePreviewDelimiter(c.file),
+  }));
+
+  const parseDelimitedCases = [
+    { id: 'basic-csv', text: 'a,b,c\n1,2,3', delimiter: ',', options: {} },
+    { id: 'sep-semicolon', text: 'sep=;\nname;price\napple;1,50', delimiter: ',', options: {} },
+    { id: 'quoted-sep-semicolon', text: '"sep=;"\r\ncol1;col2\r\n"x;y";z', delimiter: ',', options: {} },
+    { id: 'bom-and-leading-blank', text: '\uFEFF\n\nk1;k2\nv1;v2', delimiter: ',', options: {} },
+    { id: 'ragged-semicolon', text: 'a;b\n1;2;3', delimiter: ',', options: {} },
+    { id: 'escaped-quotes', text: 'a,b\n"he ""said""",ok', delimiter: ',', options: {} },
+    { id: 'surrogate-max-cell', text: 'col\nA\uD83D\uDE00B', delimiter: ',', options: { maxCellLength: 2 } },
+    { id: 'unclosed-quote', text: 'a,b\n"unterminated,2', delimiter: ',', options: {} },
+    { id: 'tsv-explicit', text: 'x\ty\n1\t2', delimiter: '\t', options: {} },
+  ];
+  const parseDelimited = parseDelimitedCases.map((c) => ({
+    id: c.id,
+    text: c.text,
+    delimiter: c.delimiter,
+    options: c.options,
+    expected: delimitedPreview.parseDelimitedPreview(c.text, c.delimiter, c.options),
+  }));
+
+  const audioExtCases = ['.mp3', '.opus', '.flac', '.m4a', '.weba', '.OGG', '.txt', 'mp3'];
+  const audioMime = audioExtCases.map((ext, i) => ({
+    id: `audio-ext-${i}`,
+    ext,
+    expected: mediaPreview.audioMimeTypeFromExtension(ext),
+  }));
+
+  const mediaPathCases = [
+    { id: 'data-png', path: 'data:image/png;base64,AAAA' },
+    { id: 'data-audio', path: 'data:audio/ogg;base64,BBBB' },
+    { id: 'angle-jfif', path: '<https://cdn.example.com/img/a%20b.jfif?w=200#top>' },
+    { id: 'heic', path: 'photos/IMG_001.HEIC' },
+    { id: 'svg', path: 'assets/logo.svg' },
+    { id: 'opus', path: 'voice/note.opus' },
+    { id: 'mp4', path: 'clips/demo.mp4' },
+    { id: 'plain-txt', path: 'README.txt' },
+  ];
+  const mediaClassify = mediaPathCases.map((c) => ({
+    id: c.id,
+    path: c.path,
+    expectedMime: mediaPreview.mediaMimeType(c.path),
+    expectedKind: mediaPreview.mediaKindFromPath(c.path),
+  }));
+
+  const viewedImageCases = [
+    { id: 'rel-png', input: '  screenshots/out.png  ' },
+    { id: 'rel-jfif', input: 'img/photo.JFIF' },
+    { id: 'file-url', input: 'file:///workspace/pic.heic' },
+    { id: 'https-rejected', input: 'https://example.com/pic.png' },
+    { id: 'newline-rejected', input: 'a.png\nb.png' },
+    { id: 'non-image-rejected', input: 'notes.md' },
+    { id: 'non-string', input: 123 },
+  ];
+  const viewedImage = viewedImageCases.map((c) => {
+    const out = mediaPreview.viewedImagePreviewPath(c.input);
+    return {
+      id: c.id,
+      input: c.input,
+      expected: out === undefined ? UNDEFINED_SENTINEL : out,
+    };
+  });
+
+  const epubUrlCases = [
+    { id: 'valid-https', uri: 'https://env.example.com/api/assets/book.epub?tok=1', name: 'Guide.epub' },
+    { id: 'valid-http', uri: 'http://127.0.0.1:3773/api/assets/dir/manual.epub', name: 'Manual' },
+    { id: 'wrong-prefix', uri: 'https://env.example.com/static/book.epub', name: 'Bad' },
+    { id: 'userinfo-rejected', uri: 'https://user:pass@env.example.com/api/assets/book.epub', name: 'Cred' },
+    { id: 'js-rejected', uri: 'javascript:alert(1)', name: 'XSS' },
+  ];
+  const epubUrl = epubUrlCases.map((c) => ({
+    id: c.id,
+    uri: c.uri,
+    name: c.name,
+    expected: filePreview.epubPreviewUrl(c.uri, c.name),
+  }));
+
+  const longPrefix = 'A'.repeat(299) + '\uD83D\uDE00tail';
+  const epubReqCases = [
+    { id: 'valid-req', url: 'https://env.example.com/epub-preview.html#file=%2Fapi%2Fassets%2Fbook.epub%3Ftok%3D1&name=My%20Book' },
+    { id: 'traversal-rejected', url: 'https://env.example.com/epub-preview.html#file=%2Fapi%2Fassets%2F..%2F..%2Fetc%2Fpasswd&name=Bad' },
+    { id: 'scheme-rel-rejected', url: 'https://env.example.com/epub-preview.html#file=%2F%2Fevil.example.com%2Fapi%2Fassets%2Fx.epub&name=Evil' },
+    { id: 'surrogate-300-clamp', url: `https://env.example.com/epub-preview.html#file=%2Fapi%2Fassets%2Flong.epub&name=${encodeURIComponent(longPrefix)}` },
+    { id: 'empty-name-default', url: 'https://env.example.com/epub-preview.html#file=%2Fapi%2Fassets%2Fnoname.epub&name=' },
+  ];
+  const epubRequest = epubReqCases.map((c) => ({
+    id: c.id,
+    url: c.url,
+    expected: filePreview.epubPreviewRequest(new URL(c.url)),
+  }));
+
+  const catalog = {
+    defaultModel: 'm-default',
+    apiKeyProvider: 'elevenlabs',
+    supportsModelSelection: true,
+    supportsVoiceSelection: true,
+    speedAppliedByProvider: true,
+    models: [
+      { id: 'm-default', name: 'Default', voices: ['v1'] },
+      { id: 'm-client-speed', name: 'ClientSpeed', voices: ['v1'], speedAppliedByProvider: false },
+    ],
+  };
+  const speedAppliedCases = [
+    { id: 'inherit-true', catalog, model: 'm-default' },
+    { id: 'override-false', catalog, model: 'm-client-speed' },
+    { id: 'unknown-fallback', catalog, model: 'm-other' },
+    {
+      id: 'catalog-false-override-true',
+      catalog: {
+        ...catalog,
+        speedAppliedByProvider: false,
+        models: [{ id: 'm-srv', name: 'Srv', voices: ['v1'], speedAppliedByProvider: true }],
+      },
+      model: 'm-srv',
+    },
+  ];
+  const speedApplied = speedAppliedCases.map((c) => ({
+    id: c.id,
+    catalog: c.catalog,
+    model: c.model,
+    expected: readAloudContracts.speechSpeedAppliedByProvider(c.catalog, c.model),
+  }));
+
+  const decodeReadAloudSettings = Schema.decodeUnknownSync(readAloudContracts.ReadAloudSettings);
+  const readAloudSettingsCases = [
+    {
+      id: 'legacy-openai-to-off',
+      input: {
+        provider: 'openai',
+        environmentId: null,
+        model: '',
+        voice: '',
+        speed: 1,
+        language: 'auto',
+        skipCodeBlocks: true,
+      },
+    },
+    {
+      id: 'legacy-chatgpt-to-off',
+      input: {
+        provider: 'chatgpt',
+        environmentId: null,
+        model: '',
+        voice: '',
+        speed: 1.25,
+        language: 'zh',
+        skipCodeBlocks: false,
+        backgroundPlayback: false,
+      },
+    },
+    {
+      id: 'elevenlabs-valid',
+      input: {
+        provider: 'elevenlabs',
+        environmentId: 'env-read-1',
+        model: 'eleven_flash_v2_5',
+        voice: 'rachel',
+        speed: 1.5,
+        language: 'en',
+        skipCodeBlocks: true,
+        backgroundPlayback: true,
+      },
+    },
+  ];
+  const readAloudSettings = readAloudSettingsCases.map((c) => ({
+    id: c.id,
+    input: c.input,
+    expected: decodeReadAloudSettings(c.input),
+  }));
+
+  const isApiKey = Schema.is(speechContracts.CloudSpeechApiKey);
+  const isModelId = Schema.is(speechContracts.CloudSpeechModelId);
+  const apiKeyCases = [
+    { id: 'valid-synthetic', value: 'demo-key-value-001' },
+    { id: 'url-rejected', value: 'https://api.example.com/key' },
+    { id: 'space-rejected', value: 'has space inside' },
+    { id: 'empty-rejected', value: '   ' },
+  ];
+  const cloudApiKeyValidation = apiKeyCases.map((c) => ({
+    id: c.id,
+    value: c.value,
+    expected: isApiKey(c.value),
+  }));
+
+  const modelIdCases = [
+    { id: 'valid-whisper', value: 'openai/whisper-large-v3-turbo' },
+    { id: 'openrouter-router-rejected', value: 'openrouter/auto' },
+    { id: 'nitro-suffix-rejected', value: 'openai/whisper:nitro' },
+    { id: 'no-slash-rejected', value: 'whisper' },
+  ];
+  const cloudModelIdValidation = modelIdCases.map((c) => ({
+    id: c.id,
+    value: c.value,
+    expected: isModelId(c.value),
+  }));
+
+  const sampleOptions = {
+    speechLanguage: 'zh',
+    speechTranslateToEnglish: false,
+    speechCustomWords: [{ term: 'HarmonyOS', aliases: ['鸿蒙'] }],
+    speechRemoveFillerWords: true,
+    speechSilenceFiltering: true,
+  };
+  const s16Sample = new Uint8Array([0x00, 0x00, 0xff, 0x7f, 0x00, 0x80, 0x34, 0x12]);
+  const f32Sample = new Uint8Array(new Float32Array([0, 0.5, -0.5, 0.25]).buffer);
+  const encodedPcm16 = speechShared.encodeSpeechPcmRequest({ s16le: s16Sample }, sampleOptions);
+  const decodedPcm16 = speechShared.decodeSpeechPcmRequestRaw(encodedPcm16);
+  const encodedF32 = speechShared.encodeSpeechPcmRequest(f32Sample, sampleOptions);
+  const decodedF32 = speechShared.decodeSpeechPcmRequestRaw(encodedF32);
+  const pcmWire = [
+    {
+      id: 'pcm16-framed',
+      encoding: 'pcm16',
+      options: sampleOptions,
+      audioBase64: Buffer.from(s16Sample).toString('base64'),
+      headerUint32Le: new DataView(encodedPcm16.buffer, encodedPcm16.byteOffset, 4).getUint32(0, true),
+      expectedAudioBase64: Buffer.from(decodedPcm16.audio).toString('base64'),
+      expectedEncoding: decodedPcm16.encoding,
+      expectedFrameBase64: Buffer.from(encodedPcm16).toString('base64'),
+    },
+    {
+      id: 'float32-framed',
+      encoding: 'float32',
+      options: sampleOptions,
+      audioBase64: Buffer.from(f32Sample).toString('base64'),
+      headerUint32Le: new DataView(encodedF32.buffer, encodedF32.byteOffset, 4).getUint32(0, true),
+      expectedAudioBase64: Buffer.from(decodedF32.audio).toString('base64'),
+      expectedEncoding: decodedF32.encoding,
+      expectedFrameBase64: Buffer.from(encodedF32).toString('base64'),
+    },
+  ];
+
+  return {
+    delimitedPreview: {
+      fileDelimiter,
+      parseDelimited,
+    },
+    mediaPreview: {
+      audioMime,
+      mediaClassify,
+      viewedImage,
+    },
+    epubPreview: {
+      epubUrl,
+      epubRequest,
+    },
+    readAloud: {
+      speedApplied,
+      readAloudSettings,
+    },
+    speechPcm16: {
+      cloudApiKeyValidation,
+      cloudModelIdValidation,
+      pcmWire,
+    },
+  };
+}
+
 /**
  * Extensible suite registry.
  */
@@ -3002,6 +3294,21 @@ const SUITE_REGISTRY = [
       'packages/shared/src/projectSettings.ts',
     ],
     generate: generatePhase3Vectors,
+  },
+  {
+    id: 'phase4',
+    file: 'phase4-vectors.json',
+    description:
+      'Phase 4 golden vectors for delimitedPreview (sep=;/BOM/quotes/surrogates), mediaPreview, epubPreviewUrl/Request, readAloud settings/speed, and speech PCM16 wire framing',
+    upstreamSources: [
+      'packages/contracts/src/readAloud.ts',
+      'packages/contracts/src/speech.ts',
+      'packages/shared/src/delimitedPreview.ts',
+      'packages/shared/src/filePreview.ts',
+      'packages/shared/src/mediaPreview.ts',
+      'packages/shared/src/speech.ts',
+    ],
+    generate: generatePhase4Vectors,
   },
 ];
 

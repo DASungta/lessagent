@@ -347,12 +347,267 @@ export function hasOversizedMarkdownChunk(split: SplitMarkdown): boolean {
 
 // --- CSV / TSV Delimited Preview ---
 
+export type DelimitedDelimiter = ',' | ';' | '\t';
+export type CsvDelimiter = ',' | ';';
+export type FilePreviewDelimiter = ',' | '\t';
+
+export interface CsvPreviewDetector {
+  push(text: string): CsvDelimiter | undefined;
+  finish(inputComplete: boolean): CsvDelimiter;
+}
+
+export interface DelimitedPreviewStrictOptions {
+  maxRows?: number;
+  maxColumns?: number;
+  maxCellLength?: number;
+  detectCsv?: boolean;
+  stripBom?: boolean;
+  inputComplete?: boolean;
+}
+
+export interface DelimitedPreviewStrictResult {
+  delimiter: DelimitedDelimiter;
+  rows: string[][];
+  truncated: boolean;
+}
+
 export interface DelimitedTable {
   delimiter: string;
   headers: string[];
   rows: string[][];
   totalRows: number;
   truncated: boolean;
+}
+
+const GENERIC_MIME_TYPES: Set<string> = new Set([
+  'application/octet-stream',
+  'binary/octet-stream',
+  'application/x-unknown'
+]);
+
+export function filePreviewDelimiter(name: string, mimeType?: string): FilePreviewDelimiter | null {
+  const safeName = typeof name === 'string' ? name : '';
+  const mime = typeof mimeType === 'string' ? mimeType.split(';', 1)[0].trim().toLowerCase() : '';
+  if (mime === 'text/csv') return ',';
+  if ((mime === 'application/csv' || mime === 'application/vnd.ms-excel') && /\.csv$/i.test(safeName)) {
+    return ',';
+  }
+  if (mime === 'text/tab-separated-values') return '\t';
+  if (mime && mime !== 'text/plain' && !GENERIC_MIME_TYPES.has(mime)) return null;
+  if (/\.csv$/i.test(safeName)) return ',';
+  if (/\.tsv$/i.test(safeName)) return '\t';
+  return null;
+}
+
+class CsvPreviewDetectorImpl implements CsvPreviewDetector {
+  private readonly stripBom: boolean;
+  private headerCommas: number = 0;
+  private headerSemicolons: number = 0;
+  private commas: number = 0;
+  private semicolons: number = 0;
+  private inHeader: boolean = true;
+  private dataRecords: number = 0;
+  private hasContent: boolean = false;
+  private quote: 'plain' | 'quoted' | 'closed' = 'plain';
+  private fieldSeparator: CsvDelimiter | undefined = undefined;
+  private quotedDelimiter: CsvDelimiter | undefined = undefined;
+  private afterCr: boolean = false;
+  private first: boolean = true;
+  private prefix: string = '';
+
+  constructor(stripBom: boolean) {
+    this.stripBom = stripBom;
+  }
+
+  private endRecord(): CsvDelimiter | undefined {
+    const content = this.hasContent;
+    const recordCommas = this.commas;
+    const recordSemicolons = this.semicolons;
+    this.hasContent = false;
+    this.commas = 0;
+    this.semicolons = 0;
+    if (!content) return undefined;
+    if (this.inHeader) {
+      this.inHeader = false;
+      this.headerCommas = recordCommas;
+      this.headerSemicolons = recordSemicolons;
+      return this.headerSemicolons === 0 ? ',' : undefined;
+    }
+    this.dataRecords += 1;
+    // Comma-free records that both hold semicolons are a ragged semicolon file, not one column.
+    if (recordSemicolons !== this.headerSemicolons) {
+      return this.headerCommas === 0 && recordCommas === 0 && recordSemicolons > 0 ? ';' : ',';
+    }
+    if (this.headerCommas === 0 || recordCommas !== this.headerCommas) return ';';
+    return undefined;
+  }
+
+  push(text: string): CsvDelimiter | undefined {
+    if (text.length === 0) return undefined;
+    const start = this.first && this.stripBom && text.charCodeAt(0) === 0xfeff ? 1 : 0;
+    this.first = false;
+    // Calc may quote the entire sep=; line. Wait for its line break across chunks
+    // so an ordinary first field like "sep=;",price doesn't override detection.
+    const remaining = '"sep=;"\n'.length - this.prefix.length;
+    if (remaining > 0) {
+      this.prefix += text.slice(start, start + remaining);
+      if (/^(?:sep=;|"sep=;")[\r\n]/i.test(this.prefix)) return ';';
+    }
+    for (let index = start; index < text.length; index += 1) {
+      const char = text[index];
+      if (this.afterCr) {
+        this.afterCr = false;
+        if (char === '\n') continue;
+      }
+      if (this.quote === 'quoted') {
+        this.hasContent = true;
+        if (char === '"') this.quote = 'closed';
+        continue;
+      }
+      if (this.quote === 'closed') {
+        if (char === '"') {
+          this.quote = 'quoted';
+          continue;
+        }
+        this.quote = 'plain';
+        // A record's first field is quoted under either delimiter, so what follows its close decides.
+        if (this.fieldSeparator === undefined && (char === ',' || char === ';')) {
+          return char as CsvDelimiter;
+        }
+        if (char === this.fieldSeparator || char === '\r' || char === '\n') {
+          if (this.quotedDelimiter === undefined) this.quotedDelimiter = this.fieldSeparator;
+        }
+      }
+      if (char === '\n' || char === '\r') {
+        const delimiter = this.endRecord();
+        if (delimiter !== undefined) return delimiter;
+        this.afterCr = char === '\r';
+        this.fieldSeparator = undefined;
+        continue;
+      }
+      const recordStart = !this.hasContent;
+      this.hasContent = true;
+      if (char === '"' && (recordStart || this.fieldSeparator !== undefined)) {
+        this.quote = 'quoted';
+        continue;
+      }
+      if (char === ',') this.commas += 1;
+      else if (char === ';') this.semicolons += 1;
+      this.fieldSeparator = char === ',' || char === ';' ? (char as CsvDelimiter) : undefined;
+    }
+    return undefined;
+  }
+
+  finish(inputComplete: boolean): CsvDelimiter {
+    if (inputComplete && (this.inHeader || this.hasContent) && this.quote !== 'quoted') {
+      if (this.quote === 'closed' && this.quotedDelimiter === undefined) {
+        this.quotedDelimiter = this.fieldSeparator;
+      }
+      const delimiter = this.endRecord();
+      if (delimiter !== undefined) return delimiter;
+    }
+    if (this.dataRecords > 0) return this.quotedDelimiter !== undefined ? this.quotedDelimiter : ',';
+    if (this.inHeader) return ',';
+    if (inputComplete) {
+      if (this.quotedDelimiter !== undefined) return this.quotedDelimiter;
+      return this.headerSemicolons > this.headerCommas ? ';' : ',';
+    }
+    // Trust a comma-free header unless the partial record already rules it out.
+    return this.headerCommas === 0 && this.semicolons <= this.headerSemicolons ? ';' : ',';
+  }
+}
+
+export function createCsvPreviewDetector(stripBom: boolean = true): CsvPreviewDetector {
+  return new CsvPreviewDetectorImpl(stripBom);
+}
+
+export function parseDelimitedPreviewStrict(
+  text: string,
+  delimiter: DelimitedDelimiter,
+  options?: DelimitedPreviewStrictOptions
+): DelimitedPreviewStrictResult {
+  const maxRows = options !== undefined && options.maxRows !== undefined ? options.maxRows : 100;
+  const maxColumns = options !== undefined && options.maxColumns !== undefined ? options.maxColumns : 30;
+  const maxCellLength = options !== undefined && options.maxCellLength !== undefined ? options.maxCellLength : 2000;
+  const detectCsv = options !== undefined && options.detectCsv !== undefined ? options.detectCsv : true;
+  const stripBom = options !== undefined && options.stripBom !== undefined ? options.stripBom : true;
+  const inputComplete = options !== undefined && options.inputComplete !== undefined ? options.inputComplete : true;
+
+  let resolvedDelimiter: DelimitedDelimiter = delimiter;
+  if (resolvedDelimiter === ',' && detectCsv) {
+    const detector = createCsvPreviewDetector(stripBom);
+    const detected = detector.push(text);
+    resolvedDelimiter = detected !== undefined ? detected : detector.finish(inputComplete);
+  }
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let quoted = false;
+  let truncated = false;
+  let rowStart = stripBom && text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  // At the start of a file, skip blank lines so the first nonempty record is the header.
+  while (stripBom && (text[rowStart] === '\r' || text[rowStart] === '\n')) rowStart += 1;
+
+  const endCell = (): void => {
+    if (cell.length > maxCellLength) {
+      let end = maxCellLength;
+      if (end > 0) {
+        const before = cell.charCodeAt(end - 1);
+        const after = cell.charCodeAt(end);
+        if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) end -= 1;
+      }
+      cell = cell.slice(0, end);
+      truncated = true;
+    }
+    if (row.length < maxColumns) row.push(cell);
+    else truncated = true;
+    cell = '';
+  };
+
+  const boundary = resolvedDelimiter === ',' ? /[",\r\n]/g : resolvedDelimiter === ';' ? /[";\r\n]/g : /["\t\r\n]/g;
+  for (let index = rowStart; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === '"') {
+      if (quoted && text[index + 1] === '"') {
+        if (cell.length <= maxCellLength) cell += '"';
+        else truncated = true;
+        index += 1;
+        continue;
+      }
+      if (quoted || cell === '') {
+        quoted = !quoted;
+        continue;
+      }
+    }
+    if (!quoted && (char === resolvedDelimiter || char === '\n' || char === '\r')) {
+      endCell();
+      if (char !== resolvedDelimiter) {
+        rows.push(row);
+        row = [];
+        if (char === '\r' && text[index + 1] === '\n') index += 1;
+        rowStart = index + 1;
+        if (rows.length === maxRows) {
+          return { delimiter: resolvedDelimiter, rows, truncated: truncated || index < text.length - 1 };
+        }
+      }
+    } else {
+      boundary.lastIndex = index + 1;
+      const match = boundary.exec(text);
+      const next = match !== null ? match.index : text.length;
+      // Keep one code unit past the limit so endCell still sees and reports the overflow.
+      if (cell.length <= maxCellLength) {
+        cell += text.slice(index, Math.min(next, index + maxCellLength + 1 - cell.length));
+      } else {
+        truncated = true;
+      }
+      index = next - 1;
+    }
+  }
+  if (rowStart < text.length) {
+    endCell();
+    rows.push(row);
+  }
+  return { delimiter: resolvedDelimiter, rows, truncated: truncated || quoted };
 }
 
 export function isDelimitedPath(path: string): boolean {
@@ -364,69 +619,19 @@ export function parseDelimitedPreview(
   content: string,
   path: string = '',
   maxRows: number = MAX_DELIMITED_ROWS,
-  maxCols: number = MAX_DELIMITED_COLS
+  maxCols: number = MAX_DELIMITED_COLS,
+  maxCellLength: number = 2000
 ): DelimitedTable {
-  const delimiter = (path || '').toLowerCase().endsWith('.tsv') ? '\t' : ',';
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let field = '';
-  let inQuotes = false;
-  let totalRows = 0;
-  let truncated = false;
-  const input = content.startsWith('\uFEFF') ? content.slice(1) : content;
-
-  const pushRow = (): void => {
-    if (row.length === 1 && row[0] === '' && totalRows === 0) {
-      row = [];
-      return;
-    }
-    totalRows += 1;
-    if (rows.length < maxRows + 1) {
-      rows.push(row.slice(0, maxCols));
-    } else {
-      truncated = true;
-    }
-    row = [];
-  };
-
-  for (let i = 0; i < input.length; i += 1) {
-    const ch = input[i];
-    if (inQuotes) {
-      if (ch === '"') {
-        if (i + 1 < input.length && input[i + 1] === '"') {
-          field += '"';
-          i += 1;
-        } else {
-          inQuotes = false;
-        }
-      } else {
-        field += ch;
-      }
-      continue;
-    }
-    if (ch === '"' && field.length === 0) {
-      inQuotes = true;
-      continue;
-    }
-    if (ch === delimiter) {
-      if (row.length < maxCols) row.push(field);
-      field = '';
-      continue;
-    }
-    if (ch === '\r' || ch === '\n') {
-      if (ch === '\r' && i + 1 < input.length && input[i + 1] === '\n') i += 1;
-      if (row.length < maxCols) row.push(field);
-      field = '';
-      pushRow();
-      continue;
-    }
-    field += ch;
-  }
-  if (field.length > 0 || row.length > 0) {
-    if (row.length < maxCols) row.push(field);
-    pushRow();
-  }
-
+  const baseDelimiter: DelimitedDelimiter = filePreviewDelimiter(path) === '\t' ? '\t' : ',';
+  const strict = parseDelimitedPreviewStrict(content, baseDelimiter, {
+    maxRows: maxRows + 1,
+    maxColumns: maxCols,
+    maxCellLength,
+    detectCsv: baseDelimiter === ',',
+    stripBom: true,
+    inputComplete: true
+  });
+  const rows = strict.rows;
   const headers = rows.length > 0 ? rows[0] : [];
   const body = rows.length > 1 ? rows.slice(1) : [];
   let colCount = headers.length;
@@ -444,12 +649,437 @@ export function parseDelimitedPreview(
   });
 
   return {
-    delimiter,
+    delimiter: strict.delimiter,
     headers: normalizedHeaders,
     rows: normalizedRows,
-    totalRows: Math.max(0, totalRows - (rows.length > 0 ? 1 : 0)),
-    truncated
+    totalRows: body.length,
+    truncated: strict.truncated
   };
+}
+
+// --- Rich Media & EPUB Preview ---
+
+export type MediaPreviewKind = 'image' | 'video' | 'audio';
+
+export const WORKSPACE_IMAGE_PREVIEW_EXTENSIONS: string[] = [
+  '.apng',
+  '.avif',
+  '.bmp',
+  '.gif',
+  '.ico',
+  '.heic',
+  '.heif',
+  '.jfif',
+  '.jpeg',
+  '.jpg',
+  '.png',
+  '.svg',
+  '.tif',
+  '.tiff',
+  '.webp'
+];
+
+const IMAGE_MIME_TYPE_BY_EXTENSION: Record<string, string> = {
+  '.apng': 'image/apng',
+  '.avif': 'image/avif',
+  '.bmp': 'image/bmp',
+  '.heic': 'image/heic',
+  '.heif': 'image/heif',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+  '.jfif': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.jpg': 'image/jpeg',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+  '.tif': 'image/tiff',
+  '.tiff': 'image/tiff',
+  '.webp': 'image/webp'
+};
+
+const VIDEO_MIME_TYPE_BY_EXTENSION: Record<string, string> = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/x-m4v',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.ogv': 'video/ogg',
+  '.mkv': 'video/x-matroska',
+  '.avi': 'video/x-msvideo',
+  '.3gp': 'video/3gpp'
+};
+
+const AUDIO_MIME_TYPE_BY_EXTENSION: Record<string, string> = {
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.oga': 'audio/ogg',
+  '.flac': 'audio/flac',
+  '.aac': 'audio/aac',
+  '.m4a': 'audio/mp4',
+  '.opus': 'audio/ogg',
+  '.aiff': 'audio/aiff',
+  '.webm-audio': 'audio/webm',
+  '.weba': 'audio/webm'
+};
+
+function isValidUrlAuthority(authority: string, allowUserinfo: boolean): boolean {
+  if (!authority || /[\s\\<>"{}|^`]/.test(authority)) return false;
+  const at = authority.lastIndexOf('@');
+  if (at >= 0 && !allowUserinfo) return false;
+  const hostPort = at >= 0 ? authority.slice(at + 1) : authority;
+  if (!hostPort) return false;
+  if (hostPort.startsWith('[')) {
+    const close = hostPort.indexOf(']');
+    if (close <= 1) return false;
+    const host = hostPort.slice(1, close);
+    if (!/^[a-fA-F0-9:.]+$/.test(host)) return false;
+    const after = hostPort.slice(close + 1);
+    if (after.length > 0) {
+      if (!/^:\d{1,5}$/.test(after)) return false;
+      const port = Number(after.slice(1));
+      if (!Number.isSafeInteger(port) || port < 1 || port > 65535) return false;
+    }
+    return true;
+  }
+  const colon = hostPort.indexOf(':');
+  if (colon >= 0 && hostPort.indexOf(':', colon + 1) >= 0) return false;
+  const host = colon >= 0 ? hostPort.slice(0, colon) : hostPort;
+  if (!host || host === '.' || host === '..' || /[/@?#[\]]/.test(host)) return false;
+  if (colon >= 0) {
+    const portStr = hostPort.slice(colon + 1);
+    if (!/^\d{1,5}$/.test(portStr)) return false;
+    const port = Number(portStr);
+    if (!Number.isSafeInteger(port) || port < 1 || port > 65535) return false;
+  }
+  return true;
+}
+
+function extractUrlPathname(source: string): string | null {
+  if (/[\u0000-\u001f\u007f]/.test(source)) return null;
+  let rest = source;
+  let isFileScheme = false;
+  if (/^https?:\/\//i.test(rest)) {
+    rest = rest.slice(rest.indexOf('://') + 3);
+  } else if (rest.startsWith('//')) {
+    rest = rest.slice(2);
+  } else if (/^file:/i.test(rest)) {
+    isFileScheme = true;
+    rest = rest.slice(5);
+    if (rest.startsWith('//')) {
+      rest = rest.slice(2);
+    } else {
+      const cut = rest.search(/[?#]/);
+      const raw = (cut >= 0 ? rest.slice(0, cut) : rest).replace(/\\/g, '/');
+      return raw.startsWith('/') ? raw : '/' + raw;
+    }
+  } else if (/^https?:/i.test(rest)) {
+    const afterScheme = rest.slice(rest.indexOf(':') + 1);
+    const cut = afterScheme.search(/[?#]/);
+    const raw = (cut >= 0 ? afterScheme.slice(0, cut) : afterScheme).replace(/\\/g, '/');
+    return raw.startsWith('/') ? raw : '/' + raw;
+  } else {
+    return null;
+  }
+
+  let authorityEnd = rest.length;
+  for (let i = 0; i < rest.length; i += 1) {
+    const ch = rest[i];
+    if (ch === '/' || ch === '\\' || ch === '?' || ch === '#') {
+      authorityEnd = i;
+      break;
+    }
+  }
+  const authority = rest.slice(0, authorityEnd);
+  if (!isFileScheme && !isValidUrlAuthority(authority, true)) {
+    return null;
+  }
+  const tail = rest.slice(authorityEnd);
+  if (!tail || tail.startsWith('?') || tail.startsWith('#')) {
+    return '/';
+  }
+  const cut = tail.search(/[?#]/);
+  const rawPath = (cut >= 0 ? tail.slice(0, cut) : tail).replace(/\\/g, '/');
+  return rawPath.startsWith('/') ? rawPath : '/' + rawPath;
+}
+
+export function audioMimeTypeFromExtension(extension: string): string | null {
+  if (!/^\.[a-z0-9-]+$/i.test(extension)) return null;
+  const mime = AUDIO_MIME_TYPE_BY_EXTENSION[extension.toLowerCase()];
+  return mime !== undefined ? mime : null;
+}
+
+/** Classifies a literal filesystem extension, without URL decoding or suffix removal. */
+export function mediaMimeTypeFromExtension(extension: string): string | null {
+  if (!/^\.[a-z0-9]+$/i.test(extension)) return null;
+  const lower = extension.toLowerCase();
+  const img = IMAGE_MIME_TYPE_BY_EXTENSION[lower];
+  if (img !== undefined) return img;
+  const vid = VIDEO_MIME_TYPE_BY_EXTENSION[lower];
+  return vid !== undefined ? vid : null;
+}
+
+/** Classifies an authored media path or URL. Filesystem validation uses the literal extension. */
+export function mediaMimeType(path: string): string | null {
+  const trimmed = path.trim();
+  const source = trimmed.startsWith('<') && trimmed.endsWith('>') ? trimmed.slice(1, -1) : trimmed;
+  const dataMatch = /^data:((?:image|video|audio)\/[\w.+-]+)[;,]/i.exec(source);
+  if (dataMatch && dataMatch[1]) return dataMatch[1].toLowerCase();
+
+  let sourcePath = source.split(/[?#]/, 1)[0] || '';
+  if (/^(?:https?:|file:|\/\/)/i.test(source)) {
+    const extracted = extractUrlPathname(source);
+    if (extracted === null) return null;
+    sourcePath = extracted;
+  }
+  try {
+    sourcePath = decodeURIComponent(sourcePath);
+  } catch (_) {
+    // Keep raw sourcePath when percent-encoding is malformed.
+  }
+  const parts = sourcePath.split(/[\\/]/);
+  const basename = parts.length > 0 ? parts[parts.length - 1] : '';
+  const extensionIndex = basename.lastIndexOf('.');
+  if (extensionIndex < 0) return null;
+  const ext = basename.slice(extensionIndex);
+  const media = mediaMimeTypeFromExtension(ext);
+  return media !== null ? media : audioMimeTypeFromExtension(ext);
+}
+
+export function mediaKindFromPath(path: string): MediaPreviewKind | null {
+  const mime = mediaMimeType(path);
+  if (mime === null) return null;
+  if (mime.startsWith('audio/')) return 'audio';
+  if (mime.startsWith('video/')) return 'video';
+  return 'image';
+}
+
+export function isWorkspaceImagePreviewPath(path: string): boolean {
+  const literalPath = path.toLowerCase();
+  for (let i = 0; i < WORKSPACE_IMAGE_PREVIEW_EXTENSIONS.length; i += 1) {
+    if (literalPath.endsWith(WORKSPACE_IMAGE_PREVIEW_EXTENSIONS[i])) return true;
+  }
+  return false;
+}
+
+/** The trimmed path a tool's viewed image previews from, when clients can load it. */
+export function viewedImagePreviewPath(path: Object | string | undefined | null): string | undefined {
+  const trimmed = typeof path === 'string' ? path.trim() : '';
+  return trimmed.length <= 4096 &&
+    !/[\r\n]/.test(trimmed) &&
+    !/^(?!file:)[a-z][a-z\d+.-]+:\/\//i.test(trimmed) &&
+    isWorkspaceImagePreviewPath(trimmed)
+    ? trimmed
+    : undefined;
+}
+
+export function isWorkspaceAudioPreviewPath(path: string): boolean {
+  const extensionIndex = path.lastIndexOf('.');
+  return extensionIndex >= 0 && audioMimeTypeFromExtension(path.slice(extensionIndex)) !== null;
+}
+
+const EPUB_PREVIEW_PATH = '/epub-preview.html';
+
+export interface EpubPreviewRequest {
+  src: string;
+  name: string;
+}
+
+interface ParsedStrictHttpUrl {
+  protocol: 'http:' | 'https:';
+  origin: string;
+  pathname: string;
+  search: string;
+  hash: string;
+  href: string;
+}
+
+function isSingleDotSegment(seg: string): boolean {
+  const lower = seg.toLowerCase();
+  return lower === '.' || lower === '%2e';
+}
+
+function isDoubleDotSegment(seg: string): boolean {
+  const lower = seg.toLowerCase();
+  return lower === '..' || lower === '.%2e' || lower === '%2e.' || lower === '%2e%2e';
+}
+
+function normalizeHttpPathname(rawPath: string): string {
+  const replaced = rawPath.replace(/\\/g, '/');
+  const prefixed = replaced.startsWith('/') ? replaced : '/' + replaced;
+  const segments = prefixed.split('/');
+  const out: string[] = [];
+  let trailingSlash = false;
+  for (let i = 1; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (isDoubleDotSegment(seg)) {
+      if (out.length > 0) out.pop();
+      trailingSlash = i === segments.length - 1;
+    } else if (isSingleDotSegment(seg)) {
+      trailingSlash = i === segments.length - 1;
+    } else if (i === segments.length - 1 && seg === '') {
+      trailingSlash = true;
+    } else {
+      out.push(seg);
+      trailingSlash = false;
+    }
+  }
+  if (out.length === 0) return '/';
+  return '/' + out.join('/') + (trailingSlash ? '/' : '');
+}
+
+function parseStrictHttpUrl(raw: string): ParsedStrictHttpUrl | null {
+  if (typeof raw !== 'string') return null;
+  if (/[\u0000-\u001f\u007f]/.test(raw)) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let protocol: 'http:' | 'https:' | '' = '';
+  if (/^https:\/\//i.test(trimmed)) protocol = 'https:';
+  else if (/^http:\/\//i.test(trimmed)) protocol = 'http:';
+  else return null;
+
+  const rest = trimmed.slice(protocol.length + 2);
+  let authorityEnd = rest.length;
+  for (let i = 0; i < rest.length; i += 1) {
+    const ch = rest[i];
+    if (ch === '/' || ch === '\\' || ch === '?' || ch === '#') {
+      authorityEnd = i;
+      break;
+    }
+  }
+  const authority = rest.slice(0, authorityEnd);
+  if (!isValidUrlAuthority(authority, false)) return null;
+  let normalizedAuthority = authority.toLowerCase();
+  if (protocol === 'http:' && normalizedAuthority.endsWith(':80')) {
+    normalizedAuthority = normalizedAuthority.slice(0, -3);
+  } else if (protocol === 'https:' && normalizedAuthority.endsWith(':443')) {
+    normalizedAuthority = normalizedAuthority.slice(0, -4);
+  }
+  const origin = protocol + '//' + normalizedAuthority;
+
+  const tail = rest.slice(authorityEnd);
+  const hashIndex = tail.indexOf('#');
+  const hash = hashIndex >= 0 ? tail.slice(hashIndex) : '';
+  const beforeHash = hashIndex >= 0 ? tail.slice(0, hashIndex) : tail;
+  const queryIndex = beforeHash.indexOf('?');
+  const search = queryIndex >= 0 ? beforeHash.slice(queryIndex) : '';
+  const rawPath = queryIndex >= 0 ? beforeHash.slice(0, queryIndex) : beforeHash;
+  const pathname = rawPath.length > 0 ? normalizeHttpPathname(rawPath) : '/';
+  return {
+    protocol,
+    origin,
+    pathname,
+    search,
+    hash,
+    href: origin + pathname + search + hash
+  };
+}
+
+function sanitizeLoneSurrogates(value: string): string {
+  let out = '';
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += value[i] + value[i + 1];
+        i += 1;
+      } else {
+        out += '\uFFFD';
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      out += '\uFFFD';
+    } else {
+      out += value[i];
+    }
+  }
+  return out;
+}
+
+function encodeFormComponent(value: string): string {
+  return encodeURIComponent(sanitizeLoneSurrogates(value))
+    .replace(/%20/g, '+')
+    .replace(/[!'()*]/g, (ch: string): string => '%' + ch.charCodeAt(0).toString(16).toUpperCase());
+}
+
+function decodeFormComponent(value: string): string {
+  const plusAsSpace = value.replace(/\+/g, ' ');
+  try {
+    return decodeURIComponent(plusAsSpace);
+  } catch (_) {
+    return plusAsSpace;
+  }
+}
+
+function readHashParam(hashBody: string, targetKey: string): string | undefined {
+  if (!hashBody) return undefined;
+  const pairs = hashBody.split('&');
+  for (let i = 0; i < pairs.length; i += 1) {
+    const part = pairs[i];
+    if (!part) continue;
+    const eq = part.indexOf('=');
+    const key = decodeFormComponent(eq >= 0 ? part.slice(0, eq) : part);
+    if (key === targetKey) {
+      return eq >= 0 ? decodeFormComponent(part.slice(eq + 1)) : '';
+    }
+  }
+  return undefined;
+}
+
+export function httpUrlOrigin(url: string): string {
+  const parsed = parseStrictHttpUrl(url);
+  return parsed !== null ? parsed.origin : '';
+}
+
+export function isEpub(path: string, mimeType?: string): boolean {
+  const mime = typeof mimeType === 'string' ? mimeType.split(';', 1)[0].trim().toLowerCase() : '';
+  if (mime === 'application/epub+zip') return true;
+  if (mime && mime !== 'text/plain' && !GENERIC_MIME_TYPES.has(mime)) return false;
+  return (path || '').toLowerCase().endsWith('.epub');
+}
+
+export function epubPreviewUrl(uri: string, name: string): string | null {
+  const asset = parseStrictHttpUrl(uri);
+  if (asset === null || !asset.pathname.startsWith('/api/assets/')) return null;
+  const safeName = typeof name === 'string' ? name : '';
+  const hash = 'file=' + encodeFormComponent(asset.pathname + asset.search) + '&name=' + encodeFormComponent(safeName);
+  return asset.origin + EPUB_PREVIEW_PATH + '#' + hash;
+}
+
+export function epubPreviewRequest(viewerUrl: string): EpubPreviewRequest | null {
+  const viewer = parseStrictHttpUrl(viewerUrl);
+  if (viewer === null) return null;
+  const hashBody = viewer.hash.startsWith('#') ? viewer.hash.slice(1) : '';
+  const path = readHashParam(hashBody, 'file');
+  if (path === undefined || !path.startsWith('/api/assets/')) return null;
+  if (path.includes('\\') || /[\u0000-\u001f\u007f]/.test(path)) return null;
+  const asset = parseStrictHttpUrl(viewer.origin + path);
+  if (asset === null || asset.origin !== viewer.origin || !asset.pathname.startsWith('/api/assets/')) {
+    return null;
+  }
+  const rawName = readHashParam(hashBody, 'name');
+  const sliced = rawName !== undefined ? rawName.slice(0, 300) : '';
+  const last = sliced.length > 0 ? sliced.charCodeAt(sliced.length - 1) : 0;
+  const clamped = last >= 0xd800 && last <= 0xdbff ? sliced.slice(0, -1) : sliced;
+  return {
+    src: asset.href,
+    name: clamped.length > 0 ? clamped : 'EPUB'
+  };
+}
+
+export function isAllowedEpubWebViewUrl(url: string, expectedOrigin: string): boolean {
+  const expected = parseStrictHttpUrl(expectedOrigin);
+  if (expected === null || expected.pathname !== '/' || expected.search.length > 0 || expected.hash.length > 0) {
+    return false;
+  }
+  const parsed = parseStrictHttpUrl(url);
+  if (parsed === null || parsed.origin !== expected.origin) return false;
+  if (parsed.pathname === EPUB_PREVIEW_PATH && parsed.search.length === 0) {
+    return epubPreviewRequest(url) !== null;
+  }
+  if (parsed.pathname.startsWith('/api/assets/') && parsed.pathname.length > '/api/assets/'.length) {
+    return true;
+  }
+  return false;
 }
 
 // --- RTF Preview Extractor ---

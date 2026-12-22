@@ -1,0 +1,743 @@
+{
+  "schemaVersion": 1,
+  "suiteId": "phase4",
+  "upstreamSha": "73cfeaa6d59afc7fd9d2eb82b65f8df523428893",
+  "generatedBy": "scripts/generate-upstream-golden.mjs",
+  "undefinedSentinel": "__GOLDEN_UNDEFINED__",
+  "upstreamSources": [
+    "packages/contracts/src/readAloud.ts",
+    "packages/contracts/src/speech.ts",
+    "packages/shared/src/delimitedPreview.ts",
+    "packages/shared/src/filePreview.ts",
+    "packages/shared/src/mediaPreview.ts",
+    "packages/shared/src/speech.ts"
+  ],
+  "countsBySection": {
+    "delimitedPreview": 16,
+    "mediaPreview": 23,
+    "epubPreview": 10,
+    "readAloud": 7,
+    "speechPcm16": 10
+  },
+  "vectorCount": 66,
+  "sections": {
+    "delimitedPreview": {
+      "fileDelimiter": [
+        {
+          "id": "csv-ext",
+          "file": {
+            "name": "report.csv"
+          },
+          "expected": ","
+        },
+        {
+          "id": "tsv-ext",
+          "file": {
+            "name": "report.tsv"
+          },
+          "expected": "\t"
+        },
+        {
+          "id": "csv-mime",
+          "file": {
+            "name": "data.bin",
+            "mimeType": "text/csv; charset=utf-8"
+          },
+          "expected": ","
+        },
+        {
+          "id": "excel-csv",
+          "file": {
+            "name": "sheet.csv",
+            "mimeType": "application/vnd.ms-excel"
+          },
+          "expected": ","
+        },
+        {
+          "id": "excel-xls-rejected",
+          "file": {
+            "name": "sheet.xls",
+            "mimeType": "application/vnd.ms-excel"
+          },
+          "expected": null
+        },
+        {
+          "id": "tsv-mime",
+          "file": {
+            "name": "rows.txt",
+            "mimeType": "text/tab-separated-values"
+          },
+          "expected": "\t"
+        },
+        {
+          "id": "pdf-null",
+          "file": {
+            "name": "doc.pdf",
+            "mimeType": "application/pdf"
+          },
+          "expected": null
+        }
+      ],
+      "parseDelimited": [
+        {
+          "id": "basic-csv",
+          "text": "a,b,c\n1,2,3",
+          "delimiter": ",",
+          "options": {},
+          "expected": {
+            "rows": [
+              [
+                "a",
+                "b",
+                "c"
+              ],
+              [
+                "1",
+                "2",
+                "3"
+              ]
+            ],
+            "truncated": false
+          }
+        },
+        {
+          "id": "sep-semicolon",
+          "text": "sep=;\nname;price\napple;1,50",
+          "delimiter": ",",
+          "options": {},
+          "expected": {
+            "rows": [
+              [
+                "sep=",
+                ""
+              ],
+              [
+                "name",
+                "price"
+              ],
+              [
+                "apple",
+                "1,50"
+              ]
+            ],
+            "truncated": false
+          }
+        },
+        {
+          "id": "quoted-sep-semicolon",
+          "text": "\"sep=;\"\r\ncol1;col2\r\n\"x;y\";z",
+          "delimiter": ",",
+          "options": {},
+          "expected": {
+            "rows": [
+              [
+                "sep=;"
+              ],
+              [
+                "col1",
+                "col2"
+              ],
+              [
+                "x;y",
+                "z"
+              ]
+            ],
+            "truncated": false
+          }
+        },
+        {
+          "id": "bom-and-leading-blank",
+          "text": "﻿\n\nk1;k2\nv1;v2",
+          "delimiter": ",",
+          "options": {},
+          "expected": {
+            "rows": [
+              [
+                "k1",
+                "k2"
+              ],
+              [
+                "v1",
+                "v2"
+              ]
+            ],
+            "truncated": false
+          }
+        },
+        {
+          "id": "ragged-semicolon",
+          "text": "a;b\n1;2;3",
+          "delimiter": ",",
+          "options": {},
+          "expected": {
+            "rows": [
+              [
+                "a",
+                "b"
+              ],
+              [
+                "1",
+                "2",
+                "3"
+              ]
+            ],
+            "truncated": false
+          }
+        },
+        {
+          "id": "escaped-quotes",
+          "text": "a,b\n\"he \"\"said\"\"\",ok",
+          "delimiter": ",",
+          "options": {},
+          "expected": {
+            "rows": [
+              [
+                "a",
+                "b"
+              ],
+              [
+                "he \"said\"",
+                "ok"
+              ]
+            ],
+            "truncated": false
+          }
+        },
+        {
+          "id": "surrogate-max-cell",
+          "text": "col\nA😀B",
+          "delimiter": ",",
+          "options": {
+            "maxCellLength": 2
+          },
+          "expected": {
+            "rows": [
+              [
+                "co"
+              ],
+              [
+                "A"
+              ]
+            ],
+            "truncated": true
+          }
+        },
+        {
+          "id": "unclosed-quote",
+          "text": "a,b\n\"unterminated,2",
+          "delimiter": ",",
+          "options": {},
+          "expected": {
+            "rows": [
+              [
+                "a",
+                "b"
+              ],
+              [
+                "unterminated,2"
+              ]
+            ],
+            "truncated": true
+          }
+        },
+        {
+          "id": "tsv-explicit",
+          "text": "x\ty\n1\t2",
+          "delimiter": "\t",
+          "options": {},
+          "expected": {
+            "rows": [
+              [
+                "x",
+                "y"
+              ],
+              [
+                "1",
+                "2"
+              ]
+            ],
+            "truncated": false
+          }
+        }
+      ]
+    },
+    "mediaPreview": {
+      "audioMime": [
+        {
+          "id": "audio-ext-0",
+          "ext": ".mp3",
+          "expected": "audio/mpeg"
+        },
+        {
+          "id": "audio-ext-1",
+          "ext": ".opus",
+          "expected": "audio/ogg"
+        },
+        {
+          "id": "audio-ext-2",
+          "ext": ".flac",
+          "expected": "audio/flac"
+        },
+        {
+          "id": "audio-ext-3",
+          "ext": ".m4a",
+          "expected": "audio/mp4"
+        },
+        {
+          "id": "audio-ext-4",
+          "ext": ".weba",
+          "expected": "audio/webm"
+        },
+        {
+          "id": "audio-ext-5",
+          "ext": ".OGG",
+          "expected": "audio/ogg"
+        },
+        {
+          "id": "audio-ext-6",
+          "ext": ".txt",
+          "expected": null
+        },
+        {
+          "id": "audio-ext-7",
+          "ext": "mp3",
+          "expected": null
+        }
+      ],
+      "mediaClassify": [
+        {
+          "id": "data-png",
+          "path": "data:image/png;base64,AAAA",
+          "expectedMime": "image/png",
+          "expectedKind": "image"
+        },
+        {
+          "id": "data-audio",
+          "path": "data:audio/ogg;base64,BBBB",
+          "expectedMime": "audio/ogg",
+          "expectedKind": "audio"
+        },
+        {
+          "id": "angle-jfif",
+          "path": "<https://cdn.example.com/img/a%20b.jfif?w=200#top>",
+          "expectedMime": "image/jpeg",
+          "expectedKind": "image"
+        },
+        {
+          "id": "heic",
+          "path": "photos/IMG_001.HEIC",
+          "expectedMime": "image/heic",
+          "expectedKind": "image"
+        },
+        {
+          "id": "svg",
+          "path": "assets/logo.svg",
+          "expectedMime": "image/svg+xml",
+          "expectedKind": "image"
+        },
+        {
+          "id": "opus",
+          "path": "voice/note.opus",
+          "expectedMime": "audio/ogg",
+          "expectedKind": "audio"
+        },
+        {
+          "id": "mp4",
+          "path": "clips/demo.mp4",
+          "expectedMime": "video/mp4",
+          "expectedKind": "video"
+        },
+        {
+          "id": "plain-txt",
+          "path": "README.txt",
+          "expectedMime": null,
+          "expectedKind": null
+        }
+      ],
+      "viewedImage": [
+        {
+          "id": "rel-png",
+          "input": "  screenshots/out.png  ",
+          "expected": "screenshots/out.png"
+        },
+        {
+          "id": "rel-jfif",
+          "input": "img/photo.JFIF",
+          "expected": "img/photo.JFIF"
+        },
+        {
+          "id": "file-url",
+          "input": "file:///workspace/pic.heic",
+          "expected": "file:///workspace/pic.heic"
+        },
+        {
+          "id": "https-rejected",
+          "input": "https://example.com/pic.png",
+          "expected": "__GOLDEN_UNDEFINED__"
+        },
+        {
+          "id": "newline-rejected",
+          "input": "a.png\nb.png",
+          "expected": "__GOLDEN_UNDEFINED__"
+        },
+        {
+          "id": "non-image-rejected",
+          "input": "notes.md",
+          "expected": "__GOLDEN_UNDEFINED__"
+        },
+        {
+          "id": "non-string",
+          "input": 123,
+          "expected": "__GOLDEN_UNDEFINED__"
+        }
+      ]
+    },
+    "epubPreview": {
+      "epubUrl": [
+        {
+          "id": "valid-https",
+          "uri": "https://env.example.com/api/assets/book.epub?tok=1",
+          "name": "Guide.epub",
+          "expected": "https://env.example.com/epub-preview.html#file=%2Fapi%2Fassets%2Fbook.epub%3Ftok%3D1&name=Guide.epub"
+        },
+        {
+          "id": "valid-http",
+          "uri": "http://127.0.0.1:3773/api/assets/dir/manual.epub",
+          "name": "Manual",
+          "expected": "http://127.0.0.1:3773/epub-preview.html#file=%2Fapi%2Fassets%2Fdir%2Fmanual.epub&name=Manual"
+        },
+        {
+          "id": "wrong-prefix",
+          "uri": "https://env.example.com/static/book.epub",
+          "name": "Bad",
+          "expected": null
+        },
+        {
+          "id": "userinfo-rejected",
+          "uri": "https://user:pass@env.example.com/api/assets/book.epub",
+          "name": "Cred",
+          "expected": null
+        },
+        {
+          "id": "js-rejected",
+          "uri": "javascript:alert(1)",
+          "name": "XSS",
+          "expected": null
+        }
+      ],
+      "epubRequest": [
+        {
+          "id": "valid-req",
+          "url": "https://env.example.com/epub-preview.html#file=%2Fapi%2Fassets%2Fbook.epub%3Ftok%3D1&name=My%20Book",
+          "expected": {
+            "src": "https://env.example.com/api/assets/book.epub?tok=1",
+            "name": "My Book"
+          }
+        },
+        {
+          "id": "traversal-rejected",
+          "url": "https://env.example.com/epub-preview.html#file=%2Fapi%2Fassets%2F..%2F..%2Fetc%2Fpasswd&name=Bad",
+          "expected": null
+        },
+        {
+          "id": "scheme-rel-rejected",
+          "url": "https://env.example.com/epub-preview.html#file=%2F%2Fevil.example.com%2Fapi%2Fassets%2Fx.epub&name=Evil",
+          "expected": null
+        },
+        {
+          "id": "surrogate-300-clamp",
+          "url": "https://env.example.com/epub-preview.html#file=%2Fapi%2Fassets%2Flong.epub&name=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%F0%9F%98%80tail",
+          "expected": {
+            "src": "https://env.example.com/api/assets/long.epub",
+            "name": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "id": "empty-name-default",
+          "url": "https://env.example.com/epub-preview.html#file=%2Fapi%2Fassets%2Fnoname.epub&name=",
+          "expected": {
+            "src": "https://env.example.com/api/assets/noname.epub",
+            "name": "EPUB"
+          }
+        }
+      ]
+    },
+    "readAloud": {
+      "speedApplied": [
+        {
+          "id": "inherit-true",
+          "catalog": {
+            "defaultModel": "m-default",
+            "apiKeyProvider": "elevenlabs",
+            "supportsModelSelection": true,
+            "supportsVoiceSelection": true,
+            "speedAppliedByProvider": true,
+            "models": [
+              {
+                "id": "m-default",
+                "name": "Default",
+                "voices": [
+                  "v1"
+                ]
+              },
+              {
+                "id": "m-client-speed",
+                "name": "ClientSpeed",
+                "voices": [
+                  "v1"
+                ],
+                "speedAppliedByProvider": false
+              }
+            ]
+          },
+          "model": "m-default",
+          "expected": true
+        },
+        {
+          "id": "override-false",
+          "catalog": {
+            "defaultModel": "m-default",
+            "apiKeyProvider": "elevenlabs",
+            "supportsModelSelection": true,
+            "supportsVoiceSelection": true,
+            "speedAppliedByProvider": true,
+            "models": [
+              {
+                "id": "m-default",
+                "name": "Default",
+                "voices": [
+                  "v1"
+                ]
+              },
+              {
+                "id": "m-client-speed",
+                "name": "ClientSpeed",
+                "voices": [
+                  "v1"
+                ],
+                "speedAppliedByProvider": false
+              }
+            ]
+          },
+          "model": "m-client-speed",
+          "expected": false
+        },
+        {
+          "id": "unknown-fallback",
+          "catalog": {
+            "defaultModel": "m-default",
+            "apiKeyProvider": "elevenlabs",
+            "supportsModelSelection": true,
+            "supportsVoiceSelection": true,
+            "speedAppliedByProvider": true,
+            "models": [
+              {
+                "id": "m-default",
+                "name": "Default",
+                "voices": [
+                  "v1"
+                ]
+              },
+              {
+                "id": "m-client-speed",
+                "name": "ClientSpeed",
+                "voices": [
+                  "v1"
+                ],
+                "speedAppliedByProvider": false
+              }
+            ]
+          },
+          "model": "m-other",
+          "expected": true
+        },
+        {
+          "id": "catalog-false-override-true",
+          "catalog": {
+            "defaultModel": "m-default",
+            "apiKeyProvider": "elevenlabs",
+            "supportsModelSelection": true,
+            "supportsVoiceSelection": true,
+            "speedAppliedByProvider": false,
+            "models": [
+              {
+                "id": "m-srv",
+                "name": "Srv",
+                "voices": [
+                  "v1"
+                ],
+                "speedAppliedByProvider": true
+              }
+            ]
+          },
+          "model": "m-srv",
+          "expected": true
+        }
+      ],
+      "readAloudSettings": [
+        {
+          "id": "legacy-openai-to-off",
+          "input": {
+            "provider": "openai",
+            "environmentId": null,
+            "model": "",
+            "voice": "",
+            "speed": 1,
+            "language": "auto",
+            "skipCodeBlocks": true
+          },
+          "expected": {
+            "provider": "off",
+            "environmentId": null,
+            "model": "",
+            "voice": "",
+            "speed": 1,
+            "language": "auto",
+            "skipCodeBlocks": true,
+            "backgroundPlayback": true
+          }
+        },
+        {
+          "id": "legacy-chatgpt-to-off",
+          "input": {
+            "provider": "chatgpt",
+            "environmentId": null,
+            "model": "",
+            "voice": "",
+            "speed": 1.25,
+            "language": "zh",
+            "skipCodeBlocks": false,
+            "backgroundPlayback": false
+          },
+          "expected": {
+            "provider": "off",
+            "environmentId": null,
+            "model": "",
+            "voice": "",
+            "speed": 1.25,
+            "language": "zh",
+            "skipCodeBlocks": false,
+            "backgroundPlayback": false
+          }
+        },
+        {
+          "id": "elevenlabs-valid",
+          "input": {
+            "provider": "elevenlabs",
+            "environmentId": "env-read-1",
+            "model": "eleven_flash_v2_5",
+            "voice": "rachel",
+            "speed": 1.5,
+            "language": "en",
+            "skipCodeBlocks": true,
+            "backgroundPlayback": true
+          },
+          "expected": {
+            "provider": "elevenlabs",
+            "environmentId": "env-read-1",
+            "model": "eleven_flash_v2_5",
+            "voice": "rachel",
+            "speed": 1.5,
+            "language": "en",
+            "skipCodeBlocks": true,
+            "backgroundPlayback": true
+          }
+        }
+      ]
+    },
+    "speechPcm16": {
+      "cloudApiKeyValidation": [
+        {
+          "id": "valid-synthetic",
+          "value": "demo-key-value-001",
+          "expected": true
+        },
+        {
+          "id": "url-rejected",
+          "value": "https://api.example.com/key",
+          "expected": false
+        },
+        {
+          "id": "space-rejected",
+          "value": "has space inside",
+          "expected": false
+        },
+        {
+          "id": "empty-rejected",
+          "value": "   ",
+          "expected": false
+        }
+      ],
+      "cloudModelIdValidation": [
+        {
+          "id": "valid-whisper",
+          "value": "openai/whisper-large-v3-turbo",
+          "expected": true
+        },
+        {
+          "id": "openrouter-router-rejected",
+          "value": "openrouter/auto",
+          "expected": false
+        },
+        {
+          "id": "nitro-suffix-rejected",
+          "value": "openai/whisper:nitro",
+          "expected": false
+        },
+        {
+          "id": "no-slash-rejected",
+          "value": "whisper",
+          "expected": false
+        }
+      ],
+      "pcmWire": [
+        {
+          "id": "pcm16-framed",
+          "encoding": "pcm16",
+          "options": {
+            "speechLanguage": "zh",
+            "speechTranslateToEnglish": false,
+            "speechCustomWords": [
+              {
+                "term": "HarmonyOS",
+                "aliases": [
+                  "鸿蒙"
+                ]
+              }
+            ],
+            "speechRemoveFillerWords": true,
+            "speechSilenceFiltering": true
+          },
+          "audioBase64": "AAD/fwCANBI=",
+          "headerUint32Le": 2147483829,
+          "expectedAudioBase64": "AAD/fwCANBI=",
+          "expectedEncoding": "pcm16",
+          "expectedFrameBase64": "tQAAgHsic3BlZWNoTGFuZ3VhZ2UiOiJ6aCIsInNwZWVjaFRyYW5zbGF0ZVRvRW5nbGlzaCI6ZmFsc2UsInNwZWVjaEN1c3RvbVdvcmRzIjpbeyJ0ZXJtIjoiSGFybW9ueU9TIiwiYWxpYXNlcyI6WyLpuL/okpkiXX1dLCJzcGVlY2hSZW1vdmVGaWxsZXJXb3JkcyI6dHJ1ZSwic3BlZWNoU2lsZW5jZUZpbHRlcmluZyI6dHJ1ZX0AAP9/AIA0Eg=="
+        },
+        {
+          "id": "float32-framed",
+          "encoding": "float32",
+          "options": {
+            "speechLanguage": "zh",
+            "speechTranslateToEnglish": false,
+            "speechCustomWords": [
+              {
+                "term": "HarmonyOS",
+                "aliases": [
+                  "鸿蒙"
+                ]
+              }
+            ],
+            "speechRemoveFillerWords": true,
+            "speechSilenceFiltering": true
+          },
+          "audioBase64": "AAAAAAAAAD8AAAC/AACAPg==",
+          "headerUint32Le": 181,
+          "expectedAudioBase64": "AAAAAAAAAD8AAAC/AACAPg==",
+          "expectedEncoding": "float32",
+          "expectedFrameBase64": "tQAAAHsic3BlZWNoTGFuZ3VhZ2UiOiJ6aCIsInNwZWVjaFRyYW5zbGF0ZVRvRW5nbGlzaCI6ZmFsc2UsInNwZWVjaEN1c3RvbVdvcmRzIjpbeyJ0ZXJtIjoiSGFybW9ueU9TIiwiYWxpYXNlcyI6WyLpuL/okpkiXX1dLCJzcGVlY2hSZW1vdmVGaWxsZXJXb3JkcyI6dHJ1ZSwic3BlZWNoU2lsZW5jZUZpbHRlcmluZyI6dHJ1ZX0AAAAAAAAAPwAAAL8AAIA+"
+        }
+      ]
+    }
+  }
+}

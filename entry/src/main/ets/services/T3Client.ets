@@ -59,6 +59,7 @@ import {
 import { HostPressure, parseHostPressure } from '../protocol/HostPressure';
 import { applyThreadStreamItem, MAX_TEXT_DELTA_RESYNCS, ThreadTextDeltaMismatchError } from '../protocol/ThreadDelta';
 import { dpopSigner } from './Dpop';
+import { withDirectProxyPolicy } from './DirectHttpPolicy';
 import { directHostKind, shouldBypassSystemProxy, urlHostname } from '../protocol/Hosts';
 
 import {
@@ -316,11 +317,6 @@ interface SideThreadSubscribePayload {
   threadId: string;
   initialTurnItemLimit?: number;
   afterSequence?: number;
-}
-
-function withDirectProxyPolicy(target: string, options: http.HttpRequestOptions): http.HttpRequestOptions {
-  if (shouldBypassSystemProxy(target)) options.usingProxy = false;
-  return options;
 }
 
 function formatHttpNetworkError(path: string, base: string, code: number | undefined): string {
@@ -2506,7 +2502,7 @@ export class T3Client implements VoiceHttpClient {
     if (rpc !== this.rpc) throw new Error('连接已变更');
     return parseStorePastedResult(result);
   }
-  private activeBase(): string { return this.saved?.base || this.cloudBase; }
+  activeBase(): string { return this.saved?.base || this.cloudBase; }
   activeEnvironmentId(): string { return this.saved?.environmentId || this.cloudEnvironmentId; }
   activeWsBase(): string { return this.cloudWsBase; }
   hasConfiguredTextGenerationModel(): boolean {

@@ -1,9 +1,11 @@
 import { image } from '@kit.ImageKit';
 import { FontSize, Radius, Space } from '../common/Theme';
 import { DevicePreviewStream } from '../services/DevicePreviewStream';
-import { DeviceStreamAccess, DeviceScreen, DevicePoint, devicePoint, deviceTouch, deviceButton,
-  deviceKey, deviceNextOrientation, resolveHomeButtonTap } from '../protocol/DevicePreview';
+import { DevicePreviewChoice, DeviceSessionInfo, DeviceStreamAccess, DeviceScreen, DevicePoint,
+  deviceChoices, devicePoint, deviceTouch, deviceButton, deviceKey, deviceNextOrientation,
+  formatDeviceSessionLabel, parseDeviceSession, resolveHomeButtonTap } from '../protocol/DevicePreview';
 import { AppButton } from './ui/AppButton';
+import { StatusBadge } from './ui/StatusBadge';
 import { TopBar } from './ui/TopBar';
 
 interface DeviceQueuedInput { tag: number; payload: Object; move: boolean; }
@@ -14,6 +16,8 @@ export struct DevicePreviewPanel {
   @Prop deviceName: string = '';
   @Prop hostLabel: string = '';
   @Prop platform: string = 'ios';
+  @Prop deviceId: string = '';
+  @Prop openedAs: string = '';
   getAccess: () => Promise<DeviceStreamAccess> = async () => { throw new Error('设备媒体访问尚未接入'); };
   prepareConnection: () => void = () => {};
   isCurrent: () => boolean = () => false;
@@ -24,6 +28,8 @@ export struct DevicePreviewPanel {
   @State ready: boolean = false;
   @State busy: boolean = false;
   @State count: number = 0;
+  @State resolvedSession: DeviceSessionInfo | undefined = undefined;
+  @State resolvedChoices: DevicePreviewChoice[] = [];
   private stream: DevicePreviewStream | undefined = undefined;
   private screen: DeviceScreen | undefined = undefined;
   private retired: image.PixelMap | undefined = undefined;
@@ -123,11 +129,72 @@ export struct DevicePreviewPanel {
     this.enqueue(4, deviceButton(resolved.button));
   }
   private sendKey(usage: number): void { this.enqueue(6, deviceKey(usage, true)); this.enqueue(6, deviceKey(usage, false)); }
+  private applyDeviceSessionPayload(rawSession: Object): DeviceSessionInfo | undefined {
+    try {
+      const parsed = parseDeviceSession(rawSession);
+      this.resolvedSession = parsed;
+      return parsed;
+    } catch (_) {
+      return undefined;
+    }
+  }
+  private applyDeviceStatePayload(rawState: Object, threadId: string = ''): DevicePreviewChoice[] {
+    if (rawState === null || rawState === undefined || typeof rawState !== 'object' || Array.isArray(rawState)) {
+      return [];
+    }
+    const state = rawState as Record<string, Object>;
+    const devices = Array.isArray(state.devices) ? (state.devices as Object[]) : [];
+    const hosts = Array.isArray(state.hosts) ? (state.hosts as Object[]) : [];
+    const easHosts = Array.isArray(state.easHosts) ? (state.easHosts as Object[]) : undefined;
+    const simlockHosts = Array.isArray(state.simlockHosts) ? (state.simlockHosts as Object[]) : undefined;
+    const choices = deviceChoices(devices, hosts, easHosts, simlockHosts);
+    this.resolvedChoices = choices;
+    const rawSessions = Array.isArray(state.sessions) ? (state.sessions as Object[]) : [];
+    const targetDeviceId = this.deviceId.trim();
+    const targetThreadId = threadId.trim();
+    for (const item of rawSessions) {
+      try {
+        const session = parseDeviceSession(item);
+        if (targetThreadId && session.threadId !== targetThreadId) continue;
+        if (targetDeviceId && session.deviceId !== targetDeviceId) continue;
+        this.resolvedSession = session;
+        break;
+      } catch (_) {
+        // Ignore malformed session entries while keeping valid sessions.
+      }
+    }
+    return choices;
+  }
+  private effectiveDeviceId(): string {
+    return this.resolvedSession !== undefined ? this.resolvedSession.deviceId : this.deviceId.trim();
+  }
+  private effectiveOpenedAs(): string {
+    const candidate = this.resolvedSession !== undefined && this.resolvedSession.openedAs !== undefined
+      ? this.resolvedSession.openedAs.trim()
+      : this.openedAs.trim();
+    const currentDeviceId = this.effectiveDeviceId();
+    if (!candidate || candidate === currentDeviceId) return '';
+    return candidate;
+  }
+  private displayTitle(): string {
+    if (this.deviceName.trim().length > 0) return this.deviceName.trim();
+    if (this.resolvedSession !== undefined) {
+      return formatDeviceSessionLabel(this.resolvedSession, this.resolvedChoices);
+    }
+    return '设备预览';
+  }
+  private displaySubtitle(): string {
+    const openedAs = this.effectiveOpenedAs();
+    const host = this.hostLabel.trim();
+    if (host && openedAs) return host + ' · 打开自 ' + openedAs;
+    if (openedAs) return '打开自 ' + openedAs;
+    return host;
+  }
   build() {
     Column() {
       TopBar({
-        title: this.deviceName || '设备预览',
-        subtitle: this.hostLabel,
+        title: this.displayTitle(),
+        subtitle: this.displaySubtitle(),
         showBack: true,
         onBack: () => this.onBack()
       }) {
@@ -140,8 +207,13 @@ export struct DevicePreviewPanel {
         })
       }
       Column({ space: Space.xs }) {
-        Text(this.status + (this.count ? ' · ' + this.count + ' 帧' : ''))
-          .fontSize(FontSize.caption).fontColor($r('app.color.muted')).width('100%')
+        Row({ space: Space.xs }) {
+          Text(this.status + (this.count ? ' · ' + this.count + ' 帧' : ''))
+            .fontSize(FontSize.caption).fontColor($r('app.color.muted')).layoutWeight(1)
+          if (this.effectiveOpenedAs()) {
+            StatusBadge({ text: '打开自 ' + this.effectiveOpenedAs(), tone: 'neutral' })
+          }
+        }.width('100%').alignItems(VerticalAlign.Center)
         if (this.error) {
           Text(this.error).fontSize(FontSize.callout).fontColor($r('app.color.danger')).width('100%')
         }

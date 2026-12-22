@@ -11,11 +11,17 @@ export const VOICE_REMOTE_MAX_SECONDS: number = 300;
 export const VOICE_MAX_S16_SAMPLES: number = VOICE_PCM_SAMPLE_RATE * VOICE_REMOTE_MAX_SECONDS;
 export const VOICE_MAX_S16_BYTES: number = VOICE_MAX_S16_SAMPLES * 2;
 export const VOICE_STREAM_MAX_CHUNK_BYTES: number = VOICE_PCM_SAMPLE_RATE * 4;
-export const VOICE_SPEECH_MAX_OPTIONS_BYTES: number = 128000;
+export const VOICE_STREAM_PCM16_MAX_CHUNK_BYTES: number = VOICE_PCM_SAMPLE_RATE * 2;
+export const VOICE_SPEECH_MAX_OPTIONS_BYTES: number = 300000;
+export const VOICE_PCM16_FLAG: number = 0x80000000;
 
-export type CloudSpeechProvider = 'openai' | 'xai' | 'openrouter';
+export type SpeechAudioEncoding = 'float32' | 'pcm16';
 
-export const CLOUD_SPEECH_PROVIDERS: CloudSpeechProvider[] = ['openai', 'xai', 'openrouter'];
+export type CloudSpeechProvider = 'openai' | 'xai' | 'openrouter' | 'elevenlabs';
+
+export const CLOUD_SPEECH_PROVIDERS: CloudSpeechProvider[] = ['openai', 'xai', 'openrouter', 'elevenlabs'];
+
+export const CLOUD_SPEECH_TRANSCRIPTION_PROVIDERS: CloudSpeechProvider[] = ['openai', 'xai', 'openrouter'];
 
 export const CLOUD_SPEECH_LANGUAGES: string[] = [
   'ar', 'bg', 'ca', 'cs', 'da', 'de', 'el', 'en', 'es', 'fa', 'fi', 'fr',
@@ -26,16 +32,22 @@ export const CLOUD_SPEECH_LANGUAGES: string[] = [
 export function cloudSpeechLabel(provider: CloudSpeechProvider): string {
   if (provider === 'openai') return 'OpenAI';
   if (provider === 'xai') return 'Grok Voice Transcribe';
-  return 'OpenRouter';
+  if (provider === 'openrouter') return 'OpenRouter';
+  return 'ElevenLabs';
 }
 
 export function cloudSpeechProviderName(provider: CloudSpeechProvider): string {
   if (provider === 'openai') return 'OpenAI';
   if (provider === 'xai') return 'xAI';
-  return 'OpenRouter';
+  if (provider === 'openrouter') return 'OpenRouter';
+  return 'ElevenLabs';
 }
 
 export function isCloudSpeechProvider(value: string): boolean {
+  return value === 'openai' || value === 'xai' || value === 'openrouter' || value === 'elevenlabs';
+}
+
+export function isCloudSpeechTranscriptionProvider(value: string): boolean {
   return value === 'openai' || value === 'xai' || value === 'openrouter';
 }
 
@@ -58,6 +70,9 @@ export function cloudSpeechDisclosureText(provider: CloudSpeechProvider, environ
   }
   if (provider === 'xai') {
     return '录音将通过「' + env + '」使用该环境保存的 xAI API Key 发往 xAI（Grok Voice Transcribe）进行转写，数据受 xAI 隐私条款约束。可随时在「设置 → 语音」切回本机。';
+  }
+  if (provider === 'elevenlabs') {
+    return '朗读文本将通过「' + env + '」使用该环境保存的 ElevenLabs API Key 发往 ElevenLabs 进行语音合成（朗读 TTS），数据受 ElevenLabs 隐私条款约束。API Key 仅保存在宿主机，可随时在「设置 → 语音」中移除。';
   }
   return '录音将通过「' + env + '」使用该环境保存的 OpenRouter API Key 发往 OpenRouter 所选模型（启用 ZDR 路由）进行转写，数据受 OpenRouter 及底层模型提供方条款约束。可随时在「设置 → 语音」切回本机。';
 }
@@ -180,6 +195,54 @@ export function encodeUtf8(value: string): Uint8Array {
   return Uint8Array.from(bytes);
 }
 
+// Pure TS strict UTF-8 decoder (ArkTS-safe; never uses TextDecoder; rejects malformed UTF-8).
+export function decodeUtf8(bytes: Uint8Array): string {
+  const parts: string[] = [];
+  let i = 0;
+  const len = bytes.byteLength;
+  while (i < len) {
+    const b0 = bytes[i];
+    if (b0 <= 0x7f) {
+      parts.push(String.fromCharCode(b0));
+      i += 1;
+    } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+      if (i + 1 >= len) throw new Error('Invalid UTF-8 sequence.');
+      const b1 = bytes[i + 1];
+      if ((b1 & 0xc0) !== 0x80) throw new Error('Invalid UTF-8 sequence.');
+      const point = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
+      parts.push(String.fromCharCode(point));
+      i += 2;
+    } else if (b0 >= 0xe0 && b0 <= 0xef) {
+      if (i + 2 >= len) throw new Error('Invalid UTF-8 sequence.');
+      const b1 = bytes[i + 1];
+      const b2 = bytes[i + 2];
+      if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) throw new Error('Invalid UTF-8 sequence.');
+      const point = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
+      if (point < 0x800 || (point >= 0xd800 && point <= 0xdfff)) {
+        throw new Error('Invalid UTF-8 sequence.');
+      }
+      parts.push(String.fromCharCode(point));
+      i += 3;
+    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+      if (i + 3 >= len) throw new Error('Invalid UTF-8 sequence.');
+      const b1 = bytes[i + 1];
+      const b2 = bytes[i + 2];
+      const b3 = bytes[i + 3];
+      if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) {
+        throw new Error('Invalid UTF-8 sequence.');
+      }
+      const point = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
+      if (point < 0x10000 || point > 0x10ffff) throw new Error('Invalid UTF-8 sequence.');
+      const offset = point - 0x10000;
+      parts.push(String.fromCharCode(0xd800 + (offset >> 10), 0xdc00 + (offset & 0x3ff)));
+      i += 4;
+    } else {
+      throw new Error('Invalid UTF-8 sequence.');
+    }
+  }
+  return parts.join('');
+}
+
 export interface SpeechCustomWordEntry {
   term: string;
   aliases: string[];
@@ -267,11 +330,14 @@ function clampUnitFloat(sample: number): number {
   return sample;
 }
 
-// Single-allocation binary framing: [uint32LE metaLen][UTF-8 JSON meta][Float32LE PCM].
+// Single-allocation binary framing:
+// - Float32 (usePcm16 = false): [uint32LE metaLen][UTF-8 JSON meta][Float32LE PCM]
+// - PCM16 (usePcm16 = true):    [uint32LE (metaLen + 0x80000000)][UTF-8 JSON meta][raw S16LE PCM]
 // DataView.setFloat32 avoids alignment traps when (4 + metaLen) % 4 !== 0 and eliminates intermediate Float32Array copies.
 export function encodeS16ChunksToSpeechPcmRequest(
   chunks: Uint8Array[],
-  options: SpeechTranscriptionOptions
+  options: SpeechTranscriptionOptions,
+  usePcm16: boolean = false
 ): ArrayBuffer {
   const metaBytes = encodeUtf8(JSON.stringify(options));
   if (metaBytes.byteLength > VOICE_SPEECH_MAX_OPTIONS_BYTES) {
@@ -281,11 +347,37 @@ export function encodeS16ChunksToSpeechPcmRequest(
   for (let i = 0; i < chunks.length; i++) {
     totalBytes += chunks[i].byteLength;
   }
+  const metaLen = metaBytes.byteLength;
+  if (usePcm16) {
+    if (totalBytes <= 0) {
+      throw new Error('录音音频为空');
+    }
+    if (totalBytes % 2 !== 0) {
+      throw new Error('16-bit PCM 音频字节长度必须为偶数');
+    }
+    if (totalBytes > VOICE_MAX_S16_BYTES) {
+      throw new Error('录音音频超过 5 分钟上限');
+    }
+    const buffer = new ArrayBuffer(4 + metaLen + totalBytes);
+    const view = new DataView(buffer);
+    const header = ((metaLen | 0) >>> 0) + VOICE_PCM16_FLAG;
+    view.setUint32(0, header, true);
+    const bodyBytes = new Uint8Array(buffer);
+    bodyBytes.set(metaBytes, 4);
+    let outOffset = 4 + metaLen;
+    for (let c = 0; c < chunks.length; c++) {
+      const chunk = chunks[c];
+      if (chunk.byteLength > 0) {
+        bodyBytes.set(chunk, outOffset);
+        outOffset += chunk.byteLength;
+      }
+    }
+    return buffer;
+  }
   const totalSamples = Math.min(VOICE_MAX_S16_SAMPLES, Math.floor(totalBytes / 2));
   if (totalSamples <= 0) {
     throw new Error('录音音频为空');
   }
-  const metaLen = metaBytes.byteLength;
   const buffer = new ArrayBuffer(4 + metaLen + totalSamples * 4);
   const view = new DataView(buffer);
   view.setUint32(0, metaLen, true);
@@ -322,6 +414,32 @@ export function encodeS16ChunksToSpeechPcmRequest(
     }
   }
   return buffer;
+}
+
+export interface DecodedSpeechPcmRequest {
+  audio: Uint8Array;
+  encoding: SpeechAudioEncoding;
+  optionsJson: string;
+}
+
+// Mirrors upstream packages/shared/src/speech.ts decodeSpeechPcmRequestRaw.
+export function decodeSpeechPcmRequestRaw(body: Uint8Array): DecodedSpeechPcmRequest {
+  if (body.byteLength < 4) {
+    throw new Error('Missing speech options.');
+  }
+  const header = new DataView(body.buffer, body.byteOffset, body.byteLength).getUint32(0, true);
+  const pcm16 = header >= VOICE_PCM16_FLAG;
+  const length = pcm16 ? header - VOICE_PCM16_FLAG : header;
+  if (length > VOICE_SPEECH_MAX_OPTIONS_BYTES || 4 + length >= body.byteLength) {
+    throw new Error('Invalid speech options length.');
+  }
+  const optionsJson = decodeUtf8(body.subarray(4, 4 + length));
+  const audio = body.subarray(4 + length);
+  if (pcm16 && audio.byteLength % 2 !== 0) {
+    throw new Error('Invalid 16-bit PCM audio length.');
+  }
+  const encoding: SpeechAudioEncoding = pcm16 ? 'pcm16' : 'float32';
+  return { audio, encoding, optionsJson };
 }
 
 export interface S16ToFloat32Result {
@@ -403,7 +521,15 @@ function optionalStringField(row: Record<string, Object>, key: string): string |
 }
 
 export function formatCloudSpeechReason(provider: string | undefined, reason: string): string {
-  const name = provider === 'openai' ? 'OpenAI' : provider === 'xai' ? 'xAI' : provider === 'openrouter' ? 'OpenRouter' : '云端服务';
+  const name = provider === 'openai'
+    ? 'OpenAI'
+    : provider === 'xai'
+      ? 'xAI'
+      : provider === 'openrouter'
+        ? 'OpenRouter'
+        : provider === 'elevenlabs'
+          ? 'ElevenLabs'
+          : '云端服务';
   if (reason === 'missing-key') return '请先在「设置 → 语音」添加 ' + name + ' API Key。';
   if (reason === 'key-changed') return name + ' API Key 在录音发送前已变更，请重试。';
   if (reason === 'unreadable-key') return '无法读取 ' + name + ' API Key，请在宿主机解锁凭据或在「设置 → 语音」更新（未发送音频）。';
@@ -411,6 +537,33 @@ export function formatCloudSpeechReason(provider: string | undefined, reason: st
   if (reason === 'rate-limit') return name + ' 触发频率或额度限制，请稍后重试。';
   if (reason === 'model-unavailable') return '所选模型在 ' + name + ' 当前不可用，请在「设置 → 语音」更换模型。';
   return name + ' 暂无法完成转写，请稍后重试。';
+}
+
+export function formatOpenRouterSignInError(reason: string): string {
+  if (reason === 'expired') return '此次 OpenRouter 登录已过期，请重新发起登录。';
+  if (reason === 'rejected') return 'OpenRouter 未接受本次登录请求，请重新发起登录。';
+  if (reason === 'unavailable') return '暂时无法连接 OpenRouter，请稍后重试。';
+  return 'OpenRouter 登录失败，请稍后重试。';
+}
+
+export function formatSpeechSynthesisReason(provider: string | undefined, reason: string): string {
+  const name = provider === 'local'
+    ? '宿主机本地朗读模型'
+    : provider === 'xai'
+      ? 'Grok TTS'
+      : provider === 'openrouter'
+        ? 'OpenRouter'
+        : provider === 'elevenlabs'
+          ? 'ElevenLabs'
+          : '语音合成服务';
+  if (reason === 'missing-key') return '请先在「设置 → 语音」添加 ' + name + ' API Key。';
+  if (reason === 'unreadable-key') return '无法读取 ' + name + ' API Key，请在宿主机解锁凭据或在「设置 → 语音」更新（未发送文本）。';
+  if (reason === 'key-changed') return name + ' API Key 已变更，请重新开始朗读。';
+  if (reason === 'rejected-key') return name + ' 拒绝了当前 API Key，请检查权限与额度。';
+  if (reason === 'rate-limit') return name + ' 触发频率或额度限制，请稍后重试。';
+  if (reason === 'model-unavailable') return '所选 ' + name + ' 语音模型当前不可用，请在「设置 → 语音」更换模型。';
+  if (reason === 'missing-model') return '请先在「设置 → 语音」下载宿主机本地朗读模型。';
+  return name + ' 暂无法生成语音，请稍后重试。';
 }
 
 export function parseEnvironmentHttpError(status: number, rawBody: string): EnvironmentHttpError {
@@ -431,6 +584,36 @@ export function parseEnvironmentHttpError(status: number, rawBody: string): Envi
   const rawRequiredScope = row
     ? (optionalStringField(row, 'requiredPermission') || optionalStringField(row, 'requiredScope'))
     : undefined;
+
+  if (rawTag === 'OpenRouterSignInError') {
+    const reason = (rawReason === 'expired' || rawReason === 'rejected' || rawReason === 'unavailable')
+      ? rawReason
+      : 'unavailable';
+    return new EnvironmentHttpError(
+      status,
+      'OpenRouterSignInError',
+      reason,
+      formatOpenRouterSignInError(reason),
+      rawBody,
+      'openrouter',
+      rawDetail,
+      undefined
+    );
+  }
+
+  if (rawTag === 'SpeechSynthesisError') {
+    const reason = rawReason || 'unavailable';
+    return new EnvironmentHttpError(
+      status,
+      'SpeechSynthesisError',
+      reason,
+      formatSpeechSynthesisReason(rawProvider, reason),
+      rawBody,
+      rawProvider,
+      rawDetail,
+      undefined
+    );
+  }
 
   if (rawTag === 'CloudSpeechError' || (status === 422 && rawProvider && rawReason)) {
     const reason = rawReason || 'unavailable';
@@ -556,6 +739,27 @@ export function parseEnvironmentHttpError(status: number, rawBody: string): Envi
 }
 
 export function formatVoiceHttpError(error: EnvironmentHttpError): FormattedVoiceHttpError {
+  if (error.tag === 'OpenRouterSignInError') {
+    return {
+      message: error.message,
+      action: 'voice-settings',
+      code: 'cloud-error'
+    };
+  }
+  if (error.tag === 'SpeechSynthesisError') {
+    if (error.reason === 'missing-model') {
+      return { message: error.message, action: 'voice-settings', code: 'model-missing' };
+    }
+    const needsSettings = error.reason === 'missing-key' ||
+      error.reason === 'rejected-key' ||
+      error.reason === 'unreadable-key' ||
+      error.reason === 'model-unavailable';
+    return {
+      message: error.message,
+      action: needsSettings ? 'voice-settings' : 'retry',
+      code: 'cloud-error'
+    };
+  }
   if (error.tag === 'CloudSpeechError') {
     const needsSettings = error.reason === 'missing-key' ||
       error.reason === 'rejected-key' ||
@@ -676,7 +880,7 @@ export function parseVoiceDestination(value: Object | undefined): VoiceDestinati
   }
   if (kind === 'cloud') {
     const provider = typeof row.provider === 'string' ? row.provider : '';
-    if (!isCloudSpeechProvider(provider)) return null;
+    if (!isCloudSpeechTranscriptionProvider(provider)) return null;
     const typedProvider = provider as CloudSpeechProvider;
     const model = typeof row.model === 'string' ? row.model.trim() : undefined;
     if (typedProvider === 'openrouter') {
@@ -797,6 +1001,108 @@ export function evaluateVoiceSendAuthorization(
   return true;
 }
 
+export type SpeechModelUnloadTimeout =
+  | 'never'
+  | 'immediately'
+  | 'min_2'
+  | 'min_5'
+  | 'min_10'
+  | 'min_15'
+  | 'hour_1';
+
+export const SPEECH_MODEL_UNLOAD_TIMEOUTS: SpeechModelUnloadTimeout[] = [
+  'never',
+  'immediately',
+  'min_2',
+  'min_5',
+  'min_10',
+  'min_15',
+  'hour_1'
+];
+
+export function isSpeechModelUnloadTimeout(value: string): boolean {
+  return value === 'never' ||
+    value === 'immediately' ||
+    value === 'min_2' ||
+    value === 'min_5' ||
+    value === 'min_10' ||
+    value === 'min_15' ||
+    value === 'hour_1';
+}
+
+export function speechModelUnloadTimeoutLabel(value: SpeechModelUnloadTimeout): string {
+  if (value === 'immediately') return '转写后立即卸载';
+  if (value === 'min_2') return '闲置 2 分钟后卸载';
+  if (value === 'min_5') return '闲置 5 分钟后卸载';
+  if (value === 'min_10') return '闲置 10 分钟后卸载';
+  if (value === 'min_15') return '闲置 15 分钟后卸载';
+  if (value === 'hour_1') return '闲置 1 小时后卸载';
+  return '永不自动卸载';
+}
+
+export type SpeechModelLoadState = 'unloaded' | 'loaded' | 'busy';
+
+export function speechModelLoadStateLabel(state: SpeechModelLoadState): string {
+  if (state === 'loaded') return '已加载驻留内存';
+  if (state === 'busy') return '正在处理中';
+  return '未加载';
+}
+
+function parseSpeechModelUnloadTimeout(value: Object | undefined): SpeechModelUnloadTimeout {
+  if (typeof value === 'string' && isSpeechModelUnloadTimeout(value)) {
+    return value as SpeechModelUnloadTimeout;
+  }
+  return 'never';
+}
+
+function parseSpeechModelLoadState(value: Object | undefined): SpeechModelLoadState {
+  if (value === 'loaded') return 'loaded';
+  if (value === 'busy') return 'busy';
+  return 'unloaded';
+}
+
+export interface OpenRouterSignIn {
+  authorizationUrl: string;
+  state: string;
+}
+
+export type OpenRouterSignInStatusValue = 'pending' | 'signed-in' | 'rejected' | 'unavailable' | 'expired';
+
+export interface OpenRouterSignInStatus {
+  status: OpenRouterSignInStatusValue;
+}
+
+export function parseOpenRouterSignIn(value: Object): OpenRouterSignIn {
+  const row = record(value);
+  const rawUrl = typeof row.authorizationUrl === 'string' ? row.authorizationUrl.trim() : '';
+  const rawState = typeof row.state === 'string' ? row.state.trim() : '';
+  if (!rawUrl || rawUrl.length > 4096 || /[\u0000-\u001f\u007f]/.test(rawUrl) || !/^https?:\/\//i.test(rawUrl)) {
+    throw new Error('OpenRouter 授权链接无效');
+  }
+  if (!rawState || rawState.length > 128 || /[\u0000-\u001f\u007f]/.test(rawState)) {
+    throw new Error('OpenRouter 登录状态标识无效');
+  }
+  return {
+    authorizationUrl: rawUrl,
+    state: rawState
+  };
+}
+
+export function parseOpenRouterSignInStatus(value: Object): OpenRouterSignInStatus {
+  const row = record(value);
+  const rawStatus = typeof row.status === 'string' ? row.status : '';
+  if (
+    rawStatus === 'pending' ||
+    rawStatus === 'signed-in' ||
+    rawStatus === 'rejected' ||
+    rawStatus === 'unavailable' ||
+    rawStatus === 'expired'
+  ) {
+    return { status: rawStatus as OpenRouterSignInStatusValue };
+  }
+  throw new Error('OpenRouter 登录状态响应无效');
+}
+
 export interface EnvironmentSpeechStatus {
   supported: boolean;
   reason: string;
@@ -806,9 +1112,14 @@ export interface EnvironmentSpeechStatus {
   size: number;
   supportsStreaming: boolean;
   supportsBufferedStreaming: boolean;
+  supportsStreamPcm16: boolean;
+  supportsConcurrentPreparation: boolean;
+  supportsModelLinking: boolean;
   supportsTranslation: boolean;
   languages: string[];
   supportsLanguageDetection: boolean;
+  modelUnloadTimeout: SpeechModelUnloadTimeout;
+  modelLoadState: SpeechModelLoadState;
 }
 
 export type EnvironmentSpeechModelState = 'downloadable' | 'downloading' | 'verifying' | 'installed';
@@ -837,6 +1148,7 @@ export interface CloudSpeechKeys {
   openai: boolean;
   xai: boolean;
   openrouter?: boolean;
+  elevenlabs?: boolean;
 }
 
 export interface CloudSpeechModel {
@@ -898,9 +1210,14 @@ export function parseEnvironmentSpeechStatus(value: Object): EnvironmentSpeechSt
       size: 0,
       supportsStreaming: false,
       supportsBufferedStreaming: false,
+      supportsStreamPcm16: false,
+      supportsConcurrentPreparation: false,
+      supportsModelLinking: false,
       supportsTranslation: false,
       languages: [],
-      supportsLanguageDetection: false
+      supportsLanguageDetection: false,
+      modelUnloadTimeout: 'never',
+      modelLoadState: 'unloaded'
     };
   }
   if (row.supported !== true) {
@@ -918,9 +1235,14 @@ export function parseEnvironmentSpeechStatus(value: Object): EnvironmentSpeechSt
     size: typeof row.size === 'number' && Number.isFinite(row.size) ? row.size : 0,
     supportsStreaming: row.supportsStreaming === true,
     supportsBufferedStreaming: row.supportsBufferedStreaming === true,
+    supportsStreamPcm16: row.supportsStreamPcm16 === true,
+    supportsConcurrentPreparation: row.supportsConcurrentPreparation === true,
+    supportsModelLinking: row.supportsModelLinking === true,
     supportsTranslation: row.supportsTranslation === true,
     languages: parseStringArray(row.languages),
-    supportsLanguageDetection: row.supportsLanguageDetection === true
+    supportsLanguageDetection: row.supportsLanguageDetection === true,
+    modelUnloadTimeout: parseSpeechModelUnloadTimeout(row.modelUnloadTimeout),
+    modelLoadState: parseSpeechModelLoadState(row.modelLoadState)
   };
 }
 
@@ -979,6 +1301,9 @@ export function parseCloudSpeechKeys(value: Object): CloudSpeechKeys {
   };
   if (typeof row.openrouter === 'boolean') {
     keys.openrouter = row.openrouter;
+  }
+  if (typeof row.elevenlabs === 'boolean') {
+    keys.elevenlabs = row.elevenlabs;
   }
   return keys;
 }

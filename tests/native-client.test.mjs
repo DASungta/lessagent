@@ -262,6 +262,7 @@ async function setup(options = {}) {
     .replace("import { util } from '@kit.ArkTS';", 'const { util } = globalThis.__nativeKit;')
     .replace("import { BusinessError } from '@kit.BasicServicesKit';", '')
     .replace("import { dpopSigner } from './Dpop';", 'const { dpopSigner } = globalThis.__nativeKit;')
+    .replace("import { withDirectProxyPolicy } from './DirectHttpPolicy';", 'const withDirectProxyPolicy = (target, options) => { if (shouldBypassSystemProxy(target)) options.usingProxy = false; return options; };')
     .replace("'../protocol/DevicePreview'", JSON.stringify(devicePreviewUrl))
     .replace("'../protocol/Wire'", JSON.stringify(wire))
     .replace("'../protocol/Hosts'", JSON.stringify(hosts))

@@ -1,3 +1,5 @@
+import { common } from '@kit.AbilityKit';
+import { pasteboard } from '@kit.BasicServicesKit';
 import { TopBar } from './ui/TopBar';
 import { GroupCard } from './ui/GroupCard';
 import { FormRow } from './ui/FormRow';
@@ -7,7 +9,7 @@ import { EnvironmentEntry } from '../protocol/Environment';
 import { T3Client } from '../services/T3Client';
 import { voicePrefsStore } from '../storage/VoicePrefsStore';
 import {
-  CLOUD_SPEECH_PROVIDERS,
+  CLOUD_SPEECH_TRANSCRIPTION_PROVIDERS,
   CloudSpeechKeys,
   CloudSpeechModel,
   CloudSpeechProvider,
@@ -18,10 +20,16 @@ import {
   EnvironmentHttpError,
   EnvironmentSpeechModel,
   EnvironmentSpeechStatus,
+  formatOpenRouterSignInError,
   formatSpeechModelSize,
   getSpeechModelDownloadOutcome,
   isValidCloudSpeechApiKey,
   isValidCloudSpeechModelId,
+  OpenRouterSignInStatusValue,
+  SPEECH_MODEL_UNLOAD_TIMEOUTS,
+  speechModelLoadStateLabel,
+  SpeechModelUnloadTimeout,
+  speechModelUnloadTimeoutLabel,
   VoiceAbortController,
   VoiceCancelledError,
   VoiceCloudDestination,
@@ -36,12 +44,29 @@ import {
   fetchCloudSpeechModels,
   fetchVoiceModels,
   fetchVoiceStatus,
+  pollOpenRouterSignInStatus,
   selectVoiceModel,
-  setCloudSpeechKey
+  setCloudSpeechKey,
+  setVoiceModelUnloadTimeout,
+  startOpenRouterSignIn,
+  submitOpenRouterSignInCode,
+  unloadVoiceModel
 } from '../services/VoiceTransporters';
+import {
+  formatReadAloudSpeed,
+  READ_ALOUD_SPEEDS,
+  ReadAloudProvider,
+  ReadAloudSettings,
+  readAloudProviderLabel
+} from '../protocol/ReadAloud';
+import { readAloudController } from '../services/ReadAloudController';
+
+const READ_ALOUD_PROVIDERS: ReadAloudProvider[] = ['off', 'system', 'local', 'xai', 'openrouter', 'elevenlabs'];
 
 const MODEL_POLL_INTERVAL_MS: number = 1500;
 const OPENROUTER_MODEL_PREVIEW_COUNT: number = 8;
+const OPENROUTER_SIGNIN_POLL_INTERVAL_MS: number = 2000;
+const OPENROUTER_CODE_MAX_LENGTH: number = 4096;
 
 @Component
 export struct VoiceSettingsPanel {
@@ -61,15 +86,18 @@ export struct VoiceSettingsPanel {
   @State private notice: string = '';
   @State private error: string = '';
 
-  // Host voice status & model management (Phase 2a / 2b)
+  // Host voice status & model management (Phase 2a / 2b / 4)
   @State private hostLoading: boolean = false;
   @State private hostStatus: EnvironmentSpeechStatus | null = null;
   @State private hostModels: EnvironmentSpeechModel[] = [];
   @State private hostError: string = '';
   @State private busyModelId: string = '';
   @State private downloadingModelId: string = '';
+  @State private unloadingModel: boolean = false;
+  @State private updatingUnloadTimeout: boolean = false;
+  @State private unloadTimeoutExpanded: boolean = false;
 
-  // Cloud voice configuration (Phase 3)
+  // Cloud voice configuration (Phase 3 / 4)
   @State private cloudTargetLocalId: string = '';
   @State private cloudKeysLoading: boolean = false;
   @State private cloudKeys: CloudSpeechKeys | null = null;
@@ -82,6 +110,18 @@ export struct VoiceSettingsPanel {
   @State private openRouterQuery: string = '';
   @State private openRouterSelectedModel: string = '';
   @State private openRouterShowAll: boolean = false;
+  @State private orSignInStarting: boolean = false;
+  @State private orSignInState: string = '';
+  @State private orSignInUrl: string = '';
+  @State private orSignInStatus: OpenRouterSignInStatusValue | '' = '';
+  @State private orSignInCodeDraft: string = '';
+  @State private orSignInSubmitting: boolean = false;
+  @State private orSignInPolling: boolean = false;
+  @State private orSignInError: string = '';
+  @State private orSignInNotice: string = '';
+  @State private readAloudSettings: ReadAloudSettings = readAloudController.getSettings();
+  @State private readAloudProviderExpanded: boolean = false;
+  @State private readAloudSpeedExpanded: boolean = false;
 
   private unsubscribePrefs: (() => void) | undefined = undefined;
   private hostTargetRev: number = 0;
@@ -89,6 +129,12 @@ export struct VoiceSettingsPanel {
   private hostRequestRev: number = 0;
   private cloudRequestRev: number = 0;
   private openRouterRequestRev: number = 0;
+  private orSignInRev: number = 0;
+  private orSignInAbort: VoiceAbortController | undefined = undefined;
+  private orSignInPollTimer: number = -1;
+  private orSignInPollInFlight: boolean = false;
+  private orSignInTargetLocalId: string = '';
+  private orSignInTargetEnvId: string = '';
   private pollTimer: number = -1;
   private pollingInFlight: boolean = false;
   private downloadAbort: VoiceAbortController | undefined = undefined;
@@ -97,6 +143,7 @@ export struct VoiceSettingsPanel {
 
   aboutToAppear(): void {
     this.alive = true;
+    this.readAloudSettings = readAloudController.getSettings();
     this.syncFromStore();
     if (voicePrefsStore) {
       this.unsubscribePrefs = voicePrefsStore.subscribe(() => {
@@ -110,6 +157,7 @@ export struct VoiceSettingsPanel {
   aboutToDisappear(): void {
     this.alive = false;
     this.invalidateHostTarget();
+    this.resetOpenRouterSignIn(true);
     if (this.unsubscribePrefs) {
       this.unsubscribePrefs();
       this.unsubscribePrefs = undefined;
@@ -131,6 +179,9 @@ export struct VoiceSettingsPanel {
     }
     this.busyModelId = '';
     this.downloadingModelId = '';
+    this.unloadingModel = false;
+    this.updatingUnloadTimeout = false;
+    this.unloadTimeoutExpanded = false;
   }
 
   private isHostTargetCurrent(targetRev: number, localId: string, environmentId: string): boolean {
@@ -176,6 +227,15 @@ export struct VoiceSettingsPanel {
 
   private onEnvStateChanged(): void {
     if (!this.alive) return;
+    if (this.orSignInState.length > 0 || this.orSignInStarting) {
+      const cloudTarget = this.cloudTargetEntry();
+      if (!cloudTarget ||
+        cloudTarget.localId !== this.orSignInTargetLocalId ||
+        cloudTarget.environmentId !== this.orSignInTargetEnvId ||
+        !this.canManageSettings(cloudTarget)) {
+        this.resetOpenRouterSignIn(true);
+      }
+    }
     const entry = this.grantedEntry();
     if (!entry || !this.supportsHostLocal(entry)) {
       if (this.hostStatus !== null || this.hostModels.length > 0) {
@@ -184,6 +244,7 @@ export struct VoiceSettingsPanel {
         this.hostModels = [];
         this.hostError = '';
         this.hostLoading = false;
+        this.unloadTimeoutExpanded = false;
       }
       return;
     }
@@ -197,13 +258,23 @@ export struct VoiceSettingsPanel {
     if (!this.alive) return;
     if (!this.appForeground) {
       this.stopPolling();
+      this.stopOpenRouterSignInPolling();
       return;
     }
     const granted = this.grantedEntry();
     if (granted) this.refreshSessionAccessFor(this.clientForEntry(granted));
     if (this.subPage === 'cloud' || this.subPage === 'cloud-detail') {
       const target = this.cloudTargetEntry();
-      if (target) this.refreshSessionAccessFor(this.clientForEntry(target));
+      if (target) {
+        this.refreshSessionAccessFor(this.clientForEntry(target));
+        if (this.subPage === 'cloud-detail' && this.editingProvider === 'openrouter' &&
+          this.orSignInState.length > 0 &&
+          target.localId === this.orSignInTargetLocalId &&
+          target.environmentId === this.orSignInTargetEnvId) {
+          this.startOpenRouterSignInPolling(this.orSignInRev, target.localId, target.environmentId, this.orSignInState);
+          void this.pollOpenRouterSignInOnce(target, false);
+        }
+      }
     } else if (this.audioGrant !== null && this.audioGrant.destination.kind === 'environment') {
       this.refreshSelectedHostData();
     }
@@ -549,6 +620,68 @@ export struct VoiceSettingsPanel {
     }
   }
 
+  private canUnloadHostModel(entry: EnvironmentEntry): boolean {
+    return this.hostStatus !== null &&
+      this.hostStatus.supported &&
+      this.hostStatus.modelLoadState === 'loaded' &&
+      this.canManageSettings(entry) &&
+      !this.unloadingModel &&
+      !this.updatingUnloadTimeout;
+  }
+
+  private async executeUnloadHostModel(entry: EnvironmentEntry): Promise<void> {
+    const conn = this.clientForEntry(entry);
+    if (!conn || !this.canUnloadHostModel(entry)) return;
+    const targetRev = this.hostTargetRev;
+    const localId = entry.localId;
+    const environmentId = entry.environmentId;
+    this.unloadingModel = true;
+    this.hostError = '';
+    this.notice = '';
+    try {
+      const updated = await unloadVoiceModel(conn);
+      if (!this.isHostTargetCurrent(targetRev, localId, environmentId)) return;
+      this.hostStatus = updated;
+      this.notice = '已卸载宿主机语音模型';
+    } catch (err) {
+      if (!this.isHostTargetCurrent(targetRev, localId, environmentId)) return;
+      this.hostError = err instanceof EnvironmentHttpError
+        ? err.message
+        : (err instanceof Error && err.message ? err.message : '卸载语音模型失败');
+    } finally {
+      if (this.alive && targetRev === this.hostTargetRev) this.unloadingModel = false;
+    }
+  }
+
+  private async executeSetUnloadTimeout(entry: EnvironmentEntry, timeout: SpeechModelUnloadTimeout): Promise<void> {
+    const conn = this.clientForEntry(entry);
+    if (!conn || !this.canManageSettings(entry) || this.updatingUnloadTimeout) return;
+    if (this.hostStatus && this.hostStatus.modelUnloadTimeout === timeout) {
+      this.unloadTimeoutExpanded = false;
+      return;
+    }
+    const targetRev = this.hostTargetRev;
+    const localId = entry.localId;
+    const environmentId = entry.environmentId;
+    this.updatingUnloadTimeout = true;
+    this.hostError = '';
+    this.notice = '';
+    try {
+      const updated = await setVoiceModelUnloadTimeout(conn, timeout);
+      if (!this.isHostTargetCurrent(targetRev, localId, environmentId)) return;
+      this.hostStatus = updated;
+      this.unloadTimeoutExpanded = false;
+      this.notice = '已更新模型自动卸载策略：' + speechModelUnloadTimeoutLabel(updated.modelUnloadTimeout);
+    } catch (err) {
+      if (!this.isHostTargetCurrent(targetRev, localId, environmentId)) return;
+      this.hostError = err instanceof EnvironmentHttpError
+        ? err.message
+        : (err instanceof Error && err.message ? err.message : '更新自动卸载策略失败');
+    } finally {
+      if (this.alive && targetRev === this.hostTargetRev) this.updatingUnloadTimeout = false;
+    }
+  }
+
   private modelSubtitle(model: EnvironmentSpeechModel): string {
     const parts: string[] = [];
     const sizeText = formatSpeechModelSize(model.size);
@@ -648,6 +781,7 @@ export struct VoiceSettingsPanel {
   }
 
   private openCloudProviders(entry: EnvironmentEntry): void {
+    this.resetOpenRouterSignIn(true);
     this.cloudTargetLocalId = entry.localId;
     this.subPage = 'cloud';
     this.cloudError = '';
@@ -696,12 +830,255 @@ export struct VoiceSettingsPanel {
     if (!this.cloudKeys) return undefined;
     if (provider === 'openai') return this.cloudKeys.openai;
     if (provider === 'xai') return this.cloudKeys.xai;
-    return this.cloudKeys.openrouter;
+    if (provider === 'openrouter') return this.cloudKeys.openrouter;
+    return this.cloudKeys.elevenlabs;
+  }
+
+  private stopOpenRouterSignInPolling(): void {
+    if (this.orSignInPollTimer >= 0) {
+      clearInterval(this.orSignInPollTimer);
+      this.orSignInPollTimer = -1;
+    }
+    this.orSignInPollInFlight = false;
+  }
+
+  private resetOpenRouterSignIn(clearNotice: boolean = true): void {
+    ++this.orSignInRev;
+    this.stopOpenRouterSignInPolling();
+    if (this.orSignInAbort) {
+      this.orSignInAbort.abort();
+      this.orSignInAbort = undefined;
+    }
+    this.orSignInStarting = false;
+    this.orSignInState = '';
+    this.orSignInUrl = '';
+    this.orSignInStatus = '';
+    this.orSignInCodeDraft = '';
+    this.orSignInSubmitting = false;
+    this.orSignInPolling = false;
+    this.orSignInError = '';
+    this.orSignInTargetLocalId = '';
+    this.orSignInTargetEnvId = '';
+    if (clearNotice) {
+      this.orSignInNotice = '';
+    }
+  }
+
+  private isOpenRouterSignInCurrent(rev: number, localId: string, environmentId: string): boolean {
+    if (!this.alive || rev !== this.orSignInRev) return false;
+    if (this.subPage !== 'cloud-detail' || this.editingProvider !== 'openrouter') return false;
+    const current = this.cloudTargetEntry();
+    return !!current && current.localId === localId && current.environmentId === environmentId;
+  }
+
+  private async startOpenRouterOAuth(entry: EnvironmentEntry): Promise<void> {
+    const conn = this.clientForEntry(entry);
+    if (!conn || !this.canManageSettings(entry) || this.orSignInStarting || this.cloudSaving) return;
+    this.resetOpenRouterSignIn(true);
+    const rev = ++this.orSignInRev;
+    const localId = entry.localId;
+    const environmentId = entry.environmentId;
+    const abort = new VoiceAbortController();
+    this.orSignInAbort = abort;
+    this.orSignInTargetLocalId = localId;
+    this.orSignInTargetEnvId = environmentId;
+    this.orSignInStarting = true;
+    this.orSignInError = '';
+    this.orSignInNotice = '';
+    try {
+      const signIn = await startOpenRouterSignIn(conn, null, abort.signal);
+      if (!this.isOpenRouterSignInCurrent(rev, localId, environmentId)) return;
+      this.orSignInState = signIn.state;
+      this.orSignInUrl = signIn.authorizationUrl;
+      this.orSignInStatus = 'pending';
+      this.orSignInNotice = '已生成 OpenRouter 授权链接，请打开或复制链接完成登录，并将页面显示的授权码粘贴到下方。';
+      this.startOpenRouterSignInPolling(rev, localId, environmentId, signIn.state);
+    } catch (err) {
+      if (!this.isOpenRouterSignInCurrent(rev, localId, environmentId)) return;
+      if (err instanceof VoiceCancelledError) return;
+      this.orSignInError = err instanceof EnvironmentHttpError
+        ? err.message
+        : (err instanceof Error && err.message ? err.message : '发起 OpenRouter 登录失败');
+    } finally {
+      if (this.alive && rev === this.orSignInRev) {
+        this.orSignInStarting = false;
+      }
+    }
+  }
+
+  private startOpenRouterSignInPolling(
+    rev: number,
+    localId: string,
+    environmentId: string,
+    state: string
+  ): void {
+    this.stopOpenRouterSignInPolling();
+    if (!this.appForeground || !state) return;
+    this.orSignInPollTimer = setInterval(() => {
+      if (!this.isOpenRouterSignInCurrent(rev, localId, environmentId) || this.orSignInPollInFlight) {
+        if (!this.isOpenRouterSignInCurrent(rev, localId, environmentId)) {
+          this.stopOpenRouterSignInPolling();
+        }
+        return;
+      }
+      const target = this.cloudTargetEntry();
+      if (!target) {
+        this.stopOpenRouterSignInPolling();
+        return;
+      }
+      void this.pollOpenRouterSignInOnce(target, false);
+    }, OPENROUTER_SIGNIN_POLL_INTERVAL_MS) as number;
+  }
+
+  private async pollOpenRouterSignInOnce(entry: EnvironmentEntry, manual: boolean): Promise<void> {
+    const conn = this.clientForEntry(entry);
+    if (!conn || !this.orSignInState || this.orSignInPollInFlight) return;
+    const rev = this.orSignInRev;
+    const localId = entry.localId;
+    const environmentId = entry.environmentId;
+    const state = this.orSignInState;
+    const signal = this.orSignInAbort ? this.orSignInAbort.signal : undefined;
+    this.orSignInPollInFlight = true;
+    if (manual) {
+      this.orSignInPolling = true;
+      this.orSignInError = '';
+    }
+    try {
+      const status = await pollOpenRouterSignInStatus(conn, state, signal);
+      if (!this.isOpenRouterSignInCurrent(rev, localId, environmentId)) return;
+      this.orSignInStatus = status.status;
+      if (status.status === 'signed-in') {
+        this.resetOpenRouterSignIn(false);
+        this.orSignInNotice = 'OpenRouter 登录已完成，API Key 已保存到宿主机。';
+        this.loadCloudKeys(entry);
+        this.loadOpenRouterModels(entry);
+      } else if (status.status === 'expired' || status.status === 'rejected') {
+        const msg = formatOpenRouterSignInError(status.status);
+        this.resetOpenRouterSignIn(true);
+        this.orSignInError = msg;
+      } else if (status.status === 'unavailable') {
+        this.stopOpenRouterSignInPolling();
+        this.orSignInError = formatOpenRouterSignInError('unavailable');
+      } else if (manual) {
+        this.orSignInNotice = '仍在等待 OpenRouter 授权完成，完成后可粘贴授权码或再次检查状态。';
+      }
+    } catch (err) {
+      if (!this.isOpenRouterSignInCurrent(rev, localId, environmentId)) return;
+      if (err instanceof VoiceCancelledError) return;
+      if (manual) {
+        this.orSignInError = err instanceof EnvironmentHttpError
+          ? err.message
+          : (err instanceof Error && err.message ? err.message : '检查 OpenRouter 登录状态失败');
+      }
+    } finally {
+      this.orSignInPollInFlight = false;
+      if (this.alive && rev === this.orSignInRev) {
+        this.orSignInPolling = false;
+      }
+    }
+  }
+
+  private async openOpenRouterAuthUrl(): Promise<void> {
+    if (!this.orSignInUrl || !/^https?:\/\//i.test(this.orSignInUrl)) return;
+    try {
+      await (this.getUIContext().getHostContext() as common.UIAbilityContext).openLink(this.orSignInUrl);
+    } catch (_) {
+      if (this.alive) {
+        this.orSignInError = '无法直接打开浏览器，请复制授权链接后手动访问。';
+      }
+    }
+  }
+
+  private async copyOpenRouterAuthUrl(): Promise<void> {
+    if (!this.orSignInUrl) return;
+    try {
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.orSignInUrl);
+      await pasteboard.getSystemPasteboard().setData(data);
+      if (this.alive) {
+        this.orSignInError = '';
+        this.orSignInNotice = '已复制 OpenRouter 授权链接';
+      }
+    } catch (_) {
+      if (this.alive) {
+        this.orSignInError = '复制授权链接失败，请手动长按复制';
+      }
+    }
+  }
+
+  private async pasteOpenRouterCode(): Promise<void> {
+    if (!this.orSignInState || this.orSignInSubmitting) return;
+    const rev = this.orSignInRev;
+    const localId = this.orSignInTargetLocalId;
+    const environmentId = this.orSignInTargetEnvId;
+    try {
+      const data = await pasteboard.getSystemPasteboard().getData();
+      if (!this.isOpenRouterSignInCurrent(rev, localId, environmentId)) return;
+      const plain = await data.getPrimaryText();
+      if (!this.isOpenRouterSignInCurrent(rev, localId, environmentId)) return;
+      const trimmed = (plain || '').trim();
+      if (!trimmed) {
+        this.orSignInError = '剪贴板暂无可粘贴的授权码';
+        return;
+      }
+      if (trimmed.length > OPENROUTER_CODE_MAX_LENGTH) {
+        this.orSignInError = '剪贴板内容超过授权码长度上限（4096 字符）';
+        return;
+      }
+      this.orSignInError = '';
+      this.orSignInCodeDraft = trimmed;
+    } catch (_) {
+      if (this.isOpenRouterSignInCurrent(rev, localId, environmentId)) {
+        this.orSignInError = '无法读取剪贴板，请手动粘贴授权码';
+      }
+    }
+  }
+
+  private async submitOpenRouterCode(entry: EnvironmentEntry): Promise<void> {
+    const conn = this.clientForEntry(entry);
+    const trimmedCode = this.orSignInCodeDraft.trim();
+    if (!conn || !this.canManageSettings(entry) || !this.orSignInState || this.orSignInSubmitting) return;
+    if (trimmedCode.length === 0 || trimmedCode.length > OPENROUTER_CODE_MAX_LENGTH) {
+      this.orSignInError = '请输入有效的 OpenRouter 授权码';
+      return;
+    }
+    const rev = this.orSignInRev;
+    const localId = entry.localId;
+    const environmentId = entry.environmentId;
+    const state = this.orSignInState;
+    const signal = this.orSignInAbort ? this.orSignInAbort.signal : undefined;
+    this.orSignInSubmitting = true;
+    this.orSignInError = '';
+    try {
+      await submitOpenRouterSignInCode(conn, state, trimmedCode, signal);
+      if (!this.isOpenRouterSignInCurrent(rev, localId, environmentId)) return;
+      this.resetOpenRouterSignIn(false);
+      this.orSignInNotice = 'OpenRouter 登录成功，API Key 已保存到宿主机。';
+      this.loadCloudKeys(entry);
+      this.loadOpenRouterModels(entry);
+    } catch (err) {
+      if (!this.isOpenRouterSignInCurrent(rev, localId, environmentId)) return;
+      if (err instanceof VoiceCancelledError) return;
+      if (err instanceof EnvironmentHttpError && err.tag === 'OpenRouterSignInError' &&
+        (err.reason === 'expired' || err.reason === 'rejected')) {
+        const msg = err.message;
+        this.resetOpenRouterSignIn(true);
+        this.orSignInError = msg;
+        return;
+      }
+      this.orSignInError = err instanceof EnvironmentHttpError
+        ? err.message
+        : (err instanceof Error && err.message ? err.message : '提交 OpenRouter 授权码失败');
+    } finally {
+      if (this.alive && rev === this.orSignInRev) {
+        this.orSignInSubmitting = false;
+      }
+    }
   }
 
   private openCloudProviderDetail(provider: CloudSpeechProvider): void {
     const entry = this.cloudTargetEntry();
     if (!entry) return;
+    this.resetOpenRouterSignIn(true);
     this.editingProvider = provider;
     this.apiKeyDraft = '';
     this.cloudError = '';
@@ -767,10 +1144,13 @@ export struct VoiceSettingsPanel {
   private canSubmitCloudConfig(entry: EnvironmentEntry): boolean {
     if (this.cloudSaving) return false;
     const provider = this.editingProvider;
-    const keySaved = this.cloudKeyPresent(provider) === true;
     const canManage = this.canManageSettings(entry);
     const trimmedKey = this.apiKeyDraft.trim();
     const hasNewValidKey = trimmedKey.length > 0 && isValidCloudSpeechApiKey(trimmedKey);
+    if (provider === 'elevenlabs') {
+      return canManage && hasNewValidKey;
+    }
+    const keySaved = this.cloudKeyPresent(provider) === true;
     if (trimmedKey.length > 0 && (!canManage || !hasNewValidKey)) return false;
     if (!keySaved && !hasNewValidKey) return false;
     if (provider === 'openrouter') {
@@ -787,6 +1167,10 @@ export struct VoiceSettingsPanel {
   private confirmAndSaveCloudConfig(entry: EnvironmentEntry): void {
     if (!this.canSubmitCloudConfig(entry)) return;
     const provider = this.editingProvider;
+    if (provider === 'elevenlabs') {
+      void this.executeSaveCloudConfig(entry);
+      return;
+    }
     const label = cloudSpeechLabel(provider);
     AlertDialog.show({
       title: '使用 ' + label + ' 进行语音转写？',
@@ -801,8 +1185,9 @@ export struct VoiceSettingsPanel {
 
   private async executeSaveCloudConfig(entry: EnvironmentEntry): Promise<void> {
     const conn = this.clientForEntry(entry);
-    if (!conn || !voicePrefsStore || this.cloudSaving) return;
+    if (!conn || this.cloudSaving) return;
     const provider = this.editingProvider;
+    if (provider !== 'elevenlabs' && !voicePrefsStore) return;
     const trimmedKey = this.apiKeyDraft.trim();
     const canManage = this.canManageSettings(entry);
     this.cloudSaving = true;
@@ -813,6 +1198,13 @@ export struct VoiceSettingsPanel {
         if (!isValidCloudSpeechApiKey(trimmedKey)) throw new Error('API Key 格式无效');
         await setCloudSpeechKey(conn, provider, trimmedKey);
         if (!this.alive) return;
+      }
+      if (provider === 'elevenlabs') {
+        this.apiKeyDraft = '';
+        this.notice = '已保存 ElevenLabs 朗读（TTS）API Key';
+        this.loadCloudKeys(entry);
+        this.subPage = 'cloud';
+        return;
       }
       let dest: VoiceCloudDestination;
       if (provider === 'openrouter') {
@@ -831,14 +1223,15 @@ export struct VoiceSettingsPanel {
           provider
         };
       }
-      await voicePrefsStore.setAudioDestination(dest);
+      await voicePrefsStore!.setAudioDestination(dest);
       if (!this.alive) return;
       this.apiKeyDraft = '';
+      this.resetOpenRouterSignIn(true);
       this.notice = '已启用云端转写：' + cloudSpeechLabel(provider);
       this.subPage = '';
     } catch (err) {
       if (!this.alive) return;
-      this.cloudError = err instanceof Error ? err.message : '保存云端转写配置失败';
+      this.cloudError = err instanceof Error ? err.message : '保存云端语音配置失败';
     } finally {
       if (this.alive) this.cloudSaving = false;
     }
@@ -847,9 +1240,12 @@ export struct VoiceSettingsPanel {
   private confirmRemoveCloudKey(entry: EnvironmentEntry): void {
     const provider = this.editingProvider;
     const providerName = cloudSpeechProviderName(provider);
+    const removeMessage = provider === 'elevenlabs'
+      ? '将从宿主机「' + entry.label + '」移除 ElevenLabs API Key，使用 ElevenLabs 的朗读（TTS）功能将失效。'
+      : '将从宿主机「' + entry.label + '」移除该 API Key，所有使用它的语音转写都将失效。';
     AlertDialog.show({
       title: '移除 ' + providerName + ' API Key？',
-      message: '将从宿主机「' + entry.label + '」移除该 API Key，所有使用它的语音转写都将失效。',
+      message: removeMessage,
       primaryButton: { value: '取消', action: () => {} },
       secondaryButton: {
         value: '移除 Key',
@@ -903,11 +1299,13 @@ export struct VoiceSettingsPanel {
 
   private handleBack(): void {
     if (this.subPage === 'cloud-detail') {
+      this.resetOpenRouterSignIn(true);
       this.subPage = 'cloud';
       this.cloudError = '';
       return;
     }
     if (this.subPage === 'cloud') {
+      this.resetOpenRouterSignIn(true);
       this.subPage = '';
       this.cloudError = '';
       return;
@@ -916,8 +1314,10 @@ export struct VoiceSettingsPanel {
   }
 
   private topBarTitle(): string {
-    if (this.subPage === 'cloud-detail') return cloudSpeechLabel(this.editingProvider);
-    if (this.subPage === 'cloud') return '云端转写';
+    if (this.subPage === 'cloud-detail') {
+      return this.editingProvider === 'elevenlabs' ? 'ElevenLabs（朗读 TTS）' : cloudSpeechLabel(this.editingProvider);
+    }
+    if (this.subPage === 'cloud') return '云端语音与 API Key';
     return '语音输入';
   }
 
@@ -1030,6 +1430,113 @@ export struct VoiceSettingsPanel {
         onToggle: (on: boolean) => this.toggleCleanup(on)
       })
     }
+
+    GroupCard({
+      title: '朗读回复（Read Aloud）',
+      footnote: '系统朗读完全本地运行；本地/云端合成支持后台与倍速播放（需要倍速或直连时自动采用临时文件播放）。'
+    }) {
+      FormRow({
+        kind: 'value',
+        label: '朗读引擎',
+        subtitle: '在消息长按菜单中点击「朗读消息」即可启动',
+        value: readAloudProviderLabel(this.readAloudSettings.provider),
+        valueMuted: true,
+        isFirst: true,
+        onTap: () => { this.readAloudProviderExpanded = !this.readAloudProviderExpanded; }
+      })
+      if (this.readAloudProviderExpanded) {
+        ForEach(READ_ALOUD_PROVIDERS, (provider: ReadAloudProvider) => {
+          FormRow({
+            kind: 'choice',
+            label: readAloudProviderLabel(provider),
+            checked: this.readAloudSettings.provider === provider,
+            onTap: () => {
+              this.updateReadAloudSettings(
+                provider,
+                this.readAloudSettings.speed,
+                this.readAloudSettings.skipCodeBlocks,
+                this.readAloudSettings.backgroundPlayback
+              );
+              this.readAloudProviderExpanded = false;
+            }
+          })
+        }, (provider: ReadAloudProvider) => provider + ':' + String(this.readAloudSettings.provider === provider))
+      }
+      FormRow({
+        kind: 'value',
+        label: '朗读倍速',
+        value: formatReadAloudSpeed(this.readAloudSettings.speed),
+        valueMuted: true,
+        onTap: () => { this.readAloudSpeedExpanded = !this.readAloudSpeedExpanded; }
+      })
+      if (this.readAloudSpeedExpanded) {
+        ForEach(READ_ALOUD_SPEEDS, (speed: number) => {
+          FormRow({
+            kind: 'choice',
+            label: formatReadAloudSpeed(speed),
+            checked: Math.abs(this.readAloudSettings.speed - speed) < 0.01,
+            onTap: () => {
+              this.updateReadAloudSettings(
+                this.readAloudSettings.provider,
+                speed,
+                this.readAloudSettings.skipCodeBlocks,
+                this.readAloudSettings.backgroundPlayback
+              );
+              this.readAloudSpeedExpanded = false;
+            }
+          })
+        }, (speed: number) => String(speed) + ':' + String(Math.abs(this.readAloudSettings.speed - speed) < 0.01))
+      }
+      FormRow({
+        kind: 'switch',
+        label: '跳过代码块',
+        subtitle: '朗读 Markdown 回复时自动跳过围栏代码块与 Mermaid 图表源码',
+        checked: this.readAloudSettings.skipCodeBlocks,
+        onToggle: (on: boolean) => {
+          this.updateReadAloudSettings(
+            this.readAloudSettings.provider,
+            this.readAloudSettings.speed,
+            on,
+            this.readAloudSettings.backgroundPlayback
+          );
+        }
+      })
+      FormRow({
+        kind: 'switch',
+        label: '允许后台继续朗读',
+        subtitle: '关闭后切到后台将自动暂停朗读并释放临时音频缓存',
+        checked: this.readAloudSettings.backgroundPlayback,
+        onToggle: (on: boolean) => {
+          this.updateReadAloudSettings(
+            this.readAloudSettings.provider,
+            this.readAloudSettings.speed,
+            this.readAloudSettings.skipCodeBlocks,
+            on
+          );
+        }
+      })
+    }
+  }
+
+  private updateReadAloudSettings(
+    provider: ReadAloudProvider,
+    speed: number,
+    skipCodeBlocks: boolean,
+    backgroundPlayback: boolean
+  ): void {
+    const current = this.readAloudSettings;
+    const next: ReadAloudSettings = {
+      provider,
+      environmentId: current.environmentId,
+      model: current.model,
+      voice: current.voice,
+      speed,
+      language: current.language,
+      skipCodeBlocks,
+      backgroundPlayback
+    };
+    readAloudController.setSettings(next);
+    this.readAloudSettings = readAloudController.getSettings();
   }
 
   @Builder
@@ -1048,8 +1555,8 @@ export struct VoiceSettingsPanel {
       if (this.supportsHostCloud(entry)) {
         FormRow({
           kind: 'value',
-          label: '云端转写',
-          subtitle: '使用该环境保存的 OpenAI / xAI / OpenRouter API Key',
+          label: '云端语音与 API Key',
+          subtitle: '管理该环境保存的 OpenAI / xAI / OpenRouter（转写）及 ElevenLabs（朗读 TTS）Key',
           value: this.activeCloudSummary(entry),
           valueMuted: true,
           isFirst: !this.supportsHostLocal(entry),
@@ -1059,6 +1566,17 @@ export struct VoiceSettingsPanel {
     }
 
     if (this.audioGrant !== null && this.audioGrant.destination.kind === 'environment' && this.supportsHostLocal(entry)) {
+      if (this.hostStatus !== null && !this.hostStatus.supported) {
+        GroupCard({ title: '宿主机本地语音不可用' }) {
+          Text(this.hostStatus.reason)
+            .fontSize(FontSize.callout)
+            .lineHeight(LineHeight.callout)
+            .fontColor($r('app.color.danger'))
+            .padding({ left: 14, right: 14, top: Space.sm, bottom: Space.sm })
+            .width('100%')
+        }
+      }
+
       GroupCard({
         title: '宿主机流式与模型',
         footnote: this.canManageSettings(entry)
@@ -1073,6 +1591,52 @@ export struct VoiceSettingsPanel {
           isFirst: true,
           onToggle: (on: boolean) => { void this.toggleStreaming(on); }
         })
+        if (this.hostStatus !== null && this.hostStatus.supported) {
+          FormRow({
+            kind: 'value',
+            label: '模型加载状态',
+            subtitle: this.hostStatus.model || this.hostStatus.modelId || '未选择模型',
+            value: speechModelLoadStateLabel(this.hostStatus.modelLoadState),
+            valueMuted: true,
+            chevron: false
+          })
+          FormRow({
+            kind: 'value',
+            label: '自动卸载模型',
+            subtitle: '闲置后自动释放宿主机语音模型占用内存',
+            value: speechModelUnloadTimeoutLabel(this.hostStatus.modelUnloadTimeout),
+            valueMuted: true,
+            disabled: !this.canManageSettings(entry) || this.updatingUnloadTimeout,
+            onTap: () => { this.unloadTimeoutExpanded = !this.unloadTimeoutExpanded; }
+          })
+          if (this.unloadTimeoutExpanded) {
+            ForEach(SPEECH_MODEL_UNLOAD_TIMEOUTS, (timeout: SpeechModelUnloadTimeout) => {
+              FormRow({
+                kind: 'choice',
+                label: speechModelUnloadTimeoutLabel(timeout),
+                checked: this.hostStatus !== null && this.hostStatus.modelUnloadTimeout === timeout,
+                disabled: !this.canManageSettings(entry) || this.updatingUnloadTimeout,
+                onTap: () => { void this.executeSetUnloadTimeout(entry, timeout); }
+              })
+            }, (timeout: SpeechModelUnloadTimeout) => timeout + ':' +
+              String(this.hostStatus !== null && this.hostStatus.modelUnloadTimeout === timeout) + ':' +
+              String(this.canManageSettings(entry)) + ':' +
+              String(this.updatingUnloadTimeout))
+          }
+          Row() {
+            AppButton({
+              label: '卸载已加载模型',
+              kind: 'secondary',
+              fill: true,
+              compact: true,
+              loading: this.unloadingModel,
+              disabled: !this.canUnloadHostModel(entry),
+              onTap: () => { void this.executeUnloadHostModel(entry); }
+            })
+          }
+          .width('100%')
+          .padding({ left: 14, right: 14, top: Space.xs, bottom: Space.xs })
+        }
         FormRow({
           kind: 'value',
           label: '刷新宿主机语音状态',
@@ -1184,10 +1748,10 @@ export struct VoiceSettingsPanel {
       }
     } else {
       GroupCard({
-        title: '选择云端提供方',
+        title: '选择云端转写提供方',
         footnote: '音频通过「' + this.cloudTargetEntry()!.label + '」转发至所选云端服务，使用该环境保存的 API Key。'
       }) {
-        ForEach(CLOUD_SPEECH_PROVIDERS, (provider: CloudSpeechProvider, index: number) => {
+        ForEach(CLOUD_SPEECH_TRANSCRIPTION_PROVIDERS, (provider: CloudSpeechProvider, index: number) => {
           FormRow({
             kind: 'value',
             label: cloudSpeechLabel(provider),
@@ -1203,12 +1767,35 @@ export struct VoiceSettingsPanel {
           String(this.canManageSettings(this.cloudTargetEntry())) + ':' +
           String(this.cloudTargetEntry() !== undefined && this.isCloudProviderActive(this.cloudTargetEntry()!, provider)))
       }
+
+      GroupCard({
+        title: '云端朗读（TTS）API Key',
+        footnote: 'ElevenLabs API Key 用于宿主机云端朗读（Read Aloud / TTS），不作为语音转写输入源。'
+      }) {
+        FormRow({
+          kind: 'value',
+          label: cloudSpeechLabel('elevenlabs'),
+          subtitle: this.cloudProviderRowSubtitle('elevenlabs', this.cloudTargetEntry()!),
+          value: this.cloudKeyPresent('elevenlabs') === true ? '已配置' : '',
+          valueMuted: true,
+          isFirst: true,
+          disabled: this.cloudKeyPresent('elevenlabs') === undefined ||
+            (this.cloudKeyPresent('elevenlabs') === false && !this.canManageSettings(this.cloudTargetEntry())),
+          onTap: () => this.openCloudProviderDetail('elevenlabs')
+        })
+      }
     }
   }
 
   private cloudProviderRowSubtitle(provider: CloudSpeechProvider, entry: EnvironmentEntry): string {
     const keyState = this.cloudKeyPresent(provider);
     if (keyState === undefined) return '请更新宿主机服务端以支持此提供方';
+    if (provider === 'elevenlabs') {
+      if (keyState) {
+        return this.canManageSettings(entry) ? '朗读（TTS）API Key 已保存 · 点击管理' : '朗读（TTS）API Key 已保存';
+      }
+      return this.canManageSettings(entry) ? '未配置朗读（TTS）API Key · 点击添加' : '缺少 settings:write 权限，请联系管理员添加 Key';
+    }
     if (keyState) {
       if (provider === 'openrouter') return 'API Key 已保存 · 点击选择模型或更新 Key';
       return this.canManageSettings(entry) ? 'API Key 已保存 · 点击启用或管理 Key' : 'API Key 已保存 · 点击启用';
@@ -1239,11 +1826,14 @@ export struct VoiceSettingsPanel {
 
       if (this.editingProvider === 'openrouter') {
         this.OpenRouterModelPicker(this.cloudTargetEntry()!)
+        if (this.canManageSettings(this.cloudTargetEntry())) {
+          this.OpenRouterSignInSection(this.cloudTargetEntry()!)
+        }
       }
 
       if (this.canManageSettings(this.cloudTargetEntry())) {
         GroupCard({
-          title: 'API Key',
+          title: this.editingProvider === 'elevenlabs' ? 'ElevenLabs 朗读（TTS）API Key' : 'API Key',
           footnote: this.apiKeyDraft.trim().length > 0 && !isValidCloudSpeechApiKey(this.apiKeyDraft.trim())
             ? 'API Key 格式无效（仅允许可见 ASCII 字符，不可填 URL）。'
             : 'API Key 仅保存在宿主机「' + this.cloudTargetEntry()!.label + '」，客户端不落盘明文密钥。'
@@ -1272,7 +1862,9 @@ export struct VoiceSettingsPanel {
         }
       } else {
         GroupCard() {
-          Text('当前连接缺少 settings:write 权限，无法新增或移除 API Key；如宿主机已保存 Key，仍可选择启用。')
+          Text(this.editingProvider === 'elevenlabs'
+            ? '当前连接缺少 settings:write 权限，无法新增或移除 ElevenLabs 朗读（TTS）API Key。'
+            : '当前连接缺少 settings:write 权限，无法新增或移除 API Key；如宿主机已保存 Key，仍可选择启用。')
             .fontSize(FontSize.caption)
             .lineHeight(LineHeight.caption)
             .fontColor($r('app.color.muted'))
@@ -1282,14 +1874,27 @@ export struct VoiceSettingsPanel {
       }
 
       Column({ space: Space.xs }) {
-        AppButton({
-          label: this.isCloudProviderActive(this.cloudTargetEntry()!, this.editingProvider) ? '保存配置' : '保存并启用',
-          kind: 'primary',
-          fill: true,
-          loading: this.cloudSaving,
-          disabled: !this.canSubmitCloudConfig(this.cloudTargetEntry()!),
-          onTap: () => this.confirmAndSaveCloudConfig(this.cloudTargetEntry()!)
-        })
+        if (this.editingProvider === 'elevenlabs') {
+          if (this.canManageSettings(this.cloudTargetEntry())) {
+            AppButton({
+              label: this.cloudKeyPresent('elevenlabs') === true ? '更新朗读 API Key' : '保存朗读 API Key',
+              kind: 'primary',
+              fill: true,
+              loading: this.cloudSaving,
+              disabled: !this.canSubmitCloudConfig(this.cloudTargetEntry()!),
+              onTap: () => this.confirmAndSaveCloudConfig(this.cloudTargetEntry()!)
+            })
+          }
+        } else {
+          AppButton({
+            label: this.isCloudProviderActive(this.cloudTargetEntry()!, this.editingProvider) ? '保存配置' : '保存并启用',
+            kind: 'primary',
+            fill: true,
+            loading: this.cloudSaving,
+            disabled: !this.canSubmitCloudConfig(this.cloudTargetEntry()!),
+            onTap: () => this.confirmAndSaveCloudConfig(this.cloudTargetEntry()!)
+          })
+        }
         if (this.cloudKeyPresent(this.editingProvider) === true && this.canManageSettings(this.cloudTargetEntry())) {
           AppButton({
             label: '移除此环境的 API Key',
@@ -1302,6 +1907,131 @@ export struct VoiceSettingsPanel {
       }
       .width('100%')
       .padding({ top: Space.md })
+    }
+  }
+
+  @Builder
+  OpenRouterSignInSection(entry: EnvironmentEntry) {
+    GroupCard({
+      title: '通过 OpenRouter 快捷登录',
+      footnote: '登录成功后宿主机将自动创建并保存 OpenRouter API Key，无需手动复制密钥。'
+    }) {
+      Column({ space: Space.xs }) {
+        if (this.orSignInNotice.length > 0) {
+          Text(this.orSignInNotice)
+            .fontSize(FontSize.caption)
+            .lineHeight(LineHeight.caption)
+            .fontColor($r('app.color.primary_text'))
+            .width('100%')
+        }
+        if (this.orSignInError.length > 0) {
+          Text(this.orSignInError)
+            .fontSize(FontSize.caption)
+            .lineHeight(LineHeight.caption)
+            .fontColor($r('app.color.danger'))
+            .width('100%')
+        }
+
+        if (this.orSignInState.length === 0) {
+          AppButton({
+            label: '使用 OpenRouter 账号登录',
+            kind: 'secondary',
+            fill: true,
+            compact: true,
+            loading: this.orSignInStarting,
+            disabled: this.cloudSaving || this.orSignInStarting,
+            onTap: () => { void this.startOpenRouterOAuth(entry); }
+          })
+        } else {
+          if (this.orSignInStatus === 'pending') {
+            Text('当前状态：等待 OpenRouter 授权完成（自动检查中）')
+              .fontSize(FontSize.caption)
+              .lineHeight(LineHeight.caption)
+              .fontColor($r('app.color.muted'))
+              .width('100%')
+          }
+          Text(this.orSignInUrl)
+            .fontSize(FontSize.caption)
+            .lineHeight(LineHeight.caption)
+            .fontColor($r('app.color.muted'))
+            .maxLines(3)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .copyOption(CopyOptions.LocalDevice)
+            .width('100%')
+
+          Row({ space: Space.xs }) {
+            AppButton({
+              label: '打开授权页',
+              kind: 'secondary',
+              compact: true,
+              onTap: () => { void this.openOpenRouterAuthUrl(); }
+            })
+            AppButton({
+              label: '复制链接',
+              kind: 'secondary',
+              compact: true,
+              onTap: () => { void this.copyOpenRouterAuthUrl(); }
+            })
+          }
+          .width('100%')
+
+          TextInput({
+            placeholder: '粘贴 OpenRouter 返回的授权码',
+            text: this.orSignInCodeDraft
+          })
+            .fontSize(FontSize.body)
+            .fontColor($r('app.color.ink'))
+            .placeholderColor($r('app.color.placeholder'))
+            .backgroundColor($r('app.color.group'))
+            .borderRadius(Radius.button)
+            .padding({ left: Space.sm, right: Space.sm })
+            .height(42)
+            .maxLength(OPENROUTER_CODE_MAX_LENGTH)
+            .enabled(!this.orSignInSubmitting)
+            .onChange((val: string) => { this.orSignInCodeDraft = val; })
+
+          Row({ space: Space.xs }) {
+            AppButton({
+              label: '提交授权码',
+              kind: 'confirm',
+              compact: true,
+              loading: this.orSignInSubmitting,
+              disabled: this.orSignInSubmitting || this.orSignInCodeDraft.trim().length === 0,
+              onTap: () => { void this.submitOpenRouterCode(entry); }
+            })
+            AppButton({
+              label: '粘贴',
+              kind: 'secondary',
+              compact: true,
+              disabled: this.orSignInSubmitting,
+              onTap: () => { void this.pasteOpenRouterCode(); }
+            })
+          }
+          .width('100%')
+
+          Row({ space: Space.xs }) {
+            AppButton({
+              label: '检查登录状态',
+              kind: 'secondary',
+              compact: true,
+              loading: this.orSignInPolling,
+              disabled: this.orSignInSubmitting || this.orSignInPolling,
+              onTap: () => { void this.pollOpenRouterSignInOnce(entry, true); }
+            })
+            AppButton({
+              label: '取消登录',
+              kind: 'text',
+              compact: true,
+              disabled: this.orSignInSubmitting,
+              onTap: () => { this.resetOpenRouterSignIn(true); }
+            })
+          }
+          .width('100%')
+        }
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .padding({ left: 14, right: 14, top: Space.sm, bottom: Space.sm })
     }
   }
 

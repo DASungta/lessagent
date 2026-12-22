@@ -1,3 +1,4 @@
+import { webview } from '@kit.ArkWeb';
 import { TopBar } from './ui/TopBar';
 import { IconButton } from './ui/IconButton';
 import { GroupCard } from './ui/GroupCard';
@@ -5,16 +6,19 @@ import { AppButton } from './ui/AppButton';
 import { StatusBadge } from './ui/StatusBadge';
 import { FontSize, LineHeight, Radius, Sizes, Space, Weight } from '../common/Theme';
 import { harmonyStrictByteDecoder, T3Client } from '../services/T3Client';
-import { ContentMatch, directEntries, fileLines, FileLine, isAudio, isDelimited, isHtml, isImage, isMarkdown,
-  isProjectReadFileBinaryError, matchesContentSearchLine, isPdf, isRtf, isVideo, isZip, WorkspaceEntry,
+import { ContentMatch, directEntries, fileLines, FileLine, isAudio, isDelimited, isEpub, isHtml, isImage,
+  isMarkdown, isProjectReadFileBinaryError, matchesContentSearchLine, isPdf, isRtf, isVideo, isZip, WorkspaceEntry,
   WorkspaceFile } from '../protocol/Files';
 import {
   decodeTextPreviewBytes,
   DelimitedTable,
   DetectedTextEncoding,
   detectCodeLanguage,
+  epubPreviewUrl,
   FILE_TEXT_PREVIEW_MAX_BYTES,
   hasOversizedMarkdownChunk,
+  httpUrlOrigin,
+  isAllowedEpubWebViewUrl,
   isZipPreviewTooLargeError,
   listZipDirectory,
   MarkdownChunk,
@@ -76,6 +80,8 @@ export struct FilesPanel {
   @State linesTruncated: boolean = false;
   @State fileError: string = '';
   @State imageUrl: string = '';
+  @State epubViewerUrl: string = '';
+  @State epubExpectedOrigin: string = '';
   @State htmlMode: 'preview' | 'source' = 'preview';
   @State richMode: 'preview' | 'source' = 'preview';
   @State fullTextLoading: boolean = false;
@@ -355,8 +361,8 @@ export struct FilesPanel {
 
   private canSwitchTextEncoding(): boolean {
     if (!this.selectedPath) return false;
-    if (isZip(this.selectedPath) || isPdf(this.selectedPath) || isImage(this.selectedPath) ||
-      isVideo(this.selectedPath) || isAudio(this.selectedPath)) return false;
+    if (isZip(this.selectedPath) || isPdf(this.selectedPath) || isEpub(this.selectedPath) ||
+      isImage(this.selectedPath) || isVideo(this.selectedPath) || isAudio(this.selectedPath)) return false;
     if (isHtml(this.selectedPath) && this.htmlMode === 'preview') return false;
     return !!this.file || this.binaryFallbackFailed;
   }
@@ -440,6 +446,7 @@ export struct FilesPanel {
     if (isVideo(path)) return '视频';
     if (isAudio(path)) return '音频';
     if (isPdf(path)) return 'PDF';
+    if (isEpub(path)) return 'EPUB';
     if (isHtml(path)) return 'HTML';
     if (isMarkdown(path)) return 'MD';
     if (isZip(path)) return 'ZIP';
@@ -478,6 +485,7 @@ export struct FilesPanel {
     this.fileCommentOpen = false; this.fileComment = ''; this.fileCommentError = '';
     this.pendingFileCommentId = ''; this.savingContext = false; this.contextSaveGeneration = (this.contextSaveGeneration || 0) + 1;
     this.fileError = ''; this.imageUrl = '';
+    this.epubViewerUrl = ''; this.epubExpectedOrigin = '';
     this.htmlMode = useHtmlPreview ? 'preview' : 'source';
     this.richMode = jumpLine > 0 || !!match ? 'source' : 'preview';
     this.fullTextLoading = false;
@@ -511,6 +519,8 @@ export struct FilesPanel {
       } else if (isImage(path) || isVideo(path) || isAudio(path) || isPdf(path) || useHtmlPreview) {
         const url = await connection.filePreviewUrl(this.cwd, path, true);
         if (current()) this.imageUrl = url;
+      } else if (path.toLowerCase().endsWith('.epub')) {
+        await this.loadEpubPreview(connection, path, current);
       } else {
         try {
           const file = await connection.readWorkspaceFile(this.cwd, path);
@@ -561,7 +571,7 @@ export struct FilesPanel {
     this.invalidateReads();
     this.selectedPath = ''; this.file = undefined; this.lines = []; this.linesTruncated = false;
     this.sourceLines = [];
-    this.imageUrl = ''; this.fileError = ''; this.fileCommentOpen = false; this.fileComment = '';
+    this.imageUrl = ''; this.epubViewerUrl = ''; this.epubExpectedOrigin = ''; this.fileError = ''; this.fileCommentOpen = false; this.fileComment = '';
     this.fileCommentError = ''; this.pendingFileCommentId = ''; this.savingContext = false;
     this.contextSaveGeneration = (this.contextSaveGeneration || 0) + 1;
     this.fullTextLoading = false;
@@ -776,6 +786,30 @@ export struct FilesPanel {
       this.reportStatus('已打开系统分享');
     } catch (reason) { this.reportStatus('分享失败：' + (reason as Error).message); }
     finally { this.mediaBusy = false; }
+  }
+
+  private async loadEpubPreview(
+    connection: T3Client,
+    path: string,
+    current: () => boolean
+  ): Promise<void> {
+    if (!isEpub(path)) return;
+    const assetUrl = await connection.filePreviewUrl(this.cwd, path, true);
+    if (!current()) return;
+    const fileName = path.split('/').pop() || 'EPUB';
+    const viewerUrl = epubPreviewUrl(assetUrl, fileName);
+    if (viewerUrl === null) {
+      this.fileError = '无法生成安全的 EPUB 预览地址，请保存到文件后查看';
+      return;
+    }
+    const expectedOrigin = httpUrlOrigin(viewerUrl);
+    if (!expectedOrigin || !isAllowedEpubWebViewUrl(viewerUrl, expectedOrigin)) {
+      this.fileError = 'EPUB 预览地址未通过同源安全校验，请保存到文件后查看';
+      return;
+    }
+    this.imageUrl = assetUrl;
+    this.epubViewerUrl = viewerUrl;
+    this.epubExpectedOrigin = expectedOrigin;
   }
 
   @Builder
@@ -1289,6 +1323,25 @@ export struct FilesPanel {
           }
           this.mediaActionBar()
         }.width('100%').layoutWeight(1)
+      } else if (isEpub(this.selectedPath) && this.epubViewerUrl) {
+        Column({ space: Space.sm }) {
+          Column() {
+            ForEach([this.epubViewerUrl], (viewerUrl: string) => {
+              EpubPreviewWebView({
+                viewerUrl: viewerUrl,
+                expectedOrigin: this.epubExpectedOrigin,
+                title: this.selectedPath.split('/').pop() || 'EPUB',
+                onLoadError: (message: string) => { this.fileError = message; }
+              })
+            }, (viewerUrl: string) => viewerUrl)
+          }
+          .width('100%')
+          .layoutWeight(1)
+          .backgroundColor($r('app.color.card'))
+          .borderRadius(Radius.card)
+          .clip(true)
+          this.mediaActionBar()
+        }.width('100%').layoutWeight(1)
       } else if (this.imageUrl && isHtml(this.selectedPath) && this.htmlMode === 'preview') {
         Column() {
           HtmlRenderWebView({
@@ -1497,5 +1550,69 @@ export struct FilesPanel {
       if (this.selectedPath) { this.preview() } else { this.browser() }
     }.width('100%').height('100%').backgroundColor($r('app.color.group')).foregroundColor($r('app.color.ink'))
       .hitTestBehavior(HitTestMode.Default)
+  }
+}
+
+@Component
+struct EpubPreviewWebView {
+  @Prop viewerUrl: string = '';
+  @Prop expectedOrigin: string = '';
+  @Prop title: string = 'EPUB';
+  onLoadError: (message: string) => void = () => {};
+
+  private controller: webview.WebviewController = new webview.WebviewController();
+  @State loaded: boolean = false;
+
+  build() {
+    Stack({ alignContent: Alignment.Center }) {
+      if (this.viewerUrl && isAllowedEpubWebViewUrl(this.viewerUrl, this.expectedOrigin)) {
+        Web({ src: this.viewerUrl, controller: this.controller })
+          .width('100%')
+          .height('100%')
+          .javaScriptAccess(true)
+          .domStorageAccess(false)
+          .fileAccess(false)
+          .geolocationAccess(false)
+          .zoomAccess(true)
+          .multiWindowAccess(false)
+          .onLoadIntercept((event: OnLoadInterceptEvent): boolean => {
+            const req = event.data;
+            const reqUrl = req ? req.getRequestUrl() : '';
+            return !isAllowedEpubWebViewUrl(reqUrl, this.expectedOrigin);
+          })
+          .onWindowNew((event: OnWindowNewEvent) => {
+            event.handler.setWebController(null);
+          })
+          .onPageEnd(() => {
+            this.loaded = true;
+          })
+          .onErrorReceive((event: OnErrorReceiveEvent) => {
+            if (event && event.request && !event.request.isMainFrame()) return;
+            this.loaded = true;
+            this.onLoadError('EPUB 预览加载失败，可保存后用系统应用打开');
+          })
+          .onHttpErrorReceive((event: OnHttpErrorReceiveEvent) => {
+            if (event && event.request && !event.request.isMainFrame()) return;
+            const code = event && event.response ? event.response.getResponseCode() : 0;
+            if (code >= 400) {
+              this.loaded = true;
+              this.onLoadError('EPUB 预览加载失败（HTTP ' + code + '），可保存后用系统应用打开');
+            }
+          })
+          .onRenderExited(() => {
+            this.loaded = true;
+            this.onLoadError('EPUB 渲染进程异常退出，请重试或保存后查看');
+          })
+      }
+      if (!this.loaded) {
+        LoadingProgress()
+          .width(24)
+          .height(24)
+          .color($r('app.color.muted'))
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .accessibilityText(this.title || 'EPUB 预览')
   }
 }

@@ -162,6 +162,7 @@ export class VoiceSession {
   private permissionRequester: VoicePermissionRequester | undefined = undefined;
   private environmentLookup: VoiceEnvironmentLookup | undefined = undefined;
   private grantProvider: VoiceGrantProvider | undefined = undefined;
+  private onBeforeStartHook: (() => void) | undefined = undefined;
   private acquireKeepAwakeFn: (tag: string) => void = () => {};
   private releaseKeepAwakeFn: (tag: string) => void = () => {};
   private nowFn: () => number = (): number => Date.now();
@@ -224,6 +225,10 @@ export class VoiceSession {
 
   setGrantProvider(provider: VoiceGrantProvider | undefined): void {
     this.grantProvider = provider;
+  }
+
+  setOnBeforeStartHook(hook: (() => void) | undefined): void {
+    this.onBeforeStartHook = hook;
   }
 
   setKeepAwakeHandlers(acquire: (tag: string) => void, release: (tag: string) => void): void {
@@ -381,6 +386,11 @@ export class VoiceSession {
 
     // Clear any expired retry buffer before fresh recording.
     this.clearRetainedRetryBuffer();
+
+    // Yield / stop competing playback (e.g., Read Aloud) before claiming microphone audio focus.
+    if (this.onBeforeStartHook) {
+      try { this.onBeforeStartHook(); } catch (_) {}
+    }
 
     const audioGrant = this.currentAudioGrant();
     if (audioGrant !== null) {
@@ -739,6 +749,7 @@ export class VoiceSession {
             localStream = openStream({
               url: wsUrl,
               options,
+              audioEncoding: status.supportsStreamPcm16 ? 'pcm16' : 'float32',
               signal,
               canSend: (): boolean => generation === this.generation && this.canSendFor(binding),
               onText: (streamText: SpeechStreamText): void => {

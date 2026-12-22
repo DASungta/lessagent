@@ -5,10 +5,11 @@ import { AppButton } from './ui/AppButton';
 import { TopBar } from './ui/TopBar';
 import { PreviewStream } from '../services/PreviewStream';
 import { PreviewViewport, PreviewControl, PreviewDialog, PreviewHostSetupInfo, PreviewSelectMenu, PreviewSelectOption,
-  PreviewTab, PreviewResizeViewport, PreviewResizeChoice, PreviewZoomResult,
+  PreviewTab, PreviewResizeViewport, PreviewResizeChoice, PreviewZoomResult, PreviewCaptureAttachment,
   DEFAULT_PREVIEW_ZOOM_FACTOR, PREVIEW_RESIZE_CHOICES, PREVIEW_ZOOM_LEVELS, previewFrameMatchesViewport,
   previewDialogDraftReset, previewDialogResponse, previewSelectMenuResponse,
-  previewHistory, previewPoint, previewMouse, previewKey, previewNavigation } from '../protocol/Preview';
+  previewHistory, previewPoint, previewMouse, previewKey, previewNavigation,
+  buildPreviewCaptureAttachment, formatPreviewCaptureFailure, parsePreviewCaptureFailure } from '../protocol/Preview';
 
 interface PreviewAction { type: string; text?: string; delta?: number; url?: string; }
 interface PreviewWheel { type: string; x: number; y: number; deltaX: number; deltaY: number; modifiers: number; }
@@ -33,6 +34,7 @@ export struct PreviewPanel {
   prepareConnection: () => void = () => {};
   isCurrent: () => boolean = () => false;
   onTab: (tabId: string) => void = () => {};
+  onAttachCapture: (attachment: PreviewCaptureAttachment) => void = () => {};
   onBack: () => void = () => {};
   @State frame: image.PixelMap | undefined = undefined;
   @State status: string = '选择已有页面后连接，或输入地址后前往';
@@ -68,6 +70,7 @@ export struct PreviewPanel {
   @State authUsername: string = '';
   @State authPassword: string = '';
   @State selectMenu: PreviewSelectMenu | undefined = undefined;
+  @State capturing: boolean = false;
   private stopWatching: (() => void) | undefined = undefined;
   private listing: boolean = false;
   private listAgain: boolean = false;
@@ -77,6 +80,8 @@ export struct PreviewPanel {
   private firstFrameTimer: number = 0;
   private firstFrameRetryTimer: number = 0;
   private retiredFrame: image.PixelMap | undefined = undefined;
+  private latestFrameBytes: ArrayBuffer | undefined = undefined;
+  private latestFrameSize: PreviewViewport = { width: 0, height: 0 };
   private viewport: PreviewViewport = { width: 0, height: 0 };
   private generation: number = 0;
   private serverControlGeneration: number = -1;
@@ -150,9 +155,12 @@ export struct PreviewPanel {
     this.hostSetupCommand = '';
     this.viewportPending = true; this.viewport = { width: 0, height: 0 };
     this.expectedViewport = undefined; this.pendingAdjustment = ''; this.viewportLabel = '';
+    this.capturing = false;
     if (!keepFrame) {
       if (this.frame) void this.frame.release().catch(() => {});
       this.frame = undefined; this.frameSkipped = false;
+      this.latestFrameBytes = undefined;
+      this.latestFrameSize = { width: 0, height: 0 };
     }
     if (this.retiredFrame) void this.retiredFrame.release().catch(() => {});
     this.retiredFrame = undefined;
@@ -210,6 +218,8 @@ export struct PreviewPanel {
         else this.viewportLabel = '触控坐标待同步';
         if (this.retiredFrame) void this.retiredFrame.release().catch(() => {});
         this.retiredFrame = this.frame; this.frame = frame; this.frameCount++;
+        this.latestFrameSize = size;
+        this.latestFrameBytes = undefined;
         this.viewportPending = !matchesViewport;
         if (!matchesViewport) this.hasTouch = false;
         this.status = '实时画面';
@@ -652,6 +662,53 @@ export struct PreviewPanel {
       }
     }
   }
+  private recordLatestFrameBytes(bytes: ArrayBuffer | undefined): void {
+    this.latestFrameBytes = bytes;
+  }
+  private async captureCurrentFrame(
+    packPixelMap?: (pixelMap: image.PixelMap) => Promise<ArrayBuffer>
+  ): Promise<void> {
+    if (this.capturing) {
+      this.error = formatPreviewCaptureFailure('recording-conflict', 'screenshot');
+      return;
+    }
+    const frame = this.frame;
+    if (!frame && this.latestFrameBytes === undefined) {
+      this.error = formatPreviewCaptureFailure('capture-unavailable', 'screenshot');
+      return;
+    }
+    const generation = this.generation;
+    const size: PreviewViewport = this.latestFrameSize.width > 0 && this.latestFrameSize.height > 0
+      ? this.latestFrameSize
+      : (this.viewport.width > 0 && this.viewport.height > 0 ? this.viewport : { width: 1, height: 1 });
+    const pageUrl = this.address.trim();
+    this.capturing = true;
+    this.error = '';
+    try {
+      let jpegBytes: ArrayBuffer | undefined = this.latestFrameBytes;
+      if (jpegBytes === undefined && frame !== undefined && packPixelMap !== undefined) {
+        jpegBytes = await packPixelMap(frame);
+        if (generation !== this.generation || !this.foreground || !this.isCurrent()) return;
+        this.latestFrameBytes = jpegBytes;
+      }
+      if (jpegBytes === undefined) {
+        this.error = formatPreviewCaptureFailure('capture-unavailable', 'screenshot');
+        return;
+      }
+      const attachment = buildPreviewCaptureAttachment(jpegBytes, size, pageUrl);
+      this.onAttachCapture(attachment);
+      this.status = '已将当前预览截图附加到草稿';
+    } catch (reason) {
+      if (generation === this.generation) {
+        const parsed = parsePreviewCaptureFailure(reason as Object);
+        this.error = parsed !== undefined
+          ? parsed.message
+          : formatPreviewCaptureFailure('capture-failed', 'screenshot');
+      }
+    } finally {
+      if (generation === this.generation) this.capturing = false;
+    }
+  }
   build() {
     Stack() {
       Column() {
@@ -775,8 +832,26 @@ export struct PreviewPanel {
               .enabled(this.controlling && !this.busy && !this.inputSuspended()).onClick(() => { void this.send(previewHistory(1) as PreviewAction); })
             Button('刷新').constraintSize({ minWidth: Sizes.iconHit, minHeight: 40 }).flexGrow(1).fontSize(FontSize.callout).borderRadius(Radius.button)
               .backgroundColor($r('app.color.card')).fontColor($r('app.color.ink'))
-              .margin({ bottom: Space.xxs })
+              .margin({ right: this.frame ? 6 : 0, bottom: Space.xxs })
               .enabled(this.controlling && !this.busy && !this.inputSuspended()).onClick(() => { void this.send({ type: 'reload' }); })
+            if (this.frame) {
+              Button(this.capturing ? '截图中…' : '截图附加到草稿')
+                .constraintSize({ minWidth: Sizes.iconHit, minHeight: 40 }).flexGrow(1).fontSize(FontSize.callout).borderRadius(Radius.button)
+                .backgroundColor($r('app.color.card')).fontColor($r('app.color.ink'))
+                .margin({ bottom: Space.xxs })
+                .enabled(!!this.frame && !this.capturing && !this.busy)
+                .onClick(() => {
+                  void this.captureCurrentFrame(async (pixelMap: image.PixelMap): Promise<ArrayBuffer> => {
+                    const packer = image.createImagePacker();
+                    try {
+                      const options: image.PackingOption = { format: 'image/jpeg', quality: 90 };
+                      return await packer.packToData(pixelMap, options);
+                    } finally {
+                      await packer.release().catch(() => {});
+                    }
+                  });
+                })
+            }
           }.width('100%')
           Button(this.toolsOpen ? '收起工具' : '工具 · 尺寸、缩放与文字输入', { type: ButtonType.Normal }).width('100%')
             .constraintSize({ minHeight: 40 }).fontSize(FontSize.callout).fontWeight(Weight.medium).borderRadius(Radius.button)

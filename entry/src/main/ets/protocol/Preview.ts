@@ -962,3 +962,183 @@ export function formatPreviewCloseError(
   if (code === 4401 || code === 1008) return '预览访问已失效，请重新连接';
   return '预览已断开；操作结果请重连后核对';
 }
+
+// --- Preview Capture Failure & Screenshot Attachment ---
+
+export type PreviewCaptureFailureReason =
+  | 'renderer-unavailable'
+  | 'capture-unavailable'
+  | 'capture-timeout'
+  | 'recording-conflict'
+  | 'capture-failed';
+
+export type PreviewCaptureStage = 'screenshot' | 'capture-page' | 'recording-start';
+
+export interface PreviewCaptureFailureInfo {
+  reason: PreviewCaptureFailureReason;
+  stage: PreviewCaptureStage;
+  message: string;
+}
+
+export interface PreviewCaptureAttachment {
+  name: string;
+  mimeType: string;
+  dataUri: string;
+  width: number;
+  height: number;
+  pageUrl: string;
+  capturedAt: number;
+}
+
+const PREVIEW_CAPTURE_FAILURE_REASONS: string[] = [
+  'renderer-unavailable',
+  'capture-unavailable',
+  'capture-timeout',
+  'recording-conflict',
+  'capture-failed'
+];
+
+const PREVIEW_CAPTURE_STAGES: string[] = [
+  'screenshot',
+  'capture-page',
+  'recording-start'
+];
+
+function previewCaptureStageLabel(stage: PreviewCaptureStage): string {
+  if (stage === 'screenshot') return '截图';
+  if (stage === 'capture-page') return '页面捕获';
+  return '开始录屏';
+}
+
+export function formatPreviewCaptureFailure(
+  reason: PreviewCaptureFailureReason,
+  stage: PreviewCaptureStage
+): string {
+  const stageLabel = previewCaptureStageLabel(stage);
+  if (reason === 'renderer-unavailable') {
+    return '预览渲染器不可用，请重新打开预览标签页后重试';
+  }
+  if (reason === 'capture-unavailable') {
+    return '预览捕获画面不可用，请先切回目标标签页，并确认宿主机已解锁、屏幕常亮且窗口未最小化后重试';
+  }
+  if (reason === 'capture-timeout') {
+    return '预览在' + stageLabel + '阶段超时，请检查宿主机锁屏、屏幕及窗口状态后重试';
+  }
+  if (reason === 'recording-conflict') {
+    return '当前已有录屏正在启动、停止或进行中，请等待其完成或停止后再重试';
+  }
+  return '预览在' + stageLabel + '阶段失败，请检查宿主机与目标标签页后重试';
+}
+
+function parsePreviewCaptureFailureInner(
+  error: Object | string | undefined | null,
+  depth: number
+): PreviewCaptureFailureInfo | undefined {
+  if (error === undefined || error === null || depth > 2) return undefined;
+  let obj: Record<string, Object> | undefined = undefined;
+  if (typeof error === 'string') {
+    const trimmed = error.trim();
+    if (!trimmed || trimmed.charCodeAt(0) !== 123) return undefined;
+    try {
+      const parsed = JSON.parse(trimmed) as Object;
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, Object>;
+      }
+    } catch (_) {
+      return undefined;
+    }
+  } else if (typeof error === 'object' && !Array.isArray(error)) {
+    obj = error as Record<string, Object>;
+  }
+  if (obj === undefined) return undefined;
+
+  if (obj._tag !== undefined && obj._tag !== 'PreviewCaptureFailure') {
+    if (obj.error !== undefined && obj.error !== null && typeof obj.error === 'object') {
+      return parsePreviewCaptureFailureInner(obj.error, depth + 1);
+    }
+    return undefined;
+  }
+
+  const rawReason = obj.reason;
+  const rawStage = obj.stage;
+  if (typeof rawReason !== 'string' || !PREVIEW_CAPTURE_FAILURE_REASONS.includes(rawReason)) {
+    return undefined;
+  }
+  if (typeof rawStage !== 'string' || !PREVIEW_CAPTURE_STAGES.includes(rawStage)) {
+    return undefined;
+  }
+  const reason = rawReason as PreviewCaptureFailureReason;
+  const stage = rawStage as PreviewCaptureStage;
+  return {
+    reason,
+    stage,
+    message: formatPreviewCaptureFailure(reason, stage)
+  };
+}
+
+export function parsePreviewCaptureFailure(
+  error: Object | string | undefined | null
+): PreviewCaptureFailureInfo | undefined {
+  return parsePreviewCaptureFailureInner(error, 0);
+}
+
+const PREVIEW_BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+function encodePreviewBytesToBase64(bytes: Uint8Array): string {
+  const chunks: string[] = [];
+  let chunk = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const hasB1 = i + 1 < bytes.length;
+    const hasB2 = i + 2 < bytes.length;
+    const b1 = hasB1 ? bytes[i + 1] : 0;
+    const b2 = hasB2 ? bytes[i + 2] : 0;
+    const triplet = (b0 << 16) | (b1 << 8) | b2;
+    chunk += PREVIEW_BASE64_ALPHABET[(triplet >>> 18) & 0x3f];
+    chunk += PREVIEW_BASE64_ALPHABET[(triplet >>> 12) & 0x3f];
+    chunk += hasB1 ? PREVIEW_BASE64_ALPHABET[(triplet >>> 6) & 0x3f] : '=';
+    chunk += hasB2 ? PREVIEW_BASE64_ALPHABET[triplet & 0x3f] : '=';
+    if (chunk.length >= 4096) {
+      chunks.push(chunk);
+      chunk = '';
+    }
+  }
+  if (chunk.length > 0) chunks.push(chunk);
+  return chunks.join('');
+}
+
+export function buildPreviewCaptureAttachment(
+  jpegBytes: ArrayBuffer,
+  viewport: PreviewViewport,
+  pageUrl: string,
+  capturedAt?: number
+): PreviewCaptureAttachment {
+  previewJpeg(jpegBytes);
+  if (
+    !viewport ||
+    typeof viewport.width !== 'number' ||
+    typeof viewport.height !== 'number' ||
+    !Number.isFinite(viewport.width) ||
+    !Number.isFinite(viewport.height) ||
+    viewport.width < 1 ||
+    viewport.height < 1
+  ) {
+    throw new Error('预览截图尺寸无效');
+  }
+  const timestamp = capturedAt !== undefined && Number.isSafeInteger(capturedAt) && capturedAt >= 0
+    ? capturedAt
+    : Date.now();
+  const cleanUrl = typeof pageUrl === 'string'
+    ? clampPreviewText(pageUrl.trim(), 2048)
+    : '';
+  const bytes = new Uint8Array(jpegBytes);
+  return {
+    name: 'preview-' + timestamp + '.jpg',
+    mimeType: 'image/jpeg',
+    dataUri: 'data:image/jpeg;base64,' + encodePreviewBytesToBase64(bytes),
+    width: Math.round(viewport.width),
+    height: Math.round(viewport.height),
+    pageUrl: cleanUrl,
+    capturedAt: timestamp
+  };
+}

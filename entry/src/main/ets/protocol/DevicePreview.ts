@@ -148,6 +148,14 @@ export interface DevicePreviewChoice {
   hostId: string; id: string; platform: string; name: string; version: string;
   booted: boolean; physical: boolean; hostLabel: string; hostKind: string; supported: boolean; reason: string;
 }
+export interface DeviceSessionInfo {
+  threadId: string;
+  hostId: string;
+  deviceId: string;
+  openedAs?: string;
+  platform: string;
+  openedAt: string;
+}
 export function safeDeviceHubBase(value: Object): string {
   if (typeof value !== 'string' || value.length > 256 || !/^\/api\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*\/?$/.test(value)) {
     throw new Error('设备 Hub 路径无效，已阻止申请或传递媒体票据');
@@ -160,18 +168,83 @@ function deviceIdentifier(value: Object, max: number): string {
   }
   return value;
 }
-export function deviceChoices(devices: Object[], hosts: Object[]): DevicePreviewChoice[] {
-  if (devices.length > 500 || hosts.length > 100) throw new Error('设备清单超过显示限额');
-  const hostLabels: Map<string, string> = new Map();
-  const hostKinds: Map<string, string> = new Map();
-  for (const value of hosts) {
+function optionalDeviceId(value: Object | undefined | null): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 256 || /[\u0000-\u001f\u007f]/.test(trimmed)) return undefined;
+  return trimmed;
+}
+export function parseDeviceSession(value: Object): DeviceSessionInfo {
+  if (value === null || value === undefined || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('设备会话信息无效');
+  }
+  const row = value as Record<string, Object>;
+  const threadId = deviceIdentifier(row.threadId, 256);
+  const hostId = deviceIdentifier(row.hostId, 128);
+  const deviceId = deviceIdentifier(row.deviceId, 256);
+  const platform = typeof row.platform === 'string' ? row.platform : '';
+  if (platform !== 'ios' && platform !== 'android') {
+    throw new Error('设备会话平台无效');
+  }
+  if (typeof row.openedAt !== 'string') {
+    throw new Error('设备会话时间无效');
+  }
+  const session: DeviceSessionInfo = {
+    threadId,
+    hostId,
+    deviceId,
+    platform,
+    openedAt: row.openedAt
+  };
+  const openedAs = optionalDeviceId(row.openedAs);
+  if (openedAs !== undefined) {
+    session.openedAs = openedAs;
+  }
+  return session;
+}
+export function formatDeviceSessionLabel(session: DeviceSessionInfo, choices: DevicePreviewChoice[]): string {
+  let matchedName = '';
+  for (const choice of choices) {
+    if (choice.hostId === session.hostId && choice.id === session.deviceId) {
+      matchedName = choice.name.trim();
+      break;
+    }
+  }
+  const baseName = matchedName.length > 0 ? matchedName : session.deviceId;
+  if (session.openedAs !== undefined && session.openedAs.length > 0 && session.openedAs !== session.deviceId) {
+    return baseName + ' (' + session.openedAs + ')';
+  }
+  return baseName;
+}
+function registerHostList(
+  list: Object[],
+  defaultKind: string,
+  hostLabels: Map<string, string>,
+  hostKinds: Map<string, string>
+): void {
+  for (const value of list) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('设备主机清单无效');
     const host = value as Record<string, Object>;
     const id = deviceIdentifier(host.id, 128);
     if (hostKinds.has(id)) throw new Error('设备主机标识重复');
     hostLabels.set(id, typeof host.label === 'string' ? host.label.slice(0, 256) : id);
-    hostKinds.set(id, typeof host.kind === 'string' ? host.kind : 'unknown');
+    hostKinds.set(id, typeof host.kind === 'string' && host.kind ? host.kind : defaultKind);
   }
+}
+export function deviceChoices(
+  devices: Object[],
+  hosts: Object[],
+  easHosts?: Object[],
+  simlockHosts?: Object[]
+): DevicePreviewChoice[] {
+  const totalHosts = hosts.length + (easHosts !== undefined ? easHosts.length : 0) +
+    (simlockHosts !== undefined ? simlockHosts.length : 0);
+  if (devices.length > 500 || totalHosts > 100) throw new Error('设备清单超过显示限额');
+  const hostLabels: Map<string, string> = new Map();
+  const hostKinds: Map<string, string> = new Map();
+  registerHostList(hosts, 'unknown', hostLabels, hostKinds);
+  if (easHosts !== undefined) registerHostList(easHosts, 'eas', hostLabels, hostKinds);
+  if (simlockHosts !== undefined) registerHostList(simlockHosts, 'simlock', hostLabels, hostKinds);
   const results: DevicePreviewChoice[] = [];
   const keys: Set<string> = new Set();
   for (const value of devices) {

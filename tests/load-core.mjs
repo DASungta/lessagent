@@ -169,3 +169,13 @@ export const mcpGatewayUrl = data(compile(mcpGatewaySource));
 const pastedSecretsSource = (await readFile(new URL('../entry/src/main/ets/protocol/PastedSecrets.ts', import.meta.url), 'utf8'))
   .replace("'./Wire'", JSON.stringify(wireUrl));
 export const pastedSecretsUrl = data(compile(pastedSecretsSource));
+
+const readAloudSource = (await readFile(new URL('../entry/src/main/ets/protocol/ReadAloud.ts', import.meta.url), 'utf8'))
+  .replace("'./Wire'", JSON.stringify(wireUrl));
+export const readAloudUrl = data(compile(readAloudSource));
+
+const previewSource = (await readFile(new URL('../entry/src/main/ets/protocol/Preview.ts', import.meta.url), 'utf8'));
+export const previewUrl = data(compile(previewSource));
+
+const devicePreviewSource = (await readFile(new URL('../entry/src/main/ets/protocol/DevicePreview.ts', import.meta.url), 'utf8'));
+export const devicePreviewUrl = data(compile(devicePreviewSource));

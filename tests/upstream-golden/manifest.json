@@ -11,6 +11,7 @@
     "packages/contracts/src/orchestrationV2.ts",
     "packages/contracts/src/orchestrationV2ShellWire.ts",
     "packages/contracts/src/peerLink.ts",
+    "packages/contracts/src/readAloud.ts",
     "packages/contracts/src/resourceTelemetry.ts",
     "packages/contracts/src/rpc.ts",
     "packages/contracts/src/scheduledTask.ts",
@@ -18,13 +19,18 @@
     "packages/contracts/src/server.ts",
     "packages/contracts/src/settings.ts",
     "packages/contracts/src/settingsSecretValue.ts",
+    "packages/contracts/src/speech.ts",
     "packages/shared/src/agentAwareness.ts",
     "packages/shared/src/agentTools.ts",
     "packages/shared/src/changedFileKind.ts",
+    "packages/shared/src/delimitedPreview.ts",
+    "packages/shared/src/filePreview.ts",
     "packages/shared/src/hostRequest.ts",
+    "packages/shared/src/mediaPreview.ts",
     "packages/shared/src/orchestrationV2PendingBackgroundWork.ts",
     "packages/shared/src/projectSettings.ts",
-    "packages/shared/src/socketFrameParts.ts"
+    "packages/shared/src/socketFrameParts.ts",
+    "packages/shared/src/speech.ts"
   ],
   "upstreamSourceDigests": {
     "packages/contracts/src/agentTools.ts": "3c613273d420ab767db6540d1f10c13e2dac72243d965a5ec0de9fb8c8886d8a",
@@ -35,6 +41,7 @@
     "packages/contracts/src/orchestrationV2.ts": "ed64f23d87334adf240b1a40c00d0f16a37c197fa9ae4148e28e2295b0096aaf",
     "packages/contracts/src/orchestrationV2ShellWire.ts": "d7958597f125a4c9608e97932efddc204042b3d53a1e5cf197397894c20a0790",
     "packages/contracts/src/peerLink.ts": "cb554556f73cbe4a742ac9bd5fd607a6da3277df25d84e6e0e08e6346d36fffe",
+    "packages/contracts/src/readAloud.ts": "fec101dd8692c110102283353aa61097251f3f6d23a33dad95ac73c776f9057b",
     "packages/contracts/src/resourceTelemetry.ts": "238a1ae6db989db5b1ea100855aadbe89f02c33374b18f7d4a67e5cad793126e",
     "packages/contracts/src/rpc.ts": "2dc648378c117adea20dc910ccf0fadba7fd0566208a204da474c5706647d279",
     "packages/contracts/src/scheduledTask.ts": "7968b84d88a5792f58da1eb9677ef4237bc87fafd031711faa37cf954dc7f4b6",
@@ -42,13 +49,18 @@
     "packages/contracts/src/server.ts": "de1ec8a204ad4e7506605f506bec7eaba34b556ff4f4d59dc70d7426af17ae06",
     "packages/contracts/src/settings.ts": "2ea41691c97936acc90c11b3cf999678ff00a788fe5455e88b3586e288019247",
     "packages/contracts/src/settingsSecretValue.ts": "49d52e8fcdee7250e38b2887d87f2fea4d713e5472b29c68b4437bf3b4e8d1fd",
+    "packages/contracts/src/speech.ts": "75e55cdd011989ec91eb74c9dac52e577a3b3d426d275fd7b575be0bda0a0ded",
     "packages/shared/src/agentAwareness.ts": "60de0598b41bacd44cc6f29968eb8c3a82f941f3134810cf1c7f0c79a892a4a0",
     "packages/shared/src/agentTools.ts": "2091be3b28e66913140c88fd93bc9eb2a1aa442cba0cd9e84e5f17dcc1cb6d78",
     "packages/shared/src/changedFileKind.ts": "0f644f27492de309500aee9fef6733be07fa9b4686ab7506b1d72f1e543fce27",
+    "packages/shared/src/delimitedPreview.ts": "1958813f70930ed3a8445ebeb55dca0324b16ceb615649a441f74641dd223063",
+    "packages/shared/src/filePreview.ts": "232dd2f007b75d6d083f9d233796e2ca817ee29d4ee93d4d75617ccd2dc4b98c",
     "packages/shared/src/hostRequest.ts": "88aa606ee26cd2795dafc14b8a82a3d4e7047b2bc1725875fe59bc984fd68957",
+    "packages/shared/src/mediaPreview.ts": "1b40f4060896811f8b5ef063f9b0d7a0d02b1109c36d00c1ace604dabefcb4b5",
     "packages/shared/src/orchestrationV2PendingBackgroundWork.ts": "b818a83e04fd3d04d81ab1f29d5db9529adb0c3191d03e76269e129b031dcd8c",
     "packages/shared/src/projectSettings.ts": "36b343ffccd6c4f6bb6eccf25a71accd82756d536af67abd6b4db8e7cc09abf7",
-    "packages/shared/src/socketFrameParts.ts": "b71c9dd3fd48edef1fd312a97814f5dd5019092e464e50e7d40f8e42e9fc3368"
+    "packages/shared/src/socketFrameParts.ts": "b71c9dd3fd48edef1fd312a97814f5dd5019092e464e50e7d40f8e42e9fc3368",
+    "packages/shared/src/speech.ts": "41ce96e7727e1d11ab01343e4386fbd3ab3a3c3ffd23993fd886a1a0074c40d2"
   },
   "suites": [
     {
@@ -123,7 +135,29 @@
         "packages/shared/src/hostRequest.ts",
         "packages/shared/src/projectSettings.ts"
       ]
+    },
+    {
+      "id": "phase4",
+      "file": "phase4-vectors.json",
+      "description": "Phase 4 golden vectors for delimitedPreview (sep=;/BOM/quotes/surrogates), mediaPreview, epubPreviewUrl/Request, readAloud settings/speed, and speech PCM16 wire framing",
+      "sha256": "c9c1bfd2158d21a1e8e238588d5ec121282cbc58b28f5a0df24705f5617d9ed9",
+      "vectorCount": 66,
+      "countsBySection": {
+        "delimitedPreview": 16,
+        "mediaPreview": 23,
+        "epubPreview": 10,
+        "readAloud": 7,
+        "speechPcm16": 10
+      },
+      "upstreamSources": [
+        "packages/contracts/src/readAloud.ts",
+        "packages/contracts/src/speech.ts",
+        "packages/shared/src/delimitedPreview.ts",
+        "packages/shared/src/filePreview.ts",
+        "packages/shared/src/mediaPreview.ts",
+        "packages/shared/src/speech.ts"
+      ]
     }
   ],
-  "totalVectorCount": 279
+  "totalVectorCount": 345
 }

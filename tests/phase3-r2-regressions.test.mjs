@@ -240,6 +240,7 @@ async function setupT3Client(options = {}) {
     .replace("import { util } from '@kit.ArkTS';", 'const { util } = globalThis.__p3r2Kit;')
     .replace("import { BusinessError } from '@kit.BasicServicesKit';", '')
     .replace("import { dpopSigner } from './Dpop';", 'const { dpopSigner } = globalThis.__p3r2Kit;')
+    .replace("import { withDirectProxyPolicy } from './DirectHttpPolicy';", 'const withDirectProxyPolicy = (target, options) => { if (shouldBypassSystemProxy(target)) options.usingProxy = false; return options; };')
     .replace("'../protocol/Hosts'", JSON.stringify(hostsUrl))
     .replace("'../protocol/Cloud'", JSON.stringify(cloudUrl))
     .replace("'./MarkdownMediaCache'", JSON.stringify(markdownMediaCacheUrl))

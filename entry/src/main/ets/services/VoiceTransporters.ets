@@ -8,29 +8,90 @@ import {
   CloudSpeechProvider,
   encodeS16ChunksToSpeechPcmRequest,
   EnvironmentSpeechModelDownload,
+  EnvironmentSpeechPostProcessingRequest,
   EnvironmentSpeechStatus,
+  isSpeechModelUnloadTimeout,
+  OpenRouterSignIn,
+  OpenRouterSignInStatus,
   parseCloudSpeechKeys,
   parseCloudSpeechModels,
   parseEnvironmentSpeechModels,
   parseEnvironmentSpeechStatus,
+  parseOpenRouterSignIn,
+  parseOpenRouterSignInStatus,
   parseSpeechStreamEvent,
   parseTranscriptionResult,
   s16ChunkToFloat32Bytes,
+  SpeechAudioEncoding,
+  SpeechModelUnloadTimeout,
   SpeechPostProcessingOptions,
   SpeechStreamText,
   SpeechTranscriptionOptions,
   VOICE_CLOUD_TRANSCRIBE_TIMEOUT_MS,
   VOICE_CONTROL_TIMEOUT_MS,
   VOICE_ENV_INFERENCE_TIMEOUT_MS,
+  VOICE_MAX_S16_BYTES,
   VOICE_MAX_S16_SAMPLES,
   VOICE_MODEL_DOWNLOAD_TIMEOUT_MS,
   VOICE_STREAM_MAX_CHUNK_BYTES,
+  VOICE_STREAM_PCM16_MAX_CHUNK_BYTES,
   VOICE_STREAM_RESPONSE_TIMEOUT_MS,
   VoiceAbortSignal,
   VoiceCancelledError,
   VoiceHttpClient,
   VoicePostProcessDraftContext
 } from '../protocol/VoiceProtocol';
+
+interface VoiceModelIdBody {
+  modelId: string;
+}
+
+interface CloudSpeechKeyBody {
+  key: string | null;
+}
+
+interface OpenRouterSignInBody {
+  callbackUrl: string | null;
+}
+
+interface OpenRouterSignInCodeBody {
+  state: string;
+  code: string;
+}
+
+interface OpenRouterSignInStatusBody {
+  state: string;
+}
+
+interface VoiceModelUnloadTimeoutBody {
+  timeout: SpeechModelUnloadTimeout;
+}
+
+interface SpeechStreamStartLegacyCommand {
+  type: 'start';
+  options: SpeechTranscriptionOptions;
+}
+
+interface SpeechStreamStartPartialOnlyCommand {
+  type: 'start';
+  options: SpeechTranscriptionOptions;
+  partialText: boolean;
+}
+
+interface SpeechStreamStartEncodedCommand {
+  type: 'start';
+  options: SpeechTranscriptionOptions;
+  audioEncoding: SpeechAudioEncoding;
+  partialText?: boolean;
+}
+
+interface SpeechStreamFinishCommand {
+  type: 'finish';
+}
+
+function clientSupportsVoicePcm16(client: VoiceHttpClient): boolean {
+  return typeof client.supports === 'function' && client.supports('voicePcm16');
+}
 
 export async function fetchVoiceStatus(
   client: VoiceHttpClient,
@@ -67,10 +128,11 @@ export async function downloadVoiceModel(
   modelId: string,
   signal?: VoiceAbortSignal
 ): Promise<EnvironmentSpeechModelDownload> {
+  const payload: VoiceModelIdBody = { modelId };
   const res = await client.voiceHttpJson(
     '/api/voice/models/download',
     'POST',
-    JSON.stringify({ modelId }),
+    JSON.stringify(payload),
     VOICE_MODEL_DOWNLOAD_TIMEOUT_MS,
     signal
   );
@@ -82,10 +144,11 @@ export async function selectVoiceModel(
   modelId: string,
   signal?: VoiceAbortSignal
 ): Promise<EnvironmentSpeechModelDownload> {
+  const payload: VoiceModelIdBody = { modelId };
   const res = await client.voiceHttpJson(
     '/api/voice/models/select',
     'POST',
-    JSON.stringify({ modelId }),
+    JSON.stringify(payload),
     VOICE_CONTROL_TIMEOUT_MS,
     signal
   );
@@ -97,14 +160,48 @@ export async function cancelVoiceModelDownload(
   modelId: string,
   signal?: VoiceAbortSignal
 ): Promise<EnvironmentSpeechModelDownload> {
+  const payload: VoiceModelIdBody = { modelId };
   const res = await client.voiceHttpJson(
     '/api/voice/models/cancel',
     'POST',
-    JSON.stringify({ modelId }),
+    JSON.stringify(payload),
     VOICE_CONTROL_TIMEOUT_MS,
     signal
   );
   return parseEnvironmentSpeechModels(res);
+}
+
+export async function unloadVoiceModel(
+  client: VoiceHttpClient,
+  signal?: VoiceAbortSignal
+): Promise<EnvironmentSpeechStatus> {
+  const res = await client.voiceHttpJson(
+    '/api/voice/models/unload',
+    'POST',
+    '',
+    VOICE_CONTROL_TIMEOUT_MS,
+    signal
+  );
+  return parseEnvironmentSpeechStatus(res);
+}
+
+export async function setVoiceModelUnloadTimeout(
+  client: VoiceHttpClient,
+  timeout: SpeechModelUnloadTimeout,
+  signal?: VoiceAbortSignal
+): Promise<EnvironmentSpeechStatus> {
+  if (!isSpeechModelUnloadTimeout(timeout)) {
+    throw new Error('模型自动卸载时间配置无效');
+  }
+  const payload: VoiceModelUnloadTimeoutBody = { timeout };
+  const res = await client.voiceHttpJson(
+    '/api/voice/model-unload-timeout',
+    'POST',
+    JSON.stringify(payload),
+    VOICE_CONTROL_TIMEOUT_MS,
+    signal
+  );
+  return parseEnvironmentSpeechStatus(res);
 }
 
 export async function fetchCloudSpeechKeys(
@@ -127,10 +224,11 @@ export async function setCloudSpeechKey(
   key: string | null,
   signal?: VoiceAbortSignal
 ): Promise<void> {
+  const payload: CloudSpeechKeyBody = { key };
   await client.voiceHttpJson(
     '/api/voice/cloud/' + provider + '/key',
     'POST',
-    JSON.stringify({ key }),
+    JSON.stringify(payload),
     VOICE_CONTROL_TIMEOUT_MS,
     signal
   );
@@ -150,6 +248,69 @@ export async function fetchCloudSpeechModels(
   return parseCloudSpeechModels(res);
 }
 
+export async function startOpenRouterSignIn(
+  client: VoiceHttpClient,
+  callbackUrl: string | null,
+  signal?: VoiceAbortSignal
+): Promise<OpenRouterSignIn> {
+  if (callbackUrl !== null && callbackUrl.length > 2048) {
+    throw new Error('OpenRouter 回调地址过长');
+  }
+  const payload: OpenRouterSignInBody = { callbackUrl };
+  const res = await client.voiceHttpJson(
+    '/api/voice/cloud/openrouter/sign-in',
+    'POST',
+    JSON.stringify(payload),
+    VOICE_CONTROL_TIMEOUT_MS,
+    signal
+  );
+  return parseOpenRouterSignIn(res);
+}
+
+export async function submitOpenRouterSignInCode(
+  client: VoiceHttpClient,
+  state: string,
+  code: string,
+  signal?: VoiceAbortSignal
+): Promise<void> {
+  const trimmedState = state.trim();
+  const trimmedCode = code.trim();
+  if (trimmedState.length === 0 || trimmedState.length > 128) {
+    throw new Error('OpenRouter 登录状态标识无效');
+  }
+  if (trimmedCode.length === 0 || trimmedCode.length > 4096) {
+    throw new Error('OpenRouter 授权码无效');
+  }
+  const payload: OpenRouterSignInCodeBody = { state: trimmedState, code: trimmedCode };
+  await client.voiceHttpJson(
+    '/api/voice/cloud/openrouter/sign-in/code',
+    'POST',
+    JSON.stringify(payload),
+    VOICE_CONTROL_TIMEOUT_MS,
+    signal
+  );
+}
+
+export async function pollOpenRouterSignInStatus(
+  client: VoiceHttpClient,
+  state: string,
+  signal?: VoiceAbortSignal
+): Promise<OpenRouterSignInStatus> {
+  const trimmedState = state.trim();
+  if (trimmedState.length === 0 || trimmedState.length > 128) {
+    throw new Error('OpenRouter 登录状态标识无效');
+  }
+  const payload: OpenRouterSignInStatusBody = { state: trimmedState };
+  const res = await client.voiceHttpJson(
+    '/api/voice/cloud/openrouter/sign-in/status',
+    'POST',
+    JSON.stringify(payload),
+    VOICE_CONTROL_TIMEOUT_MS,
+    signal
+  );
+  return parseOpenRouterSignInStatus(res);
+}
+
 export async function transcribeHostBatch(
   client: VoiceHttpClient,
   s16Chunks: Uint8Array[],
@@ -159,7 +320,7 @@ export async function transcribeHostBatch(
 ): Promise<string> {
   if (signal && signal.aborted) throw new VoiceCancelledError();
   if (!canSend()) throw new Error('语音授权或目标环境已变化，已中止发送');
-  const body = encodeS16ChunksToSpeechPcmRequest(s16Chunks, options);
+  const body = encodeS16ChunksToSpeechPcmRequest(s16Chunks, options, clientSupportsVoicePcm16(client));
   try {
     if (signal && signal.aborted) throw new VoiceCancelledError();
     if (!canSend()) throw new Error('语音授权或目标环境已变化，已中止发送');
@@ -189,7 +350,7 @@ export async function transcribeCloudBatch(
 ): Promise<string> {
   if (signal && signal.aborted) throw new VoiceCancelledError();
   if (!canSend()) throw new Error('语音授权或目标环境已变化，已中止发送');
-  const body = encodeS16ChunksToSpeechPcmRequest(s16Chunks, options);
+  const body = encodeS16ChunksToSpeechPcmRequest(s16Chunks, options, clientSupportsVoicePcm16(client));
   try {
     if (signal && signal.aborted) throw new VoiceCancelledError();
     if (!canSend()) throw new Error('语音授权或目标环境已变化，已中止发送');
@@ -221,11 +382,12 @@ export async function postProcessVoiceTranscript(
   if (signal && signal.aborted) throw new VoiceCancelledError();
   if (!canSend()) throw new Error('文本润色授权已变更或环境不可用');
   const boundedDraft = buildPostProcessingDraftContext(draft.text, draft.selection);
-  const payload = JSON.stringify({
+  const requestBody: EnvironmentSpeechPostProcessingRequest = {
     options,
     transcript,
     draft: boundedDraft
-  });
+  };
+  const payload = JSON.stringify(requestBody);
   const res = await client.voiceHttpJson(
     '/api/voice/post-process',
     'POST',
@@ -245,21 +407,29 @@ export interface VoiceStreamStartOptions {
   canSend: () => boolean;
   onText: (text: SpeechStreamText) => void;
   onError: (error: Error) => void;
+  audioEncoding?: SpeechAudioEncoding;
+  partialText?: boolean;
+  maxQueueBytes?: number;
   createSocket?: () => webSocket.WebSocket;
 }
 
-// Phase 2b: /ws/voice 2-in-flight async-pumped streaming transcriber.
+// Phase 2b / 4: /ws/voice 2-in-flight async-pumped streaming transcriber (Float32 or PCM16).
 // Never awaits inside AudioCapturer.readData; slices exact ArrayBuffer before socket.send;
-// marks settled on 'finished' so subsequent close events are ignored; enforces 300s cap by captured samples.
+// marks settled on 'finished' so subsequent close events are ignored; enforces 300s cap & queue byte cap.
 export class EnvironmentStreamTranscriber {
   private socket: webSocket.WebSocket | undefined = undefined;
   private options: SpeechTranscriptionOptions;
+  private audioEncoding: SpeechAudioEncoding;
+  private partialText: boolean;
+  private maxChunkBytes: number;
+  private maxQueueBytes: number;
   private signal: VoiceAbortSignal;
   private canSend: () => boolean;
   private onText: (text: SpeechStreamText) => void;
   private onError: (error: Error) => void;
   private unsubscribeAbort: (() => void) | undefined = undefined;
   private queue: Uint8Array[] = [];
+  private queuedBytes: number = 0;
   private inFlight: number[] = [];
   private s16CarryByte: number = -1;
   private totalCapturedSamples: number = 0;
@@ -277,6 +447,17 @@ export class EnvironmentStreamTranscriber {
 
   constructor(config: VoiceStreamStartOptions) {
     this.options = config.options;
+    this.audioEncoding = config.audioEncoding === 'pcm16' ? 'pcm16' : 'float32';
+    this.partialText = config.partialText !== false;
+    this.maxChunkBytes = this.audioEncoding === 'pcm16'
+      ? VOICE_STREAM_PCM16_MAX_CHUNK_BYTES
+      : VOICE_STREAM_MAX_CHUNK_BYTES;
+    const defaultMaxQueue = this.audioEncoding === 'pcm16'
+      ? VOICE_MAX_S16_BYTES
+      : VOICE_MAX_S16_SAMPLES * 4;
+    this.maxQueueBytes = config.maxQueueBytes !== undefined && config.maxQueueBytes > 0
+      ? Math.min(config.maxQueueBytes, defaultMaxQueue)
+      : defaultMaxQueue;
     this.signal = config.signal;
     this.canSend = config.canSend;
     this.onText = config.onText;
@@ -311,7 +492,23 @@ export class EnvironmentStreamTranscriber {
         this.fail(new Error('语音授权已变更或撤销'));
         return;
       }
-      const startFrame = JSON.stringify({ type: 'start', options: this.options });
+      let startFrame: string;
+      if (this.audioEncoding === 'pcm16') {
+        const cmd: SpeechStreamStartEncodedCommand = this.partialText === false
+          ? { type: 'start', options: this.options, audioEncoding: 'pcm16', partialText: false }
+          : { type: 'start', options: this.options, audioEncoding: 'pcm16' };
+        startFrame = JSON.stringify(cmd);
+      } else if (this.partialText === false) {
+        const cmd: SpeechStreamStartPartialOnlyCommand = {
+          type: 'start',
+          options: this.options,
+          partialText: false
+        };
+        startFrame = JSON.stringify(cmd);
+      } else {
+        const cmd: SpeechStreamStartLegacyCommand = { type: 'start', options: this.options };
+        startFrame = JSON.stringify(cmd);
+      }
       void this.sendFrame(socket, startFrame, '发送实时语音启动指令失败');
     });
 
@@ -402,40 +599,90 @@ export class EnvironmentStreamTranscriber {
     return this.totalCapturedSamples;
   }
 
+  queuedByteLength(): number {
+    return this.queuedBytes;
+  }
+
   // Synchronous: safe to invoke directly from AudioCapturer.readData callback.
-  // Returns false when the 300-second sample ceiling has been reached.
+  // Returns false when the 300-second sample ceiling or queue backpressure cap has been reached.
   feedS16(s16Chunk: Uint8Array): boolean {
     if (this.settled || this.closed || this.finishing) return false;
-    const converted = s16ChunkToFloat32Bytes(s16Chunk, this.s16CarryByte);
-    this.s16CarryByte = converted.carryByte;
-    if (converted.samples <= 0) {
-      return this.totalCapturedSamples < VOICE_MAX_S16_SAMPLES;
+    let bytes: Uint8Array;
+    if (this.audioEncoding === 'pcm16') {
+      const hasCarry = this.s16CarryByte >= 0;
+      const totalBytes = s16Chunk.byteLength + (hasCarry ? 1 : 0);
+      const samples = Math.floor(totalBytes / 2);
+      if (samples <= 0) {
+        this.s16CarryByte = hasCarry ? this.s16CarryByte : (s16Chunk.byteLength === 1 ? s16Chunk[0] : -1);
+        return this.totalCapturedSamples < VOICE_MAX_S16_SAMPLES;
+      }
+      const remainingSamples = VOICE_MAX_S16_SAMPLES - this.totalCapturedSamples;
+      if (remainingSamples <= 0) {
+        return false;
+      }
+      const acceptedSamples = Math.min(remainingSamples, samples);
+      const acceptedBytesLen = acceptedSamples * 2;
+      if (this.queuedBytes + acceptedBytesLen > this.maxQueueBytes) {
+        this.fail(new Error('实时语音发送缓冲区已满'));
+        return false;
+      }
+      this.totalCapturedSamples += acceptedSamples;
+      if (!hasCarry) {
+        bytes = s16Chunk.subarray(0, acceptedBytesLen);
+        this.s16CarryByte = (acceptedSamples === samples && acceptedBytesLen < s16Chunk.byteLength)
+          ? s16Chunk[acceptedBytesLen]
+          : -1;
+      } else {
+        const merged = new Uint8Array(acceptedBytesLen);
+        merged[0] = this.s16CarryByte & 0xff;
+        const consumedFromChunk = acceptedBytesLen - 1;
+        if (consumedFromChunk > 0) {
+          merged.set(s16Chunk.subarray(0, consumedFromChunk), 1);
+        }
+        bytes = merged;
+        this.s16CarryByte = (acceptedSamples === samples && consumedFromChunk < s16Chunk.byteLength)
+          ? s16Chunk[consumedFromChunk]
+          : -1;
+      }
+    } else {
+      const converted = s16ChunkToFloat32Bytes(s16Chunk, this.s16CarryByte);
+      this.s16CarryByte = converted.carryByte;
+      if (converted.samples <= 0) {
+        return this.totalCapturedSamples < VOICE_MAX_S16_SAMPLES;
+      }
+      const remainingSamples = VOICE_MAX_S16_SAMPLES - this.totalCapturedSamples;
+      if (remainingSamples <= 0) {
+        return false;
+      }
+      const acceptedSamples = Math.min(remainingSamples, converted.samples);
+      const acceptedBytesLen = acceptedSamples * 4;
+      if (this.queuedBytes + acceptedBytesLen > this.maxQueueBytes) {
+        this.fail(new Error('实时语音发送缓冲区已满'));
+        return false;
+      }
+      this.totalCapturedSamples += acceptedSamples;
+      bytes = acceptedSamples === converted.samples
+        ? converted.bytes
+        : converted.bytes.subarray(0, acceptedBytesLen);
     }
-    const remainingSamples = VOICE_MAX_S16_SAMPLES - this.totalCapturedSamples;
-    if (remainingSamples <= 0) {
-      return false;
-    }
-    const acceptedSamples = Math.min(remainingSamples, converted.samples);
-    this.totalCapturedSamples += acceptedSamples;
-    const bytes = acceptedSamples === converted.samples
-      ? converted.bytes
-      : converted.bytes.subarray(0, acceptedSamples * 4);
 
     let offset = 0;
     while (offset < bytes.byteLength) {
       const tailIndex = this.queue.length - 1;
       const tail = tailIndex >= 0 ? this.queue[tailIndex] : undefined;
-      const available = tail ? VOICE_STREAM_MAX_CHUNK_BYTES - tail.byteLength : 0;
+      const available = tail ? this.maxChunkBytes - tail.byteLength : 0;
       if (tail && available > 0) {
         const take = Math.min(available, bytes.byteLength - offset);
         const merged = new Uint8Array(tail.byteLength + take);
         merged.set(tail);
         merged.set(bytes.subarray(offset, offset + take), tail.byteLength);
         this.queue[tailIndex] = merged;
+        this.queuedBytes += take;
         offset += take;
       } else {
-        const take = Math.min(VOICE_STREAM_MAX_CHUNK_BYTES, bytes.byteLength - offset);
+        const take = Math.min(this.maxChunkBytes, bytes.byteLength - offset);
         this.queue.push(bytes.slice(offset, offset + take));
+        this.queuedBytes += take;
         offset += take;
       }
     }
@@ -494,6 +741,7 @@ export class EnvironmentStreamTranscriber {
         }
         if (this.inFlight.length < 2 && this.queue.length > 0) {
           const chunk = this.queue.shift()!;
+          this.queuedBytes = Math.max(0, this.queuedBytes - chunk.byteLength);
           this.inFlight.push(chunk.byteLength);
           this.armTimeout();
           // Always slice an exact ArrayBuffer for ArkTS WebSocket binary frames.
@@ -505,7 +753,8 @@ export class EnvironmentStreamTranscriber {
         if (this.finishing && this.queue.length === 0 && this.inFlight.length === 0) {
           this.finishSent = true;
           this.armTimeout();
-          const sent = await this.sendFrame(socket, JSON.stringify({ type: 'finish' }), '发送实时转写结束指令失败');
+          const finishCmd: SpeechStreamFinishCommand = { type: 'finish' };
+          const sent = await this.sendFrame(socket, JSON.stringify(finishCmd), '发送实时转写结束指令失败');
           if (!sent) return;
           break;
         }
@@ -547,6 +796,7 @@ export class EnvironmentStreamTranscriber {
       this.queue[i].fill(0);
     }
     this.queue = [];
+    this.queuedBytes = 0;
     this.inFlight = [];
   }
 

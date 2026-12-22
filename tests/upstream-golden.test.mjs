@@ -38,6 +38,7 @@ const MANIFEST_PATH = path.join(GOLDEN_DIR, 'manifest.json');
 const PHASE1_PATH = path.join(GOLDEN_DIR, 'phase1-vectors.json');
 const PHASE2_PATH = path.join(GOLDEN_DIR, 'phase2-vectors.json');
 const PHASE3_PATH = path.join(GOLDEN_DIR, 'phase3-vectors.json');
+const PHASE4_PATH = path.join(GOLDEN_DIR, 'phase4-vectors.json');
 
 function sha256Hex(content) {
   return createHash('sha256').update(content).digest('hex');
@@ -155,6 +156,9 @@ const phase2 = JSON.parse(phase2Raw);
 
 const phase3Raw = readFileSync(PHASE3_PATH, 'utf8');
 const phase3 = JSON.parse(phase3Raw);
+
+const phase4Raw = readFileSync(PHASE4_PATH, 'utf8');
+const phase4 = JSON.parse(phase4Raw);
 
 // ---------------------------------------------------------------------------
 // 1. Manifest & Fixture Integrity (always strict)
@@ -1259,6 +1263,160 @@ test('Harmony parity: Phase 3 secretRequestPageUrl (PastedSecrets.ts)', async ()
   assert.equal(consumed, phase3.countsBySection.secretRequestPageUrl);
 });
 
+test('Harmony parity: Phase 4 delimitedPreview (FilePreview.ts)', async () => {
+  const loaded = await tryLoadHarmonyModule('FilePreview.ts');
+  assert.equal(loaded.status, 'loaded', 'FilePreview.ts must load');
+  const { filePreviewDelimiter, parseDelimitedPreviewStrict } = loaded.module;
+  const section = phase4.sections.delimitedPreview;
+  let consumed = 0;
+  for (const v of section.fileDelimiter) {
+    consumed += 1;
+    assert.equal(
+      filePreviewDelimiter(v.file.name, v.file.mimeType),
+      v.expected,
+      `filePreviewDelimiter mismatch for ${v.id}`,
+    );
+  }
+  for (const v of section.parseDelimited) {
+    consumed += 1;
+    const actual = parseDelimitedPreviewStrict(v.text, v.delimiter, v.options);
+    assert.deepEqual(
+      { rows: actual.rows, truncated: actual.truncated },
+      v.expected,
+      `parseDelimitedPreviewStrict mismatch for ${v.id}`,
+    );
+  }
+  consumedBySection['phase4.delimitedPreview'] = consumed;
+  assert.equal(consumed, phase4.countsBySection.delimitedPreview);
+});
+
+test('Harmony parity: Phase 4 mediaPreview (FilePreview.ts)', async () => {
+  const loaded = await tryLoadHarmonyModule('FilePreview.ts');
+  assert.equal(loaded.status, 'loaded', 'FilePreview.ts must load');
+  const { audioMimeTypeFromExtension, mediaMimeType, mediaKindFromPath, viewedImagePreviewPath } = loaded.module;
+  const section = phase4.sections.mediaPreview;
+  let consumed = 0;
+  for (const v of section.audioMime) {
+    consumed += 1;
+    assert.equal(
+      audioMimeTypeFromExtension(v.ext),
+      v.expected,
+      `audioMimeTypeFromExtension mismatch for ${v.id}`,
+    );
+  }
+  for (const v of section.mediaClassify) {
+    consumed += 1;
+    assert.equal(mediaMimeType(v.path), v.expectedMime, `mediaMimeType mismatch for ${v.id}`);
+    assert.equal(mediaKindFromPath(v.path), v.expectedKind, `mediaKindFromPath mismatch for ${v.id}`);
+  }
+  for (const v of section.viewedImage) {
+    consumed += 1;
+    assert.equal(
+      viewedImagePreviewPath(v.input),
+      materializeUndefined(v.expected, phase4.undefinedSentinel),
+      `viewedImagePreviewPath mismatch for ${v.id}`,
+    );
+  }
+  consumedBySection['phase4.mediaPreview'] = consumed;
+  assert.equal(consumed, phase4.countsBySection.mediaPreview);
+});
+
+test('Harmony parity: Phase 4 epubPreview (FilePreview.ts)', async () => {
+  const loaded = await tryLoadHarmonyModule('FilePreview.ts');
+  assert.equal(loaded.status, 'loaded', 'FilePreview.ts must load');
+  const { epubPreviewUrl, epubPreviewRequest } = loaded.module;
+  const section = phase4.sections.epubPreview;
+  let consumed = 0;
+  for (const v of section.epubUrl) {
+    consumed += 1;
+    assert.equal(epubPreviewUrl(v.uri, v.name), v.expected, `epubPreviewUrl mismatch for ${v.id}`);
+  }
+  for (const v of section.epubRequest) {
+    consumed += 1;
+    assert.deepEqual(epubPreviewRequest(v.url), v.expected, `epubPreviewRequest mismatch for ${v.id}`);
+  }
+  consumedBySection['phase4.epubPreview'] = consumed;
+  assert.equal(consumed, phase4.countsBySection.epubPreview);
+});
+
+test('Harmony parity: Phase 4 readAloud (ReadAloud.ts)', async () => {
+  const loaded = await tryLoadHarmonyModule('ReadAloud.ts');
+  assert.equal(loaded.status, 'loaded', 'ReadAloud.ts must load');
+  const { speechSpeedAppliedByProvider, parseReadAloudSettings } = loaded.module;
+  const section = phase4.sections.readAloud;
+  let consumed = 0;
+  for (const v of section.speedApplied) {
+    consumed += 1;
+    assert.equal(
+      speechSpeedAppliedByProvider(v.catalog, v.model),
+      v.expected,
+      `speechSpeedAppliedByProvider mismatch for ${v.id}`,
+    );
+  }
+  for (const v of section.readAloudSettings) {
+    consumed += 1;
+    assert.deepEqual(
+      parseReadAloudSettings(v.input),
+      v.expected,
+      `parseReadAloudSettings mismatch for ${v.id}`,
+    );
+  }
+  consumedBySection['phase4.readAloud'] = consumed;
+  assert.equal(consumed, phase4.countsBySection.readAloud);
+});
+
+test('Harmony parity: Phase 4 speechPcm16 (VoiceProtocol.ts)', async () => {
+  const loaded = await tryLoadHarmonyModule('VoiceProtocol.ts');
+  assert.equal(loaded.status, 'loaded', 'VoiceProtocol.ts must load');
+  const {
+    isValidCloudSpeechApiKey,
+    isValidCloudSpeechModelId,
+    encodeS16ChunksToSpeechPcmRequest,
+    decodeSpeechPcmRequestRaw,
+  } = loaded.module;
+  const section = phase4.sections.speechPcm16;
+  let consumed = 0;
+  for (const v of section.cloudApiKeyValidation) {
+    consumed += 1;
+    assert.equal(
+      isValidCloudSpeechApiKey(v.value),
+      v.expected,
+      `isValidCloudSpeechApiKey mismatch for ${v.id}`,
+    );
+  }
+  for (const v of section.cloudModelIdValidation) {
+    consumed += 1;
+    assert.equal(
+      isValidCloudSpeechModelId(v.value),
+      v.expected,
+      `isValidCloudSpeechModelId mismatch for ${v.id}`,
+    );
+  }
+  for (const v of section.pcmWire) {
+    consumed += 1;
+    const upstreamFrame = new Uint8Array(Buffer.from(v.expectedFrameBase64, 'base64'));
+    const decoded = decodeSpeechPcmRequestRaw(upstreamFrame);
+    assert.equal(decoded.encoding, v.expectedEncoding, `decode encoding mismatch for ${v.id}`);
+    assert.equal(
+      Buffer.from(decoded.audio).toString('base64'),
+      v.expectedAudioBase64,
+      `decode audio mismatch for ${v.id}`,
+    );
+    assert.deepEqual(JSON.parse(decoded.optionsJson), v.options, `decode options mismatch for ${v.id}`);
+    if (v.encoding === 'pcm16') {
+      const s16 = new Uint8Array(Buffer.from(v.audioBase64, 'base64'));
+      const harmonyEncoded = new Uint8Array(encodeS16ChunksToSpeechPcmRequest([s16], v.options, true));
+      const harmonyHeader = new DataView(harmonyEncoded.buffer, harmonyEncoded.byteOffset, 4).getUint32(0, true);
+      assert.equal(harmonyHeader, v.headerUint32Le, `PCM16 header flag/length mismatch for ${v.id}`);
+      const redecoded = decodeSpeechPcmRequestRaw(harmonyEncoded);
+      assert.equal(redecoded.encoding, 'pcm16');
+      assert.equal(Buffer.from(redecoded.audio).toString('base64'), v.expectedAudioBase64);
+    }
+  }
+  consumedBySection['phase4.speechPcm16'] = consumed;
+  assert.equal(consumed, phase4.countsBySection.speechPcm16);
+});
+
 test('Harmony parity: strict zero-skip vector coverage equals manifest.totalVectorCount', (t) => {
   if (!STRICT_HARMONY_PARITY) {
     t.skip('non-strict mode (HARMONY_GOLDEN_STRICT=0)');
@@ -1285,7 +1443,14 @@ test('Harmony parity: strict zero-skip vector coverage equals manifest.totalVect
       `section phase3.${sectionName} consumed ${consumedBySection[`phase3.${sectionName}`]} !== expected ${expectedCount}`,
     );
   }
+  for (const [sectionName, expectedCount] of Object.entries(phase4.countsBySection)) {
+    assert.equal(
+      consumedBySection[`phase4.${sectionName}`],
+      expectedCount,
+      `section phase4.${sectionName} consumed ${consumedBySection[`phase4.${sectionName}`]} !== expected ${expectedCount}`,
+    );
+  }
   const totalConsumed = Object.values(consumedBySection).reduce((acc, count) => acc + count, 0);
   assert.equal(totalConsumed, manifest.totalVectorCount);
-  assert.ok(totalConsumed > 225, `expected > 225 total vectors after Phase 3, got ${totalConsumed}`);
+  assert.ok(totalConsumed > 300, `expected > 300 total vectors after Phase 4, got ${totalConsumed}`);
 });

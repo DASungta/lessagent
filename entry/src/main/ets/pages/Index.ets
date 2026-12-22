@@ -27,9 +27,11 @@ import {
 import { followUpDelivery } from '../protocol/Settings';
 import { DevicePickerPanel } from '../components/DevicePickerPanel';
 import { DevicePreviewPanel } from '../components/DevicePreviewPanel';
-import { DevicePreviewChoice, DeviceStreamAccess, safeDeviceHubBase } from '../protocol/DevicePreview';
+import { DevicePreviewChoice, DeviceStreamAccess, parseDeviceSession, safeDeviceHubBase } from '../protocol/DevicePreview';
 import { ComposerVoiceBanner, ComposerVoiceBar } from '../components/ComposerVoiceBar';
 import { FloatingVoicePill } from '../components/FloatingVoicePill';
+import { ReadAloudBar } from '../components/ReadAloudBar';
+import { readAloudController } from '../services/ReadAloudController';
 import {
   ComposerVoiceSlotLayout,
   createInitialVoiceSessionSnapshot,
@@ -63,7 +65,7 @@ import {
 import { onPrivacyConsentAcceptedForPush } from '../services/PushRegistration';
 import { PreviewPanel } from '../components/PreviewPanel';
 import { image } from '@kit.ImageKit';
-import { PreviewTab, previewTabs, PreviewResizeViewport, PreviewViewport, PreviewZoomResult,
+import { PreviewCaptureAttachment, PreviewTab, previewTabs, PreviewResizeViewport, PreviewViewport, PreviewZoomResult,
   previewResizeInput, verifyPreviewResize, previewZoomInput, previewZoomTarget, verifyPreviewZoom, previewNeedsZoomRepair, repairPreviewZoom100,
   ThreadPreviewTabsState, emptyThreadPreviewTabsState, applyPreviewListResult, applyPreviewEvent } from '../protocol/Preview';
 import { ShareImportPanel } from '../components/ShareImportPanel';
@@ -549,6 +551,7 @@ struct Index {
   private linkPermissionKey: string = '';
   private linkPermissionGeneration: number = 0;
   @State deviceChoice: DevicePreviewChoice | undefined = undefined;
+  private deviceOpenedAs: string = '';
   private deviceHubPath: string = '';
   private previewConnection: T3Client | undefined = undefined;
   private previewThreadId: string = '';
@@ -911,6 +914,14 @@ struct Index {
       requestMicrophone: (): Promise<VoicePermissionResult> => this.requestMicrophonePermission(),
       openMicrophoneSettings: (): Promise<boolean> => this.openMicrophonePermissionSettings()
     });
+    voiceSession.setOnBeforeStartHook(() => {
+      readAloudController.stopForVoiceInput();
+    });
+    readAloudController.setOnStartHook(() => {
+      if (isVoiceSessionActive(voiceSession.getSnapshot().state.phase)) {
+        void voiceSession.cancel();
+      }
+    });
     voiceSession.setEnvironmentLookup({
       getEntry: (localId: string): VoiceSendEntrySnapshot | undefined => {
         const found = this.registry().directory.entries.find((e: EnvironmentEntry) => e.localId === localId);
@@ -945,6 +956,10 @@ struct Index {
     });
     try {
       const hostCtx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      if (hostCtx && hostCtx.cacheDir) {
+        readAloudController.setCacheDir(hostCtx.cacheDir);
+        readAloudController.sweepOrphanTempFiles();
+      }
       if (hostCtx && hostCtx.filesDir) {
         this.connectDevicesSeenStore = new ConnectDevicesSeenStore(hostCtx.filesDir);
         const watermarks = this.connectDevicesSeenStore.loadWatermarks();
@@ -3652,7 +3667,10 @@ struct Index {
     voiceSession.setDraftHost(undefined);
     voiceSession.setPermissionRequester(undefined);
     voiceSession.setEnvironmentLookup(undefined);
+    voiceSession.setOnBeforeStartHook(undefined);
     voiceSession.setFocusedOwner(null);
+    readAloudController.setOnStartHook(undefined);
+    readAloudController.stop();
     this.registry().onUpdate = () => {};
   }
 
@@ -7453,8 +7471,15 @@ struct Index {
       if (opened.threadId !== this.previewThreadId || opened.hostId !== device.hostId || opened.platform !== device.platform) throw new Error('设备打开结果身份不匹配');
       const openedId = text(opened.deviceId);
       if (!openedId || openedId.length > 256) throw new Error('设备打开结果标识无效');
+      let openedAs = '';
+      try {
+        openedAs = parseDeviceSession(opened).openedAs || '';
+      } catch (_) {
+        openedAs = typeof opened.openedAs === 'string' ? opened.openedAs.trim() : '';
+      }
       device.id = openedId;
       if (!this.previewCurrent()) throw new Error('设备环境已变化');
+      this.deviceOpenedAs = openedAs;
       this.deviceChoice = device; this.deviceHubPath = path; this.page = device.platform === 'android' ? 'android-device' : 'device-preview';
     } catch (error) { this.status = (error as Error).message; throw error as Error; }
     finally { this.busy = false; }
@@ -7909,7 +7934,60 @@ struct Index {
     this.linkedSignature = ''; this.linkedGeneration++;
     this.refreshLinkedWhenChanged();
   }
+  private readMessageAloud(messageId: string, markdown: string): void {
+    const trimmed = markdown.trim();
+    if (!trimmed) {
+      this.status = '该消息没有可朗读的文本';
+      return;
+    }
+    const current = readAloudController.getSettings();
+    if (current.provider === 'off') {
+      readAloudController.setSettings({
+        provider: 'system',
+        environmentId: current.environmentId,
+        model: current.model,
+        voice: current.voice,
+        speed: current.speed,
+        language: current.language,
+        skipCodeBlocks: current.skipCodeBlocks,
+        backgroundPlayback: current.backgroundPlayback
+      });
+    }
+    void readAloudController.speak(messageId, trimmed, {
+      client: this.ready ? client : undefined
+    });
+  }
+
+  private async attachPreviewCapture(capture: PreviewCaptureAttachment): Promise<void> {
+    if (!this.previewCurrent() || !this.previewConnection || !this.previewConnection.ready) {
+      this.status = '预览环境已变化，无法附加截图';
+      return;
+    }
+    const bytes = decodeDataUriBytes(capture.dataUri);
+    if (!bytes || bytes.byteLength === 0) {
+      this.status = '预览截图数据无效';
+      return;
+    }
+    const targetOwner = this.previewConnection;
+    try {
+      await targetOwner.upload(
+        capture.name,
+        bytes,
+        capture.mimeType,
+        'image',
+        (): boolean => this.previewCurrent() && targetOwner === this.previewConnection
+      );
+      if (!this.previewCurrent() || targetOwner !== this.previewConnection) return;
+      this.refreshAttachments();
+      this.scheduleDraftSave();
+      this.status = '已将预览截图附加到当前会话草稿';
+    } catch (error) {
+      this.status = error instanceof Error ? error.message : '预览截图附加失败';
+    }
+  }
+
   private refreshLinkedOnForeground(): void {
+    readAloudController.setForeground(this.appForeground);
     if (!this.appForeground) {
       this.keyboard.reset();
       this.composingText = false;
@@ -11085,6 +11163,9 @@ struct Index {
   messageMenu(message: ChatMessage) {
     Menu() {
       MenuItem({ content: '复制消息' }).onClick(() => { void this.copy(message.text); })
+      if (message.text && message.text.trim().length > 0) {
+        MenuItem({ content: '朗读消息' }).onClick(() => { this.readMessageAloud(message.id, message.text); })
+      }
       if (this.messageFooterMap[message.id]?.canFork && this.canOperateChat) {
         MenuItem({ content: '从此处分叉会话' }).onClick(() => {
           const meta = this.messageFooterMap[message.id];
@@ -12199,6 +12280,7 @@ struct Index {
         .border({ width: { bottom: Sizes.hairline }, color: $r('app.color.border') })
         .alignItems(HorizontalAlign.Start)
       }
+      ReadAloudBar({ controller: readAloudController })
       if (this.isVoiceBannerVisibleForCurrentDraft()) {
         ComposerVoiceBanner({
           phase: this.voiceSnapshot.state.phase,
@@ -13877,7 +13959,8 @@ struct Index {
                   }, onBack: () => this.page = 'device-picker' })
               } else if (this.page === 'device-preview' && this.deviceChoice) {
                 DevicePreviewPanel({ deviceName: this.deviceChoice.name, hostLabel: this.deviceChoice.hostLabel,
-                  platform: this.deviceChoice.platform, prepareConnection: () => this.rebindPreviewConnection(), isCurrent: (): boolean => this.previewCurrent(),
+                  platform: this.deviceChoice.platform, deviceId: this.deviceChoice.id, openedAs: this.deviceOpenedAs,
+                  prepareConnection: () => this.rebindPreviewConnection(), isCurrent: (): boolean => this.previewCurrent(),
                   getAccess: async (): Promise<DeviceStreamAccess> => {
                     if (!this.previewCurrent() || !this.deviceChoice) throw new Error('设备环境已变化');
                     return this.previewConnection!.deviceStreamAccess(this.deviceHubPath, this.deviceChoice.hostId, this.deviceChoice.id);
@@ -13925,6 +14008,7 @@ struct Index {
                     await client.rpcRequest('preview.close', { threadId: this.previewThreadId, tabId } as PreviewRefPayload, 15000, false);
                   }, prepareConnection: () => this.rebindPreviewConnection(), isCurrent: (): boolean => this.previewCurrent(),
                   onTab: (tabId: string) => { this.previewTabs.set(this.previewKey, tabId); },
+                  onAttachCapture: (capture: PreviewCaptureAttachment) => { void this.attachPreviewCapture(capture); },
                   onBack: () => this.page = 'chat' })
               } else if (this.page === 'terminal') {
                 TerminalPanel({ threadId: this.terminalThreadId,
