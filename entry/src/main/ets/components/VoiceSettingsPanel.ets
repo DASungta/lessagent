@@ -1644,16 +1644,25 @@ export struct VoiceSettingsPanel {
     return visible.length > 0 ? visible[0] : undefined;
   }
 
-  private readAloudTargetEntry(): EnvironmentEntry | undefined {
+  private findEntryForEnvironmentId(environmentId: string): EnvironmentEntry | undefined {
     const visible = this.visibleEnvironments();
+    let offlineMatch: EnvironmentEntry | undefined = undefined;
+    for (let i = 0; i < visible.length; i++) {
+      if (visible[i].environmentId !== environmentId) continue;
+      if (this.clientForEntry(visible[i]) !== undefined) {
+        return visible[i];
+      }
+      if (offlineMatch === undefined) {
+        offlineMatch = visible[i];
+      }
+    }
+    return offlineMatch;
+  }
+
+  private readAloudTargetEntry(): EnvironmentEntry | undefined {
     const preferredEnvId = this.readAloudSettings.environmentId;
     if (preferredEnvId) {
-      for (let i = 0; i < visible.length; i++) {
-        if (visible[i].environmentId === preferredEnvId) {
-          return visible[i];
-        }
-      }
-      return undefined;
+      return this.findEntryForEnvironmentId(preferredEnvId);
     }
     return this.defaultReadAloudEnvironment();
   }
@@ -1661,12 +1670,10 @@ export struct VoiceSettingsPanel {
   private readAloudEnvironmentLabel(): string {
     const preferredEnvId = this.readAloudSettings.environmentId;
     if (preferredEnvId) {
-      const visible = this.visibleEnvironments();
-      for (let i = 0; i < visible.length; i++) {
-        if (visible[i].environmentId === preferredEnvId) {
-          const online = this.clientForEntry(visible[i]) !== undefined;
-          return online ? visible[i].label : (visible[i].label + '（未连接）');
-        }
+      const matched = this.findEntryForEnvironmentId(preferredEnvId);
+      if (matched) {
+        const online = this.clientForEntry(matched) !== undefined;
+        return online ? matched.label : (matched.label + '（未连接）');
       }
       return '原绑定环境（已移除）';
     }
@@ -1787,6 +1794,9 @@ export struct VoiceSettingsPanel {
   private selectReadAloudProvider(provider: ReadAloudProvider): void {
     const current = readAloudController.getSettings();
     const providerChanged = provider !== current.provider;
+    if (providerChanged) {
+      readAloudController.stop();
+    }
     const boundEnvId = isSpeechSynthesisProvider(provider)
       ? (current.environmentId !== null
         ? current.environmentId
@@ -1818,6 +1828,7 @@ export struct VoiceSettingsPanel {
   private selectReadAloudEnvironment(environmentId: string): void {
     const current = readAloudController.getSettings();
     if (current.environmentId === environmentId) return;
+    readAloudController.stop();
     const next: ReadAloudSettings = {
       provider: current.provider,
       environmentId,

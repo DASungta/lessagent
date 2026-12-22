@@ -1845,6 +1845,187 @@ test('R3 High 1 (B1): bound ReadAloud environment never silently drifts to anoth
   controller.dispose();
 });
 
+test('R4 High 1: explicit selectReadAloudEnvironment stops in-flight catalog load and multi-span playback on old host with 0 further /stream sends', async () => {
+  const panelSrc = await readFile(new URL('../entry/src/main/ets/components/VoiceSettingsPanel.ets', import.meta.url), 'utf8');
+  const start = panelSrc.indexOf('  private defaultReadAloudEnvironment(');
+  const end = panelSrc.indexOf('  @Builder\n  GrantedEnvironmentSection');
+  const methodsSlice = panelSrc.slice(start, end);
+
+  const av = createFakeAvPlayerAdapter();
+  const fs = createFakeFileStore();
+  const controller = new RC.ReadAloudController({
+    avPlayer: av.adapter,
+    fileStore: fs.adapter,
+    cacheDir: '/data/cache',
+    timingsPollDelayMs: 5
+  });
+
+  const PanelKlass = new Function(
+    'readAloudController',
+    'asSpeechSynthesisProvider',
+    'isSpeechSynthesisProvider',
+    'resolveSynthesisModel',
+    'resolveSynthesisVoice',
+    'VoiceAbortController',
+    'VoiceCancelledError',
+    compile('return class { ' + methodsSlice + ' }')
+  )(
+    controller,
+    RA.asSpeechSynthesisProvider,
+    RA.isSpeechSynthesisProvider,
+    RA.resolveSynthesisModel,
+    RA.resolveSynthesisVoice,
+    VP.VoiceAbortController,
+    VP.VoiceCancelledError
+  );
+
+  let resolveCatalogA;
+  const catalogPayloadA = {
+    defaultModel: 'a/tts-model',
+    apiKeyProvider: 'openrouter',
+    supportsModelSelection: true,
+    supportsVoiceSelection: true,
+    speedAppliedByProvider: false,
+    models: [{ id: 'a/tts-model', name: 'A TTS', voices: ['v1'] }]
+  };
+  let deferCatalogA = true;
+
+  const envAOffline = { localId: 'loc-a-direct', environmentId: 'env-a', label: 'Host A Direct', enabled: true };
+  const envAOnline = { localId: 'loc-a-cloud', environmentId: 'env-a', label: 'Host A Cloud', enabled: true };
+  const envB = { localId: 'loc-b', environmentId: 'env-b', label: 'Host B', enabled: true };
+
+  const connA = createFakeHttpClient({
+    base: 'https://host-a.example.com',
+    environmentId: 'env-a',
+    handler: async (path) => {
+      if (path === '/api/voice/synthesis/openrouter/models') {
+        if (deferCatalogA) {
+          return await new Promise((resolve) => { resolveCatalogA = () => resolve(catalogPayloadA); });
+        }
+        return catalogPayloadA;
+      }
+      if (path === '/api/voice/synthesis/openrouter/stream') return { token: 'tok-a-' + String(connA.calls.length) };
+      if (path === '/api/voice/synthesis/timings') return { words: [], done: true, durationSeconds: 1 };
+      throw new Error('unexpected A ' + path);
+    }
+  });
+  const connB = createFakeHttpClient({
+    base: 'https://host-b.example.com',
+    environmentId: 'env-b',
+    handler: async (path) => {
+      if (path === '/api/voice/synthesis/openrouter/models') {
+        return {
+          defaultModel: 'b/tts-model',
+          apiKeyProvider: 'openrouter',
+          supportsModelSelection: true,
+          supportsVoiceSelection: true,
+          speedAppliedByProvider: false,
+          models: [{ id: 'b/tts-model', name: 'B TTS', voices: ['v2'] }]
+        };
+      }
+      if (path === '/api/voice/synthesis/openrouter/stream') return { token: 'tok-b-' + String(connB.calls.length) };
+      if (path === '/api/voice/synthesis/timings') return { words: [], done: true, durationSeconds: 1 };
+      throw new Error('unexpected B ' + path);
+    }
+  });
+
+  const panel = Object.assign(new PanelKlass(), {
+    alive: true,
+    activeLocalId: 'loc-a-cloud',
+    readAloudSettings: controller.getSettings(),
+    readAloudEnvExpanded: false,
+    readAloudModelExpanded: false,
+    readAloudVoiceExpanded: false,
+    readAloudCatalogLoading: false,
+    readAloudCatalog: null,
+    readAloudCatalogError: '',
+    readAloudCatalogRev: 0,
+    readAloudCatalogAbort: undefined,
+    readAloudCatalogKey: '',
+    // envAOffline precedes envAOnline for the same environmentId='env-a'
+    visibleEnvironments: () => [envAOffline, envAOnline, envB],
+    entryByLocalId: (id) => [envAOffline, envAOnline, envB].find((e) => e.localId === id),
+    grantedEntry: () => undefined,
+    clientForEntry: (entry) => {
+      if (!entry) return undefined;
+      if (entry.localId === 'loc-a-direct') return undefined; // offline route
+      if (entry.localId === 'loc-a-cloud') return connA.client;
+      if (entry.localId === 'loc-b') return connB.client;
+      return undefined;
+    }
+  });
+
+  // Bonus: dual-route same environmentId prefers online route in settings label & target resolution
+  controller.setSettings({
+    provider: 'openrouter',
+    environmentId: 'env-a',
+    model: '',
+    voice: '',
+    speed: 1,
+    language: 'auto',
+    skipCodeBlocks: true,
+    backgroundPlayback: true
+  });
+  panel.readAloudSettings = controller.getSettings();
+  assert.equal(panel.readAloudTargetEntry().localId, 'loc-a-cloud');
+  assert.equal(panel.readAloudEnvironmentLabel(), 'Host A Cloud');
+
+  // Scenario 1: Host A is loading catalog -> switch to Host B WITHOUT calling controller.stop() manually
+  const pendingSpeakA = controller.speak('msg-loading-a', 'Secret text on A.', { client: connA.client });
+  await settle();
+  assert.equal(controller.getSnapshot().phase, 'loading');
+  assert.ok(resolveCatalogA, 'Host A catalog request is in flight');
+
+  panel.selectReadAloudEnvironment('env-b');
+  assert.equal(controller.getSnapshot().phase, 'idle', 'switching environment stops active loading immediately');
+  resolveCatalogA();
+  await pendingSpeakA;
+  await settle();
+  assert.equal(
+    connA.calls.filter((c) => c.path.endsWith('/stream')).length,
+    0,
+    'late catalog return on Host A MUST send 0 /stream requests after switching to Host B'
+  );
+
+  // Scenario 2: Multi-span (>32,000 chars) playback on Host A -> switch to Host B during span 0 -> span 1 MUST NOT be sent to A
+  deferCatalogA = false;
+  panel.selectReadAloudEnvironment('env-a');
+  await settle();
+  await settle();
+  const longText = ('Hello world sentence. '.repeat(1600)) + '\n' + ('Second segment body. '.repeat(200));
+  assert.ok(longText.length > RA.SPEECH_SYNTHESIS_MAX_TEXT);
+  await controller.speak('msg-multispan-a', longText, { client: connA.client });
+  await sleep(25);
+  assert.equal(controller.getSnapshot().phase, 'playing');
+  assert.equal(controller.getSnapshot().sentenceCount >= 2, true);
+  const aStreamBeforeSwitch = connA.calls.filter((c) => c.path.endsWith('/stream')).length;
+  assert.equal(aStreamBeforeSwitch, 1);
+
+  const playerSpan0 = av.instances[av.instances.length - 1];
+  // User explicitly switches Read Aloud environment to Host B (NO manual controller.stop())
+  panel.selectReadAloudEnvironment('env-b');
+  assert.equal(controller.getSnapshot().phase, 'idle');
+  assert.equal(playerSpan0.released, 1);
+
+  // Even if span 0 emits a late completed event, Host A MUST receive 0 additional /stream requests
+  playerSpan0.callbacks.onStateChange('completed');
+  await sleep(25);
+  assert.equal(
+    connA.calls.filter((c) => c.path.endsWith('/stream')).length,
+    aStreamBeforeSwitch,
+    'Host A MUST receive 0 second-span /stream requests after switching to Host B'
+  );
+
+  // Subsequent speak runs cleanly on Host B
+  await controller.speak('msg-on-b', 'Now reading on Host B.', { client: connB.client });
+  await sleep(25);
+  assert.equal(controller.getSnapshot().phase, 'playing');
+  assert.equal(connB.calls.filter((c) => c.path.endsWith('/stream')).length, 1);
+  assert.equal(connA.calls.filter((c) => c.path.endsWith('/stream')).length, aStreamBeforeSwitch);
+
+  controller.dispose();
+});
+
 test('D2 regression: delayed AVPlayer release never closes or unlinks temp file owned by newer playback', async () => {
   let resolveFirstRelease;
   const instances = [];

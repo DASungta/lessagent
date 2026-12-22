@@ -775,7 +775,13 @@ export class ReadAloudController {
   }
 
   setSettings(settings: ReadAloudSettings): void {
-    this.settings = cloneSettings(settings);
+    const prev = this.settings;
+    const next = cloneSettings(settings);
+    const targetChanged = next.provider !== prev.provider || next.environmentId !== prev.environmentId;
+    if (targetChanged && (this.state.phase === 'loading' || this.state.phase === 'playing' || this.state.phase === 'paused')) {
+      this.stop();
+    }
+    this.settings = next;
     this.activeSystemSettings.backgroundPlayback = this.settings.backgroundPlayback;
     this.tier2Settings.backgroundPlayback = this.settings.backgroundPlayback;
     if (this.state.phase === 'idle') {
