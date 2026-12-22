@@ -1295,12 +1295,209 @@ test('B-01 #5: Workspace.searchDetailed preserves jump targets and Index.locateH
       return { items: [], nextCursor: '', hasMoreHistory: false };
     };
     try {
-      await realHistoryClient.loadOlderHistory('entry-page-6');
+      const ok = await realHistoryClient.loadOlderHistory('entry-page-6');
+      assert.equal(ok, true);
       assert.equal(httpPaths.length, 1);
       assert.ok(httpPaths[0].includes('cursor=cur-abc'));
       assert.ok(httpPaths[0].includes('throughEntryId=entry-page-6'));
     } finally {
       realHistoryClient.disconnect('test-done', false, true);
+    }
+
+    // R4-1: Out-of-order concurrent history loads from same cursor C-0 — late Query A MUST NOT overwrite Query B cursor/hasMoreHistory/messages or fire onUpdate
+    const raceClient = new T3Client();
+    raceClient.ready = true;
+    raceClient.thread = new Wire.ThreadState('thr-race');
+    raceClient.thread.apply({
+      kind: 'snapshot',
+      snapshotSequence: 1,
+      projection: {
+        thread: { id: 'thr-race', projectId: 'proj-1', title: 'Race' },
+        runs: [],
+        messages: [],
+        turnItems: [{ id: 'item-tail', messageId: 'm-tail', type: 'user_message', text: 'Latest tail', createdAt: '2026-01-01T00:05:00.000Z' }]
+      }
+    });
+    raceClient.thread.historyCursor = 'C-0';
+    raceClient.thread.hasMoreHistory = true;
+    raceClient.activeBase = () => 'https://host.test';
+    let raceUpdates = 0;
+    raceClient.onUpdate = () => { raceUpdates += 1; };
+    const pendingHttp = new Map();
+    raceClient.httpJson = (_base, reqPath) => new Promise((resolve) => {
+      pendingHttp.set(reqPath, resolve);
+    });
+    try {
+      let queryAValid = true;
+      const loadA = raceClient.loadOlderHistory('entry-near', () => queryAValid);
+      // User switches to Query B (invalidating A) and loads far history from same cursor C-0
+      queryAValid = false;
+      const loadB = raceClient.loadOlderHistory('entry-far', () => true);
+      const pathA = Array.from(pendingHttp.keys()).find((p) => p.includes('throughEntryId=entry-near'));
+      const pathB = Array.from(pendingHttp.keys()).find((p) => p.includes('throughEntryId=entry-far'));
+      assert.ok(pathA && pathB);
+      pendingHttp.get(pathB)({
+        items: [{ item: { id: 'item-far', messageId: 'entry-far', type: 'assistant_message', text: 'Far target', createdAt: '2026-01-01T00:01:00.000Z' } }],
+        nextCursor: '',
+        hasMoreHistory: false
+      });
+      assert.equal(await loadB, true);
+      assert.equal(raceClient.thread.historyCursor, '');
+      assert.equal(raceClient.thread.hasMoreHistory, false);
+      assert.deepEqual(raceClient.thread.messages.map((m) => m.id), ['entry-far', 'm-tail']);
+      const updatesAfterB = raceUpdates;
+
+      // Late response A arrives after B committed -> MUST be ignored completely!
+      pendingHttp.get(pathA)({
+        items: [{ item: { id: 'item-near', messageId: 'entry-near', type: 'assistant_message', text: 'Near stale', createdAt: '2026-01-01T00:03:00.000Z' } }],
+        nextCursor: 'C-near',
+        hasMoreHistory: true
+      });
+      assert.equal(await loadA, false);
+      assert.equal(raceUpdates, updatesAfterB);
+      assert.equal(raceClient.thread.historyCursor, '');
+      assert.equal(raceClient.thread.hasMoreHistory, false);
+      assert.deepEqual(raceClient.thread.messages.map((m) => m.id), ['entry-far', 'm-tail']);
+    } finally {
+      raceClient.disconnect('test-done', false, true);
+    }
+
+    // R4-2: Query A history HTTP in flight -> switch to local hit Query B -> late HTTP A MUST NOT commit or trigger prepend scrollToIndex
+    const scrollClient = new T3Client();
+    scrollClient.ready = true;
+    scrollClient.thread = new Wire.ThreadState('thr-scroll');
+    scrollClient.thread.apply({
+      kind: 'snapshot',
+      snapshotSequence: 2,
+      projection: {
+        thread: { id: 'thr-scroll', projectId: 'proj-1', title: 'Scroll' },
+        runs: [],
+        messages: [],
+        turnItems: [
+          { id: 'item-0', messageId: 'm0', type: 'user_message', text: 'alpha', createdAt: '2026-01-01T00:01:00.000Z' },
+          { id: 'item-1', messageId: 'm1', type: 'assistant_message', text: 'beta', createdAt: '2026-01-01T00:02:00.000Z' },
+          { id: 'item-2', messageId: 'm2', type: 'user_message', text: 'gamma', createdAt: '2026-01-01T00:03:00.000Z' },
+          { id: 'item-3', messageId: 'm3', type: 'assistant_message', text: 'local hit B', createdAt: '2026-01-01T00:04:00.000Z' },
+          { id: 'item-4', messageId: 'm4', type: 'user_message', text: 'omega', createdAt: '2026-01-01T00:05:00.000Z' }
+        ]
+      }
+    });
+    scrollClient.thread.historyCursor = 'C-scroll';
+    scrollClient.thread.hasMoreHistory = true;
+    scrollClient.activeBase = () => 'https://host.test';
+    scrollClient.rpc = {
+      request(method) {
+        if (method === 'orchestration.searchThread') {
+          return Promise.resolve({
+            snapshotSequence: 2,
+            totalMatches: 1,
+            activeIndex: 0,
+            match: { entryId: 'm-older-0', runId: null, occurrence: 0 }
+          });
+        }
+        return Promise.resolve({});
+      },
+      cancelStream() {},
+      fail() {}
+    };
+    let resolveHistoryA;
+    scrollClient.httpJson = () => new Promise((resolve) => { resolveHistoryA = resolve; });
+
+    const scrollEvents = [];
+    const ScrollHarness = await loadIndexMethodHarness(
+      [
+        '  private resetChatSearch(',
+        '  private updateChatSearch(',
+        '  private recomputeChatSearchMatches(',
+        '  private applyChatSearchMatch(',
+        '  private scrollToResolvedSearchEntry(',
+        '  private async pageOlderHistoryForSearchEntry(',
+        '  private applyPendingSearchJumpIfReady(',
+        '  private async locateHistoricalSearchMatch('
+      ],
+      {
+        client: scrollClient,
+        optionalRecord: Wire.optionalRecord,
+        findChatSearchMatches: Keyboard.findChatSearchMatches,
+        chatMessageListIndex: Keyboard.chatMessageListIndex,
+        ScrollAlign: { START: 0, CENTER: 1, END: 2, AUTO: 3 }
+      }
+    );
+    const sIdx = new ScrollHarness();
+    sIdx.alive = true;
+    sIdx.draftMode = false;
+    sIdx.selectedLocalId = 'loc-1';
+    sIdx.threadId = 'thr-scroll';
+    sIdx.messages = scrollClient.thread.messages.slice();
+    sIdx.hasMoreHistory = true;
+    sIdx.chatSearchOpen = true;
+    sIdx.chatSearchQuery = '';
+    sIdx.chatSearchMatches = [];
+    sIdx.chatSearchMatchCount = 0;
+    sIdx.chatSearchIndex = -1;
+    sIdx.chatSearchActiveMessageId = '';
+    sIdx.chatSearchMatchMap = {};
+    sIdx.pendingScrollBottomKey = '';
+    sIdx.searchJumpSeq = 0;
+    sIdx.pendingSearchJumpEntry = undefined;
+    sIdx.optionalRegistry = () => ({ clients: new Map([['loc-1', scrollClient]]) });
+    sIdx.scroller = {
+      scrollToIndex: (index, smooth, align) => scrollEvents.push({ index, smooth, align })
+    };
+    let scrollOnUpdateCalls = 0;
+    scrollClient.onUpdate = () => {
+      scrollOnUpdateCalls += 1;
+      const prevLen = sIdx.messages.length;
+      sIdx.messages = scrollClient.thread.messages.slice();
+      sIdx.hasMoreHistory = scrollClient.thread.hasMoreHistory;
+      const prepended = sIdx.messages.length - prevLen;
+      if (prepended > 0) {
+        sIdx.scroller.scrollToIndex(4 + prepended, false, 0);
+      }
+    };
+    try {
+      // Start Query A (searchThread resolves immediately, then real loadOlderHistory HTTP pauses)
+      sIdx.updateChatSearch('deep-query-A');
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(typeof resolveHistoryA === 'function');
+
+      // Switch to local hit Query B -> scrolls to m3 (index 4 because hasMoreHistory header shifts by +1)
+      sIdx.updateChatSearch('local hit B');
+      assert.equal(sIdx.chatSearchActiveMessageId, 'm3');
+      assert.deepEqual(scrollEvents, [{ index: 4, smooth: true, align: 1 }]);
+
+      // Stale HTTP response A arrives with 22 older items -> MUST NOT prepend, fire onUpdate, or scroll!
+      const olderItems = Array.from({ length: 22 }, (_, i) => ({
+        item: {
+          id: 'item-older-' + String(i),
+          messageId: 'm-older-' + String(i),
+          type: 'assistant_message',
+          text: i === 0 ? 'deep-query-A hit' : 'filler ' + String(i),
+          createdAt: '2026-01-01T00:00:' + String(i).padStart(2, '0') + '.000Z'
+        }
+      }));
+      resolveHistoryA({ items: olderItems, nextCursor: 'C-older', hasMoreHistory: true });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(scrollOnUpdateCalls, 0);
+      assert.equal(scrollClient.thread.messages.length, 5);
+      assert.equal(scrollClient.thread.historyCursor, 'C-scroll');
+      assert.equal(sIdx.chatSearchActiveMessageId, 'm3');
+      assert.deepEqual(scrollEvents, [{ index: 4, smooth: true, align: 1 }]);
+
+      // R4-3: Normal manual loadOlderHistory() (without shouldCommit) still commits cleanly
+      scrollClient.httpJson = async () => ({
+        items: [{ item: { id: 'item-manual', messageId: 'm-manual', type: 'user_message', text: 'Manual older', createdAt: '2026-01-01T00:00:01.000Z' } }],
+        nextCursor: 'C-manual-next',
+        hasMoreHistory: false
+      });
+      const manualOk = await scrollClient.loadOlderHistory();
+      assert.equal(manualOk, true);
+      assert.equal(scrollOnUpdateCalls, 1);
+      assert.equal(scrollClient.thread.messages[0].id, 'm-manual');
+      assert.equal(scrollClient.thread.historyCursor, 'C-manual-next');
+      assert.equal(scrollClient.thread.hasMoreHistory, false);
+    } finally {
+      scrollClient.disconnect('test-done', false, true);
     }
   } finally {
     liveClient.disconnect('test-done', false, true);

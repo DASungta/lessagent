@@ -625,6 +625,7 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
   private worktreeSetupAttemptId: string = '';
   private worktreeSetupReleased: boolean = false;
   private worktreeSetupRetiredAttempts: Set<string> = new Set();
+  private historyCommitSeq: number = 0;
   private shellRetryTimer: number = 0;
   private shellRetryDelay: number = 250;
   private threadRetryTimer: number = 0;
@@ -3907,6 +3908,7 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
     this.worktreeSetupAttemptId = '';
     this.worktreeSetupReleased = false;
     this.worktreeSetupRetiredAttempts.clear();
+    this.historyCommitSeq += 1;
     if (clearShell) {
       this.shell.clear();
       this.cachedCapabilities = {};
@@ -4192,6 +4194,7 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
       this.clearWorktreeSetup();
     }
     this.recoveredMessageId = '';
+    this.historyCommitSeq += 1;
     await this.selectRecovery(normalizedId);
     if (rpc !== this.rpc || generation !== this.generation) return;
     const hasPendingRecovery = !!this.recovery?.pendingId && this.recovery.threadId === normalizedId;
@@ -6017,19 +6020,38 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
     const payload: CommandOutputPayload = { threadId: this.thread.threadId, itemId };
     return this.watchRpcStream('orchestration.subscribeCommandOutput', payload, onFrame);
   }
-  async loadOlderHistory(throughEntryId: string = ''): Promise<boolean> {
+  async loadOlderHistory(
+    throughEntryId: string = '',
+    shouldCommit?: () => boolean
+  ): Promise<boolean> {
     if (!this.ready || !this.thread || !this.thread.historyCursor || !this.thread.hasMoreHistory) return false;
+    if (shouldCommit !== undefined && !shouldCommit()) return false;
     const state = this.thread;
+    const requestedThreadId = state.threadId;
+    const requestedCursor = state.historyCursor;
+    const startGen = this.generation;
+    const startCommitSeq = this.historyCommitSeq;
     const targetEntryId = throughEntryId.trim();
-    let path = '/api/orchestration/threads/' + encodeURIComponent(state.threadId) +
-      '/history?cursor=' + encodeURIComponent(state.historyCursor);
+    let path = '/api/orchestration/threads/' + encodeURIComponent(requestedThreadId) +
+      '/history?cursor=' + encodeURIComponent(requestedCursor);
     if (targetEntryId.length > 0) {
       path += '&throughEntryId=' + encodeURIComponent(targetEntryId);
     }
     const protocolHeaders: Record<string, string> = { 'x-t3-orchestration-protocol': '2' };
     const value = record(await this.httpJson(this.activeBase(), path, http.RequestMethod.GET,
       '', this.saved?.token || '', false, !!this.cloud, 15000, protocolHeaders));
-    if (this.thread !== state) return false;
+    if (
+      !this.ready ||
+      this.generation !== startGen ||
+      this.historyCommitSeq !== startCommitSeq ||
+      this.thread !== state ||
+      state.threadId !== requestedThreadId ||
+      !state.hasMoreHistory ||
+      state.historyCursor !== requestedCursor ||
+      (shouldCommit !== undefined && !shouldCommit())
+    ) {
+      return false;
+    }
     const items: Record<string, Object>[] = [];
     for (const projected of objects(value.items)) {
       const row = record(projected);
@@ -6040,6 +6062,7 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
         items.push(extractedItem);
       }
     }
+    this.historyCommitSeq += 1;
     state.prependHistory(items);
     state.historyCursor = typeof value.nextCursor === 'string' ? value.nextCursor : '';
     state.hasMoreHistory = value.hasMoreHistory === true;

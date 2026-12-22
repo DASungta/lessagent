@@ -2283,7 +2283,7 @@ struct Index {
       const prevCursor = owner.thread.historyCursor;
       pages += 1;
       try {
-        const loaded = await owner.loadOlderHistory(resolvedEntryId);
+        const loaded = await owner.loadOlderHistory(resolvedEntryId, stillCurrent);
         if (!stillCurrent()) return false;
         if (owner.thread && owner.thread.threadId === threadId) {
           this.messages = owner.thread.messages.slice();
