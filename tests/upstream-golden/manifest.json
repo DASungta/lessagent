@@ -29,6 +29,8 @@
     "packages/shared/src/mediaPreview.ts",
     "packages/shared/src/orchestrationV2PendingBackgroundWork.ts",
     "packages/shared/src/projectSettings.ts",
+    "packages/shared/src/promptLinks.ts",
+    "packages/shared/src/sidebarRowLayout.ts",
     "packages/shared/src/socketFrameParts.ts",
     "packages/shared/src/speech.ts"
   ],
@@ -59,6 +61,8 @@
     "packages/shared/src/mediaPreview.ts": "1b40f4060896811f8b5ef063f9b0d7a0d02b1109c36d00c1ace604dabefcb4b5",
     "packages/shared/src/orchestrationV2PendingBackgroundWork.ts": "b818a83e04fd3d04d81ab1f29d5db9529adb0c3191d03e76269e129b031dcd8c",
     "packages/shared/src/projectSettings.ts": "36b343ffccd6c4f6bb6eccf25a71accd82756d536af67abd6b4db8e7cc09abf7",
+    "packages/shared/src/promptLinks.ts": "ed364dbf5e3dc983591014d28c01cf5bf16584c8eb710648e7c8ab2d1df8e179",
+    "packages/shared/src/sidebarRowLayout.ts": "84a607e38a9d465f22a9d5c3e1a3bc4021b49f553be91a5d064eac01999e63a2",
     "packages/shared/src/socketFrameParts.ts": "b71c9dd3fd48edef1fd312a97814f5dd5019092e464e50e7d40f8e42e9fc3368",
     "packages/shared/src/speech.ts": "41ce96e7727e1d11ab01343e4386fbd3ab3a3c3ffd23993fd886a1a0074c40d2"
   },
@@ -157,7 +161,26 @@
         "packages/shared/src/mediaPreview.ts",
         "packages/shared/src/speech.ts"
       ]
+    },
+    {
+      "id": "phase5",
+      "file": "phase5-vectors.json",
+      "description": "Phase 5 golden vectors for sidebarRowLayoutProblem, scheduledTask threadMode/sendMode/dedupe templates, sanitizeLinkedPrompt, orchestrationV2SubagentDisplayStatus, and sameThreadGroup",
+      "sha256": "4f9823c35b8041ea76dbfbe9f98112793c75ccfd98ab220ca72dddb8513ba759",
+      "vectorCount": 71,
+      "countsBySection": {
+        "sidebarRowLayout": 16,
+        "scheduledTaskModes": 26,
+        "promptLinks": 11,
+        "subagentAndGroups": 18
+      },
+      "upstreamSources": [
+        "packages/contracts/src/orchestrationV2.ts",
+        "packages/contracts/src/scheduledTask.ts",
+        "packages/shared/src/promptLinks.ts",
+        "packages/shared/src/sidebarRowLayout.ts"
+      ]
     }
   ],
-  "totalVectorCount": 345
+  "totalVectorCount": 416
 }

@@ -1,4 +1,7 @@
 // 首页会话行（对齐原版 Thread List V2）的纯展示逻辑。
+// Uses `import type` only so ArkTS strict mode (API 20) and Node strip-types share one source.
+
+import type { SidebarRowItemId, SidebarRowLayout, ThreadGroup } from './ThreadGroups';
 
 /** 状态色调：run 主色、done 完成绿、wait 警告色、danger 危险色、neutral 次要色。 */
 export type ThreadTone = 'run' | 'done' | 'wait' | 'danger' | 'neutral';
@@ -142,4 +145,181 @@ export function threadSubline(status: string, lastError: string, environmentLabe
   const error = lastError.replace(/\s+/g, ' ').trim();
   if ((status === '失败' || status === '用量受限') && error) return { text: error, error: true };
   return { text: environmentLabel, error: false };
+}
+
+export interface ThreadRowMetadata {
+  label?: string;
+  projectLabel?: string;
+  environmentLabel?: string;
+  branch?: string;
+  status?: string;
+  timeLabel?: string;
+  lastError?: string;
+  providerInstanceId?: string;
+  model?: string;
+  terminalsCount?: number;
+  subagentsCount?: number;
+  hasPullRequest?: boolean;
+  issuesCount?: number;
+  pinned?: boolean;
+  group?: ThreadGroup | null;
+}
+
+export interface ThreadRowRenderOptions {
+  top: SidebarRowItemId[];
+  middle: SidebarRowItemId[];
+  bottom: SidebarRowItemId[];
+  hidden: SidebarRowItemId[];
+  titleWrap: boolean;
+  titleMaxLines: number;
+  compactEnvironment: boolean;
+  compactBranch: boolean;
+  keepMiddle: boolean;
+  keepBottom: boolean;
+  showTopLine: boolean;
+  showMiddleLine: boolean;
+  showBottomLine: boolean;
+  showProjectIcon: boolean;
+  showProjectName: boolean;
+  showEnvironment: boolean;
+  showBranch: boolean;
+  showAgents: boolean;
+  showTime: boolean;
+  showTerminals: boolean;
+  showSubagents: boolean;
+  showPullRequest: boolean;
+  showIssues: boolean;
+  group: ThreadGroup | null;
+}
+
+const VALID_ROW_ITEM_IDS: string[] = [
+  'title',
+  'projectIcon',
+  'projectName',
+  'environment',
+  'branch',
+  'terminals',
+  'pullRequest',
+  'issues',
+  'agents',
+  'subagents',
+  'time',
+  'spacer'
+];
+
+const STOCK_TOP_ITEMS: SidebarRowItemId[] = ['projectIcon', 'projectName', 'spacer', 'time'];
+const STOCK_MIDDLE_ITEMS: SidebarRowItemId[] = ['title'];
+const STOCK_BOTTOM_ITEMS: SidebarRowItemId[] = [
+  'environment', 'spacer', 'terminals', 'subagents', 'pullRequest', 'issues', 'agents'
+];
+const STOCK_HIDDEN_ITEMS: SidebarRowItemId[] = ['branch'];
+
+function parseRowItemIds(tokens: string[] | undefined, fallback: SidebarRowItemId[]): SidebarRowItemId[] {
+  if (tokens === undefined) return fallback.slice();
+  const result: SidebarRowItemId[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const raw = tokens[i];
+    if (typeof raw !== 'string') continue;
+    const colon = raw.indexOf(':');
+    const id = colon >= 0 ? raw.slice(0, colon) : raw;
+    if (VALID_ROW_ITEM_IDS.includes(id)) {
+      result.push(id as SidebarRowItemId);
+    }
+  }
+  return result;
+}
+
+function hasNonSpacerItem(items: SidebarRowItemId[]): boolean {
+  for (let i = 0; i < items.length; i += 1) {
+    if (items[i] !== 'spacer') return true;
+  }
+  return false;
+}
+
+function itemHasContent(id: SidebarRowItemId, meta: ThreadRowMetadata): boolean {
+  if (id === 'spacer') return false;
+  if (id === 'title' || id === 'projectIcon') return true;
+  if (id === 'projectName') return !!(meta.projectLabel && meta.projectLabel.trim().length > 0);
+  if (id === 'environment') {
+    const status = meta.status || '';
+    const hasErr = !!(meta.lastError && meta.lastError.trim().length > 0 && (status === '失败' || status === '用量受限'));
+    return hasErr || !!(meta.environmentLabel && meta.environmentLabel.trim().length > 0);
+  }
+  if (id === 'branch') return !!(meta.branch && meta.branch.trim().length > 0);
+  if (id === 'terminals') return (meta.terminalsCount || 0) > 0;
+  if (id === 'subagents') return (meta.subagentsCount || 0) > 0;
+  if (id === 'pullRequest') return meta.hasPullRequest === true;
+  if (id === 'issues') return (meta.issuesCount || 0) > 0;
+  if (id === 'agents') return providerLogoKind(meta.providerInstanceId || '', meta.model || '') !== 'none';
+  if (id === 'time') return !!(meta.status && meta.status.trim().length > 0) || !!(meta.timeLabel && meta.timeLabel.trim().length > 0);
+  return false;
+}
+
+function lineHasVisibleContent(items: SidebarRowItemId[], meta: ThreadRowMetadata | undefined): boolean {
+  if (meta === undefined) return hasNonSpacerItem(items);
+  for (let i = 0; i < items.length; i += 1) {
+    if (itemHasContent(items[i], meta)) return true;
+  }
+  return false;
+}
+
+/**
+ * Derives thread row rendering options from an optional `SidebarRowLayout` and row metadata
+ * (including optional `group`, title wrap mode, wide/compact environment & branch, and `keep` folding).
+ */
+export function resolveThreadRowRenderOptions(
+  layout?: SidebarRowLayout | null,
+  meta?: ThreadRowMetadata
+): ThreadRowRenderOptions {
+  const hasLayout = layout !== undefined && layout !== null;
+  const top = hasLayout ? parseRowItemIds(layout.top, STOCK_TOP_ITEMS) : STOCK_TOP_ITEMS.slice();
+  const middle = hasLayout ? parseRowItemIds(layout.middle, STOCK_MIDDLE_ITEMS) : STOCK_MIDDLE_ITEMS.slice();
+  const bottom = hasLayout ? parseRowItemIds(layout.bottom, STOCK_BOTTOM_ITEMS) : STOCK_BOTTOM_ITEMS.slice();
+  const hidden = hasLayout ? parseRowItemIds(layout.hidden, STOCK_HIDDEN_ITEMS) : STOCK_HIDDEN_ITEMS.slice();
+
+  const titleWrap = hasLayout ? layout.title === 'wrap' : false;
+  const compactEnvironment = hasLayout ? layout.environment === 'compact' : false;
+  const compactBranch = hasLayout ? layout.branch === 'compact' : false;
+  const keepMiddle = hasLayout && Array.isArray(layout.keep) && layout.keep.includes('middle');
+  const keepBottom = hasLayout && Array.isArray(layout.keep) && layout.keep.includes('bottom');
+
+  return {
+    top,
+    middle,
+    bottom,
+    hidden,
+    titleWrap,
+    titleMaxLines: titleWrap ? 2 : 1,
+    compactEnvironment,
+    compactBranch,
+    keepMiddle,
+    keepBottom,
+    showTopLine: hasNonSpacerItem(top),
+    showMiddleLine: keepMiddle || lineHasVisibleContent(middle, meta),
+    showBottomLine: keepBottom || lineHasVisibleContent(bottom, meta),
+    showProjectIcon: !hidden.includes('projectIcon'),
+    showProjectName: !hidden.includes('projectName'),
+    showEnvironment: !hidden.includes('environment'),
+    showBranch: !hidden.includes('branch'),
+    showAgents: !hidden.includes('agents'),
+    showTime: !hidden.includes('time'),
+    showTerminals: !hidden.includes('terminals'),
+    showSubagents: !hidden.includes('subagents'),
+    showPullRequest: !hidden.includes('pullRequest'),
+    showIssues: !hidden.includes('issues'),
+    group: meta !== undefined && meta.group !== undefined ? meta.group : null
+  };
+}
+
+/** Compact deterministic layout signature for ThreadList ForEach key invalidation. */
+export function threadRowLayoutSignature(layout?: SidebarRowLayout | null): string {
+  if (layout === undefined || layout === null) return '';
+  return layout.top.join(',') + '|' +
+    layout.middle.join(',') + '|' +
+    layout.bottom.join(',') + '|' +
+    layout.hidden.join(',') + '|' +
+    layout.keep.join(',') + '|' +
+    layout.title + '|' +
+    layout.environment + '|' +
+    layout.branch;
 }

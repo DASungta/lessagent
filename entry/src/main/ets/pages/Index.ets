@@ -31,6 +31,15 @@ import { DevicePreviewChoice, DeviceStreamAccess, parseDeviceSession, safeDevice
 import { ComposerVoiceBanner, ComposerVoiceBar } from '../components/ComposerVoiceBar';
 import { FloatingVoicePill } from '../components/FloatingVoicePill';
 import { ReadAloudBar } from '../components/ReadAloudBar';
+import { PromptSuggestionBar } from '../components/PromptSuggestionBar';
+import {
+  buildThreadGroupSetCommand,
+  parseSidebarRowLayout,
+  parseThreadGroup,
+  sameThreadGroup,
+  SidebarRowLayout,
+  ThreadGroup
+} from '../protocol/ThreadGroups';
 import { ReadAloudSettings } from '../protocol/ReadAloud';
 import { readAloudController, ReadAloudSpeakOptions } from '../services/ReadAloudController';
 import {
@@ -164,7 +173,9 @@ import {
   isIssueUnavailableError,
   issueSafeWebUrl,
   issueSessionIdentityKey,
-  issueSessionPrincipalKey
+  issueSessionPrincipalKey,
+  IssueSummaryEntry,
+  IssueSummaryRef
 } from '../protocol/Issues';
 import { WorkflowsPanel, WorkflowEnvironmentSnapshotEntry } from '../components/WorkflowsPanel';
 import { WorkflowRunPanel } from '../components/WorkflowRunPanel';
@@ -3378,6 +3389,192 @@ struct Index {
     await this.workspace().snooze(thread, value);
     this.showUndo(this.workspace().undoPlan('snooze', thread));
     this.panelOpen = false; this.snoozeThread = undefined; this.rebuildWorkspace();
+  }
+
+  private promptSuggestionsEnabled(): boolean {
+    const settings = optionalRecord(client.config.settings);
+    return settings === undefined || settings.promptSuggestionsEnabled !== false;
+  }
+
+  private threadGroupsEnabled(): boolean {
+    if (!client.supports('threadGroups')) return false;
+    const settings = optionalRecord(client.config.settings);
+    return settings !== undefined && settings.threadGroupsEnabled === true;
+  }
+
+  private currentSidebarRowLayout(): SidebarRowLayout | undefined {
+    const settings = optionalRecord(client.config.settings);
+    if (!settings || settings.sidebarRowLayout === undefined || settings.sidebarRowLayout === null) {
+      return undefined;
+    }
+    return parseSidebarRowLayout(settings.sidebarRowLayout);
+  }
+
+  private activeThreadGroupsMap(): Record<string, ThreadGroup> {
+    const out: Record<string, ThreadGroup> = {};
+    const reg = this.optionalRegistry();
+    if (!reg) return out;
+    const allLists: ScopedThread[][] = [
+      this.shelves.pinned,
+      this.shelves.working,
+      this.shelves.needsYou,
+      this.shelves.ready,
+      this.shelves.snoozed,
+      this.shelves.settled
+    ];
+    for (let i = 0; i < allLists.length; i++) {
+      const list = allLists[i];
+      for (let j = 0; j < list.length; j++) {
+        const item = list[j];
+        const owner = reg.clients.get(item.localId);
+        if (!owner) continue;
+        const raw = owner.shell.rawThread(item.id);
+        if (!raw || raw.group === undefined || raw.group === null) continue;
+        const parsed = parseThreadGroup(raw.group);
+        if (parsed !== null) {
+          out[item.localId + ':' + item.id] = parsed;
+        }
+      }
+    }
+    return out;
+  }
+
+  private currentRawSubagents(): Record<string, Object>[] {
+    const details = client.thread ? optionalRecord(client.thread.details) : undefined;
+    if (!details || details.subagents === undefined || details.subagents === null) return [];
+    const list = objects(details.subagents);
+    const out: Record<string, Object>[] = [];
+    for (let i = 0; i < list.length; i++) {
+      const row = optionalRecord(list[i]);
+      if (row) out.push(row);
+    }
+    return out;
+  }
+
+  private applyPromptSuggestion(suggestionText: string): void {
+    const trimmed = suggestionText.trim();
+    if (!trimmed) return;
+    if (this.prompt.trim().length === 0) {
+      this.prompt = trimmed;
+    } else {
+      const separator = /\s$/.test(this.prompt) ? '' : ' ';
+      this.prompt = this.prompt + separator + trimmed;
+    }
+    this.scheduleDraftSave();
+    this.syncComposerExpanded();
+  }
+
+  private async fetchIssuesPanelSummaries(
+    pinnedLocalId: string,
+    refs: IssueSummaryRef[]
+  ): Promise<IssueSummaryEntry[]> {
+    if (!Array.isArray(refs) || refs.length === 0) return [];
+    const reg = this.optionalRegistry();
+    if (!reg) return [];
+    if (pinnedLocalId) {
+      const owner = reg.clients.get(pinnedLocalId);
+      if (!owner || !owner.ready) return [];
+      return owner.fetchIssueSummaries(refs);
+    }
+    const byLocalId = new Map<string, IssueSummaryRef[]>();
+    for (let i = 0; i < refs.length; i++) {
+      const ref = refs[i];
+      const matches = this.scopedProjects.filter((p: ScopedProject): boolean => p.id === ref.projectId);
+      let ownerLocalId = '';
+      if (matches.length === 1) {
+        ownerLocalId = matches[0].localId;
+      } else if (matches.length > 1) {
+        const selectedMatch = matches.find((p: ScopedProject): boolean => p.localId === this.selectedLocalId);
+        if (selectedMatch) ownerLocalId = selectedMatch.localId;
+      }
+      if (!ownerLocalId) continue;
+      const bucket = byLocalId.get(ownerLocalId);
+      if (bucket) bucket.push(ref);
+      else byLocalId.set(ownerLocalId, [ref]);
+    }
+    const merged: IssueSummaryEntry[] = [];
+    const localIds = Array.from(byLocalId.keys());
+    for (let i = 0; i < localIds.length; i++) {
+      const localId = localIds[i];
+      const owner = reg.clients.get(localId);
+      const bucket = byLocalId.get(localId);
+      if (!owner || !owner.ready || !bucket || bucket.length === 0) continue;
+      try {
+        const rows = await owner.fetchIssueSummaries(bucket);
+        for (let j = 0; j < rows.length; j++) merged.push(rows[j]);
+      } catch (_) {}
+    }
+    return merged;
+  }
+
+  private async batchTriageThreads(
+    threads: ScopedThread[],
+    action: 'settle' | 'archive' | 'snooze' | 'group'
+  ): Promise<void> {
+    if (this.busy || !Array.isArray(threads) || threads.length === 0) return;
+    this.busy = true;
+    let succeeded = 0;
+    let failed = 0;
+    try {
+      if (action === 'group') {
+        const reg = this.optionalRegistry();
+        if (!reg) return;
+        const currentGroups = this.activeThreadGroupsMap();
+        let allInSameGroup = true;
+        let sharedGroup: ThreadGroup | null = null;
+        let existingGroupToJoin: ThreadGroup | null = null;
+        for (let i = 0; i < threads.length; i++) {
+          const g = currentGroups[threads[i].localId + ':' + threads[i].id] || null;
+          if (g !== null && existingGroupToJoin === null) existingGroupToJoin = g;
+          if (i === 0) sharedGroup = g;
+          else if (!sameThreadGroup(sharedGroup, g)) allInSameGroup = false;
+        }
+        const targetGroup: ThreadGroup | null = (allInSameGroup && sharedGroup !== null)
+          ? null
+          : (existingGroupToJoin !== null
+            ? existingGroupToJoin
+            : { id: 'grp-' + String(Date.now()), name: '分组' });
+        for (let i = 0; i < threads.length; i++) {
+          const item = threads[i];
+          const owner = reg.clients.get(item.localId);
+          if (!owner || !owner.ready || !owner.supports('threadGroups')) {
+            failed += 1;
+            continue;
+          }
+          try {
+            const expectedGroup = currentGroups[item.localId + ':' + item.id] || null;
+            const cmd = buildThreadGroupSetCommand(item.id, targetGroup, expectedGroup);
+            await owner.setThreadGroup(cmd);
+            succeeded += 1;
+          } catch (_) {
+            failed += 1;
+          }
+        }
+        this.status = failed > 0
+          ? ('批量分组完成：成功 ' + String(succeeded) + '，跳过/失败 ' + String(failed))
+          : (targetGroup === null ? ('已取消 ' + String(succeeded) + ' 个会话的分组') : ('已将 ' + String(succeeded) + ' 个会话加入分组'));
+        return;
+      }
+      const snoozeUntil = new Date(Date.now() + 3600000).toISOString();
+      for (let i = 0; i < threads.length; i++) {
+        const item = threads[i];
+        try {
+          if (action === 'settle') await this.workspace().settle(item);
+          else if (action === 'archive') await this.workspace().archive(item);
+          else await this.workspace().snooze(item, snoozeUntil);
+          succeeded += 1;
+        } catch (_) {
+          failed += 1;
+        }
+      }
+      const label = action === 'settle' ? '已处理' : (action === 'archive' ? '归档' : '延后 1 小时');
+      this.status = failed > 0
+        ? ('批量' + label + '：成功 ' + String(succeeded) + '，失败 ' + String(failed))
+        : ('已批量' + label + ' ' + String(succeeded) + ' 个会话');
+    } finally {
+      this.busy = false;
+      this.rebuildWorkspace();
+    }
   }
   private async renameSelected(thread: ScopedThread, title: string): Promise<void> {
     await this.workspace().rename(thread, title);
@@ -10368,6 +10565,7 @@ struct Index {
     } else if (this.panel === 'agents') {
       ThreadAgentsPanel({
         subagents: this.turnSubagents.length ? this.turnSubagents : this.extraSubagents,
+        rawSubagents: this.currentRawSubagents(),
         busy: this.busy,
         connected: this.ready,
         onClose: () => { this.panelOpen = false; },
@@ -10563,6 +10761,13 @@ struct Index {
           this.panelOpen = false;
           this.sideThreadTarget = undefined;
           void this.openSideThread(current.kind, current.threadId, current.environmentId, current.environmentLabel, 'main');
+        },
+        onOpenForkSource: (sourceThreadId: string) => {
+          const current = this.sideThreadTarget;
+          if (!current || !sourceThreadId) return;
+          this.panelOpen = false;
+          this.sideThreadTarget = undefined;
+          void this.openRemoteOrLocalThread(sourceThreadId, current.environmentId, current.environmentLabel);
         },
         onCopy: (value: string) => { void this.copy(value); },
         onOpenLink: (url: string) => { void this.openLink(url); },
@@ -11173,6 +11378,13 @@ struct Index {
         },
         onNewTask: () => { void this.startNewTask(); },
         onSettings: () => this.openSettings(),
+        rowLayout: this.currentSidebarRowLayout(),
+        threadGroups: this.activeThreadGroupsMap(),
+        threadGroupsEnabled: this.threadGroupsEnabled(),
+        onBatchSettle: (threads: ScopedThread[]): Promise<void> => this.batchTriageThreads(threads, 'settle'),
+        onBatchArchive: (threads: ScopedThread[]): Promise<void> => this.batchTriageThreads(threads, 'archive'),
+        onBatchSnooze: (threads: ScopedThread[]): Promise<void> => this.batchTriageThreads(threads, 'snooze'),
+        onBatchGroup: (threads: ScopedThread[]): Promise<void> => this.batchTriageThreads(threads, 'group'),
         onAddProject: () => this.openAddProject('choose-project'),
         onToggleWorking: () => {
           this.workingExpanded = !this.workingExpanded;
@@ -12315,6 +12527,17 @@ struct Index {
         .backgroundColor($r('app.color.card'))
         .border({ width: { bottom: Sizes.hairline }, color: $r('app.color.border') })
         .alignItems(HorizontalAlign.Start)
+      }
+      if (!this.draftMode && this.threadId) {
+        PromptSuggestionBar({
+          threadScopeKey: this.selectedLocalId + ':' + this.threadId + ':' + this.scheduledConnectionKey,
+          threadId: this.threadId,
+          enabled: this.promptSuggestionsEnabled(),
+          ready: this.ready,
+          subscribe: (tid: string, onUpdate: (raw: Object | null) => void): (() => void) =>
+            client.subscribePromptSuggestion(tid, onUpdate),
+          onAccept: (value: string) => { this.applyPromptSuggestion(value); }
+        })
       }
       ReadAloudBar({ controller: readAloudController })
       if (this.isVoiceBannerVisibleForCurrentDraft()) {
@@ -13532,7 +13755,9 @@ struct Index {
                 },
                 onAccessDeniedOrDisabled: (localId: string, sourceClient: T3Client, clientGen: number, error: Object) => {
                   this.handleIssueAccessOrUnavailableError(localId, sourceClient, clientGen, error);
-                }
+                },
+                fetchIssueSummaries: (refs: IssueSummaryRef[]): Promise<IssueSummaryEntry[]> =>
+                  this.fetchIssuesPanelSummaries('', refs)
               })
             }
             .width('100%')
@@ -13552,6 +13777,8 @@ struct Index {
                 projects: this.scopedProjects,
                 activeLocalId: this.issuesLocalId || this.selectedLocalId,
                 connectionFor: (localId: string): T3Client | undefined => this.registry().clients.get(localId),
+                fetchIssueSummaries: (refs: IssueSummaryRef[]): Promise<IssueSummaryEntry[]> =>
+                  this.fetchIssuesPanelSummaries(this.issuesLocalId || this.selectedLocalId, refs),
                 projectId: this.issuesProjectId,
                 projectLabel: this.issuesProjectLabel,
                 embedded: false,
@@ -13893,6 +14120,8 @@ struct Index {
                 projects: this.scopedProjects,
                 activeLocalId: this.issuesLocalId || this.selectedLocalId,
                 connectionFor: (localId: string): T3Client | undefined => this.registry().clients.get(localId),
+                fetchIssueSummaries: (refs: IssueSummaryRef[]): Promise<IssueSummaryEntry[]> =>
+                  this.fetchIssuesPanelSummaries(this.issuesLocalId || this.selectedLocalId, refs),
                 projectId: this.issuesProjectId || this.projectId,
                 projectLabel: this.issuesProjectLabel || this.projects.find((project: ProjectView) => project.id === this.projectId)?.label || '',
                 embedded: false,

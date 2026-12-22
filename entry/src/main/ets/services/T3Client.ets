@@ -170,7 +170,7 @@ import { actionInput, applyVcsStatus, commentInput, emptyVcs, firstPullRequestCu
   reviewPreview, reviewPreviewInput, ReviewPreview, reviewSubmitInput, setPullRequestFilesViewedInput, switchRefInput, VcsView,
   vcsWatchInput } from '../protocol/R5';
 import { applyAuthAccessEvent, AuthAccess, CloudSessionExpiredError, ConnectApprovalPendingError } from '../protocol/Cloud';
-import { capability, MAX_ENTITY_ID_LENGTH, objectBool, objectText, offeredProvidersFrom, ProjectView, sessionAllows,
+import { buildThreadSearchInput, capability, HistoricalMessageJumpTarget, MAX_ENTITY_ID_LENGTH, objectBool, objectText, offeredProvidersFrom, ProjectView, sessionAllows,
   snoozeSettingsFrom, SnoozePresetSetting, threadComposerReadOnlyReason, threadView, ThreadView } from '../protocol/Projects';
 import {
   parseTaskFolder,
@@ -194,7 +194,9 @@ import {
 } from '../protocol/LinkedThread';
 import { PeerLinkCreateInput } from '../protocol/LinkBatch';
 import {
+  chunkIssueSummaryRefs,
   enrichVerifiedSessionAccess,
+  ISSUE_SUMMARY_BATCH_LIMIT,
   IssueCandidates,
   IssueCommentAudience,
   issueCandidatesPayload,
@@ -215,6 +217,9 @@ import {
   IssueRef,
   IssueScopeRef,
   issueSetStatePayload,
+  issueSummariesInput,
+  IssueSummaryEntry,
+  IssueSummaryRef,
   IssueTemplateList,
   issueTemplatesPayload,
   IssueTrackerBindProjectRequest,
@@ -231,6 +236,7 @@ import {
   parseIssueDetail,
   parseIssueLinkedThreadsResult,
   parseIssueListResult,
+  parseIssueSummariesResult,
   parseIssueTemplateList,
   parseIssueTrackerConnection,
   parseIssueTrackerConnectionList,
@@ -960,6 +966,41 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
   }
   async searchThreads(payload: Object): Promise<Object> {
     return this.rpcRequest('orchestration.searchThreads', payload, 8000, false);
+  }
+  async searchThreadMessages(threadId: string, query: string, target?: HistoricalMessageJumpTarget): Promise<Object> {
+    const payload = buildThreadSearchInput(threadId, query, target);
+    return this.rpcRequest('orchestration.searchThread', payload, 8000, false);
+  }
+  subscribePromptSuggestion(threadId: string, onUpdate: (value: Object | null) => void): () => void {
+    const trimmed = threadId.trim();
+    if (!this.ready || !this.rpc || !trimmed || this.canScope('orchestration:read') === false) {
+      return (): void => {};
+    }
+    const rpc = this.rpc;
+    const generation = this.generation;
+    let cancelled = false;
+    const payload: ThreadIdPayload = { threadId: trimmed };
+    const receive = (value: Object): void => {
+      if (cancelled || rpc !== this.rpc || generation !== this.generation) return;
+      onUpdate(value !== undefined ? value : null);
+    };
+    void rpc.request('orchestration.subscribePromptSuggestion', payload, receive, 600000, false)
+      .then(() => {})
+      .catch(() => {});
+    return (): void => {
+      cancelled = true;
+      try { rpc.cancelStream(receive); } catch (_) {}
+    };
+  }
+  async setThreadGroup(command: Record<string, Object>): Promise<void> {
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    if (!this.supports('threadGroups')) {
+      throw new Error('当前服务端版本不支持会话分组');
+    }
+    this.requireGrantedRpcPermission('orchestration.dispatchCommand', command, '此连接没有修改会话分组的权限');
+    await rpc.request('orchestration.dispatchCommand', command, undefined, 15000, false);
+    if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
   }
 
   private stopWorkflowSubscriptions(sendInterrupt: boolean, notifyError?: Error): void {
@@ -5417,6 +5458,26 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
     const value = await rpc.request('issues.detail', payload, undefined, 30000, false);
     if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
     return parseIssueDetail(value);
+  }
+
+  async fetchIssueSummaries(refs: IssueSummaryRef[]): Promise<IssueSummaryEntry[]> {
+    if (!Array.isArray(refs) || refs.length === 0) return [];
+    const rpc = this.requireRpc();
+    const generation = this.generation;
+    this.requireIssueScope('orchestration:read');
+    const batches = chunkIssueSummaryRefs(refs, ISSUE_SUMMARY_BATCH_LIMIT);
+    const merged: IssueSummaryEntry[] = [];
+    for (let i = 0; i < batches.length; i++) {
+      if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
+      const payload = issueSummariesInput(batches[i]);
+      const value = await rpc.request('issues.summaries', payload, undefined, 30000, false);
+      if (rpc !== this.rpc || generation !== this.generation) throw new Error('连接已变更');
+      const parsed = parseIssueSummariesResult(value);
+      for (let j = 0; j < parsed.summaries.length; j++) {
+        merged.push(parsed.summaries[j]);
+      }
+    }
+    return merged;
   }
 
   async issueComments(ref: IssueRef, cursor: string): Promise<IssueCommentsPage> {

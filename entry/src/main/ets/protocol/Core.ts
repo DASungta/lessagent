@@ -225,6 +225,9 @@ export class ShellState {
   private receivedAuthoritativeSnapshot: boolean = false;
   private changeLog: ShellThreadChange[] = [];
   private rawThreads: Map<string, Record<string, Object>> = new Map();
+  rawThread(threadId: string): Record<string, Object> | undefined {
+    return this.rawThreads.get(threadId);
+  }
   private recordThreadChange(threadId: string): void {
     this.changeSeq += 1;
     this.changeLog.push({ seq: this.changeSeq, threadId });

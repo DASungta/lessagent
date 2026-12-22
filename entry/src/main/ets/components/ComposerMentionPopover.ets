@@ -1,6 +1,7 @@
 import { FontSize, LineHeight, Radius, Space, Weight } from '../common/Theme';
-import { MentionItem } from '../protocol/Mentions';
+import { MentionItem, mentionKindBadgeLabel, parseMentionQuery } from '../protocol/Mentions';
 import { ProviderLogo } from './ui/ProviderLogo';
+import { BadgeTone, StatusBadge } from './ui/StatusBadge';
 
 @Component
 export struct ComposerMentionPopover {
@@ -11,10 +12,45 @@ export struct ComposerMentionPopover {
   onDismiss: () => void = () => {};
 
   private headerLabel(): string {
-    if (this.items.length > 0 && this.items.every((item: MentionItem) => item.kind === 'file')) {
-      return '文件';
+    const parsed = parseMentionQuery(this.query);
+    if (parsed.category === 'skill') return 'Skills';
+    if (parsed.category === 'pr') return 'Pull Request';
+    if (this.items.length > 0) {
+      if (this.items.every((item: MentionItem) => item.kind === 'skill')) return 'Skills';
+      if (this.items.every((item: MentionItem) => item.kind === 'pr')) return 'Pull Request';
+      if (this.items.every((item: MentionItem) => item.kind === 'file')) return '文件';
+      if (this.items.every((item: MentionItem) => item.kind === 'thread')) return '会话';
+      if (this.items.every((item: MentionItem) => item.kind === 'environment')) return '环境';
+      if (this.items.every((item: MentionItem) => item.kind === 'model')) return '模型';
     }
     return '提及';
+  }
+
+  private badgeToneFor(item: MentionItem): BadgeTone {
+    if (item.kind === 'skill') return 'info';
+    if (item.kind === 'pr') {
+      const state = (item.prState || '').trim().toLowerCase();
+      if (state === 'merged') return 'success';
+      if (state === 'closed') return 'danger';
+      return 'info';
+    }
+    if (item.inCurrentProject === true && item.kind === 'file') return 'success';
+    return 'neutral';
+  }
+
+  private badgeTextFor(item: MentionItem): string {
+    if (item.kind === 'skill') return 'Skill';
+    if (item.kind === 'pr') return 'PR';
+    return mentionKindBadgeLabel(item.kind);
+  }
+
+  private iconFor(item: MentionItem): Resource {
+    if (item.kind === 'skill') return $r('app.media.proj_icon_sparkles');
+    if (item.kind === 'pr') return $r('app.media.ui_tab_pulls');
+    if (item.kind === 'thread') return $r('app.media.ui_tab_chats');
+    if (item.kind === 'environment') return $r('app.media.ui_env_desktop');
+    if (item.fileKind === 'directory') return $r('app.media.ui_folder');
+    return $r('app.media.ui_tool_file');
   }
 
   build() {
@@ -34,7 +70,13 @@ export struct ComposerMentionPopover {
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
         } else {
-          Blank()
+          Text('@skill: · @pr:')
+            .fontSize(FontSize.badge)
+            .lineHeight(LineHeight.badge)
+            .fontColor($r('app.color.muted_tertiary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
         }
         if (this.loading) {
           LoadingProgress()
@@ -70,15 +112,10 @@ export struct ComposerMentionPopover {
                       ProviderLogo({ driver: item.providerDriver, model: item.model, logoSize: 15 })
                     }.width(18).height(18).justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center).flexShrink(0)
                   } else {
-                    Image(
-                      item.kind === 'thread' ? $r('app.media.ui_tab_chats') :
-                      item.kind === 'environment' ? $r('app.media.ui_env_desktop') :
-                      item.fileKind === 'directory' ? $r('app.media.ui_folder') :
-                      $r('app.media.ui_tool_file')
-                    )
+                    Image(this.iconFor(item))
                       .width(15)
                       .height(15)
-                      .opacity(0.72)
+                      .opacity(0.76)
                       .flexShrink(0)
                       .accessibilityLevel('no')
                   }
@@ -89,7 +126,7 @@ export struct ComposerMentionPopover {
                     .fontColor($r('app.color.ink'))
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .constraintSize({ maxWidth: item.kind === 'thread' ? '48%' : '62%' })
+                    .constraintSize({ maxWidth: item.kind === 'thread' || item.kind === 'pr' ? '48%' : '56%' })
                     .flexShrink(0)
                   if (item.description) {
                     Text(item.description)
@@ -103,6 +140,10 @@ export struct ComposerMentionPopover {
                   } else {
                     Blank()
                   }
+                  StatusBadge({
+                    text: this.badgeTextFor(item),
+                    tone: this.badgeToneFor(item)
+                  })
                 }
                 .width('100%')
                 .padding({ left: Space.sm, right: Space.sm, top: 9, bottom: 9 })
@@ -116,7 +157,7 @@ export struct ComposerMentionPopover {
               .padding(0)
               .backgroundColor(Color.Transparent)
               .onClick(() => this.onSelect(item))
-            }, (item: MentionItem) => item.id + '|' + item.label + '|' + item.description)
+            }, (item: MentionItem) => item.id + '|' + item.kind + '|' + item.label + '|' + item.description + '|' + String(item.inCurrentProject === true))
           }
           .width('100%')
         }
@@ -125,7 +166,7 @@ export struct ComposerMentionPopover {
         .edgeEffect(EdgeEffect.Spring)
         .width('100%')
       } else {
-        Text(this.loading ? '正在搜索…' : '没有匹配的会话、环境、模型或文件')
+        Text(this.loading ? '正在搜索…' : '没有匹配的会话、环境、模型、Skill、PR 或文件')
           .fontSize(FontSize.caption)
           .lineHeight(LineHeight.caption)
           .fontColor($r('app.color.muted'))

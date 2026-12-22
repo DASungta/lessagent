@@ -4,7 +4,13 @@ import { ChatMessage, ThreadState } from '../protocol/Wire';
 import { parseThreadHandoff, ProjectView, threadComposerReadOnlyReason, threadView } from '../protocol/Projects';
 import { isLinkedThreadWorking } from '../protocol/LinkedThread';
 import { shouldHoldForegroundStream } from '../protocol/PowerPolicy';
-import { sideThreadComposer, sideThreadKindLabel, SideThreadTarget } from '../protocol/SideThread';
+import {
+  ForkProvenanceView,
+  parseThreadForkProvenance,
+  sideThreadComposer,
+  sideThreadKindLabel,
+  SideThreadTarget
+} from '../protocol/SideThread';
 import {
   activityLines,
   ActivityLine,
@@ -35,6 +41,7 @@ export struct SideThreadPanel {
   @Prop @Watch('onTargetChanged') ownerReady: boolean = false;
   onClose: () => void = () => {};
   onOpenInMain: () => void = () => {};
+  onOpenForkSource: ((threadId: string) => void) | undefined = undefined;
   onCopy: (text: string) => void = () => {};
   onOpenLink: (url: string) => void = () => {};
   onOpenImage: (source: string) => void = () => {};
@@ -54,6 +61,7 @@ export struct SideThreadPanel {
   @State private prompt: string = '';
   @State private sending: boolean = false;
   @State private readOnlyReason: string = '';
+  @State private forkProvenance: ForkProvenanceView | undefined = undefined;
   @State private expandedGroups: Record<string, boolean> = {};
   @State private expandedItems: Record<string, boolean> = {};
   @State private itemBodies: Record<string, string> = {};
@@ -176,6 +184,33 @@ export struct SideThreadPanel {
     return trackedLength >= 0 ? this.currentReadOnlyReason() : '';
   }
 
+  private resolveForkProvenance(): ForkProvenanceView | undefined {
+    const state = this.state;
+    const target = this.target;
+    const owner = this.ownerClient;
+    const knownThreads = owner && owner.shell ? owner.shell.threads : undefined;
+    const fallbackEnvId = target ? target.environmentId : '';
+    const fallbackEnvLabel = target ? target.environmentLabel : '';
+    if (state && Object.keys(state.details).length > 0 && (!target || state.threadId === target.threadId)) {
+      const fromDetails = parseThreadForkProvenance(
+        state.details,
+        knownThreads,
+        fallbackEnvId,
+        fallbackEnvLabel
+      );
+      if (fromDetails !== undefined) return fromDetails;
+    }
+    return target ? target.forkedFrom : undefined;
+  }
+
+  private openForkSource(): void {
+    const provenance = this.forkProvenance;
+    if (!provenance || !provenance.canOpenSource || !provenance.sourceThreadId) return;
+    if (this.onOpenForkSource !== undefined) {
+      this.onOpenForkSource(provenance.sourceThreadId);
+    }
+  }
+
   private syncViewFromState(): void {
     const state = this.state;
     if (!state) return;
@@ -187,6 +222,7 @@ export struct SideThreadPanel {
     this.hasMoreHistory = state.hasMoreHistory;
     this.working = isLinkedThreadWorking(state.runs);
     this.readOnlyReason = this.currentReadOnlyReason();
+    this.forkProvenance = this.resolveForkProvenance();
   }
 
   private startSubscription(preserveMessages: boolean = false, allowIncremental: boolean = true): void {
@@ -205,6 +241,7 @@ export struct SideThreadPanel {
       this.itemImages = {};
       this.itemLoading = {};
       this.readOnlyReason = '';
+      this.forkProvenance = target ? target.forkedFrom : undefined;
     }
     this.errorText = '';
     this.working = false;
@@ -533,6 +570,62 @@ export struct SideThreadPanel {
           .backgroundColor(Color.Transparent)
           .padding({ left: Space.xs, right: Space.xs })
           .onClick(() => this.onOpenInMain())
+      }
+
+      if (this.forkProvenance !== undefined) {
+        Row({ space: Space.xs }) {
+          Image($r('app.media.ui_fork'))
+            .width(14)
+            .height(14)
+            .objectFit(ImageFit.Contain)
+            .opacity(0.75)
+            .flexShrink(0)
+            .accessibilityLevel('no')
+          Column({ space: 2 }) {
+            Text(this.forkProvenance.label)
+              .fontSize(FontSize.caption)
+              .lineHeight(LineHeight.caption)
+              .fontWeight(Weight.medium)
+              .fontColor($r('app.color.ink'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+            if (this.forkProvenance.detail) {
+              Text(this.forkProvenance.detail)
+                .fontSize(FontSize.badge)
+                .lineHeight(LineHeight.badge)
+                .fontColor($r('app.color.muted'))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+            }
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+          if (this.forkProvenance.canOpenSource && this.onOpenForkSource !== undefined) {
+            Button({ type: ButtonType.Capsule, stateEffect: true }) {
+              Text('源会话')
+                .fontSize(FontSize.badge)
+                .lineHeight(LineHeight.badge)
+                .fontWeight(Weight.medium)
+                .fontColor($r('app.color.primary_text'))
+            }
+            .height(26)
+            .padding({ left: Space.xs, right: Space.xs })
+            .backgroundColor($r('app.color.info_bg'))
+            .flexShrink(0)
+            .accessibilityText('打开分支来源会话')
+            .onClick(() => this.openForkSource())
+          } else {
+            StatusBadge({ text: '分支来源', tone: 'neutral' })
+          }
+        }
+        .id('side-thread-fork-provenance')
+        .width('100%')
+        .padding({ left: Space.page, right: Space.page, top: Space.xs, bottom: Space.xs })
+        .backgroundColor($r('app.color.card'))
+        .border({ width: { bottom: Sizes.hairline }, color: { bottom: $r('app.color.separator') } })
+        .alignItems(VerticalAlign.Center)
       }
 
       Scroll(this.scroller) {

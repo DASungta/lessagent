@@ -3238,6 +3238,257 @@ async function generatePhase4Vectors(ctx) {
 }
 
 /**
+ * Generates Phase 5 (Batch 11A-1 + 11A-2) golden vectors directly from upstream
+ * `73cfeaa6d59` sources via `git show`:
+ *   - packages/shared/src/sidebarRowLayout.ts (`sidebarRowLayoutProblem`)
+ *   - packages/contracts/src/scheduledTask.ts (`scheduledTaskThreadMode`,
+ *     `scheduledTaskEffectiveSendMode`, `isWebhookDedupeTemplate`)
+ *   - packages/shared/src/promptLinks.ts (`sanitizeLinkedPrompt`)
+ *   - packages/contracts/src/orchestrationV2.ts (`orchestrationV2SubagentDisplayStatus`,
+ *     `sameThreadGroup`)
+ */
+async function generatePhase5Vectors(ctx) {
+  const sidebarLayout = await ctx.importUpstream('packages/shared/src/sidebarRowLayout.ts');
+  const scheduledTaskMod = await ctx.importUpstream('packages/contracts/src/scheduledTask.ts');
+  const promptLinksMod = await ctx.importUpstream('packages/shared/src/promptLinks.ts');
+  const orchestrationMod = await ctx.importUpstream('packages/contracts/src/orchestrationV2.ts');
+
+  // 1. sidebarRowLayoutProblem
+  const baseLayout = sidebarLayout.DEFAULT_STORED_SIDEBAR_ROW_LAYOUT;
+  const cloneLayout = (patch = {}) => ({
+    top: [...baseLayout.top],
+    middle: [...baseLayout.middle],
+    bottom: [...baseLayout.bottom],
+    hidden: [...baseLayout.hidden],
+    ...patch,
+  });
+
+  const sidebarLayoutCases = [
+    { id: 'empty-reset-valid', layout: {} },
+    { id: 'default-valid', layout: cloneLayout() },
+    {
+      id: 'wrap-title-compact-env-branch',
+      layout: cloneLayout({
+        middle: ['title:wrap'],
+        bottom: baseLayout.bottom.map((item) => (item === 'environment:wide' ? 'environment:compact' : item)),
+        hidden: ['branch:compact'],
+        keep: ['middle', 'bottom'],
+      }),
+    },
+    { id: 'keep-empty-valid', layout: cloneLayout({ keep: [] }) },
+    { id: 'keep-middle-only-rejected', layout: cloneLayout({ keep: ['middle'] }) },
+    { id: 'keep-bottom-only-rejected', layout: cloneLayout({ keep: ['bottom'] }) },
+    { id: 'keep-invalid-line-rejected', layout: cloneLayout({ keep: ['top'] }) },
+    {
+      id: 'spacers-at-limit-6',
+      layout: cloneLayout({
+        top: [...baseLayout.top, 'spacer', 'spacer'],
+        middle: [...baseLayout.middle, 'spacer'],
+        bottom: [...baseLayout.bottom, 'spacer'],
+      }),
+    },
+    {
+      id: 'spacers-over-limit-7',
+      layout: cloneLayout({
+        top: [...baseLayout.top, 'spacer', 'spacer', 'spacer'],
+        middle: [...baseLayout.middle, 'spacer'],
+        bottom: [...baseLayout.bottom, 'spacer'],
+      }),
+    },
+    {
+      id: 'spacer-in-hidden-rejected',
+      layout: cloneLayout({
+        hidden: [...baseLayout.hidden, 'spacer'],
+      }),
+    },
+    {
+      id: 'duplicate-item-across-lines',
+      layout: cloneLayout({
+        bottom: [...baseLayout.bottom, 'time'],
+      }),
+    },
+    {
+      id: 'missing-item',
+      layout: cloneLayout({
+        bottom: baseLayout.bottom.filter((item) => item !== 'pullRequest'),
+      }),
+    },
+    {
+      id: 'unknown-item',
+      layout: cloneLayout({
+        bottom: [...baseLayout.bottom, 'mystery'],
+      }),
+    },
+    {
+      id: 'invalid-form-on-non-form-item',
+      layout: cloneLayout({
+        top: baseLayout.top.map((item) => (item === 'time' ? 'time:compact' : item)),
+      }),
+    },
+    {
+      id: 'invalid-form-on-title',
+      layout: cloneLayout({
+        middle: ['title:compact'],
+      }),
+    },
+    {
+      id: 'unknown-line-rejected',
+      layout: cloneLayout({
+        footer: [],
+      }),
+    },
+  ];
+  const sidebarRowLayout = {
+    problems: sidebarLayoutCases.map((c) => ({
+      id: c.id,
+      layout: c.layout,
+      expected: sidebarLayout.sidebarRowLayoutProblem(c.layout),
+    })),
+  };
+
+  // 2. scheduledTask threadMode / effectiveSendMode / isWebhookDedupeTemplate
+  const threadModeCases = [
+    { id: 'explicit-new-thread', input: { threadId: 'thr_1', threadMode: 'new_thread' } },
+    { id: 'explicit-continue', input: { threadId: null, threadMode: 'continue' } },
+    { id: 'explicit-fresh-session', input: { threadId: 'thr_1', threadMode: 'fresh_session' } },
+    { id: 'legacy-null-thread-id', input: { threadId: null } },
+    { id: 'legacy-bound-thread-id', input: { threadId: 'thr_42' } },
+  ];
+  const sendModeCases = [
+    { id: 'continue-auto', input: { threadId: 'thr_1', threadMode: 'continue', sendMode: 'auto' } },
+    { id: 'continue-queue', input: { threadId: 'thr_1', threadMode: 'continue', sendMode: 'queue' } },
+    { id: 'new-thread-auto-coerced', input: { threadId: null, threadMode: 'new_thread', sendMode: 'auto' } },
+    { id: 'fresh-session-auto-coerced', input: { threadId: 'thr_1', threadMode: 'fresh_session', sendMode: 'auto' } },
+    { id: 'legacy-null-auto-coerced', input: { threadId: null, sendMode: 'auto' } },
+    { id: 'legacy-bound-auto-preserved', input: { threadId: 'thr_9', sendMode: 'auto' } },
+    { id: 'legacy-bound-queue-preserved', input: { threadId: 'thr_9', sendMode: 'queue' } },
+  ];
+  const dedupeTemplateCases = [
+    { id: 'body-id', value: '{{body.id}}' },
+    { id: 'header-delivery', value: '{{headers.x-github-delivery}}' },
+    { id: 'query-event', value: '{{query.event}}' },
+    { id: 'request-token', value: '{{request}}' },
+    { id: 'composite-template', value: 'pr-{{body.pull_request.number}}-{{headers.x-event}}' },
+    { id: 'plain-literal', value: 'static-key-123' },
+    { id: 'unknown-root-rejected', value: '{{env.API_KEY}}' },
+    { id: 'empty-braces-rejected', value: '{{}}' },
+    { id: 'unclosed-open-braces-rejected', value: '{{body.id' },
+    { id: 'dangling-close-braces-rejected', value: 'body.id}}' },
+    { id: 'nested-braces-rejected', value: '{{{body.id}}}' },
+    { id: 'empty-path-segment-rejected', value: '{{body..id}}' },
+    { id: 'whitespace-only-rejected', value: '   ' },
+    { id: 'empty-rejected', value: '' },
+  ];
+  const scheduledTaskModes = {
+    threadMode: threadModeCases.map((c) => ({
+      id: c.id,
+      input: c.input,
+      expected: scheduledTaskMod.scheduledTaskThreadMode(c.input),
+    })),
+    effectiveSendMode: sendModeCases.map((c) => ({
+      id: c.id,
+      input: c.input,
+      expected: scheduledTaskMod.scheduledTaskEffectiveSendMode(c.input),
+    })),
+    webhookDedupeTemplate: dedupeTemplateCases.map((c) => ({
+      id: c.id,
+      value: c.value,
+      expected: scheduledTaskMod.isWebhookDedupeTemplate(c.value),
+    })),
+  };
+
+  // 3. promptLinks.sanitizeLinkedPrompt
+  const promptLinkCases = [
+    { id: 'simple-ascii', raw: 'Fix the failing test in CI' },
+    { id: 'trim-and-crlf', raw: '  Line 1\r\nLine 2\rLine 3  ' },
+    { id: 'slash-command-multiline', raw: '  /plan\nstep 1\nstep 2  ' },
+    { id: 'strip-null-and-controls', raw: 'Hello\u0000World\u0007\u001b[31mRed\tTabbed\nNewline' },
+    { id: 'strip-bidi-and-bom', raw: '\uFEFFReview\u202Ecode\u2066safely\u200B!' },
+    { id: 'cjk-and-emoji', raw: '请帮我排查线上 502 错误 🚀，并补充回归测试。' },
+    { id: 'whitespace-only', raw: '   \r\n\t  ' },
+    { id: 'empty', raw: '' },
+    { id: 'exact-8000-chars', raw: 'a'.repeat(8000) },
+    { id: 'over-8000-chars', raw: 'a'.repeat(8010) },
+    { id: 'surrogate-at-8000-boundary', raw: 'a'.repeat(7999) + '🚀' + 'tail' },
+  ];
+  const promptLinks = {
+    sanitize: promptLinkCases.map((c) => ({
+      id: c.id,
+      raw: c.raw,
+      expected: promptLinksMod.sanitizeLinkedPrompt(c.raw),
+    })),
+  };
+
+  // 4. orchestrationV2SubagentDisplayStatus & sameThreadGroup
+  const subagentStatusCases = [
+    { id: 'idle-parked', input: { status: 'idle', parked: true } },
+    { id: 'idle-unparked', input: { status: 'idle' } },
+    { id: 'working-parked', input: { status: 'working', parked: true } },
+    { id: 'waiting-plain', input: { status: 'waiting' } },
+    { id: 'stopped-plain', input: { status: 'stopped' } },
+    { id: 'error-plain', input: { status: 'error' } },
+  ];
+  const groupPairs = [
+    { id: 'both-null', a: null, b: null },
+    { id: 'null-vs-undefined', a: null, b: undefined },
+    { id: 'null-vs-group', a: null, b: { id: 'g1', name: 'Ops' } },
+    { id: 'equal-no-icon', a: { id: 'g1', name: 'Ops' }, b: { id: 'g1', name: 'Ops' } },
+    {
+      id: 'equal-emoji-icon',
+      a: { id: 'g1', name: 'Ops', icon: { kind: 'emoji', emoji: '🚀' } },
+      b: { id: 'g1', name: 'Ops', icon: { kind: 'emoji', emoji: '🚀' } },
+    },
+    { id: 'diff-id', a: { id: 'g1', name: 'Ops' }, b: { id: 'g2', name: 'Ops' } },
+    { id: 'diff-name', a: { id: 'g1', name: 'Ops' }, b: { id: 'g1', name: 'Release' } },
+    {
+      id: 'diff-icon-presence',
+      a: { id: 'g1', name: 'Ops', icon: { kind: 'emoji', emoji: '🚀' } },
+      b: { id: 'g1', name: 'Ops' },
+    },
+    {
+      id: 'diff-icon-kind',
+      a: { id: 'g1', name: 'Ops', icon: { kind: 'emoji', emoji: '🚀' } },
+      b: { id: 'g1', name: 'Ops', icon: { kind: 'lucide', name: 'rocket', color: 'blue' } },
+    },
+    {
+      id: 'diff-icon-emoji',
+      a: { id: 'g1', name: 'Ops', icon: { kind: 'emoji', emoji: '🚀' } },
+      b: { id: 'g1', name: 'Ops', icon: { kind: 'emoji', emoji: '🔥' } },
+    },
+    {
+      id: 'equal-monogram-icon',
+      a: { id: 'g1', name: 'Ops', icon: { kind: 'monogram', text: 'OP', color: 'blue' } },
+      b: { id: 'g1', name: 'Ops', icon: { kind: 'monogram', text: 'OP', color: 'blue' } },
+    },
+    {
+      id: 'diff-lucide-color',
+      a: { id: 'g1', name: 'Ops', icon: { kind: 'lucide', name: 'bug', color: 'red' } },
+      b: { id: 'g1', name: 'Ops', icon: { kind: 'lucide', name: 'bug', color: 'blue' } },
+    },
+  ];
+  const subagentAndGroups = {
+    subagentDisplayStatus: subagentStatusCases.map((c) => ({
+      id: c.id,
+      input: c.input,
+      expected: orchestrationMod.orchestrationV2SubagentDisplayStatus(c.input),
+    })),
+    sameThreadGroup: groupPairs.map((c) => ({
+      id: c.id,
+      a: c.a === undefined ? UNDEFINED_SENTINEL : c.a,
+      b: c.b === undefined ? UNDEFINED_SENTINEL : c.b,
+      expected: orchestrationMod.sameThreadGroup(c.a, c.b),
+    })),
+  };
+
+  return {
+    sidebarRowLayout,
+    scheduledTaskModes,
+    promptLinks,
+    subagentAndGroups,
+  };
+}
+
+/**
  * Extensible suite registry.
  */
 const SUITE_REGISTRY = [
@@ -3309,6 +3560,19 @@ const SUITE_REGISTRY = [
       'packages/shared/src/speech.ts',
     ],
     generate: generatePhase4Vectors,
+  },
+  {
+    id: 'phase5',
+    file: 'phase5-vectors.json',
+    description:
+      'Phase 5 golden vectors for sidebarRowLayoutProblem, scheduledTask threadMode/sendMode/dedupe templates, sanitizeLinkedPrompt, orchestrationV2SubagentDisplayStatus, and sameThreadGroup',
+    upstreamSources: [
+      'packages/contracts/src/orchestrationV2.ts',
+      'packages/contracts/src/scheduledTask.ts',
+      'packages/shared/src/promptLinks.ts',
+      'packages/shared/src/sidebarRowLayout.ts',
+    ],
+    generate: generatePhase5Vectors,
   },
 ];
 

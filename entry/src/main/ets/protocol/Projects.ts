@@ -1728,3 +1728,288 @@ export function sequenceOr(value: Object | undefined, fallback: number): number 
   if (value === undefined) return fallback;
   return sequence(value);
 }
+
+// ---------------------------------------------------------------------------
+// Upstream OrchestrationV2SearchThreadInput `near` parameter, snippet highlight,
+// and historical message jump target resolver (max 256 UTF-16 chars each).
+// ---------------------------------------------------------------------------
+
+export const THREAD_SEARCH_NEAR_MAX_CHARS: number = 256;
+
+export interface ThreadSearchNear {
+  before: string;
+  after: string;
+}
+
+export interface ThreadSearchStartTarget {
+  entryId: string;
+  occurrence: number;
+  near?: ThreadSearchNear;
+}
+
+export interface SearchSnippetSegment {
+  text: string;
+  highlighted: boolean;
+}
+
+export interface ThreadSearchHitInput {
+  threadId: string;
+  entryId?: string;
+  messageId?: string;
+  occurrence?: number;
+  snippet?: string;
+  near?: ThreadSearchNear;
+}
+
+export interface HistoricalMessageJumpTarget {
+  threadId: string;
+  entryId: string;
+  messageId: string;
+  occurrence: number;
+  query: string;
+  near?: ThreadSearchNear;
+  snippet: string;
+}
+
+function clampBeforeNear(value: string, maxChars: number): string {
+  if (!value) return '';
+  if (value.length <= maxChars) return value;
+  let start = value.length - maxChars;
+  if (start > 0 && start < value.length) {
+    const prev = value.charCodeAt(start - 1);
+    const curr = value.charCodeAt(start);
+    if (prev >= 0xd800 && prev <= 0xdbff && curr >= 0xdc00 && curr <= 0xdfff) {
+      start += 1;
+    }
+  }
+  return value.slice(start);
+}
+
+function clampAfterNear(value: string, maxChars: number): string {
+  if (!value) return '';
+  if (value.length <= maxChars) return value;
+  let end = maxChars;
+  if (end > 0 && end < value.length) {
+    const prev = value.charCodeAt(end - 1);
+    const curr = value.charCodeAt(end);
+    if (prev >= 0xd800 && prev <= 0xdbff && curr >= 0xdc00 && curr <= 0xdfff) {
+      end -= 1;
+    }
+  }
+  return value.slice(0, end);
+}
+
+/**
+ * Builds an upstream-compliant `start.near` payload clamping `before` (from the tail
+ * closest to the hit) and `after` (from the head closest to the hit) to max 256 chars each.
+ */
+export function buildThreadSearchNear(before: string = '', after: string = ''): ThreadSearchNear {
+  const safeBefore = typeof before === 'string' ? before : '';
+  const safeAfter = typeof after === 'string' ? after : '';
+  return {
+    before: clampBeforeNear(safeBefore, THREAD_SEARCH_NEAR_MAX_CHARS),
+    after: clampAfterNear(safeAfter, THREAD_SEARCH_NEAR_MAX_CHARS)
+  };
+}
+
+export function isValidThreadSearchNear(value: Object | null | undefined): boolean {
+  if (value === undefined || value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const row = value as Record<string, Object>;
+  if (typeof row.before !== 'string' || typeof row.after !== 'string') return false;
+  return (
+    row.before.length <= THREAD_SEARCH_NEAR_MAX_CHARS &&
+    row.after.length <= THREAD_SEARCH_NEAR_MAX_CHARS
+  );
+}
+
+function escapeSearchRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+interface HighlightSpan {
+  start: number;
+  end: number;
+}
+
+function collectHighlightSpans(source: string, pattern: RegExp): HighlightSpan[] {
+  const spans: HighlightSpan[] = [];
+  pattern.lastIndex = 0;
+  let match: RegExpExecArray | null = pattern.exec(source);
+  while (match !== null) {
+    const matched = match[0];
+    if (matched.length === 0) {
+      pattern.lastIndex += 1;
+    } else {
+      spans.push({ start: match.index, end: match.index + matched.length });
+    }
+    match = pattern.exec(source);
+  }
+  return spans;
+}
+
+function mergeHighlightSpans(spans: HighlightSpan[]): HighlightSpan[] {
+  if (spans.length <= 1) return spans;
+  const sorted = spans.slice().sort((a: HighlightSpan, b: HighlightSpan) =>
+    a.start !== b.start ? a.start - b.start : b.end - a.end);
+  const merged: HighlightSpan[] = [sorted[0]];
+  for (let i = 1; i < sorted.length; i += 1) {
+    const current = sorted[i];
+    const last = merged[merged.length - 1];
+    if (current.start <= last.end) {
+      if (current.end > last.end) last.end = current.end;
+    } else {
+      merged.push({ start: current.start, end: current.end });
+    }
+  }
+  return merged;
+}
+
+/**
+ * Splits a search snippet into plain and highlighted segments preserving every character verbatim.
+ * Prefers full phrase matches and falls back to multi-token matching when phrase does not occur contiguously.
+ */
+export function buildSearchSnippetSegments(textValue: string, query: string): SearchSnippetSegment[] {
+  if (!textValue) return [];
+  const trimmedQuery = typeof query === 'string' ? query.trim() : '';
+  if (!trimmedQuery) return [{ text: textValue, highlighted: false }];
+
+  let spans = collectHighlightSpans(textValue, new RegExp(escapeSearchRegex(trimmedQuery), 'gi'));
+  if (spans.length === 0) {
+    const uniqueTokens: string[] = [];
+    for (const rawToken of trimmedQuery.split(/\s+/)) {
+      const token = rawToken.trim();
+      if (!token) continue;
+      if (!uniqueTokens.some((existing: string) => existing.toLowerCase() === token.toLowerCase())) {
+        uniqueTokens.push(token);
+      }
+    }
+    if (uniqueTokens.length > 1) {
+      uniqueTokens.sort((a: string, b: string) => b.length - a.length);
+      const tokenPattern = new RegExp(uniqueTokens.map(escapeSearchRegex).join('|'), 'gi');
+      spans = mergeHighlightSpans(collectHighlightSpans(textValue, tokenPattern));
+    }
+  }
+
+  if (spans.length === 0) {
+    return [{ text: textValue, highlighted: false }];
+  }
+
+  const segments: SearchSnippetSegment[] = [];
+  let cursor = 0;
+  for (const span of spans) {
+    if (span.start > cursor) {
+      segments.push({ text: textValue.slice(cursor, span.start), highlighted: false });
+    }
+    segments.push({ text: textValue.slice(span.start, span.end), highlighted: true });
+    cursor = span.end;
+  }
+  if (cursor < textValue.length) {
+    segments.push({ text: textValue.slice(cursor), highlighted: false });
+  }
+  return segments;
+}
+
+/**
+ * Derives a `ThreadSearchNear` context window around the matched query occurrence in a snippet.
+ */
+export function extractThreadSearchNearFromSnippet(
+  snippet: string,
+  query: string,
+  occurrence: number = 0
+): ThreadSearchNear | undefined {
+  if (!snippet) return undefined;
+  const segments = buildSearchSnippetSegments(snippet, query);
+  const hitIndices: number[] = [];
+  let offset = 0;
+  const offsets: number[] = [];
+  for (let i = 0; i < segments.length; i += 1) {
+    offsets.push(offset);
+    if (segments[i].highlighted) hitIndices.push(i);
+    offset += segments[i].text.length;
+  }
+  if (hitIndices.length === 0) return undefined;
+  const safeOcc = Number.isSafeInteger(occurrence) && occurrence >= 0 ? occurrence : 0;
+  const targetSegIdx = hitIndices[Math.min(safeOcc, hitIndices.length - 1)];
+  const matchStart = offsets[targetSegIdx];
+  const matchEnd = matchStart + segments[targetSegIdx].text.length;
+  const before = snippet.slice(0, matchStart);
+  const after = snippet.slice(matchEnd);
+  if (!before && !after) return undefined;
+  return buildThreadSearchNear(before, after);
+}
+
+/**
+ * Resolves a historical message jump target from a thread search hit, ensuring `occurrence`
+ * is a non-negative integer and `near` is clamped to upstream's 256-char limit per side.
+ */
+export function resolveHistoricalMessageJumpTarget(
+  hit: ThreadSearchHitInput,
+  query: string
+): HistoricalMessageJumpTarget | undefined {
+  const threadId = typeof hit.threadId === 'string' ? hit.threadId.trim() : '';
+  if (!threadId) return undefined;
+  const cleanQuery = typeof query === 'string' ? query.trim() : '';
+  const entryId = typeof hit.entryId === 'string' && hit.entryId.trim()
+    ? hit.entryId.trim()
+    : (typeof hit.messageId === 'string' ? hit.messageId.trim() : '');
+  const messageId = typeof hit.messageId === 'string' && hit.messageId.trim()
+    ? hit.messageId.trim()
+    : entryId;
+  const snippet = typeof hit.snippet === 'string' ? hit.snippet : '';
+  if (!entryId && !snippet && !cleanQuery) return undefined;
+  const occurrence = typeof hit.occurrence === 'number' && Number.isSafeInteger(hit.occurrence) && hit.occurrence >= 0
+    ? hit.occurrence
+    : 0;
+  let near: ThreadSearchNear | undefined = undefined;
+  if (hit.near !== undefined) {
+    const clamped = buildThreadSearchNear(hit.near.before, hit.near.after);
+    if (clamped.before.length > 0 || clamped.after.length > 0) {
+      near = clamped;
+    }
+  } else if (snippet && cleanQuery) {
+    near = extractThreadSearchNearFromSnippet(snippet, cleanQuery, occurrence);
+  }
+  const target: HistoricalMessageJumpTarget = {
+    threadId,
+    entryId,
+    messageId,
+    occurrence,
+    query: cleanQuery,
+    snippet
+  };
+  if (near !== undefined) target.near = near;
+  return target;
+}
+
+/**
+ * Builds an upstream `OrchestrationV2SearchThreadInput` RPC payload with optional `start.near`.
+ */
+export function buildThreadSearchInput(
+  threadId: string,
+  query: string,
+  target?: HistoricalMessageJumpTarget
+): Record<string, Object> {
+  const cleanThreadId = threadId.trim();
+  const cleanQuery = query.trim();
+  if (!cleanThreadId) throw new Error('会话标识无效');
+  const payload: Record<string, Object> = {
+    threadId: cleanThreadId,
+    query: cleanQuery
+  };
+  if (target !== undefined && typeof target.entryId === 'string' && target.entryId.trim().length > 0) {
+    const startObj: Record<string, Object> = {
+      entryId: target.entryId.trim(),
+      occurrence: Number.isSafeInteger(target.occurrence) && target.occurrence >= 0 ? target.occurrence : 0
+    };
+    if (target.near !== undefined) {
+      const clamped = buildThreadSearchNear(target.near.before, target.near.after);
+      if (clamped.before.length > 0 || clamped.after.length > 0) {
+        startObj.near = clamped;
+      }
+    }
+    payload.start = startObj;
+  }
+  return payload;
+}

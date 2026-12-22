@@ -39,6 +39,7 @@ const PHASE1_PATH = path.join(GOLDEN_DIR, 'phase1-vectors.json');
 const PHASE2_PATH = path.join(GOLDEN_DIR, 'phase2-vectors.json');
 const PHASE3_PATH = path.join(GOLDEN_DIR, 'phase3-vectors.json');
 const PHASE4_PATH = path.join(GOLDEN_DIR, 'phase4-vectors.json');
+const PHASE5_PATH = path.join(GOLDEN_DIR, 'phase5-vectors.json');
 
 function sha256Hex(content) {
   return createHash('sha256').update(content).digest('hex');
@@ -159,6 +160,9 @@ const phase3 = JSON.parse(phase3Raw);
 
 const phase4Raw = readFileSync(PHASE4_PATH, 'utf8');
 const phase4 = JSON.parse(phase4Raw);
+
+const phase5Raw = readFileSync(PHASE5_PATH, 'utf8');
+const phase5 = JSON.parse(phase5Raw);
 
 // ---------------------------------------------------------------------------
 // 1. Manifest & Fixture Integrity (always strict)
@@ -1417,6 +1421,111 @@ test('Harmony parity: Phase 4 speechPcm16 (VoiceProtocol.ts)', async () => {
   assert.equal(consumed, phase4.countsBySection.speechPcm16);
 });
 
+test('Harmony parity: Phase 5 sidebarRowLayout (ThreadGroups.ts)', async () => {
+  const loaded = await tryLoadHarmonyModule('ThreadGroups.ts');
+  assert.equal(loaded.status, 'loaded', 'ThreadGroups.ts must load');
+  const { sidebarRowLayoutProblem } = loaded.module;
+  const section = phase5.sections.sidebarRowLayout;
+  let consumed = 0;
+  for (const v of section.problems) {
+    consumed += 1;
+    assert.equal(
+      sidebarRowLayoutProblem(v.layout),
+      v.expected,
+      `sidebarRowLayoutProblem mismatch for ${v.id}`,
+    );
+  }
+  consumedBySection['phase5.sidebarRowLayout'] = consumed;
+  assert.equal(consumed, phase5.countsBySection.sidebarRowLayout);
+});
+
+test('Harmony parity: Phase 5 scheduledTaskModes (ScheduledTasks.ts)', async () => {
+  const loaded = await tryLoadHarmonyModule('ScheduledTasks.ts');
+  assert.equal(loaded.status, 'loaded', 'ScheduledTasks.ts must load');
+  const {
+    scheduledTaskThreadMode,
+    scheduledTaskEffectiveSendMode,
+    isWebhookDedupeTemplate,
+  } = loaded.module;
+  const section = phase5.sections.scheduledTaskModes;
+  let consumed = 0;
+  for (const v of section.threadMode) {
+    consumed += 1;
+    assert.equal(
+      scheduledTaskThreadMode(v.input),
+      v.expected,
+      `scheduledTaskThreadMode mismatch for ${v.id}`,
+    );
+  }
+  for (const v of section.effectiveSendMode) {
+    consumed += 1;
+    assert.equal(
+      scheduledTaskEffectiveSendMode(v.input),
+      v.expected,
+      `scheduledTaskEffectiveSendMode mismatch for ${v.id}`,
+    );
+  }
+  for (const v of section.webhookDedupeTemplate) {
+    consumed += 1;
+    assert.equal(
+      isWebhookDedupeTemplate(v.value),
+      v.expected,
+      `isWebhookDedupeTemplate mismatch for ${v.id}`,
+    );
+  }
+  consumedBySection['phase5.scheduledTaskModes'] = consumed;
+  assert.equal(consumed, phase5.countsBySection.scheduledTaskModes);
+});
+
+test('Harmony parity: Phase 5 promptLinks (PromptSuggestion.ts)', async () => {
+  const loaded = await tryLoadHarmonyModule('PromptSuggestion.ts');
+  assert.equal(loaded.status, 'loaded', 'PromptSuggestion.ts must load');
+  const { sanitizeLinkedPrompt } = loaded.module;
+  const section = phase5.sections.promptLinks;
+  let consumed = 0;
+  for (const v of section.sanitize) {
+    consumed += 1;
+    assert.deepEqual(
+      sanitizeLinkedPrompt(v.raw),
+      v.expected,
+      `sanitizeLinkedPrompt mismatch for ${v.id}`,
+    );
+  }
+  consumedBySection['phase5.promptLinks'] = consumed;
+  assert.equal(consumed, phase5.countsBySection.promptLinks);
+});
+
+test('Harmony parity: Phase 5 subagentAndGroups (ThreadItems.ts + ThreadGroups.ts)', async () => {
+  const itemsLoaded = await tryLoadHarmonyModule('ThreadItems.ts');
+  assert.equal(itemsLoaded.status, 'loaded', 'ThreadItems.ts must load');
+  const groupsLoaded = await tryLoadHarmonyModule('ThreadGroups.ts');
+  assert.equal(groupsLoaded.status, 'loaded', 'ThreadGroups.ts must load');
+  const { orchestrationV2SubagentDisplayStatus } = itemsLoaded.module;
+  const { sameThreadGroup } = groupsLoaded.module;
+  const section = phase5.sections.subagentAndGroups;
+  let consumed = 0;
+  for (const v of section.subagentDisplayStatus) {
+    consumed += 1;
+    assert.equal(
+      orchestrationV2SubagentDisplayStatus(v.input),
+      v.expected,
+      `orchestrationV2SubagentDisplayStatus mismatch for ${v.id}`,
+    );
+  }
+  for (const v of section.sameThreadGroup) {
+    consumed += 1;
+    const a = materializeUndefined(v.a, phase5.undefinedSentinel);
+    const b = materializeUndefined(v.b, phase5.undefinedSentinel);
+    assert.equal(
+      sameThreadGroup(a, b),
+      v.expected,
+      `sameThreadGroup mismatch for ${v.id}`,
+    );
+  }
+  consumedBySection['phase5.subagentAndGroups'] = consumed;
+  assert.equal(consumed, phase5.countsBySection.subagentAndGroups);
+});
+
 test('Harmony parity: strict zero-skip vector coverage equals manifest.totalVectorCount', (t) => {
   if (!STRICT_HARMONY_PARITY) {
     t.skip('non-strict mode (HARMONY_GOLDEN_STRICT=0)');
@@ -1450,7 +1559,14 @@ test('Harmony parity: strict zero-skip vector coverage equals manifest.totalVect
       `section phase4.${sectionName} consumed ${consumedBySection[`phase4.${sectionName}`]} !== expected ${expectedCount}`,
     );
   }
+  for (const [sectionName, expectedCount] of Object.entries(phase5.countsBySection)) {
+    assert.equal(
+      consumedBySection[`phase5.${sectionName}`],
+      expectedCount,
+      `section phase5.${sectionName} consumed ${consumedBySection[`phase5.${sectionName}`]} !== expected ${expectedCount}`,
+    );
+  }
   const totalConsumed = Object.values(consumedBySection).reduce((acc, count) => acc + count, 0);
   assert.equal(totalConsumed, manifest.totalVectorCount);
-  assert.ok(totalConsumed > 300, `expected > 300 total vectors after Phase 4, got ${totalConsumed}`);
+  assert.ok(totalConsumed > 390, `expected > 390 total vectors after Phase 5, got ${totalConsumed}`);
 });

@@ -17,6 +17,10 @@ export interface ActivityLine {
   viewedImagePath?: string;
   generatedImagePaths?: string[];
   outputImageCount?: number;
+  trusted?: boolean;
+  trustLabel?: string;
+  trustRule?: string;
+  commandDisplayLabel?: string;
 }
 
 export interface ViewedImageEntry {
@@ -533,9 +537,28 @@ export function activityLines(items: Record<string, Object>[]): ActivityLine[] {
     const status = optional(item.status);
     if (type === 'command_execution') {
       const exit = typeof item.exitCode === 'number' ? ' · exit ' + item.exitCode : '';
-      result.push({ itemId: id, kind: type, status, label: '命令 · ' + status + exit,
-        text: optional(item.input) + (optional(item.output) ? '\n' + optional(item.output) :
-          item.outputOmitted === true ? '\n输出未随快照提供，展开后读取完整输出' : '') });
+      const rawCommandText = optional(item.input) || optional(item.command);
+      const line: ActivityLine = {
+        itemId: id,
+        kind: type,
+        status,
+        label: '命令 · ' + status + exit,
+        text: rawCommandText + (optional(item.output) ? '\n' + optional(item.output) :
+          item.outputOmitted === true ? '\n输出未随快照提供，展开后读取完整输出' : '')
+      };
+      const shellTrust = parseTrustedShellCommand(item);
+      if (shellTrust !== undefined) {
+        if (shellTrust.trusted) {
+          line.trusted = true;
+          line.trustLabel = shellTrust.trustBadge;
+          if (shellTrust.trustRule) line.trustRule = shellTrust.trustRule;
+        }
+        const rawFirstLine = firstLine(rawCommandText);
+        if (shellTrust.displayLabel && shellTrust.displayLabel !== '命令' && shellTrust.displayLabel !== rawFirstLine) {
+          line.commandDisplayLabel = shellTrust.displayLabel;
+        }
+      }
+      result.push(line);
       continue;
     }
     if (type === 'file_change') {
@@ -682,6 +705,9 @@ export interface ActivitySummary {
   badgeTone: 'success' | 'danger' | 'neutral';
   additions: string;
   deletions: string;
+  trusted?: boolean;
+  trustBadge?: string;
+  trustRule?: string;
 }
 
 interface T3McpToolSpec {
@@ -904,13 +930,21 @@ function statusBadge(label: string, inProgressText: string, explicitStatus?: str
 export function activitySummary(line: ActivityLine): ActivitySummary {
   if (line.kind === 'command_execution') {
     const exitMatch = /exit\s+(\d+)/.exec(line.label);
-    const title = firstLine(line.text) || '命令';
+    const title = (line.commandDisplayLabel && line.commandDisplayLabel.trim()) || firstLine(line.text) || '命令';
+    let summary: ActivitySummary;
     if (exitMatch) {
       const code = exitMatch[1];
-      return { icon: 'cmd', title, badge: 'exit ' + code, badgeTone: code === '0' ? 'success' : 'danger', additions: '', deletions: '' };
+      summary = { icon: 'cmd', title, badge: 'exit ' + code, badgeTone: code === '0' ? 'success' : 'danger', additions: '', deletions: '' };
+    } else {
+      const status = statusBadge(line.label, '运行中', line.status);
+      summary = { icon: 'cmd', title, badge: status.badge, badgeTone: status.tone, additions: '', deletions: '' };
     }
-    const status = statusBadge(line.label, '运行中', line.status);
-    return { icon: 'cmd', title, badge: status.badge, badgeTone: status.tone, additions: '', deletions: '' };
+    if (line.trusted === true) {
+      summary.trusted = true;
+      summary.trustBadge = line.trustLabel || '已信任命令';
+      if (line.trustRule) summary.trustRule = line.trustRule;
+    }
+    return summary;
   }
   if (line.kind === 'file_change') {
     const activeBadge = isActiveItemStatus(line.status || '') ? '进行中' : '';
@@ -2493,3 +2527,483 @@ export function deriveLiveThinkingRow(input: LiveThinkingInput): LiveThinkingRow
   return { visible: true, kind: 'thinking', label: '正在思考…', runId, providerDriver, providerModel };
 }
 
+// ---------------------------------------------------------------------------
+// Upstream OrchestrationV2 Subagent display status (`parked` -> `waiting`),
+// hierarchy tree builder (recursive child counts + depth capping + creation source),
+// and trusted Shell command display metadata.
+// ---------------------------------------------------------------------------
+
+export interface SubagentStatusInput {
+  status: string;
+  parked?: boolean;
+}
+
+/** The status to show for a subagent: a parked child reads as waiting, not as finished. */
+export function orchestrationV2SubagentDisplayStatus(subagent: SubagentStatusInput): string {
+  return subagent.status === 'idle' && subagent.parked === true ? 'waiting' : subagent.status;
+}
+
+export const MAX_SUBAGENT_TREE_DEPTH: number = 4;
+
+export interface SubagentHierarchyInput {
+  id: string;
+  title: string;
+  status: string;
+  parked?: boolean;
+  origin?: string;
+  driver?: string;
+  childThreadId?: string;
+  remoteThreadId?: string;
+  remoteEnvironmentId?: string;
+  remoteLabel?: string;
+  detail?: string;
+  canStop?: boolean;
+  pendingKind?: string;
+  runId?: string;
+  startedAt?: string;
+  completedAt?: string;
+  updatedAt?: string;
+  isWorkflow?: boolean;
+  parentAgentId?: string;
+  parentSubagentId?: string;
+  parentId?: string;
+  parentThreadId?: string;
+  creationSource?: string;
+  source?: string;
+}
+
+export interface SubagentTreeNode {
+  id: string;
+  title: string;
+  status: string;
+  displayStatus: string;
+  parked: boolean;
+  origin: string;
+  driver: string;
+  childThreadId: string;
+  remoteThreadId: string;
+  remoteEnvironmentId: string;
+  remoteLabel: string;
+  detail: string;
+  canStop: boolean;
+  pendingKind: string;
+  runId: string;
+  startedAt: string;
+  completedAt: string;
+  updatedAt: string;
+  isWorkflow: boolean;
+  parentAgentId: string;
+  creationSource: string;
+  creationSourceLabel: string;
+  depth: number;
+  cappedDepth: number;
+  directChildCount: number;
+  totalDescendantCount: number;
+  activeDescendantCount: number;
+  children: SubagentTreeNode[];
+}
+
+export interface SubagentTreeCounts {
+  total: number;
+  active: number;
+  running: number;
+  waiting: number;
+  parked: number;
+  idle: number;
+  completed: number;
+  failed: number;
+}
+
+export interface SubagentTreeResult {
+  roots: SubagentTreeNode[];
+  flat: SubagentTreeNode[];
+  counts: SubagentTreeCounts;
+  maxDepth: number;
+}
+
+export function normalizeSubagentCreationSource(
+  source?: string,
+  origin?: string,
+  isWorkflow?: boolean,
+  hasRemoteChild?: boolean
+): string {
+  const clean = (source || '').trim().toLowerCase();
+  if (clean) return clean;
+  if (isWorkflow === true) return 'workflow';
+  if (hasRemoteChild === true) return 'delegate';
+  const cleanOrigin = (origin || '').trim().toLowerCase();
+  if (cleanOrigin === 'provider_native') return 'provider';
+  if (cleanOrigin === 'app_owned') return 'tool';
+  return '';
+}
+
+export function subagentCreationSourceLabel(
+  source?: string,
+  origin?: string,
+  isWorkflow?: boolean,
+  hasRemoteChild?: boolean
+): string {
+  const normalized = normalizeSubagentCreationSource(source, origin, isWorkflow, hasRemoteChild);
+  if (!normalized) return '';
+  if (normalized === 'workflow') return '工作流';
+  if (normalized === 'delegate' || normalized === 'delegated' || normalized === 'remote') return '委派';
+  if (normalized === 'tool' || normalized === 'mcp' || normalized === 'subagent_tool') return '工具调用';
+  if (normalized === 'agent') return '智能体';
+  if (normalized === 'provider' || normalized === 'provider_native') return 'Provider 原生';
+  if (normalized === 'manual' || normalized === 'user') return '手动';
+  if (normalized === 'desktop') return '桌面端';
+  if (normalized === 'web') return '网页端';
+  if (normalized === 'mobile') return '移动端';
+  if (normalized === 'cli') return 'CLI';
+  return (source || normalized).trim();
+}
+
+export function parseSubagentRecord(raw: Object | undefined): SubagentHierarchyInput | undefined {
+  const row = asObjectRecord(raw);
+  if (row === undefined) return undefined;
+  const id = optional(row.id).trim();
+  if (!id) return undefined;
+  const remote = asObjectRecord(row.remoteChild);
+  const lineage = asObjectRecord(row.lineage);
+  const status = optional(row.status).trim() || 'idle';
+  const origin = optional(row.origin).trim();
+  const isWorkflow = row.workflow !== undefined && row.workflow !== null || row.isWorkflow === true;
+  const remoteEnvironmentId = (remote ? optional(remote.environmentId).trim() : '') || optional(row.remoteEnvironmentId).trim();
+  const remoteThreadId = (remote ? optional(remote.threadId).trim() : '') || optional(row.remoteThreadId).trim();
+  const remoteLabel = (remote ? optional(remote.label).trim() : '') || optional(row.remoteLabel).trim();
+  const rawSource = optional(row.creationSource).trim() || optional(row.source).trim();
+  const parentAgentId =
+    optional(row.parentAgentId).trim() ||
+    optional(row.parentSubagentId).trim() ||
+    optional(row.parentId).trim();
+  const parentThreadId =
+    optional(row.parentThreadId).trim() ||
+    (lineage ? optional(lineage.parentThreadId).trim() : '');
+  const title = optional(row.title).trim() ||
+    (optional(row.prompt).trim() ? optional(row.prompt).trim().slice(0, 80) : 'Subagent');
+  const detail = optional(row.detail) || optional(row.progress) || optional(row.result);
+  const parsed: SubagentHierarchyInput = {
+    id,
+    title,
+    status,
+    parked: row.parked === true,
+    origin,
+    driver: optional(row.driver).trim(),
+    childThreadId: optional(row.childThreadId).trim(),
+    remoteThreadId,
+    remoteEnvironmentId,
+    remoteLabel,
+    detail,
+    canStop: row.canStop === true,
+    pendingKind: optional(row.pendingKind).trim(),
+    runId: optional(row.runId).trim(),
+    startedAt: optional(row.startedAt).trim(),
+    completedAt: optional(row.completedAt).trim(),
+    updatedAt: optional(row.updatedAt).trim(),
+    isWorkflow
+  };
+  if (parentAgentId) parsed.parentAgentId = parentAgentId;
+  if (parentThreadId) parsed.parentThreadId = parentThreadId;
+  if (rawSource) parsed.creationSource = rawSource;
+  return parsed;
+}
+
+export function parseSubagentRecords(rows: Record<string, Object>[]): SubagentHierarchyInput[] {
+  const result: SubagentHierarchyInput[] = [];
+  for (const row of rows) {
+    const parsed = parseSubagentRecord(row);
+    if (parsed !== undefined) result.push(parsed);
+  }
+  return result;
+}
+
+function isActiveDisplayStatus(displayStatus: string): boolean {
+  return displayStatus === 'pending' || displayStatus === 'running' || displayStatus === 'waiting';
+}
+
+function createsParentCycle(
+  nodeId: string,
+  candidateParentId: string,
+  parentById: Map<string, string>
+): boolean {
+  let cursor = candidateParentId;
+  const visited: Set<string> = new Set([nodeId]);
+  while (cursor) {
+    if (visited.has(cursor)) return true;
+    visited.add(cursor);
+    cursor = parentById.get(cursor) || '';
+  }
+  return false;
+}
+
+/**
+ * Builds a hierarchical subagent tree with cycle protection, depth capping,
+ * recursive child/descendant counts, `parked` -> `waiting` display status,
+ * and normalized creation source labels.
+ */
+export function buildSubagentTree(
+  agents: SubagentHierarchyInput[],
+  maxDepth: number = MAX_SUBAGENT_TREE_DEPTH
+): SubagentTreeResult {
+  const safeMaxDepth = Number.isFinite(maxDepth) && maxDepth >= 0 ? Math.floor(maxDepth) : MAX_SUBAGENT_TREE_DEPTH;
+  const nodeOrder: SubagentTreeNode[] = [];
+  const byId: Map<string, SubagentTreeNode> = new Map();
+  const byChildThreadId: Map<string, string> = new Map();
+  const rawParentHintById: Map<string, string> = new Map();
+  const rawParentThreadById: Map<string, string> = new Map();
+
+  for (const agent of agents) {
+    const id = (agent.id || '').trim();
+    if (!id || byId.has(id)) continue;
+    const status = (agent.status || '').trim() || 'idle';
+    const parked = agent.parked === true;
+    const displayStatus = orchestrationV2SubagentDisplayStatus({ status, parked });
+    const origin = (agent.origin || '').trim();
+    const isWorkflow = agent.isWorkflow === true;
+    const remoteEnv = (agent.remoteEnvironmentId || '').trim();
+    const rawSource = (agent.creationSource || agent.source || '').trim();
+    const creationSource = normalizeSubagentCreationSource(rawSource, origin, isWorkflow, remoteEnv.length > 0);
+    const creationSourceLabel = subagentCreationSourceLabel(rawSource, origin, isWorkflow, remoteEnv.length > 0);
+    const childThreadId = (agent.childThreadId || '').trim();
+    const remoteThreadId = (agent.remoteThreadId || '').trim();
+
+    const node: SubagentTreeNode = {
+      id,
+      title: (agent.title || '').trim() || 'Subagent',
+      status,
+      displayStatus,
+      parked,
+      origin,
+      driver: (agent.driver || '').trim(),
+      childThreadId,
+      remoteThreadId,
+      remoteEnvironmentId: remoteEnv,
+      remoteLabel: (agent.remoteLabel || '').trim(),
+      detail: agent.detail || '',
+      canStop: agent.canStop === true,
+      pendingKind: (agent.pendingKind || '').trim(),
+      runId: (agent.runId || '').trim(),
+      startedAt: (agent.startedAt || '').trim(),
+      completedAt: (agent.completedAt || '').trim(),
+      updatedAt: (agent.updatedAt || '').trim(),
+      isWorkflow,
+      parentAgentId: '',
+      creationSource,
+      creationSourceLabel,
+      depth: 0,
+      cappedDepth: 0,
+      directChildCount: 0,
+      totalDescendantCount: 0,
+      activeDescendantCount: 0,
+      children: []
+    };
+    byId.set(id, node);
+    nodeOrder.push(node);
+    if (childThreadId && !byChildThreadId.has(childThreadId)) {
+      byChildThreadId.set(childThreadId, id);
+    }
+    if (remoteThreadId && !byChildThreadId.has(remoteThreadId)) {
+      byChildThreadId.set(remoteThreadId, id);
+    }
+    const explicitParent = (agent.parentAgentId || agent.parentSubagentId || agent.parentId || '').trim();
+    if (explicitParent) rawParentHintById.set(id, explicitParent);
+    const parentThread = (agent.parentThreadId || '').trim();
+    if (parentThread) rawParentThreadById.set(id, parentThread);
+  }
+
+  const resolvedParentById: Map<string, string> = new Map();
+  const roots: SubagentTreeNode[] = [];
+
+  for (const node of nodeOrder) {
+    let candidateParent = rawParentHintById.get(node.id) || '';
+    if (!candidateParent || !byId.has(candidateParent) || candidateParent === node.id) {
+      const parentThread = rawParentThreadById.get(node.id) || '';
+      const mappedParent = parentThread ? (byChildThreadId.get(parentThread) || '') : '';
+      candidateParent = mappedParent && mappedParent !== node.id ? mappedParent : '';
+    }
+    if (candidateParent && !createsParentCycle(node.id, candidateParent, resolvedParentById)) {
+      const parentNode = byId.get(candidateParent);
+      if (parentNode !== undefined) {
+        node.parentAgentId = candidateParent;
+        resolvedParentById.set(node.id, candidateParent);
+        parentNode.children.push(node);
+        continue;
+      }
+    }
+    roots.push(node);
+  }
+
+  const flat: SubagentTreeNode[] = [];
+  let maxObservedDepth = 0;
+
+  const visit = (node: SubagentTreeNode, depth: number): void => {
+    node.depth = depth;
+    node.cappedDepth = Math.min(depth, safeMaxDepth);
+    if (depth > maxObservedDepth) maxObservedDepth = depth;
+    flat.push(node);
+    let totalDesc = 0;
+    let activeDesc = 0;
+    for (const child of node.children) {
+      visit(child, depth + 1);
+      totalDesc += 1 + child.totalDescendantCount;
+      activeDesc += (isActiveDisplayStatus(child.displayStatus) ? 1 : 0) + child.activeDescendantCount;
+    }
+    node.directChildCount = node.children.length;
+    node.totalDescendantCount = totalDesc;
+    node.activeDescendantCount = activeDesc;
+  };
+
+  for (const root of roots) {
+    visit(root, 0);
+  }
+
+  const counts: SubagentTreeCounts = {
+    total: flat.length,
+    active: 0,
+    running: 0,
+    waiting: 0,
+    parked: 0,
+    idle: 0,
+    completed: 0,
+    failed: 0
+  };
+
+  for (const node of flat) {
+    if (node.parked) counts.parked += 1;
+    if (node.displayStatus === 'running' || node.displayStatus === 'pending') {
+      counts.running += 1;
+      counts.active += 1;
+    } else if (node.displayStatus === 'waiting') {
+      counts.waiting += 1;
+      counts.active += 1;
+    } else if (node.displayStatus === 'idle') {
+      counts.idle += 1;
+    } else if (node.displayStatus === 'completed') {
+      counts.completed += 1;
+    } else if (node.displayStatus === 'failed' || node.displayStatus === 'cancelled' || node.displayStatus === 'interrupted') {
+      counts.failed += 1;
+    }
+  }
+
+  return {
+    roots,
+    flat,
+    counts,
+    maxDepth: maxObservedDepth
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Trusted Shell Command Display Metadata
+// ---------------------------------------------------------------------------
+
+export interface TrustedShellCommandView {
+  trusted: boolean;
+  command: string;
+  displayLabel: string;
+  trustScope: string;
+  trustBadge: string;
+  trustRule: string;
+  trustSummary: string;
+}
+
+function trustedShellScopeBadge(scope: string): string {
+  const normalized = scope.trim().toLowerCase();
+  if (normalized === 'always' || normalized === 'permanent' || normalized === 'global' || normalized === 'acceptalways') {
+    return '始终信任';
+  }
+  if (normalized === 'session' || normalized === 'acceptforsession') {
+    return '本次会话信任';
+  }
+  if (normalized === 'workspace' || normalized === 'project') {
+    return '工作区信任';
+  }
+  if (normalized === 'policy' || normalized === 'managed' || normalized === 'organization') {
+    return '策略信任';
+  }
+  if (normalized === 'builtin' || normalized === 'readonly' || normalized === 'read_only' || normalized === 'safe') {
+    return '安全命令';
+  }
+  return '已信任命令';
+}
+
+/**
+ * Parses trusted Shell command display metadata from a `command_execution` turn item
+ * (matching upstream shell command approval/trust metadata).
+ */
+export function parseTrustedShellCommand(
+  item: Record<string, Object> | Object | undefined
+): TrustedShellCommandView | undefined {
+  const row = asObjectRecord(item);
+  if (row === undefined) return undefined;
+  const rowType = optional(row.type).trim();
+  if (rowType && rowType !== 'command_execution') return undefined;
+
+  const command = optional(row.input).trim() || optional(row.command).trim();
+  const trustObj =
+    asObjectRecord(row.trust) ||
+    asObjectRecord(row.commandTrust) ||
+    asObjectRecord(row.shellTrust);
+
+  const trustStatus = (trustObj ? optional(trustObj.status).trim().toLowerCase() : '') ||
+    optional(row.trustStatus).trim().toLowerCase();
+  const approvalSource = (trustObj ? optional(trustObj.approvalSource).trim().toLowerCase() : '') ||
+    optional(row.approvalSource).trim().toLowerCase();
+  const trustScope =
+    (trustObj ? (optional(trustObj.scope).trim() || optional(trustObj.source).trim()) : '') ||
+    optional(row.trustScope).trim() ||
+    optional(row.trustSource).trim() ||
+    (approvalSource && approvalSource !== 'trusted' ? approvalSource : '');
+  const trustRule =
+    (trustObj ? (optional(trustObj.rule).trim() || optional(trustObj.pattern).trim() || optional(trustObj.matchedRule).trim()) : '') ||
+    optional(row.trustedRule).trim() ||
+    optional(row.trustRule).trim() ||
+    optional(row.matchedRule).trim();
+
+  let trusted = false;
+  if (row.trusted === true || row.isTrusted === true || row.trustedCommand === true) {
+    trusted = true;
+  } else if (trustObj !== undefined) {
+    if (trustObj.trusted === true || trustStatus === 'trusted' || trustStatus === 'approved' ||
+      (trustObj.trusted !== false && (trustRule.length > 0 || trustScope.length > 0))) {
+      trusted = true;
+    }
+  } else if (trustStatus === 'trusted' || approvalSource === 'trusted' || trustRule.length > 0) {
+    trusted = true;
+  }
+
+  const displayLabel =
+    (trustObj ? (optional(trustObj.displayLabel).trim() || optional(trustObj.label).trim() || optional(trustObj.summary).trim()) : '') ||
+    optional(row.displayLabel).trim() ||
+    optional(row.displayCommand).trim() ||
+    optional(row.summary).trim() ||
+    optional(row.title).trim() ||
+    firstLine(command) ||
+    '命令';
+
+  const trustBadge = trusted ? trustedShellScopeBadge(trustScope) : '';
+  const trustSummary = trusted
+    ? (trustRule ? trustBadge + ' · ' + trustRule : trustBadge)
+    : '';
+
+  if (!trusted && !command && displayLabel === '命令') return undefined;
+
+  return {
+    trusted,
+    command,
+    displayLabel,
+    trustScope,
+    trustBadge,
+    trustRule,
+    trustSummary
+  };
+}
+
+export function formatTrustedShellCommandDisplay(
+  item: Record<string, Object> | Object | undefined
+): string {
+  const parsed = parseTrustedShellCommand(item);
+  if (parsed === undefined) return '';
+  if (!parsed.trusted) return parsed.displayLabel;
+  return parsed.displayLabel + ' · ' + parsed.trustBadge;
+}

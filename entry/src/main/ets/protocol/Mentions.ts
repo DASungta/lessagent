@@ -1,13 +1,25 @@
 import { ModelChoice } from './Core';
 import { isListedThread, ScopedThread } from './Projects';
-import { ComposerContextRecord, environmentContext, mentionContext, threadContext } from './R4';
+import { ComposerContextRecord, environmentContext, mentionContext, skillContext, threadContext } from './R4';
 import { compactObjects, record } from './Wire';
 
-export type MentionKind = 'thread' | 'environment' | 'model' | 'file';
+export type MentionKind = 'thread' | 'environment' | 'model' | 'file' | 'skill' | 'pr';
+export type MentionCategoryFilter = 'all' | MentionKind;
 
 export interface MentionFileEntry {
   path: string;
   kind: string;
+  projectId?: string;
+  repositoryPath?: string;
+  repositoryName?: string;
+  inCurrentProject?: boolean;
+}
+
+export interface MentionProjectPriorityOptions {
+  currentProjectId?: string;
+  currentProjectPath?: string;
+  secondaryRepoPrefixes?: string[];
+  query?: string;
 }
 
 export interface MentionEnvironmentCandidate {
@@ -24,6 +36,23 @@ export interface MentionModelCandidate {
   subtitle: string;
 }
 
+export interface MentionSkillCandidate {
+  name: string;
+  description?: string;
+  source?: string;
+}
+
+export interface MentionPullRequestCandidate {
+  number: number;
+  title: string;
+  repository?: string;
+  url?: string;
+  state?: string;
+  branch?: string;
+  projectId?: string;
+  repositoryKey?: string;
+}
+
 export interface MentionItem {
   id: string;
   kind: MentionKind;
@@ -36,6 +65,14 @@ export interface MentionItem {
   providerDriver: string;
   path: string;
   fileKind: string;
+  skillName?: string;
+  prNumber?: number;
+  prUrl?: string;
+  prRepository?: string;
+  prState?: string;
+  projectId?: string;
+  projectPath?: string;
+  inCurrentProject?: boolean;
 }
 
 export interface ComposerInlineTrigger {
@@ -43,6 +80,13 @@ export interface ComposerInlineTrigger {
   query: string;
   rangeStart: number;
   rangeEnd: number;
+}
+
+export interface ParsedMentionQuery {
+  category: MentionCategoryFilter;
+  prefix: string;
+  query: string;
+  rawQuery: string;
 }
 
 export interface TextReplacementResult {
@@ -63,6 +107,7 @@ export interface ComposedContextMessage {
 export interface MatchMentionThreadsInput {
   threads: ScopedThread[];
   currentEnvironmentId: string;
+  currentProjectId?: string;
   linkedEnvironmentLabels: Record<string, string>;
   excludeThreadId: string;
   query: string;
@@ -80,14 +125,54 @@ export interface MatchMentionEnvironmentsInput {
   allowEmptyQuery?: boolean;
 }
 
+export interface MatchMentionPullRequestsInput {
+  pullRequests: MentionPullRequestCandidate[];
+  query: string;
+  currentProjectId?: string;
+  currentRepositoryKey?: string;
+  limit?: number;
+  allowEmptyQuery?: boolean;
+}
+
 const CONTEXT_HREF_PREFIX = 't3-context://v1/';
 const CONTEXT_KIND_PATTERN = /^[a-z][a-z0-9-]{0,39}$/;
 const CONTEXT_ID_PATTERN = /^[a-z0-9_-]{1,128}$/i;
 const CONTEXT_LINK_PATTERN = /(!?)\[([^[\]\n]{0,512})\]\((t3-context:\/\/v1\/[^\s)]{1,200})\)/g;
 const CONTEXT_LABEL_MAX_CHARS = 200;
 
+/** CJK fullwidth punctuation and space boundaries that cleanly open/close inline `@` mentions. */
+export const CJK_MENTION_BOUNDARY_CHARS: string = '，。！？；：（）【】《》“”‘’、\u3000「」『』〔〕〈〉';
+
 function isWhitespaceChar(char: string): boolean {
-  return char === ' ' || char === '\n' || char === '\t' || char === '\r';
+  return char === ' ' || char === '\n' || char === '\t' || char === '\r' || char === '\u00A0' || char === '\u3000';
+}
+
+function isAsciiHardTokenDelimiter(char: string): boolean {
+  return (
+    char === ',' || char === ';' || char === '!' || char === '?' ||
+    char === '(' || char === ')' || char === '[' || char === ']' ||
+    char === '{' || char === '}' || char === '<' || char === '>' ||
+    char === '"' || char === "'" || char === '`'
+  );
+}
+
+/**
+ * Returns true when `char` is a valid boundary immediately preceding `@` for an inline mention.
+ * Supports ASCII whitespace, sentence/grouping punctuation, and CJK fullwidth punctuation.
+ */
+export function isMentionBoundaryChar(char: string): boolean {
+  if (!char) return true;
+  if (isWhitespaceChar(char)) return true;
+  if (CJK_MENTION_BOUNDARY_CHARS.includes(char)) return true;
+  if (char === ':') return true;
+  return isAsciiHardTokenDelimiter(char);
+}
+
+function isMentionTokenStopChar(char: string): boolean {
+  if (!char) return true;
+  if (isWhitespaceChar(char)) return true;
+  if (CJK_MENTION_BOUNDARY_CHARS.includes(char)) return true;
+  return isAsciiHardTokenDelimiter(char);
 }
 
 function clampCursor(text: string, cursor: number): number {
@@ -95,22 +180,69 @@ function clampCursor(text: string, cursor: number): number {
   return Math.max(0, Math.min(text.length, Math.floor(cursor)));
 }
 
-/** Detects an active `@query` mention token ending at the caret, matching upstream composerTrigger. */
+/**
+ * Detects an active `@query` mention token ending at the caret, matching upstream composerTrigger
+ * with CJK fullwidth punctuation and ASCII punctuation boundary support.
+ */
 export function detectInlineMentionTrigger(text: string, cursorInput: number): ComposerInlineTrigger | undefined {
   const cursor = clampCursor(text, cursorInput);
   let tokenIdx = cursor - 1;
-  while (tokenIdx >= 0 && !isWhitespaceChar(text[tokenIdx] || '')) {
+  while (tokenIdx >= 0 && !isMentionTokenStopChar(text[tokenIdx] || '')) {
     tokenIdx -= 1;
   }
   const tokenStart = tokenIdx + 1;
   const token = text.slice(tokenStart, cursor);
-  if (!token.startsWith('@')) return undefined;
+  const atOffset = token.lastIndexOf('@');
+  if (atOffset < 0) return undefined;
+  const atPos = tokenStart + atOffset;
+  if (atPos > 0 && !isMentionBoundaryChar(text[atPos - 1] || '')) {
+    return undefined;
+  }
   return {
     kind: 'mention',
-    query: token.slice(1),
-    rangeStart: tokenStart,
+    query: text.slice(atPos + 1, cursor),
+    rangeStart: atPos,
     rangeEnd: cursor
   };
+}
+
+/** Parses explicit `@skill:` and `@pr:` mention category prefixes. */
+export function parseMentionQuery(rawQuery: string): ParsedMentionQuery {
+  const raw = rawQuery || '';
+  const trimmed = raw.trim();
+  const skillMatch = /^skill:(.*)$/i.exec(trimmed);
+  if (skillMatch) {
+    return {
+      category: 'skill',
+      prefix: 'skill:',
+      query: skillMatch[1].trim(),
+      rawQuery: raw
+    };
+  }
+  const prMatch = /^pr:(.*)$/i.exec(trimmed);
+  if (prMatch) {
+    return {
+      category: 'pr',
+      prefix: 'pr:',
+      query: prMatch[1].trim(),
+      rawQuery: raw
+    };
+  }
+  return {
+    category: 'all',
+    prefix: '',
+    query: trimmed,
+    rawQuery: raw
+  };
+}
+
+export function mentionKindBadgeLabel(kind: MentionKind): string {
+  if (kind === 'skill') return 'Skill';
+  if (kind === 'pr') return 'PR';
+  if (kind === 'thread') return '会话';
+  if (kind === 'environment') return '环境';
+  if (kind === 'model') return '模型';
+  return '文件';
 }
 
 export function replaceTextRange(
@@ -252,8 +384,44 @@ export function deterministicFileContext(path: string): ComposerContextRecord {
   return mentionContext(path, toKindScopedComposerContextId('mention', path));
 }
 
+export function deterministicSkillContext(name: string): ComposerContextRecord {
+  const cleanName = sanitizeComposerContextLabel(name, 'skill');
+  return skillContext(cleanName, toKindScopedComposerContextId('skill', cleanName));
+}
+
+export function deterministicPullRequestContext(pr: MentionPullRequestCandidate): ComposerContextRecord {
+  const repo = (pr.repository || '').trim();
+  const baseLabel = repo ? repo + '#' + String(pr.number) : '#' + String(pr.number);
+  const fullLabel = pr.title && pr.title.trim() ? baseLabel + ' ' + pr.title.trim() : baseLabel;
+  const cleanLabel = sanitizeComposerContextLabel(fullLabel, 'pull-request');
+  const producer = (repo || 'pr') + '#' + String(pr.number);
+  const payload: Record<string, Object> = {
+    number: pr.number,
+    title: (pr.title || '').trim()
+  };
+  if (repo) payload.repository = repo;
+  if (pr.url && pr.url.trim()) payload.url = pr.url.trim();
+  if (pr.state && pr.state.trim()) payload.state = pr.state.trim();
+  return {
+    version: 1,
+    kind: 'pull-request',
+    contextId: toKindScopedComposerContextId('pull-request', producer),
+    label: cleanLabel,
+    payload
+  };
+}
+
 export function formatComposerModelMention(instanceId: string, model: string): string {
   return 'model:' + instanceId.trim() + '/' + model.trim();
+}
+
+export function formatComposerSkillMention(name: string): string {
+  return 'skill:' + name.trim();
+}
+
+export function formatComposerPrMention(pr: MentionPullRequestCandidate): string {
+  const repo = (pr.repository || '').trim();
+  return repo ? 'pr:' + repo + '#' + String(pr.number) : 'pr:#' + String(pr.number);
 }
 
 export function extractMentionModelCandidates(
@@ -356,8 +524,157 @@ function scoreFieldMatch(field: string, token: string): number {
   return 6;
 }
 
+function normalizePathForCompare(value: string): string {
+  const replaced = (value || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  return /^[A-Za-z]:\//.test(replaced) ? replaced.toLowerCase() : replaced;
+}
+
+function pathStartsWithRoot(candidatePath: string, rootPath: string): boolean {
+  const normCandidate = normalizePathForCompare(candidatePath);
+  const normRoot = normalizePathForCompare(rootPath);
+  if (!normCandidate || !normRoot) return false;
+  return normCandidate === normRoot || normCandidate.startsWith(normRoot + '/');
+}
+
+function isAbsolutePathLike(value: string): boolean {
+  return value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value);
+}
+
+/**
+ * Determines whether a mention file entry belongs to the active/current project rather than
+ * a sibling or secondary tracked repository.
+ */
+export function isMentionInCurrentProject(
+  entry: MentionFileEntry,
+  options?: MentionProjectPriorityOptions
+): boolean {
+  if (entry.inCurrentProject !== undefined) return entry.inCurrentProject === true;
+  const currentProjectId = options && options.currentProjectId ? options.currentProjectId.trim() : '';
+  if (currentProjectId && entry.projectId && entry.projectId.trim()) {
+    return entry.projectId.trim() === currentProjectId;
+  }
+  const currentProjectPath = options && options.currentProjectPath ? normalizePathForCompare(options.currentProjectPath) : '';
+  if (currentProjectPath && entry.repositoryPath && entry.repositoryPath.trim()) {
+    return normalizePathForCompare(entry.repositoryPath) === currentProjectPath;
+  }
+  if (currentProjectPath && isAbsolutePathLike(entry.path)) {
+    return pathStartsWithRoot(entry.path, currentProjectPath);
+  }
+  if (options && Array.isArray(options.secondaryRepoPrefixes) && options.secondaryRepoPrefixes.length > 0) {
+    const normEntry = entry.path.replace(/\\/g, '/');
+    for (const rawPrefix of options.secondaryRepoPrefixes) {
+      const prefix = rawPrefix.replace(/\\/g, '/').replace(/\/+$/, '');
+      if (!prefix) continue;
+      if (normEntry === prefix || normEntry.startsWith(prefix + '/')) {
+        return false;
+      }
+    }
+  }
+  const normalizedPath = entry.path.replace(/\\/g, '/');
+  if (normalizedPath.startsWith('../') || normalizedPath === '..') {
+    return false;
+  }
+  return true;
+}
+
+interface RankedFileEntry {
+  entry: MentionFileEntry;
+  inCurrentProject: boolean;
+  matchScore: number;
+  originalIndex: number;
+}
+
+function scoreFileEntryMatch(pathValue: string, query: string): number {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return 0;
+  const normalized = pathValue.replace(/\\/g, '/');
+  const parts = normalized.split('/');
+  const base = parts[parts.length - 1] || normalized;
+  const lowerBase = base.toLowerCase();
+  if (lowerBase === needle) return 0;
+  const dotIdx = lowerBase.lastIndexOf('.');
+  if (dotIdx > 0 && lowerBase.slice(0, dotIdx) === needle) return 1;
+  const baseScore = scoreFieldMatch(base, needle);
+  if (baseScore >= 0) return baseScore;
+  const fullScore = scoreFieldMatch(normalized, needle);
+  return fullScore >= 0 ? fullScore + 10 : 100;
+}
+
+/**
+ * Ranks file mention entries so matches in the active project/repository ALWAYS rank
+ * strictly above matches in sibling/secondary repositories, preserving match quality and stability.
+ */
+export function rankMentionFileEntries(
+  entries: MentionFileEntry[],
+  options?: MentionProjectPriorityOptions
+): MentionFileEntry[] {
+  const query = options && options.query ? options.query : '';
+  const ranked: RankedFileEntry[] = [];
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index];
+    ranked.push({
+      entry,
+      inCurrentProject: isMentionInCurrentProject(entry, options),
+      matchScore: scoreFileEntryMatch(entry.path, query),
+      originalIndex: index
+    });
+  }
+  ranked.sort((left: RankedFileEntry, right: RankedFileEntry) => {
+    if (left.inCurrentProject !== right.inCurrentProject) {
+      return left.inCurrentProject ? -1 : 1;
+    }
+    if (query.trim().length > 0 && left.matchScore !== right.matchScore) {
+      return left.matchScore - right.matchScore;
+    }
+    return left.originalIndex - right.originalIndex;
+  });
+  return ranked.map((row: RankedFileEntry): MentionFileEntry => row.entry);
+}
+
+interface RankedMentionCandidate {
+  item: MentionItem;
+  inCurrentProject: boolean;
+  originalIndex: number;
+}
+
+/**
+ * Re-ranks any list of mention candidates (files, threads, PRs, etc.) so candidates
+ * belonging to the active project rank strictly above sibling/secondary projects.
+ */
+export function rankMentionCandidatesByProject(
+  items: MentionItem[],
+  currentProjectId?: string,
+  currentProjectPath?: string
+): MentionItem[] {
+  const activeId = (currentProjectId || '').trim();
+  const activePath = currentProjectPath ? normalizePathForCompare(currentProjectPath) : '';
+  const ranked: RankedMentionCandidate[] = [];
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index];
+    let inCurrent = true;
+    if (item.inCurrentProject !== undefined) {
+      inCurrent = item.inCurrentProject === true;
+    } else if (activeId && item.projectId && item.projectId.trim()) {
+      inCurrent = item.projectId.trim() === activeId;
+    } else if (activePath && item.projectPath && item.projectPath.trim()) {
+      inCurrent = normalizePathForCompare(item.projectPath) === activePath;
+    } else if (activePath && item.path && isAbsolutePathLike(item.path)) {
+      inCurrent = pathStartsWithRoot(item.path, activePath);
+    }
+    ranked.push({ item, inCurrentProject: inCurrent, originalIndex: index });
+  }
+  ranked.sort((left: RankedMentionCandidate, right: RankedMentionCandidate) => {
+    if (left.inCurrentProject !== right.inCurrentProject) {
+      return left.inCurrentProject ? -1 : 1;
+    }
+    return left.originalIndex - right.originalIndex;
+  });
+  return ranked.map((row: RankedMentionCandidate): MentionItem => row.item);
+}
+
 interface RankedThread {
   thread: ScopedThread;
+  inCurrentProject: boolean;
   score: number;
   recency: number;
   ownSideChat: boolean;
@@ -367,6 +684,7 @@ export function matchMentionThreads(input: MatchMentionThreadsInput): MentionIte
   const trimmed = input.query.trim().toLowerCase();
   const limit = input.limit !== undefined && input.limit > 0 ? input.limit : 5;
   if (!trimmed && input.allowEmptyQuery !== true) return [];
+  const activeProjectId = input.currentProjectId ? input.currentProjectId.trim() : '';
   const tokens = trimmed ? trimmed.split(/\s+/).filter((t: string) => t.length > 0) : [];
   const seen: Set<string> = new Set();
   const ranked: RankedThread[] = [];
@@ -415,8 +733,13 @@ export function matchMentionThreads(input: MatchMentionThreadsInput): MentionIte
       if (!matchedAll) continue;
     }
 
+    const inCurrentProject = activeProjectId.length > 0
+      ? (isCurrentEnv && thread.projectId === activeProjectId)
+      : true;
+
     ranked.push({
       thread,
+      inCurrentProject,
       score: totalScore,
       recency: threadRecencyMs(thread),
       ownSideChat
@@ -424,6 +747,9 @@ export function matchMentionThreads(input: MatchMentionThreadsInput): MentionIte
   }
 
   ranked.sort((a: RankedThread, b: RankedThread) => {
+    if (activeProjectId.length > 0 && a.inCurrentProject !== b.inCurrentProject) {
+      return a.inCurrentProject ? -1 : 1;
+    }
     if (a.score !== b.score) return a.score - b.score;
     if (a.recency !== b.recency) return b.recency - a.recency;
     return a.thread.id.localeCompare(b.thread.id);
@@ -438,7 +764,7 @@ export function matchMentionThreads(input: MatchMentionThreadsInput): MentionIte
       : remoteMachine
         ? '会话 · ' + remoteMachine
         : (t.projectLabel ? '会话 · ' + t.projectLabel : '会话');
-    return {
+    const item: MentionItem = {
       id: 'thread:' + t.environmentId + ':' + t.id,
       kind: 'thread',
       label: t.label.trim() || '未命名会话',
@@ -451,6 +777,9 @@ export function matchMentionThreads(input: MatchMentionThreadsInput): MentionIte
       path: '',
       fileKind: ''
     };
+    if (t.projectId) item.projectId = t.projectId;
+    if (activeProjectId.length > 0) item.inCurrentProject = entry.inCurrentProject;
+    return item;
   });
 }
 
@@ -569,24 +898,238 @@ export function matchMentionModels(
   return [];
 }
 
+interface RankedSkill {
+  candidate: MentionSkillCandidate;
+  score: number;
+}
+
+export function mentionSkillCandidatesFromNames(names: string[]): MentionSkillCandidate[] {
+  const result: MentionSkillCandidate[] = [];
+  const seen: Set<string> = new Set();
+  for (const rawName of names) {
+    const clean = typeof rawName === 'string' ? rawName.trim() : '';
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    result.push({ name: clean });
+  }
+  return result;
+}
+
+export function matchMentionSkills(
+  candidates: MentionSkillCandidate[],
+  rawQuery: string,
+  limit: number = 10,
+  allowEmptyQuery: boolean = false
+): MentionItem[] {
+  const parsed = parseMentionQuery(rawQuery);
+  const explicitPrefix = parsed.category === 'skill';
+  if (parsed.category !== 'all' && !explicitPrefix) return [];
+  const needle = parsed.query.toLowerCase();
+  if (!needle && !explicitPrefix && !allowEmptyQuery) return [];
+  const safeLimit = limit > 0 ? limit : 10;
+  const tokens = needle ? needle.split(/\s+/).filter((t: string) => t.length > 0) : [];
+  const seen: Set<string> = new Set();
+  const ranked: RankedSkill[] = [];
+
+  for (const candidate of candidates) {
+    const name = (candidate.name || '').trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    let score = 0;
+    if (tokens.length > 0) {
+      let matchedAll = true;
+      for (const token of tokens) {
+        const nameScore = scoreFieldMatch(name, token);
+        const descScore = scoreFieldMatch(candidate.description || '', token);
+        let best = -1;
+        if (nameScore >= 0) best = nameScore;
+        if (descScore >= 0 && (best < 0 || descScore + 20 < best)) best = descScore + 20;
+        if (best < 0) {
+          matchedAll = false;
+          break;
+        }
+        score += best;
+      }
+      if (!matchedAll) continue;
+    }
+    ranked.push({ candidate: { name, description: candidate.description, source: candidate.source }, score });
+  }
+
+  ranked.sort((a: RankedSkill, b: RankedSkill) =>
+    a.score !== b.score ? a.score - b.score : a.candidate.name.localeCompare(b.candidate.name));
+
+  return ranked.slice(0, safeLimit).map((entry: RankedSkill): MentionItem => {
+    const c = entry.candidate;
+    const desc = (c.description || '').trim() || (c.source ? 'Skill · ' + c.source.trim() : 'Skill 上下文');
+    return {
+      id: 'skill:' + c.name,
+      kind: 'skill',
+      label: c.name,
+      description: desc,
+      environmentId: '',
+      threadId: '',
+      instanceId: '',
+      model: '',
+      providerDriver: '',
+      path: '',
+      fileKind: '',
+      skillName: c.name
+    };
+  });
+}
+
+export function matchMentionSkillNames(
+  names: string[],
+  rawQuery: string,
+  limit: number = 10,
+  allowEmptyQuery: boolean = false
+): MentionItem[] {
+  return matchMentionSkills(mentionSkillCandidatesFromNames(names), rawQuery, limit, allowEmptyQuery);
+}
+
+function prStateDisplay(state: string | undefined): string {
+  const normalized = (state || '').trim().toLowerCase();
+  if (normalized === 'open') return '进行中';
+  if (normalized === 'draft') return '草稿';
+  if (normalized === 'merged') return '已合并';
+  if (normalized === 'closed') return '已关闭';
+  return normalized;
+}
+
+interface RankedPullRequest {
+  candidate: MentionPullRequestCandidate;
+  inCurrentProject: boolean;
+  score: number;
+}
+
+export function matchMentionPullRequests(input: MatchMentionPullRequestsInput): MentionItem[] {
+  const parsed = parseMentionQuery(input.query);
+  const explicitPrefix = parsed.category === 'pr';
+  if (parsed.category !== 'all' && !explicitPrefix) return [];
+  const needle = parsed.query.toLowerCase();
+  if (!needle && !explicitPrefix && input.allowEmptyQuery !== true) return [];
+  const safeLimit = input.limit !== undefined && input.limit > 0 ? input.limit : 10;
+  const activeProjectId = input.currentProjectId ? input.currentProjectId.trim() : '';
+  const activeRepoKey = input.currentRepositoryKey ? input.currentRepositoryKey.trim().toLowerCase() : '';
+  const tokens = needle ? needle.split(/\s+/).filter((t: string) => t.length > 0) : [];
+  const seen: Set<string> = new Set();
+  const ranked: RankedPullRequest[] = [];
+
+  for (const pr of input.pullRequests) {
+    if (!Number.isSafeInteger(pr.number) || pr.number <= 0) continue;
+    const repo = (pr.repository || '').trim();
+    const dedupeKey = repo.toLowerCase() + '#' + String(pr.number);
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    let score = 0;
+    if (tokens.length > 0) {
+      let matchedAll = true;
+      const numStr = String(pr.number);
+      const hashNum = '#' + numStr;
+      for (const rawToken of tokens) {
+        const cleanNumToken = rawToken.startsWith('#') ? rawToken.slice(1) : rawToken;
+        let best = -1;
+        if (cleanNumToken && numStr === cleanNumToken) best = 0;
+        else if (cleanNumToken && numStr.startsWith(cleanNumToken)) best = 1;
+        const hashScore = scoreFieldMatch(hashNum, rawToken);
+        if (hashScore >= 0 && (best < 0 || hashScore < best)) best = hashScore;
+        const titleScore = scoreFieldMatch(pr.title || '', rawToken);
+        if (titleScore >= 0 && (best < 0 || titleScore + 5 < best)) best = titleScore + 5;
+        const repoScore = scoreFieldMatch(repo, rawToken);
+        if (repoScore >= 0 && (best < 0 || repoScore + 15 < best)) best = repoScore + 15;
+        const branchScore = scoreFieldMatch(pr.branch || '', rawToken);
+        if (branchScore >= 0 && (best < 0 || branchScore + 20 < best)) best = branchScore + 20;
+        if (best < 0) {
+          matchedAll = false;
+          break;
+        }
+        score += best;
+      }
+      if (!matchedAll) continue;
+    }
+
+    let inCurrentProject = true;
+    if (activeProjectId && pr.projectId && pr.projectId.trim()) {
+      inCurrentProject = pr.projectId.trim() === activeProjectId;
+    } else if (activeRepoKey && (pr.repositoryKey || repo)) {
+      const candidateKey = (pr.repositoryKey || repo).trim().toLowerCase();
+      inCurrentProject = candidateKey === activeRepoKey;
+    }
+
+    ranked.push({ candidate: pr, inCurrentProject, score });
+  }
+
+  ranked.sort((a: RankedPullRequest, b: RankedPullRequest) => {
+    if ((activeProjectId.length > 0 || activeRepoKey.length > 0) && a.inCurrentProject !== b.inCurrentProject) {
+      return a.inCurrentProject ? -1 : 1;
+    }
+    if (a.score !== b.score) return a.score - b.score;
+    return b.candidate.number - a.candidate.number;
+  });
+
+  return ranked.slice(0, safeLimit).map((entry: RankedPullRequest): MentionItem => {
+    const c = entry.candidate;
+    const repo = (c.repository || '').trim();
+    const stateText = prStateDisplay(c.state);
+    const descParts: string[] = [];
+    if (repo) descParts.push(repo);
+    if (stateText) descParts.push(stateText);
+    const title = (c.title || '').trim();
+    const item: MentionItem = {
+      id: 'pr:' + (repo || 'default') + ':' + String(c.number),
+      kind: 'pr',
+      label: title ? ('#' + String(c.number) + ' ' + title) : ('#' + String(c.number)),
+      description: descParts.length > 0 ? descParts.join(' · ') : 'Pull Request',
+      environmentId: '',
+      threadId: '',
+      instanceId: '',
+      model: '',
+      providerDriver: '',
+      path: '',
+      fileKind: '',
+      prNumber: c.number,
+      prUrl: (c.url || '').trim(),
+      prRepository: repo,
+      prState: (c.state || '').trim()
+    };
+    if (c.projectId) item.projectId = c.projectId;
+    if (activeProjectId.length > 0 || activeRepoKey.length > 0) {
+      item.inCurrentProject = entry.inCurrentProject;
+    }
+    return item;
+  });
+}
+
 export function mentionFileItems(
   entries: MentionFileEntry[],
-  limit: number = 20
+  limit: number = 20,
+  priorityOptions?: MentionProjectPriorityOptions
 ): MentionItem[] {
+  const hasProjectMeta = priorityOptions !== undefined ||
+    entries.some((entry: MentionFileEntry) =>
+      entry.inCurrentProject !== undefined ||
+      (entry.projectId !== undefined && entry.projectId.length > 0) ||
+      (entry.repositoryPath !== undefined && entry.repositoryPath.length > 0)
+    );
+  const ordered = hasProjectMeta ? rankMentionFileEntries(entries, priorityOptions) : entries;
   const result: MentionItem[] = [];
   const seen: Set<string> = new Set();
-  for (const entry of entries) {
+  for (const entry of ordered) {
     const path = typeof entry.path === 'string' ? entry.path : '';
     if (path.length === 0 || /[\x00-\x1f]/.test(path) || seen.has(path)) continue;
     seen.add(path);
     const parts = path.split('/');
     const base = parts[parts.length - 1] || path;
     const dir = parts.length > 1 ? parts.slice(0, -1).join('/') : '';
-    result.push({
+    const repoTag = entry.repositoryName && entry.repositoryName.trim() ? entry.repositoryName.trim() : '';
+    const baseDesc = dir || (entry.kind === 'directory' ? '工作区目录' : '工作区文件');
+    const description = repoTag ? (repoTag + ' · ' + baseDesc) : baseDesc;
+    const item: MentionItem = {
       id: 'file:' + path,
       kind: 'file',
       label: base,
-      description: dir || (entry.kind === 'directory' ? '工作区目录' : '工作区文件'),
+      description,
       environmentId: '',
       threadId: '',
       instanceId: '',
@@ -594,7 +1137,13 @@ export function mentionFileItems(
       providerDriver: '',
       path,
       fileKind: entry.kind === 'directory' ? 'directory' : 'file'
-    });
+    };
+    if (entry.projectId) item.projectId = entry.projectId;
+    if (entry.repositoryPath) item.projectPath = entry.repositoryPath;
+    if (hasProjectMeta) {
+      item.inCurrentProject = isMentionInCurrentProject(entry, priorityOptions);
+    }
+    result.push(item);
     if (result.length >= limit) break;
   }
   return result;

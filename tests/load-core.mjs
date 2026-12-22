@@ -179,3 +179,17 @@ export const previewUrl = data(compile(previewSource));
 
 const devicePreviewSource = (await readFile(new URL('../entry/src/main/ets/protocol/DevicePreview.ts', import.meta.url), 'utf8'));
 export const devicePreviewUrl = data(compile(devicePreviewSource));
+
+const promptSuggestionSource = (await readFile(new URL('../entry/src/main/ets/protocol/PromptSuggestion.ts', import.meta.url), 'utf8'));
+export const promptSuggestionUrl = data(compile(promptSuggestionSource));
+
+const threadGroupsSource = (await readFile(new URL('../entry/src/main/ets/protocol/ThreadGroups.ts', import.meta.url), 'utf8'));
+export const threadGroupsUrl = data(compile(threadGroupsSource));
+
+const scheduledTasksSource = (await readFile(new URL('../entry/src/main/ets/protocol/ScheduledTasks.ts', import.meta.url), 'utf8'))
+  .replace("'./Wire'", JSON.stringify(wireUrl));
+export const scheduledTasksUrl = data(compile(scheduledTasksSource));
+
+const sourceControlSettingsSource = (await readFile(new URL('../entry/src/main/ets/protocol/SourceControlSettings.ts', import.meta.url), 'utf8'))
+  .replace("'./Wire'", JSON.stringify(wireUrl));
+export const sourceControlSettingsUrl = data(compile(sourceControlSettingsSource));

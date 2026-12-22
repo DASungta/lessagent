@@ -1,17 +1,26 @@
 import { LengthMetrics } from '@kit.ArkUI';
 import { EnvironmentEntry } from '../protocol/Environment';
 import {
-  ScopedThread, ThreadCapabilities, ThreadShelfState, snoozeWakeLabel,
+  ProjectIconView, ScopedThread, ThreadCapabilities, ThreadShelfState, snoozeWakeLabel,
   canMoveBeforeActiveNeighbor, effectiveSnoozed, threadCanArchive, threadCanSnooze,
   threadIsSettled, threadStatus
 } from '../protocol/Projects';
-import { compactTime, threadSubline, threadTone } from '../protocol/ThreadRow';
+import {
+  compactTime, resolveThreadRowRenderOptions, threadRowLayoutSignature,
+  ThreadRowRenderOptions, threadSubline, threadTone
+} from '../protocol/ThreadRow';
+import {
+  flattenThreadGroupPartition, groupThreadsByThreadGroup, resolveThreadGroupForKey,
+  SidebarRowItemId, SidebarRowLayout, ThreadGroup, ThreadGroupIcon,
+  ThreadGroupListEntry, ThreadGroupSection, threadGroupIconKey, toggleCollapsedGroupId
+} from '../protocol/ThreadGroups';
 import { stableThreadRowKey } from '../protocol/ThreadListPerf';
 import { FontSize, LineHeight, Radius, Sizes, Space, Weight } from '../common/Theme';
 import { ProjectMonogram } from './ui/ProjectMonogram';
 import { ProviderLogo } from './ui/ProviderLogo';
 import { SectionHeader } from './ui/SectionHeader';
 import { AppButton } from './ui/AppButton';
+import { ThreadBatchBar } from './ThreadBatchBar';
 
 const EMPTY_THREAD_CAPABILITIES: ThreadCapabilities = {
   settlement: false, snooze: false, pinning: false, pinReorder: false,
@@ -21,7 +30,7 @@ const EMPTY_SCOPED_THREADS: ScopedThread[] = [];
 
 @Component
 export struct ThreadList {
-  @Prop shelves: ThreadShelfState = {
+  @Prop @Watch('onShelvesChanged') shelves: ThreadShelfState = {
     pinned: [], active: [], working: [], snoozed: [], settled: [], matches: [],
     workingShelfEnabled: true, workingCount: 0, snoozedCount: 0, settledCount: 0
   };
@@ -50,6 +59,20 @@ export struct ThreadList {
   @Prop keyboardFocusedKey: string = '';
   /** 是否显示外接键盘列表焦点高亮。 */
   @Prop keyboardListActive: boolean = false;
+  /** 可选：自定义侧栏会话行布局（来自 SidebarRowLayout）。 */
+  @Prop rowLayout: SidebarRowLayout | undefined = undefined;
+  /** 可选：按 `${localId}:${threadId}` 或 `${threadId}` 映射的会话分组元数据。 */
+  @Prop threadGroups: Record<string, ThreadGroup> = {};
+  /** 可选：是否启用会话分组头展示。 */
+  @Prop threadGroupsEnabled: boolean = false;
+  /** 本地自管理折叠分组 ID 列表（无需在 Index.ets 增加根级 @State）。 */
+  @State private collapsedGroups: string[] = [];
+  /** 本地自管理多选批量处理模式（无需在 Index.ets 增加根级 @State）。 */
+  @State private selectionMode: boolean = false;
+  /** 本地自管理已选会话 key 列表（localId:threadId）。 */
+  @State private selectedKeys: string[] = [];
+  /** 本地批量派发防重入锁。 */
+  @State private batchBusy: boolean = false;
   listScroller: Scroller = new Scroller();
   searchController: TextInputController = new TextInputController();
   onSelect: (thread: ScopedThread) => void = () => {};
@@ -72,6 +95,232 @@ export struct ThreadList {
   onToggleSettled: () => void = () => {};
   onShowMoreSettled: () => void = () => {};
   onCloseSearch: () => void = () => {};
+  onBatchSettle: (threads: ScopedThread[]) => void | Promise<void> = () => {};
+  onBatchArchive: (threads: ScopedThread[]) => void | Promise<void> = () => {};
+  onBatchSnooze: (threads: ScopedThread[]) => void | Promise<void> = () => {};
+  onBatchGroup: (threads: ScopedThread[]) => void | Promise<void> = () => {};
+
+  private threadKey(thread: ScopedThread): string {
+    return thread.localId + ':' + thread.id;
+  }
+  private onShelvesChanged(): void {
+    this.pruneSelectedKeys();
+  }
+  private allKnownThreadsMap(): Map<string, ScopedThread> {
+    const map: Map<string, ScopedThread> = new Map();
+    const lists: ScopedThread[][] = [
+      this.shelves.pinned,
+      this.shelves.active,
+      this.shelves.working,
+      this.shelves.snoozed,
+      this.shelves.settled,
+      this.shelves.matches
+    ];
+    for (let i = 0; i < lists.length; i += 1) {
+      const list = lists[i];
+      for (let j = 0; j < list.length; j += 1) {
+        const item = list[j];
+        const key = this.threadKey(item);
+        if (!map.has(key)) map.set(key, item);
+      }
+    }
+    return map;
+  }
+  private visibleSelectableThreads(): ScopedThread[] {
+    const seen: Set<string> = new Set();
+    const out: ScopedThread[] = [];
+    const append = (items: ScopedThread[]): void => {
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        const key = this.threadKey(item);
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push(item);
+        }
+      }
+    };
+    if (this.query.trim()) {
+      append(this.shelves.matches);
+      return out;
+    }
+    append(this.shelves.pinned);
+    if (this.threadGroupsEnabled) {
+      const partition = groupThreadsByThreadGroup<ScopedThread>(this.shelves.active, this.collapsedGroups, this.threadGroups);
+      for (let i = 0; i < partition.groups.length; i += 1) {
+        append(partition.groups[i].visibleItems);
+      }
+      append(partition.ungrouped);
+    } else {
+      append(this.shelves.active);
+    }
+    if (this.shelves.workingCount > 0) {
+      append(this.workingShelfExpanded ? this.shelves.working : this.selectedOnly(this.shelves.working));
+    }
+    if (this.shelves.snoozedCount > 0) {
+      append(this.snoozedShelfExpanded ? this.shelves.snoozed : this.selectedOnly(this.shelves.snoozed));
+    }
+    if (this.shelves.settledCount > 0 && this.settledShelfExpanded) {
+      append(this.shelves.settled.slice(0, this.settledLimit));
+    }
+    return out;
+  }
+  private pruneSelectedKeys(): void {
+    if (this.selectedKeys.length === 0) return;
+    const known = this.allKnownThreadsMap();
+    const next: string[] = [];
+    for (let i = 0; i < this.selectedKeys.length; i += 1) {
+      const key = this.selectedKeys[i];
+      if (known.has(key) && !next.includes(key)) {
+        next.push(key);
+      }
+    }
+    if (next.length !== this.selectedKeys.length) {
+      this.selectedKeys = next;
+    }
+  }
+  private enterSelectionMode(initialThread?: ScopedThread): void {
+    this.selectionMode = true;
+    this.pruneSelectedKeys();
+    if (initialThread !== undefined) {
+      const key = this.threadKey(initialThread);
+      if (!this.selectedKeys.includes(key)) {
+        this.selectedKeys = this.selectedKeys.concat([key]);
+      }
+    }
+  }
+  private exitSelectionMode(): void {
+    this.selectionMode = false;
+    this.selectedKeys = [];
+  }
+  private isMultiSelected(thread: ScopedThread): boolean {
+    return this.selectionMode && this.selectedKeys.includes(this.threadKey(thread));
+  }
+  private toggleThreadSelection(thread: ScopedThread): void {
+    const key = this.threadKey(thread);
+    const next: string[] = [];
+    let removed = false;
+    for (let i = 0; i < this.selectedKeys.length; i += 1) {
+      if (this.selectedKeys[i] === key) {
+        removed = true;
+      } else {
+        next.push(this.selectedKeys[i]);
+      }
+    }
+    if (!removed) next.push(key);
+    this.selectedKeys = next;
+  }
+  private selectAllVisibleThreads(): void {
+    const visible = this.visibleSelectableThreads();
+    if (visible.length === 0) {
+      this.selectedKeys = [];
+      return;
+    }
+    const visibleKeys: string[] = [];
+    let allSelected = true;
+    for (let i = 0; i < visible.length; i += 1) {
+      const key = this.threadKey(visible[i]);
+      visibleKeys.push(key);
+      if (!this.selectedKeys.includes(key)) {
+        allSelected = false;
+      }
+    }
+    this.selectedKeys = allSelected ? [] : visibleKeys;
+  }
+  private clearThreadSelection(): void {
+    this.selectedKeys = [];
+  }
+  private selectedThreads(): ScopedThread[] {
+    const known = this.allKnownThreadsMap();
+    const out: ScopedThread[] = [];
+    for (let i = 0; i < this.selectedKeys.length; i += 1) {
+      const thread = known.get(this.selectedKeys[i]);
+      if (thread !== undefined) out.push(thread);
+    }
+    return out;
+  }
+  private batchCanSettle(selected: ScopedThread[]): boolean {
+    return selected.some((thread: ScopedThread) => this.caps(thread).settlement);
+  }
+  private batchCanArchive(selected: ScopedThread[]): boolean {
+    return selected.some((thread: ScopedThread) => threadCanArchive(thread));
+  }
+  private batchCanSnooze(selected: ScopedThread[]): boolean {
+    return selected.some((thread: ScopedThread) => this.caps(thread).snooze && threadCanSnooze(thread, this.nowMs));
+  }
+  private async executeBatchAction(kind: 'settle' | 'archive' | 'snooze' | 'group'): Promise<boolean> {
+    if (this.batchBusy) return false;
+    this.pruneSelectedKeys();
+    const targets = this.selectedThreads();
+    if (targets.length === 0) return false;
+    this.batchBusy = true;
+    try {
+      if (kind === 'settle') {
+        await this.onBatchSettle(targets);
+      } else if (kind === 'archive') {
+        await this.onBatchArchive(targets);
+      } else if (kind === 'snooze') {
+        await this.onBatchSnooze(targets);
+      } else {
+        await this.onBatchGroup(targets);
+      }
+      this.exitSelectionMode();
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      this.batchBusy = false;
+    }
+  }
+  private groupFor(thread: ScopedThread): ThreadGroup | null {
+    return resolveThreadGroupForKey(this.threadKey(thread), thread.id, this.threadGroups, null);
+  }
+  private toggleGroupCollapsed(groupId: string): void {
+    this.collapsedGroups = toggleCollapsedGroupId(this.collapsedGroups, groupId);
+  }
+  private groupedActiveEntries(): ThreadGroupListEntry<ScopedThread>[] {
+    const partition = groupThreadsByThreadGroup<ScopedThread>(this.shelves.active, this.collapsedGroups, this.threadGroups);
+    return flattenThreadGroupPartition<ScopedThread>(partition);
+  }
+  private hasGroupedActiveThreads(): boolean {
+    if (!this.threadGroupsEnabled || this.shelves.active.length === 0) return false;
+    for (let i = 0; i < this.shelves.active.length; i += 1) {
+      if (this.groupFor(this.shelves.active[i]) !== null) return true;
+    }
+    return false;
+  }
+  private groupIconView(icon: ThreadGroupIcon | undefined): ProjectIconView | undefined {
+    if (icon === undefined) return undefined;
+    return {
+      kind: icon.kind,
+      name: icon.name || '',
+      color: icon.color || '',
+      emoji: icon.emoji || '',
+      text: icon.text || ''
+    };
+  }
+  private renderOptionsFor(thread: ScopedThread, status: string): ThreadRowRenderOptions {
+    return resolveThreadRowRenderOptions(this.rowLayout, {
+      label: thread.label,
+      projectLabel: thread.projectLabel,
+      environmentLabel: thread.environmentLabel,
+      branch: thread.branch,
+      status,
+      timeLabel: this.rowTime(thread),
+      lastError: thread.lastError,
+      providerInstanceId: thread.providerInstanceId,
+      model: thread.model,
+      pinned: !!thread.pinnedAt,
+      group: this.groupFor(thread)
+    });
+  }
+  private rowExtraKeySuffix(thread: ScopedThread): string {
+    const layoutSig = threadRowLayoutSignature(this.rowLayout);
+    const group = this.threadGroupsEnabled ? this.groupFor(thread) : null;
+    if (!this.selectionMode && !layoutSig && group === null) return '';
+    const multiBit = this.selectionMode ? (this.isMultiSelected(thread) ? 'M1' : 'M0') : '';
+    const groupSig = group !== null ? group.id + ':' + group.name + ':' + threadGroupIconKey(group.icon) : '';
+    return '\u001e' + multiBit + '\u001e' + layoutSig + '\u001e' + groupSig + '\u001e' + (thread.branch || '');
+  }
 
   private isSelected(thread: ScopedThread): boolean {
     return this.selectedKey === thread.localId + ':' + thread.id;
@@ -126,7 +375,7 @@ export struct ThreadList {
       snoozed,
       settled,
       splitMode: this.splitMode
-    });
+    }) + this.rowExtraKeySuffix(thread);
   }
   private selectedOnly(items: ScopedThread[]): ScopedThread[] {
     if (!this.selectedKey || items.length === 0) return EMPTY_SCOPED_THREADS;
@@ -176,6 +425,60 @@ export struct ThreadList {
     if (tone === 'wait') return $r('app.color.warning');
     if (tone === 'danger') return $r('app.color.danger');
     return $r('app.color.muted');
+  }
+
+  private groupAccentFg(color: string): ResourceColor {
+    switch (color) {
+      case 'red': return $r('app.color.proj_icon_red_fg');
+      case 'orange': return $r('app.color.proj_icon_orange_fg');
+      case 'amber': return $r('app.color.proj_icon_amber_fg');
+      case 'yellow': return $r('app.color.proj_icon_yellow_fg');
+      case 'lime': return $r('app.color.proj_icon_lime_fg');
+      case 'green': return $r('app.color.proj_icon_green_fg');
+      case 'emerald': return $r('app.color.proj_icon_emerald_fg');
+      case 'teal': return $r('app.color.proj_icon_teal_fg');
+      case 'cyan': return $r('app.color.proj_icon_cyan_fg');
+      case 'sky': return $r('app.color.proj_icon_sky_fg');
+      case 'indigo': return $r('app.color.proj_icon_indigo_fg');
+      case 'violet': return $r('app.color.proj_icon_violet_fg');
+      case 'purple': return $r('app.color.proj_icon_purple_fg');
+      case 'fuchsia': return $r('app.color.proj_icon_fuchsia_fg');
+      case 'pink': return $r('app.color.proj_icon_pink_fg');
+      case 'rose': return $r('app.color.proj_icon_rose_fg');
+      case 'gray': return $r('app.color.proj_icon_gray_fg');
+      default: return $r('app.color.proj_icon_blue_fg');
+    }
+  }
+
+  private groupAccentBg(color: string): ResourceColor {
+    switch (color) {
+      case 'red': return $r('app.color.proj_icon_red_bg');
+      case 'orange': return $r('app.color.proj_icon_orange_bg');
+      case 'amber': return $r('app.color.proj_icon_amber_bg');
+      case 'yellow': return $r('app.color.proj_icon_yellow_bg');
+      case 'lime': return $r('app.color.proj_icon_lime_bg');
+      case 'green': return $r('app.color.proj_icon_green_bg');
+      case 'emerald': return $r('app.color.proj_icon_emerald_bg');
+      case 'teal': return $r('app.color.proj_icon_teal_bg');
+      case 'cyan': return $r('app.color.proj_icon_cyan_bg');
+      case 'sky': return $r('app.color.proj_icon_sky_bg');
+      case 'indigo': return $r('app.color.proj_icon_indigo_bg');
+      case 'violet': return $r('app.color.proj_icon_violet_bg');
+      case 'purple': return $r('app.color.proj_icon_purple_bg');
+      case 'fuchsia': return $r('app.color.proj_icon_fuchsia_bg');
+      case 'pink': return $r('app.color.proj_icon_pink_bg');
+      case 'rose': return $r('app.color.proj_icon_rose_bg');
+      case 'gray': return $r('app.color.proj_icon_gray_bg');
+      default: return $r('app.color.proj_icon_blue_bg');
+    }
+  }
+
+  private handleRowClick(thread: ScopedThread): void {
+    if (this.selectionMode) {
+      this.toggleThreadSelection(thread);
+      return;
+    }
+    this.onSelect(thread);
   }
 
   @Builder
@@ -230,14 +533,254 @@ export struct ThreadList {
     }.padding({ left: Space.sm, right: Space.sm, top: Space.xxs })
   }
 
+  @Builder
+  threadGroupHeader(section: ThreadGroupSection<ScopedThread>) {
+    Row({ space: Space.xs }) {
+      if (section.group.icon !== undefined && section.group.icon.kind === 'emoji' && section.group.icon.emoji) {
+        Row() {
+          Text(section.group.icon.emoji || '')
+            .fontSize(12)
+            .maxLines(1)
+            .accessibilityLevel('no')
+        }
+        .width(20)
+        .height(20)
+        .borderRadius(Radius.badge)
+        .backgroundColor(this.groupAccentBg(section.accentColor))
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center)
+        .flexShrink(0)
+      } else if (section.group.icon !== undefined && section.group.icon.kind === 'lucide') {
+        ProjectMonogram({
+          projectId: section.group.id,
+          name: section.group.name,
+          icon: this.groupIconView(section.group.icon),
+          boxSize: 20
+        })
+      } else if (section.group.icon !== undefined && section.group.icon.kind === 'monogram' && section.group.icon.text) {
+        Row() {
+          Text(section.group.icon.text || '')
+            .fontSize(10)
+            .fontWeight(Weight.bold)
+            .fontColor(this.groupAccentFg(section.accentColor))
+            .maxLines(1)
+            .accessibilityLevel('no')
+        }
+        .width(20)
+        .height(20)
+        .borderRadius(Radius.badge)
+        .backgroundColor(this.groupAccentBg(section.accentColor))
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center)
+        .flexShrink(0)
+      } else {
+        Row()
+          .width(10)
+          .height(10)
+          .borderRadius(Radius.full)
+          .backgroundColor(this.groupAccentFg(section.accentColor))
+          .flexShrink(0)
+          .accessibilityLevel('no')
+      }
+      Text(section.group.name)
+        .fontSize(FontSize.callout)
+        .lineHeight(LineHeight.callout)
+        .fontWeight(Weight.semibold)
+        .fontColor($r('app.color.ink'))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+      Row() {
+        Text(String(section.totalCount))
+          .fontSize(FontSize.badge)
+          .lineHeight(LineHeight.badge)
+          .fontWeight(Weight.medium)
+          .fontColor(this.groupAccentFg(section.accentColor))
+          .maxLines(1)
+      }
+      .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+      .borderRadius(Radius.full)
+      .backgroundColor(this.groupAccentBg(section.accentColor))
+      .flexShrink(0)
+      Image($r('app.media.ui_chevron_down'))
+        .width(Sizes.chevron)
+        .height(Sizes.chevron)
+        .opacity(0.7)
+        .rotate({ angle: section.collapsed ? -90 : 0 })
+        .accessibilityLevel('no')
+    }
+    .width('100%')
+    .constraintSize({ minHeight: 38 })
+    .padding({ left: Space.sm, right: Space.sm, top: Space.xxs, bottom: Space.xxs })
+    .alignItems(VerticalAlign.Center)
+    .accessibilityGroup(true)
+    .accessibilityText(section.group.name + '，' + section.totalCount + ' 个会话，' + (section.collapsed ? '已折叠' : '已展开'))
+    .onClick(() => this.toggleGroupCollapsed(section.group.id))
+  }
+
+  @Builder
+  selectionCheckbox(checked: boolean) {
+    Row() {
+      if (checked) {
+        Image($r('app.media.ui_check'))
+          .width(12)
+          .height(12)
+          .fillColor($r('app.color.on_primary_fill'))
+          .accessibilityLevel('no')
+      }
+    }
+    .width(20)
+    .height(20)
+    .borderRadius(Radius.full)
+    .backgroundColor(checked ? $r('app.color.primary') : Color.Transparent)
+    .border(checked ? { width: 0 } : { width: 1.5, color: $r('app.color.muted') })
+    .justifyContent(FlexAlign.Center)
+    .alignItems(VerticalAlign.Center)
+    .flexShrink(0)
+    .accessibilityLevel('no')
+  }
+
+  @Builder
+  layoutLine(items: SidebarRowItemId[], thread: ScopedThread, status: string, opts: ThreadRowRenderOptions, keepEmpty: boolean) {
+    Row({ space: Space.xs }) {
+      ForEach(items, (item: SidebarRowItemId) => {
+        if (item === 'spacer') {
+          Blank()
+        } else if (item === 'projectIcon') {
+          ProjectMonogram({ projectId: thread.projectId, name: thread.projectLabel, icon: thread.projectIcon })
+        } else if (item === 'projectName') {
+          Text(thread.projectLabel)
+            .fontSize(FontSize.caption)
+            .lineHeight(LineHeight.caption)
+            .fontWeight(Weight.medium)
+            .fontColor($r('app.color.muted'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .flexShrink(1)
+        } else if (item === 'title') {
+          Text(thread.label)
+            .fontSize(FontSize.body)
+            .lineHeight(LineHeight.body)
+            .fontWeight(Weight.medium)
+            .fontColor($r('app.color.ink'))
+            .maxLines(opts.titleMaxLines)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+        } else if (item === 'time') {
+          Row({ space: 4 }) {
+            if (thread.pinnedAt) {
+              Image($r('app.media.ui_pin')).width(12).height(12).opacity(0.6).accessibilityLevel('no')
+            }
+            if (status) {
+              Image(this.statusIcon(status)).width(13).height(13).accessibilityLevel('no')
+              Text(status).fontSize(FontSize.caption).fontWeight(Weight.bold)
+                .fontColor(this.statusColor(status)).maxLines(1)
+            } else {
+              Text(this.rowTime(thread)).fontSize(FontSize.caption).fontColor($r('app.color.muted')).maxLines(1)
+            }
+          }.alignItems(VerticalAlign.Center).flexShrink(0)
+        } else if (item === 'environment') {
+          if (this.hasErrorSubline(status, thread.lastError)) {
+            Text(threadSubline(status, thread.lastError, thread.environmentLabel).text)
+              .fontSize(FontSize.caption).fontColor($r('app.color.danger')).maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
+          } else {
+            Row({ space: 4 }) {
+              Image($r('app.media.ui_env_desktop')).width(12).height(12).accessibilityLevel('no')
+              if (!opts.compactEnvironment) {
+                Text(thread.environmentLabel).fontSize(FontSize.caption).fontColor($r('app.color.muted')).maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+            }.alignItems(VerticalAlign.Center).flexShrink(1)
+          }
+        } else if (item === 'branch') {
+          if (thread.branch) {
+            Row({ space: 3 }) {
+              Image($r('app.media.proj_icon_git_branch')).width(12).height(12).opacity(0.75).accessibilityLevel('no')
+              if (!opts.compactBranch) {
+                Text(thread.branch).fontSize(FontSize.caption).fontColor($r('app.color.muted')).maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+            }.alignItems(VerticalAlign.Center).flexShrink(1)
+          }
+        } else if (item === 'agents') {
+          ProviderLogo({ driver: thread.providerInstanceId, model: thread.model, logoSize: 15 })
+        }
+      }, (item: SidebarRowItemId, idx: number) => idx + ':' + item)
+    }
+    .width('100%')
+    .constraintSize({ minHeight: keepEmpty ? 18 : 0 })
+    .alignItems(VerticalAlign.Center)
+  }
+
   private rowA11y(thread: ScopedThread, status: string): string {
+    const selPrefix = this.selectionMode ? (this.isMultiSelected(thread) ? '已选中，' : '未选中，') : '';
     if (this.isSettled(thread)) {
-      return [thread.label, thread.projectLabel, '已完成', this.rowTime(thread), thread.pinnedAt ? '已固定' : '']
-        .filter((part: string) => !!part).join('，') + '。长按查看操作';
+      return selPrefix + [thread.label, thread.projectLabel, '已完成', this.rowTime(thread), thread.pinnedAt ? '已固定' : '']
+        .filter((part: string) => !!part).join('，') + (this.selectionMode ? '。点击切换选中' : '。长按查看操作');
     }
     const sub = threadSubline(status, thread.lastError, thread.environmentLabel);
-    return [thread.label, thread.projectLabel, status || this.rowTime(thread), sub.text, thread.pinnedAt ? '已固定' : '']
-      .filter((part: string) => !!part).join('，') + '。长按查看操作';
+    return selPrefix + [thread.label, thread.projectLabel, status || this.rowTime(thread), sub.text, thread.pinnedAt ? '已固定' : '']
+      .filter((part: string) => !!part).join('，') + (this.selectionMode ? '。点击切换选中' : '。长按查看操作');
+  }
+
+  @Builder
+  layoutCard(thread: ScopedThread, status: string, selected: boolean, focused: boolean, snippet: string, opts: ThreadRowRenderOptions) {
+    Row({ space: Space.xs }) {
+      if (this.selectionMode) {
+        this.selectionCheckbox(this.isMultiSelected(thread))
+      }
+      Column({ space: 3 }) {
+        if (opts.showTopLine) {
+          this.layoutLine(opts.top, thread, status, opts, false)
+        }
+        if (opts.showMiddleLine) {
+          this.layoutLine(opts.middle, thread, status, opts, opts.keepMiddle)
+        }
+        if (opts.showBottomLine) {
+          this.layoutLine(opts.bottom, thread, status, opts, opts.keepBottom)
+        }
+        if (snippet) {
+          Text(snippet).fontSize(FontSize.caption).lineHeight(LineHeight.caption).fontColor($r('app.color.ink'))
+            .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+        }
+      }.layoutWeight(1)
+    }.width('100%').padding({ left: Space.sm, right: Space.sm, top: 10, bottom: 10 }).borderRadius(20)
+      .alignItems(VerticalAlign.Center)
+      .backgroundColor(this.isMultiSelected(thread)
+        ? $r('app.color.info_bg')
+        : (selected
+          ? (this.splitMode ? $r('app.color.tab_bar_active') : $r('app.color.card'))
+          : (focused ? $r('app.color.info_bg') : Color.Transparent)))
+      .border(focused ? { width: 2, color: $r('app.color.primary') } : { width: 0 })
+      .opacity(focused || this.selectionMode ? 1 : this.cardOpacityForStatus(status, selected))
+      .focusable(false)
+      .accessibilityGroup(true).accessibilityText(this.rowA11y(thread, status))
+      .onClick(() => this.handleRowClick(thread))
+      .bindContextMenu(this.rowMenu(thread), ResponseType.LongPress)
+  }
+
+  @Builder
+  batchBar(selected: ScopedThread[]) {
+    Column() {
+      ThreadBatchBar({
+        selectedCount: selected.length,
+        totalCount: this.visibleSelectableThreads().length,
+        canSettle: this.batchCanSettle(selected),
+        canArchive: this.batchCanArchive(selected),
+        canSnooze: this.batchCanSnooze(selected),
+        canGroup: selected.length > 0,
+        onSelectAll: () => this.selectAllVisibleThreads(),
+        onClear: () => this.clearThreadSelection(),
+        onExit: () => this.exitSelectionMode(),
+        onSettle: async (): Promise<void> => { await this.executeBatchAction('settle'); },
+        onArchive: async (): Promise<void> => { await this.executeBatchAction('archive'); },
+        onSnooze: async (): Promise<void> => { await this.executeBatchAction('snooze'); },
+        onGroup: async (): Promise<void> => { await this.executeBatchAction('group'); }
+      })
+    }
+    .width('100%')
+    .padding({ left: Space.sm, right: Space.sm, top: Space.xs, bottom: Space.xxs })
   }
 
   @Builder
@@ -245,6 +788,9 @@ export struct ThreadList {
     if (this.isSlimRow(thread)) {
       Column({ space: 3 }) {
         Row({ space: Space.xs }) {
+          if (this.selectionMode) {
+            this.selectionCheckbox(this.isMultiSelected(thread))
+          }
           Column() {
             ProjectMonogram({ projectId: thread.projectId, name: thread.projectLabel, icon: thread.projectIcon })
           }.constraintSize({ minHeight: LineHeight.body }).justifyContent(FlexAlign.Center).opacity(0.4)
@@ -271,17 +817,26 @@ export struct ThreadList {
             .padding({ left: Sizes.monogram + Space.xs })
         }
       }.width('100%').constraintSize({ minHeight: 44 }).padding({ left: Space.sm, right: Space.sm, top: 8, bottom: 8 }).borderRadius(16)
-        .backgroundColor(selected
-          ? (this.splitMode ? $r('app.color.tab_bar_active') : $r('app.color.card'))
-          : (focused ? $r('app.color.info_bg') : Color.Transparent))
+        .backgroundColor(this.isMultiSelected(thread)
+          ? $r('app.color.info_bg')
+          : (selected
+            ? (this.splitMode ? $r('app.color.tab_bar_active') : $r('app.color.card'))
+            : (focused ? $r('app.color.info_bg') : Color.Transparent)))
         .border(focused ? { width: 2, color: $r('app.color.primary') } : { width: 0 })
         .focusable(false)
         .accessibilityGroup(true).accessibilityText(this.rowA11y(thread, status))
-        .onClick(() => this.onSelect(thread))
+        .onClick(() => this.handleRowClick(thread))
         .bindContextMenu(this.rowMenu(thread), ResponseType.LongPress)
+    } else if (this.rowLayout !== undefined) {
+      this.layoutCard(thread, status, selected, focused, snippet, this.renderOptionsFor(thread, status))
     } else {
       Column({ space: 3 }) {
         Row({ space: Space.xs }) {
+          if (this.selectionMode) {
+            Column() {
+              this.selectionCheckbox(this.isMultiSelected(thread))
+            }.constraintSize({ minHeight: LineHeight.body }).justifyContent(FlexAlign.Center)
+          }
           Column() {
             ProjectMonogram({ projectId: thread.projectId, name: thread.projectLabel, icon: thread.projectIcon })
           }.constraintSize({ minHeight: LineHeight.body }).justifyContent(FlexAlign.Center)
@@ -290,7 +845,7 @@ export struct ThreadList {
             .fontColor($r('app.color.ink')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
           Row({ space: 4 }) {
             if (thread.pinnedAt) {
-              Image($r('app.media.ui_pin')).width(12).height(12).accessibilityLevel('no')
+              Image($r('app.media.ui_pin')).width(12).height(12).opacity(0.6).accessibilityLevel('no')
             }
             if (status) {
               Image(this.statusIcon(status)).width(13).height(13).accessibilityLevel('no')
@@ -312,21 +867,23 @@ export struct ThreadList {
               .textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
           }
           ProviderLogo({ driver: thread.providerInstanceId, model: thread.model, logoSize: 15 })
-        }.width('100%').padding({ left: Sizes.monogram + Space.xs }).alignItems(VerticalAlign.Center)
+        }.width('100%').padding({ left: Sizes.monogram + Space.xs + (this.selectionMode ? 20 + Space.xs : 0) }).alignItems(VerticalAlign.Center)
         if (snippet) {
           Text(snippet).fontSize(FontSize.caption).lineHeight(LineHeight.caption).fontColor($r('app.color.ink'))
             .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
-            .padding({ left: Sizes.monogram + Space.xs })
+            .padding({ left: Sizes.monogram + Space.xs + (this.selectionMode ? 20 + Space.xs : 0) })
         }
       }.width('100%').padding({ left: Space.sm, right: Space.sm, top: 10, bottom: 10 }).borderRadius(20)
-        .backgroundColor(selected
-          ? (this.splitMode ? $r('app.color.tab_bar_active') : $r('app.color.card'))
-          : (focused ? $r('app.color.info_bg') : Color.Transparent))
+        .backgroundColor(this.isMultiSelected(thread)
+          ? $r('app.color.info_bg')
+          : (selected
+            ? (this.splitMode ? $r('app.color.tab_bar_active') : $r('app.color.card'))
+            : (focused ? $r('app.color.info_bg') : Color.Transparent)))
         .border(focused ? { width: 2, color: $r('app.color.primary') } : { width: 0 })
-        .opacity(focused ? 1 : this.cardOpacityForStatus(status, selected))
+        .opacity(focused || this.selectionMode ? 1 : this.cardOpacityForStatus(status, selected))
         .focusable(false)
         .accessibilityGroup(true).accessibilityText(this.rowA11y(thread, status))
-        .onClick(() => this.onSelect(thread))
+        .onClick(() => this.handleRowClick(thread))
         .bindContextMenu(this.rowMenu(thread), ResponseType.LongPress)
     }
   }
@@ -334,6 +891,9 @@ export struct ThreadList {
   @Builder
   rowMenu(thread: ScopedThread) {
     Menu() {
+      if (!this.selectionMode) {
+        MenuItem({ content: '批量选择' }).onClick(() => this.enterSelectionMode(thread))
+      }
       if (this.caps(thread).settlement) {
         MenuItem({ content: this.isSettled(thread) ? '取消完成' : '标记已完成' })
           .onClick(() => this.onAction(thread, this.isSettled(thread) ? 'unsettle' : 'settle'))
@@ -420,96 +980,115 @@ export struct ThreadList {
   }
 
   build() {
-    List({ space: 0, scroller: this.listScroller }) {
-      if (this.searchOpen || this.query || this.environmentFilter || this.projectFiltered) {
-        ListItem() { this.header() }
+    Column({ space: 0 }) {
+      if (this.selectionMode) {
+        this.batchBar(this.selectedThreads())
       }
-      if (this.loading) {
-        ListItem() {
-          Row({ space: 8 }) {
-            LoadingProgress().width(18).height(18).color($r('app.color.muted'))
-            Text('正在同步会话列表').fontSize(FontSize.callout).fontColor($r('app.color.muted'))
-          }.padding(Space.lg)
+      List({ space: 0, scroller: this.listScroller }) {
+        if (this.searchOpen || this.query || this.environmentFilter || this.projectFiltered) {
+          ListItem() { this.header() }
         }
-      } else if (this.query.trim()) {
-        if (this.shelves.matches.length === 0) {
+        if (this.loading) {
           ListItem() {
-            Column({ space: 8 }) {
-              Text('没有匹配的会话').fontSize(FontSize.headline).fontWeight(Weight.semibold)
-              Text('换一个关键词，或清除搜索。').fontSize(FontSize.callout).fontColor($r('app.color.muted'))
-            }.padding({ left: Space.lg, right: Space.lg, top: Space.xl, bottom: Space.xl }).width('100%')
+            Row({ space: 8 }) {
+              LoadingProgress().width(18).height(18).color($r('app.color.muted'))
+              Text('正在同步会话列表').fontSize(FontSize.callout).fontColor($r('app.color.muted'))
+            }.padding(Space.lg)
           }
-        }
-        ForEach(this.shelves.matches, (thread: ScopedThread) => {
-          this.rowItem(thread)
-        }, (thread: ScopedThread) => this.rowKey(thread))
-      } else if (this.shelves.pinned.length + this.shelves.active.length + this.shelves.workingCount +
-        this.shelves.snoozedCount + this.shelves.settledCount === 0) {
-        ListItem() {
-          Column({ space: Space.sm }) {
-            if (this.environmentFilter || this.projectFiltered) {
-              Text('当前筛选没有会话').fontSize(FontSize.headline).fontWeight(Weight.semibold)
-              AppButton({ label: '清除筛选', kind: 'secondary', onTap: () => this.onClearFilters() })
-            } else {
-              Text('还没有会话').fontSize(FontSize.headline).fontWeight(Weight.semibold)
-              Text(this.splitMode ? '点左下角按钮，开始第一个任务。' : '点右下角按钮，开始第一个任务。').fontSize(FontSize.callout).fontColor($r('app.color.muted'))
+        } else if (this.query.trim()) {
+          if (this.shelves.matches.length === 0) {
+            ListItem() {
+              Column({ space: 8 }) {
+                Text('没有匹配的会话').fontSize(FontSize.headline).fontWeight(Weight.semibold)
+                Text('换一个关键词，或清除搜索。').fontSize(FontSize.callout).fontColor($r('app.color.muted'))
+              }.padding({ left: Space.lg, right: Space.lg, top: Space.xl, bottom: Space.xl }).width('100%')
             }
-          }.width('100%').padding({ left: Space.lg, right: Space.lg, top: 64, bottom: Space.xl })
-        }
-      } else {
-        if (this.shelves.pinned.length) {
-          ListItem() { this.sectionHeader('固定', this.shelves.pinned.length, true, 'pinned') }
-          ForEach(this.shelves.pinned, (thread: ScopedThread) => { this.rowItem(thread) },
-            (thread: ScopedThread) => this.rowKey(thread))
-        }
-        if (this.shelves.active.length > 0 && (this.shelves.settledCount > 0 || this.shelves.workingCount > 0 ||
-          this.shelves.snoozedCount > 0 || this.shelves.pinned.length > 0)) {
-          ListItem() { this.sectionHeader('未完成', this.shelves.active.length, true, 'active') }
-        }
-        ForEach(this.shelves.active, (thread: ScopedThread) => { this.rowItem(thread) },
-          (thread: ScopedThread) => this.rowKey(thread))
-        if (this.shelves.workingCount > 0) {
-          ListItem() { this.sectionHeader('进行中', this.shelves.workingCount, this.workingShelfExpanded, 'working') }
-          if (this.workingShelfExpanded) {
-            ForEach(this.shelves.working, (thread: ScopedThread) => { this.rowItem(thread) },
-              (thread: ScopedThread) => this.rowKey(thread))
-          } else {
-            ForEach(this.selectedOnly(this.shelves.working),
-              (thread: ScopedThread) => { this.rowItem(thread) },
+          }
+          ForEach(this.shelves.matches, (thread: ScopedThread) => {
+            this.rowItem(thread)
+          }, (thread: ScopedThread) => this.rowKey(thread))
+        } else if (this.shelves.pinned.length + this.shelves.active.length + this.shelves.workingCount +
+          this.shelves.snoozedCount + this.shelves.settledCount === 0) {
+          ListItem() {
+            Column({ space: Space.sm }) {
+              if (this.environmentFilter || this.projectFiltered) {
+                Text('当前筛选没有会话').fontSize(FontSize.headline).fontWeight(Weight.semibold)
+                AppButton({ label: '清除筛选', kind: 'secondary', onTap: () => this.onClearFilters() })
+              } else {
+                Text('还没有会话').fontSize(FontSize.headline).fontWeight(Weight.semibold)
+                Text(this.splitMode ? '点左下角按钮，开始第一个任务。' : '点右下角按钮，开始第一个任务。').fontSize(FontSize.callout).fontColor($r('app.color.muted'))
+              }
+            }.width('100%').padding({ left: Space.lg, right: Space.lg, top: 64, bottom: Space.xl })
+          }
+        } else {
+          if (this.shelves.pinned.length) {
+            ListItem() { this.sectionHeader('固定', this.shelves.pinned.length, true, 'pinned') }
+            ForEach(this.shelves.pinned, (thread: ScopedThread) => { this.rowItem(thread) },
               (thread: ScopedThread) => this.rowKey(thread))
           }
-        }
-        if (this.shelves.snoozedCount > 0) {
-          ListItem() { this.sectionHeader('暂缓', this.shelves.snoozedCount, this.snoozedShelfExpanded, 'snoozed') }
-          if (this.snoozedShelfExpanded) {
-            ForEach(this.shelves.snoozed, (thread: ScopedThread) => { this.rowItem(thread) },
-              (thread: ScopedThread) => this.rowKey(thread))
+          if (this.shelves.active.length > 0 && (this.shelves.settledCount > 0 || this.shelves.workingCount > 0 ||
+            this.shelves.snoozedCount > 0 || this.shelves.pinned.length > 0)) {
+            ListItem() { this.sectionHeader('未完成', this.shelves.active.length, true, 'active') }
+          }
+          if (this.hasGroupedActiveThreads()) {
+            ForEach(this.groupedActiveEntries(), (entry: ThreadGroupListEntry<ScopedThread>) => {
+              if (entry.kind === 'group-header' && entry.section !== undefined) {
+                ListItem() {
+                  this.threadGroupHeader(entry.section)
+                }.focusable(false)
+              } else if (entry.thread !== undefined) {
+                this.rowItem(entry.thread)
+              }
+            }, (entry: ThreadGroupListEntry<ScopedThread>) =>
+              entry.kind === 'thread' && entry.thread !== undefined ? this.rowKey(entry.thread) : entry.key
+            )
           } else {
-            ForEach(this.selectedOnly(this.shelves.snoozed),
-              (thread: ScopedThread) => { this.rowItem(thread) },
+            ForEach(this.shelves.active, (thread: ScopedThread) => { this.rowItem(thread) },
               (thread: ScopedThread) => this.rowKey(thread))
           }
-        }
-        if (this.shelves.settledCount > 0) {
-          ListItem() { this.sectionHeader('已完成', this.shelves.settledCount, this.settledShelfExpanded, 'settled') }
-          if (this.settledShelfExpanded) {
-            ForEach(this.shelves.settled.slice(0, this.settledLimit), (thread: ScopedThread) => { this.rowItem(thread) },
-              (thread: ScopedThread) => this.rowKey(thread))
-            if (this.shelves.settled.length > this.settledLimit) {
-              ListItem() {
-                AppButton({ label: '显示更多已完成会话', kind: 'text', fill: true, onTap: () => this.onShowMoreSettled() })
+          if (this.shelves.workingCount > 0) {
+            ListItem() { this.sectionHeader('进行中', this.shelves.workingCount, this.workingShelfExpanded, 'working') }
+            if (this.workingShelfExpanded) {
+              ForEach(this.shelves.working, (thread: ScopedThread) => { this.rowItem(thread) },
+                (thread: ScopedThread) => this.rowKey(thread))
+            } else {
+              ForEach(this.selectedOnly(this.shelves.working),
+                (thread: ScopedThread) => { this.rowItem(thread) },
+                (thread: ScopedThread) => this.rowKey(thread))
+            }
+          }
+          if (this.shelves.snoozedCount > 0) {
+            ListItem() { this.sectionHeader('暂缓', this.shelves.snoozedCount, this.snoozedShelfExpanded, 'snoozed') }
+            if (this.snoozedShelfExpanded) {
+              ForEach(this.shelves.snoozed, (thread: ScopedThread) => { this.rowItem(thread) },
+                (thread: ScopedThread) => this.rowKey(thread))
+            } else {
+              ForEach(this.selectedOnly(this.shelves.snoozed),
+                (thread: ScopedThread) => { this.rowItem(thread) },
+                (thread: ScopedThread) => this.rowKey(thread))
+            }
+          }
+          if (this.shelves.settledCount > 0) {
+            ListItem() { this.sectionHeader('已完成', this.shelves.settledCount, this.settledShelfExpanded, 'settled') }
+            if (this.settledShelfExpanded) {
+              ForEach(this.shelves.settled.slice(0, this.settledLimit), (thread: ScopedThread) => { this.rowItem(thread) },
+                (thread: ScopedThread) => this.rowKey(thread))
+              if (this.shelves.settled.length > this.settledLimit) {
+                ListItem() {
+                  AppButton({ label: '显示更多已完成会话', kind: 'text', fill: true, onTap: () => this.onShowMoreSettled() })
+                }
               }
             }
           }
         }
-      }
-    }.width('100%').layoutWeight(1).cachedCount(6).foregroundColor($r('app.color.ink'))
-      .id('thread-list-focus')
-      .focusable(true)
-      .focusBox({ strokeWidth: LengthMetrics.vp(0) })
-      .onKeyEvent((event: KeyEvent): boolean => this.onListKeyEvent(event))
-      .contentStartOffset(Space.xs).contentEndOffset(this.bottomInset)
-      .scrollBar(BarState.Off)
-      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+      }.width('100%').layoutWeight(1).cachedCount(6).foregroundColor($r('app.color.ink'))
+        .id('thread-list-focus')
+        .focusable(true)
+        .focusBox({ strokeWidth: LengthMetrics.vp(0) })
+        .onKeyEvent((event: KeyEvent): boolean => this.onListKeyEvent(event))
+        .contentStartOffset(Space.xs).contentEndOffset(this.bottomInset)
+        .scrollBar(BarState.Off)
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+    }.width('100%').height('100%')
   }
 }

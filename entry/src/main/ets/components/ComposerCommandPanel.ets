@@ -1,5 +1,11 @@
 import { FontSize, LineHeight, Radius, Sizes, Space, Weight } from '../common/Theme';
-import { MentionItem } from '../protocol/Mentions';
+import {
+  matchMentionSkillNames,
+  MentionCategoryFilter,
+  MentionItem,
+  mentionKindBadgeLabel,
+  parseMentionQuery
+} from '../protocol/Mentions';
 import { BranchView } from '../protocol/R4';
 import {
   TASK_FOLDER_DEFAULT_REPOSITORIES_MAX,
@@ -8,7 +14,24 @@ import {
 } from '../protocol/ThreadRepositories';
 import { AppButton } from './ui/AppButton';
 import { ProviderLogo } from './ui/ProviderLogo';
+import { BadgeTone, StatusBadge } from './ui/StatusBadge';
 import { TopBar } from './ui/TopBar';
+
+interface MentionCategoryTab {
+  id: MentionCategoryFilter;
+  label: string;
+  prefixHint: string;
+}
+
+const MENTION_CATEGORY_TABS: MentionCategoryTab[] = [
+  { id: 'all', label: '全部', prefixHint: '' },
+  { id: 'file', label: '文件', prefixHint: '' },
+  { id: 'thread', label: '会话', prefixHint: '' },
+  { id: 'skill', label: 'Skill', prefixHint: 'skill:' },
+  { id: 'pr', label: 'PR', prefixHint: 'pr:' },
+  { id: 'model', label: '模型', prefixHint: '' },
+  { id: 'environment', label: '环境', prefixHint: '' }
+];
 
 @Component
 export struct ComposerCommandPanel {
@@ -22,6 +45,8 @@ export struct ComposerCommandPanel {
   @Prop mentionEnvironments: MentionItem[] = [];
   @Prop mentionModels: MentionItem[] = [];
   @Prop mentionFileItems: MentionItem[] = [];
+  @Prop mentionSkills: MentionItem[] = [];
+  @Prop mentionPullRequests: MentionItem[] = [];
   @Prop mentionLoading: boolean = false;
   @Prop branches: BranchView[] = [];
   @Prop branchesHasMore: boolean = false;
@@ -47,8 +72,64 @@ export struct ComposerCommandPanel {
   @Prop worktree: boolean = false;
   @Prop startFromOrigin: boolean = true;
 
+  @State private mentionCategory: MentionCategoryFilter = 'all';
+
   private match(value: string): boolean {
     return value.toLowerCase().includes(this.query.trim().toLowerCase());
+  }
+
+  private effectiveMentionCategory(): MentionCategoryFilter {
+    const parsed = parseMentionQuery(this.query);
+    if (parsed.category !== 'all') return parsed.category;
+    return this.mentionCategory;
+  }
+
+  private effectiveSkillMentionItems(): MentionItem[] {
+    if (this.mentionSkills.length > 0) return this.mentionSkills;
+    const parsed = parseMentionQuery(this.query);
+    const activeCat = this.effectiveMentionCategory();
+    if (activeCat !== 'all' && activeCat !== 'skill') return [];
+    const allowEmpty = activeCat === 'skill' || parsed.query.length === 0;
+    return matchMentionSkillNames(this.skills, this.query, 20, allowEmpty);
+  }
+
+  private showCategorySection(kind: MentionCategoryFilter): boolean {
+    const active = this.effectiveMentionCategory();
+    return active === 'all' || active === kind;
+  }
+
+  private selectMentionCategory(tab: MentionCategoryTab): void {
+    this.mentionCategory = tab.id;
+    const parsed = parseMentionQuery(this.query);
+    if (tab.prefixHint) {
+      const next = tab.prefixHint + parsed.query;
+      if (next !== this.query) this.onQuery(next);
+    } else if (parsed.prefix) {
+      this.onQuery(parsed.query);
+    }
+  }
+
+  private handleMentionItemTap(item: MentionItem): void {
+    if (item.kind === 'skill' && this.mentionSkills.length === 0) {
+      this.onSkill(item.skillName || item.label);
+      return;
+    }
+    this.onMentionSelect(item);
+  }
+
+  private mentionIconFor(item: MentionItem): Resource {
+    if (item.kind === 'skill') return $r('app.media.proj_icon_sparkles');
+    if (item.kind === 'pr') return $r('app.media.ui_tab_pulls');
+    if (item.kind === 'thread') return $r('app.media.ui_tab_chats');
+    if (item.kind === 'environment') return $r('app.media.ui_env_desktop');
+    if (item.fileKind === 'directory') return $r('app.media.ui_folder');
+    return $r('app.media.ui_tool_file');
+  }
+
+  private mentionBadgeTone(item: MentionItem): BadgeTone {
+    if (item.kind === 'skill' || item.kind === 'pr') return 'info';
+    if (item.kind === 'file' && item.inCurrentProject === true) return 'success';
+    return 'neutral';
   }
 
   private effectiveSelectedRepos(): string[] {
@@ -128,12 +209,7 @@ export struct ComposerCommandPanel {
             ProviderLogo({ driver: item.providerDriver, model: item.model, logoSize: 18 })
           }.width(20).height(20).justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center).flexShrink(0)
         } else {
-          Image(
-            item.kind === 'thread' ? $r('app.media.ui_tab_chats') :
-            item.kind === 'environment' ? $r('app.media.ui_env_desktop') :
-            item.fileKind === 'directory' ? $r('app.media.ui_folder') :
-            $r('app.media.ui_tool_file')
-          )
+          Image(this.mentionIconFor(item))
             .width(17)
             .height(17)
             .opacity(0.75)
@@ -159,18 +235,26 @@ export struct ComposerCommandPanel {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        if (item.kind === 'skill' || item.kind === 'pr') {
+          StatusBadge({
+            text: mentionKindBadgeLabel(item.kind),
+            tone: this.mentionBadgeTone(item)
+          })
+        }
         Image($r('app.media.ui_chevron_right')).width(Sizes.chevron).height(Sizes.chevron).opacity(0.45).accessibilityLevel('no')
       }.width('100%').padding({ left: Space.md, right: Space.md, top: Space.sm, bottom: Space.sm })
     }.width('100%').padding(0).backgroundColor($r('app.color.card')).borderRadius(Radius.card)
-      .enabled(!this.busy).onClick(() => this.onMentionSelect(item))
+      .enabled(!this.busy).onClick(() => this.handleMentionItemTap(item))
   }
 
   private hasMentionItems(): boolean {
-    return this.mentionThreads.length > 0 ||
-      this.mentionEnvironments.length > 0 ||
-      this.mentionModels.length > 0 ||
-      this.mentionFileItems.length > 0 ||
-      this.files.length > 0;
+    const showThreads = this.showCategorySection('thread') && this.mentionThreads.length > 0;
+    const showEnvs = this.showCategorySection('environment') && this.mentionEnvironments.length > 0;
+    const showModels = this.showCategorySection('model') && this.mentionModels.length > 0;
+    const showSkills = this.showCategorySection('skill') && this.effectiveSkillMentionItems().length > 0;
+    const showPrs = this.showCategorySection('pr') && this.mentionPullRequests.length > 0;
+    const showFiles = this.showCategorySection('file') && (this.mentionFileItems.length > 0 || this.files.length > 0);
+    return showThreads || showEnvs || showModels || showSkills || showPrs || showFiles;
   }
 
   build() {
@@ -187,7 +271,7 @@ export struct ComposerCommandPanel {
         Row({ space: Space.xs }) {
           Image($r('app.media.ui_search')).width(16).height(16).opacity(0.6).accessibilityLevel('no')
           TextInput({
-            placeholder: this.mode === 'mention' ? '搜索会话、环境、模型或文件' : this.mode === 'branch' ? '搜索分支' :
+            placeholder: this.mode === 'mention' ? '搜索会话、环境、模型或文件（支持 @skill: / @pr:）' : this.mode === 'branch' ? '搜索分支' :
               this.mode === 'repositories' ? '筛选仓库' : '输入以筛选',
             text: this.query
           })
@@ -200,6 +284,34 @@ export struct ComposerCommandPanel {
         .backgroundColor($r('app.color.card'))
         .borderRadius(Radius.button)
         .alignItems(VerticalAlign.Center)
+
+        if (this.mode === 'mention') {
+          Scroll() {
+            Row({ space: Space.xs }) {
+              ForEach(MENTION_CATEGORY_TABS, (tab: MentionCategoryTab) => {
+                Button({ type: ButtonType.Capsule, stateEffect: true }) {
+                  Text(tab.label)
+                    .fontSize(FontSize.caption)
+                    .lineHeight(LineHeight.caption)
+                    .fontWeight(this.effectiveMentionCategory() === tab.id ? Weight.semibold : Weight.medium)
+                    .fontColor(this.effectiveMentionCategory() === tab.id ? $r('app.color.on_primary_fill') : $r('app.color.ink'))
+                }
+                .height(28)
+                .padding({ left: Space.sm, right: Space.sm })
+                .backgroundColor(this.effectiveMentionCategory() === tab.id ? $r('app.color.primary') : $r('app.color.card'))
+                .border({
+                  width: this.effectiveMentionCategory() === tab.id ? 0 : Sizes.hairline,
+                  color: $r('app.color.border')
+                })
+                .enabled(!this.busy)
+                .onClick(() => this.selectMentionCategory(tab))
+              }, (tab: MentionCategoryTab) => tab.id + ':' + String(this.effectiveMentionCategory() === tab.id))
+            }
+          }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .width('100%')
+        }
 
         Scroll() {
           Column({ space: Space.xs }) {
@@ -215,7 +327,19 @@ export struct ComposerCommandPanel {
               ForEach(this.skills.filter((name: string) => this.match(name)), (name: string) =>
                 this.row('skill:' + name, '作为结构化上下文附加', () => this.onSkill(name)))
             } else if (this.mode === 'mention') {
-              if (this.mentionThreads.length > 0) {
+              if (this.showCategorySection('skill') && this.effectiveSkillMentionItems().length > 0) {
+                this.mentionSectionHeader('Skills（@skill:）')
+                ForEach(this.effectiveSkillMentionItems(), (item: MentionItem) => {
+                  this.mentionRow(item)
+                }, (item: MentionItem) => item.id + '|' + item.label)
+              }
+              if (this.showCategorySection('pr') && this.mentionPullRequests.length > 0) {
+                this.mentionSectionHeader('Pull Request（@pr:）')
+                ForEach(this.mentionPullRequests, (item: MentionItem) => {
+                  this.mentionRow(item)
+                }, (item: MentionItem) => item.id + '|' + item.label + '|' + item.description)
+              }
+              if (this.showCategorySection('thread') && this.mentionThreads.length > 0) {
                 if (this.query.trim()) {
                   this.mentionSectionHeader('会话')
                 } else {
@@ -225,24 +349,24 @@ export struct ComposerCommandPanel {
                   this.mentionRow(item)
                 }, (item: MentionItem) => item.id + '|' + item.label + '|' + item.description)
               }
-              if (this.mentionEnvironments.length > 0) {
+              if (this.showCategorySection('environment') && this.mentionEnvironments.length > 0) {
                 this.mentionSectionHeader('环境')
                 ForEach(this.mentionEnvironments, (item: MentionItem) => {
                   this.mentionRow(item)
                 }, (item: MentionItem) => item.id + '|' + item.label)
               }
-              if (this.mentionModels.length > 0) {
+              if (this.showCategorySection('model') && this.mentionModels.length > 0) {
                 this.mentionSectionHeader('模型')
                 ForEach(this.mentionModels, (item: MentionItem) => {
                   this.mentionRow(item)
                 }, (item: MentionItem) => item.id + '|' + item.label)
               }
-              if (this.mentionFileItems.length > 0) {
+              if (this.showCategorySection('file') && this.mentionFileItems.length > 0) {
                 this.mentionSectionHeader('工作区文件')
                 ForEach(this.mentionFileItems, (item: MentionItem) => {
                   this.mentionRow(item)
                 }, (item: MentionItem) => item.id + '|' + item.fileKind)
-              } else if (this.files.length > 0) {
+              } else if (this.showCategorySection('file') && this.files.length > 0) {
                 this.mentionSectionHeader('工作区文件')
                 ForEach(this.files.filter((path: string) => this.match(path)), (path: string) =>
                   this.row(path, '附加文件引用', () => this.onFile(path)))
@@ -256,8 +380,8 @@ export struct ComposerCommandPanel {
                 }.width('100%').padding({ left: Space.xxs, top: Space.xs, bottom: Space.xs }).alignItems(VerticalAlign.Center)
               } else if (!this.hasMentionItems()) {
                 Text(this.query.trim()
-                  ? '没有匹配的会话、环境、模型或文件'
-                  : '输入关键词搜索会话、环境、模型或工作区文件')
+                  ? '没有匹配的会话、环境、模型、Skill、PR 或文件'
+                  : '输入关键词搜索会话、环境、模型或工作区文件，支持 @skill: 与 @pr: 前缀')
                   .fontSize(FontSize.callout)
                   .fontColor($r('app.color.muted'))
                   .width('100%')
