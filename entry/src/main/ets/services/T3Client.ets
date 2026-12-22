@@ -1875,8 +1875,8 @@ export class T3Client implements VoiceHttpClient {
   }
 
   private async ensureDirectDpopToken(seed: SavedSession, rejectedToken?: string,
-    persist: boolean = true): Promise<SavedSession> {
-    const startGeneration = this.generation;
+    persist: boolean = true, expectedGeneration?: number): Promise<SavedSession> {
+    const startGeneration = expectedGeneration !== undefined ? expectedGeneration : this.generation;
     const key = seed.base + '\n' + seed.environmentId;
     return this.withDirectDpopLock(key, async (): Promise<SavedSession> => {
       if (persist && this.generation !== startGeneration) {
@@ -1959,6 +1959,9 @@ export class T3Client implements VoiceHttpClient {
             throw new Error('凭据已更新或移除，已放弃过期 DPoP 续期写入');
           }
           await this.store.save(renewed);
+          if (this.generation !== startGeneration) {
+            throw new Error('连接已变更，已放弃过期 DPoP 续期写入');
+          }
         }
         if (this.ready && this.saved && this.saved.base === renewed.base &&
           this.saved.environmentId === renewed.environmentId &&
@@ -2003,13 +2006,16 @@ export class T3Client implements VoiceHttpClient {
   private async directDpopHttpJson(base: string, path: string, method: http.RequestMethod,
     body: string = '', json: boolean = false, timeoutMs: number = 10000,
     extraHeaders?: Record<string, string>): Promise<Object> {
+    const requestGen = this.generation;
     const initial = this.saved;
     if (!initial || initial.kind !== 'dpop' || initial.base !== base) {
       throw new Error('没有此服务器的有效会话，请输入新配对凭据');
     }
-    let session = await this.ensureDirectDpopToken(initial, undefined, true);
+    let session = await this.ensureDirectDpopToken(initial, undefined, true, requestGen);
     const send = async (current: SavedSession): Promise<Object> => {
+      if (this.generation !== requestGen) throw new Error('连接已变更，已放弃过期请求');
       const proof = await this.signDirectDpopProof(method as string, base + path, current.token);
+      if (this.generation !== requestGen) throw new Error('连接已变更，已放弃过期请求');
       const headers: Record<string, string> = {};
       if (extraHeaders) {
         for (const key of Object.keys(extraHeaders)) headers[key] = extraHeaders[key];
@@ -2020,8 +2026,9 @@ export class T3Client implements VoiceHttpClient {
     try {
       return await send(session);
     } catch (error) {
+      if (this.generation !== requestGen) throw new Error('连接已变更，已放弃过期请求');
       if (!(error instanceof HttpFailure) || error.status !== 401) throw error as Error;
-      session = await this.ensureDirectDpopToken(session, session.token, true);
+      session = await this.ensureDirectDpopToken(session, session.token, true, requestGen);
       return send(session);
     }
   }
@@ -2047,7 +2054,7 @@ export class T3Client implements VoiceHttpClient {
 
   private async resolveDirectDpopSocketUrl(seed: SavedSession, persistRenewal: boolean,
     generation: number): Promise<DirectDpopSocketResult> {
-    let active = await this.ensureDirectDpopToken(seed, undefined, persistRenewal);
+    let active = await this.ensureDirectDpopToken(seed, undefined, persistRenewal, generation);
     if (generation !== this.generation) return { url: '', session: active };
     let ticket = '';
     try {
@@ -2056,7 +2063,7 @@ export class T3Client implements VoiceHttpClient {
       if (generation !== this.generation) return { url: '', session: active };
       if (!(error instanceof HttpFailure) || error.status !== 401) throw error as Error;
       // A token the host refuses before its expiry (e.g. clock jump) renews once.
-      active = await this.ensureDirectDpopToken(active, active.token, persistRenewal);
+      active = await this.ensureDirectDpopToken(active, active.token, persistRenewal, generation);
       if (generation !== this.generation) return { url: '', session: active };
       ticket = await this.issueDirectDpopRpcTicket(active.base, active.token);
     }
@@ -2177,15 +2184,18 @@ export class T3Client implements VoiceHttpClient {
     signal?: VoiceAbortSignal
   ): Promise<Object> {
     if (signal && signal.aborted) throw new VoiceCancelledError();
+    const requestGen = this.generation;
     const initial = this.saved;
     if (!initial || initial.kind !== 'dpop' || initial.base !== base) {
       throw new Error('没有此服务器的有效会话，请输入新配对凭据');
     }
-    let session = await this.ensureDirectDpopToken(initial, undefined, true);
+    let session = await this.ensureDirectDpopToken(initial, undefined, true, requestGen);
     if (signal && signal.aborted) throw new VoiceCancelledError();
     const send = async (current: SavedSession): Promise<Object> => {
+      if (this.generation !== requestGen) throw new Error('连接已变更，已放弃过期语音请求');
       const proof = await this.signDirectDpopProof(method as string, base + path, current.token);
       if (signal && signal.aborted) throw new VoiceCancelledError();
+      if (this.generation !== requestGen) throw new Error('连接已变更，已放弃过期语音请求');
       const headers: Record<string, string> = { 'DPoP': proof };
       return this.rawVoiceHttp(base, path, method, body, 'DPoP ' + current.token, contentType, timeoutMs, headers, signal);
     };
@@ -2193,8 +2203,9 @@ export class T3Client implements VoiceHttpClient {
       return await send(session);
     } catch (error) {
       if (error instanceof VoiceCancelledError) throw error as VoiceCancelledError;
+      if (this.generation !== requestGen) throw new Error('连接已变更，已放弃过期语音请求');
       if (!(error instanceof EnvironmentHttpError) || error.status !== 401) throw error as Error;
-      session = await this.ensureDirectDpopToken(session, session.token, true);
+      session = await this.ensureDirectDpopToken(session, session.token, true, requestGen);
       return send(session);
     }
   }
@@ -3735,7 +3746,7 @@ export class T3Client implements VoiceHttpClient {
           !this.saved || this.saved.kind !== 'dpop') return;
         const current = this.saved;
         try {
-          void this.ensureDirectDpopToken(current, undefined, true).then((renewed: SavedSession) => {
+          void this.ensureDirectDpopToken(current, undefined, true, generation).then((renewed: SavedSession) => {
             if (generation !== this.generation || !this.ready || this.cloud) return;
             scheduleNext(Math.max(expiresAt, renewed.expiresAt));
           }).catch((error: Error) => {

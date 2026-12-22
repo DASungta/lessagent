@@ -1817,8 +1817,10 @@ test('H-01 R4 #1 & R6: Immutable manual ref rotation + DPoP renewal CAS eliminat
   });
   await pausedSaveEnteredPromise;
   // Trigger manual promotion of altRouteBefore while pausedWrite is inside async save()
+  // Wait deterministically for the clear() queued on withSessionLock rather than using a fixed timer.
   const promotePromise = regLock.add(altRouteBefore.base, 'MANUAL_ALT_PROMOTE', 'env-1');
-  await new Promise((r) => setTimeout(r, 15));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
   releasePausedSave();
   await pausedWrite;
   await promotePromise;
@@ -1857,6 +1859,181 @@ test('H-01 R4 #1 & R6: Immutable manual ref rotation + DPoP renewal CAS eliminat
   for (const c of regRec.clients.values()) c.disconnect();
   for (const c of regPreSignOut.clients.values()) c.disconnect();
   for (const c of regLock.clients.values()) c.disconnect();
+});
+
+test('H-01 R8: Cross-gen 401 HTTP/Voice retries blocked, LockedProbeSession prevents probe save resurrection, adding route B preserves active route A session, mid-probe submit guard & addRoute error propagation', async () => {
+  // 1. P1-1: Old-generation 401 HTTP & Voice retries MUST NOT renew or overwrite new manualRef
+  let releaseFirst401;
+  let first401Started;
+  const first401Promise = new Promise((r) => { first401Started = r; });
+  let releaseVoice401;
+  let voice401Started;
+  const voice401Promise = new Promise((r) => { voice401Started = r; });
+  let renewalAttempts = 0;
+  let postSaveRequests = 0;
+  const h = await setupT3Client({
+    base: 'http://192.168.1.120:3773',
+    environmentId: 'env-1',
+    dpopSigner: {
+      async prove(method, htu) { return 'dpop:' + method + ':' + htu; },
+      async thumbprint() { return 'thumb-r8'; }
+    },
+    onHttpRequest: async (url, opts) => {
+      if (url.endsWith('/api/auth/session')) {
+        first401Started();
+        await new Promise((r) => { releaseFirst401 = r; });
+        return { responseCode: 401, result: '{}' };
+      }
+      if (url.endsWith('/api/voice/status')) {
+        voice401Started();
+        await new Promise((r) => { releaseVoice401 = r; });
+        return { responseCode: 401, result: '{}' };
+      }
+      if (url.endsWith('/oauth/token') && String(opts?.extraData || '').includes('old-gen-tok')) {
+        renewalAttempts += 1;
+        return { responseCode: 200, result: JSON.stringify({ access_token: 'renewed-stale-401', token_type: 'DPoP', expires_in: 3600 }) };
+      }
+      if (url.endsWith('/api/post-save-check')) {
+        postSaveRequests += 1;
+        return { responseCode: 200, result: '{}' };
+      }
+      return undefined;
+    }
+  });
+  try {
+    const storeMap = new Map();
+    const oldSession = {
+      base: 'http://192.168.1.120:3773', environmentId: 'env-1',
+      token: 'old-gen-tok', expiresAt: Date.now() + 600000, kind: 'dpop'
+    };
+    storeMap.set(oldSession.base, oldSession);
+    h.client.store = {
+      async load(b) { return structuredClone(storeMap.get(b || oldSession.base)); },
+      async save(v) { storeMap.set(v.base, structuredClone(v)); },
+      async clear() { storeMap.delete(oldSession.base); }
+    };
+    h.client.saved = structuredClone(oldSession);
+
+    // Start in-flight HTTP and Voice requests on old generation
+    const httpReq = h.client.directDpopHttpJson(oldSession.base, '/api/auth/session', 'GET', '', false, 5000);
+    await first401Promise;
+    const voiceReq = h.client.directDpopVoiceHttp(oldSession.base, '/api/voice/status', 'GET', '', 'application/json', 5000);
+    await voice401Promise;
+
+    // Manual rotation replaces credential & advances generation
+    storeMap.set(oldSession.base, {
+      base: oldSession.base, environmentId: 'env-1',
+      token: 'new-manual-bearer', expiresAt: Date.now() + 3600000
+    });
+    h.client.clearCachedSession();
+    h.client.disconnect('promoted', false, false);
+
+    // Release 401 responses -> BOTH retries MUST abort with 0 renewals and 0 store overwrites!
+    releaseFirst401();
+    releaseVoice401();
+    await assert.rejects(() => httpReq, /连接已变更/);
+    await assert.rejects(() => voiceReq, /连接已变更/);
+    assert.equal(renewalAttempts, 0, 'cross-generation 401 retries MUST NOT invoke /oauth/token renewal');
+    assert.equal(storeMap.get(oldSession.base).token, 'new-manual-bearer');
+
+    // Also verify paused store.save() during ensureDirectDpopToken does NOT proceed to send HTTP after rotation!
+    let releasePausedSave;
+    let pausedSaveEntered;
+    const pausedSavePromise = new Promise((r) => { pausedSaveEntered = r; });
+    const expiring = {
+      base: oldSession.base, environmentId: 'env-1',
+      token: 'old-gen-tok', expiresAt: Date.now() - 1000, kind: 'dpop'
+    };
+    storeMap.set(oldSession.base, expiring);
+    h.client.saved = structuredClone(expiring);
+    h.client.ready = true;
+    h.client.store = {
+      async load(b) { return structuredClone(storeMap.get(b || oldSession.base)); },
+      async save(v) {
+        pausedSaveEntered();
+        await new Promise((r) => { releasePausedSave = r; });
+        storeMap.set(v.base, structuredClone(v));
+      },
+      async clear() {}
+    };
+    const reqDuringSave = h.client.directDpopHttpJson(oldSession.base, '/api/post-save-check', 'GET', '', false, 5000);
+    await pausedSavePromise;
+    h.client.clearCachedSession();
+    h.client.disconnect('rotated-during-save', false, false);
+    releasePausedSave();
+    await assert.rejects(() => reqDuringSave, /连接已变更/);
+    assert.equal(postSaveRequests, 0, '0 old-generation HTTP requests sent after paused store.save() released');
+  } finally {
+    h.client.disconnect('test-done', false, true);
+  }
+
+  // 2. P1-2: LockedProbeSession serializes probe async save with rollback clear & blocks post-seal writes
+  const { reg, records, setOnConnectHook, setDirectorySaveFail } = await setupRegistryHarness();
+  await reg.setCloudAccount('acct-A', () => ({ accountId: 'acct-A', environmentId: 'env-1' }));
+  const cloudId = await reg.addCloud('env-1', 'My Mac', 'https://relay.example.test', 'acct-A');
+  reg.clients.get(cloudId).ready = true;
+  reg.clients.get(cloudId).directEndpointCandidates = [
+    { httpBaseUrl: 'http://192.168.1.121:3773', network: 'lan', label: 'LAN-A' },
+    { httpBaseUrl: 'http://192.168.1.122:3773', network: 'lan', label: 'LAN-B' }
+  ];
+  const dId = await reg.pairDirectFromConnect(cloudId, 'http://192.168.1.121:3773');
+  const origCredRef = reg.entry(dId).credentialRef;
+  let capturedProbeStore = null;
+  setOnConnectHook(async ({ client, code }) => {
+    if (code === 'PROBE_COMMIT_EIO') capturedProbeStore = client.store;
+  });
+  setDirectorySaveFail(true);
+  await assert.rejects(() => reg.add('http://192.168.1.121:3773', 'PROBE_COMMIT_EIO', 'env-1'), /simulated directory EIO/);
+  setDirectorySaveFail(false);
+  setOnConnectHook(null);
+  assert.ok(capturedProbeStore, 'probe store captured');
+  // Post-seal async write from probe MUST be rejected and NEVER resurrect rolled-back ref!
+  await assert.rejects(() => capturedProbeStore.save({
+    base: 'http://192.168.1.121:3773', environmentId: 'env-1', token: 'resurrected-probe-tok', expiresAt: Date.now() + 60000
+  }), /探测会话已结束/);
+  assert.equal([...records.keys()].filter((k) => k.endsWith('-session')).length, 1, 'only original Connect ref exists; rolled-back ref not resurrected');
+  assert.ok(records.has(origCredRef));
+
+  // 3. P1-3: Adding Connect route B while active route A is submitting MUST preserve route A's cached session!
+  const activeClient = reg.clients.get(dId);
+  activeClient.ready = true;
+  activeClient.connectedBase = 'http://192.168.1.121:3773';
+  activeClient.submitting = true;
+  let clearedCount = 0;
+  activeClient.clearCachedSession = () => { clearedCount += 1; };
+  await reg.pairDirectFromConnect(cloudId, 'http://192.168.1.122:3773');
+  assert.equal(clearedCount, 0, 'adding unrelated route B MUST NOT clear active route A cached session');
+  assert.equal(activeClient.ready, true, 'active route A stays ready while submitting');
+  activeClient.submitting = false;
+
+  // 4. P2-1: Starting submission DURING paused manual reconnect() probe rejects BEFORE commit/disconnect!
+  const refBeforeMidProbe = reg.entry(dId).credentialRef;
+  let startedSubmitMidProbe = false;
+  setOnConnectHook(async ({ code }) => {
+    if (code === 'MID_PROBE_SUBMIT' && !startedSubmitMidProbe) {
+      startedSubmitMidProbe = true;
+      activeClient.submitting = true;
+    }
+  });
+  await assert.rejects(() => reg.reconnect(dId, 'MID_PROBE_SUBMIT'), /请求正在提交/);
+  setOnConnectHook(null);
+  assert.equal(activeClient.ready, true, 'active client NOT disconnected when submission started mid-probe');
+  assert.equal(reg.entry(dId).credentialRef, refBeforeMidProbe, 'credentialRef NOT rotated when submission started mid-probe');
+  activeClient.submitting = false;
+
+  // 5. P2-2: addRoute() promotion propagates live reconnect failure (e.g. HTTP 503 where connect() catches internally and leaves ready=false)!
+  const origConnect = activeClient.connect.bind(activeClient);
+  activeClient.connect = async (_b, code) => {
+    if (!code) {
+      activeClient.ready = false;
+      activeClient.status = 'HTTP 503 服务不可用';
+      return;
+    }
+    return origConnect(_b, code);
+  };
+  await assert.rejects(() => reg.addRoute(dId, 'http://192.168.1.122:3773', 'PROMOTE_THEN_503'), /503/);
+  activeClient.connect = origConnect;
+  for (const c of reg.clients.values()) c.disconnect();
 });
 
 test('H-01 R4 #2 & #3: Isolated pendingId recovery never blocks Account B login, directory EIO never corrupts store, and failed active-ref clear retries on reload', async () => {

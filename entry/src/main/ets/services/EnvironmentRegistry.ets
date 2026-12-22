@@ -46,6 +46,34 @@ class ScopedSession implements SessionStorage {
   async clear(): Promise<void> { throw new Error('请通过环境管理移除连接'); }
 }
 
+class LockedProbeSession implements SessionStorage {
+  private registry: EnvironmentRegistry;
+  private alias: string;
+  private active: boolean = true;
+  constructor(registry: EnvironmentRegistry, alias: string) {
+    this.registry = registry;
+    this.alias = alias;
+  }
+  seal(): void { this.active = false; }
+  async load(): Promise<SavedSession | undefined> {
+    return this.registry.withSessionLock(this.alias, async (): Promise<SavedSession | undefined> => {
+      if (!this.active) return undefined;
+      return this.registry.assets.session(this.alias).load();
+    });
+  }
+  async save(value: SavedSession): Promise<void> {
+    await this.registry.withSessionLock(this.alias, async (): Promise<void> => {
+      if (!this.active) throw new Error('探测会话已结束，已放弃过期写入');
+      await this.registry.assets.session(this.alias).save(value);
+    });
+  }
+  async clear(): Promise<void> {
+    await this.registry.withSessionLock(this.alias, async (): Promise<void> => {
+      await this.registry.assets.session(this.alias).clear();
+    });
+  }
+}
+
 class ScopedRecovery implements RecoveryStorage {
   private registry: EnvironmentRegistry;
   private localId: string;
@@ -528,9 +556,10 @@ export class EnvironmentRegistry {
   ): Promise<ManualRouteReplacement> {
     const manualRef = 't3-v2-' + localId + '-route-' + util.generateRandomUUID() + '-session';
     const manualStore = this.assets.session(manualRef);
+    const probeStore = new LockedProbeSession(this, manualRef);
     const probe = new T3Client();
     probe.expectedEnvironmentId = environmentId;
-    probe.store = manualStore;
+    probe.store = probeStore;
     const outcome: ConnectOutcome = { credentialPersisted: false, persistedBase: '' };
     let ok = false;
     try {
@@ -539,7 +568,7 @@ export class EnvironmentRegistry {
       if (!this.didPersistManualCredential(outcome, targetBase)) {
         throw new Error('配对连接已被其他连接中断，未更换凭据，请重试');
       }
-      const saved = savedSession(await manualStore.load() as SavedSession);
+      const saved = savedSession(await probeStore.load() as SavedSession);
       if (saved.base !== targetBase || saved.environmentId !== environmentId) {
         throw new Error('路径凭据回读身份不一致');
       }
@@ -549,9 +578,10 @@ export class EnvironmentRegistry {
       ok = true;
       return { credentialRef: manualRef, store: manualStore, saved };
     } finally {
+      probeStore.seal();
       probe.disconnect('手动配对校验完成', false, true);
       if (!ok) {
-        try { await manualStore.clear(); } catch (_) {}
+        try { await probeStore.clear(); } catch (_) {}
       }
     }
   }
@@ -606,6 +636,9 @@ export class EnvironmentRegistry {
           );
           let committed = false;
           try {
+            if (client.submitting) {
+              throw new Error('请求正在提交，请稍候再重连');
+            }
             const next = this.copy();
             const restored = next.entries.find((e: EnvironmentEntry) => e.localId === entry.localId) as EnvironmentEntry;
             if (!this.replaceRouteWithManualRefLocked(restored, oldConnectRef, target.base, replacement.credentialRef)) {
@@ -650,7 +683,7 @@ export class EnvironmentRegistry {
       const localId = util.generateRandomUUID();
       const client = new T3Client();
       const credentialRef = 't3-v2-' + localId + '-session';
-      const store = this.assets.session(credentialRef);
+      const store = new LockedProbeSession(this, credentialRef);
       client.store = store;
       client.validateIdentity = (environmentId: string) => {
         if (pinnedEnvId && environmentId !== pinnedEnvId) {
@@ -674,6 +707,7 @@ export class EnvironmentRegistry {
         client.expectedEnvironmentId = entry.environmentId;
         client.recoveryBase = entry.base;
         client.store = new ScopedSession(this, localId);
+        store.seal();
         client.reconnectSavedRoutes = () => this.reconnect(localId, '', false);
         client.recoveryStore = new ScopedRecovery(this, localId);
         client.onUpdate = () => this.notify();
@@ -682,7 +716,8 @@ export class EnvironmentRegistry {
         if (client.shellSynced) this.scheduleShellCacheSave();
         added = localId;
       } catch (error) {
-        client.disconnect(); this.clients.delete(localId); await store.clear(); throw error as Error;
+        store.seal();
+        client.disconnect('添加环境已中止', false, true); this.clients.delete(localId); await store.clear(); throw error as Error;
       }
     });
     if (promotedBase) {
@@ -810,6 +845,9 @@ export class EnvironmentRegistry {
         let committed = false;
         try {
           await this.write(async () => {
+            if (client.submitting) {
+              throw new Error('请求正在提交，请稍候再重连');
+            }
             const liveEntry = this.entry(localId);
             const next = this.copy();
             const edited = next.entries.find((e: EnvironmentEntry) => e.localId === localId) as EnvironmentEntry;
@@ -894,6 +932,9 @@ export class EnvironmentRegistry {
         );
         let committed = false;
         try {
+          if (owner?.submitting) {
+            throw new Error('请求正在提交，请稍候再重连');
+          }
           const next = this.copy();
           const edited = next.entries.find((e: EnvironmentEntry) => e.localId === localId) as EnvironmentEntry;
           if (!this.replaceRouteWithManualRefLocked(edited, oldConnectRef, target.base, replacement.credentialRef)) {
@@ -918,8 +959,8 @@ export class EnvironmentRegistry {
           return;
       }
       const reference = existing?.credentialRef || 't3-v2-' + localId + '-route-' + util.generateRandomUUID() + '-session';
-      const store = this.assets.session(reference); const probe = new T3Client();
-      probe.expectedEnvironmentId = entry.environmentId; probe.store = store;
+      const probeStore = new LockedProbeSession(this, reference); const probe = new T3Client();
+      probe.expectedEnvironmentId = entry.environmentId; probe.store = probeStore;
       let committed = false;
       try {
         const outcome: ConnectOutcome = { credentialPersisted: false, persistedBase: '' };
@@ -928,7 +969,7 @@ export class EnvironmentRegistry {
         if (manualCodeProvided && !this.didPersistManualCredential(outcome, target.base)) {
           throw new Error('配对连接已被其他连接中断，未更换凭据，请重试');
         }
-        const saved = savedSession(await store.load() as SavedSession);
+        const saved = savedSession(await probeStore.load() as SavedSession);
         if (saved.base !== target.base || saved.environmentId !== entry.environmentId) throw new Error('路径凭据回读身份不一致');
         if (requireDpop && saved.kind !== 'dpop') throw new Error('直连配对未返回 DPoP 密钥绑定凭据');
         if (!existing || !entry.enabled) {
@@ -941,8 +982,9 @@ export class EnvironmentRegistry {
         }
         committed = true;
       } finally {
-        probe.disconnect();
-        if (!committed && !existing) await store.clear();
+        probeStore.seal();
+        probe.disconnect('路径校验完成', false, true);
+        if (!committed && !existing) await probeStore.clear();
       }
     });
     if (!this.clients.get(localId)?.submitting) {
@@ -950,7 +992,8 @@ export class EnvironmentRegistry {
         const liveClient = this.clients.get(localId);
         if (liveClient) {
           await liveClient.connect(promotedBase, '');
-          if (liveClient.ready) this.routeHealth.recordSuccess(localId, promotedBase);
+          if (!liveClient.ready) throw new Error(liveClient.status);
+          this.routeHealth.recordSuccess(localId, promotedBase);
         }
       } else {
         await this.reconnect(localId);
@@ -1024,7 +1067,7 @@ export class EnvironmentRegistry {
     };
     const tempLocalId = util.generateRandomUUID();
     const tempCredentialRef = 't3-v2-' + tempLocalId + '-session';
-    const tempStore = this.assets.session(tempCredentialRef);
+    const tempStore = new LockedProbeSession(this, tempCredentialRef);
     const extraStoresToClear: ValueStore<SavedSession>[] = [];
     const candidateClient = new T3Client();
     candidateClient.store = tempStore;
@@ -1100,9 +1143,14 @@ export class EnvironmentRegistry {
           resultLocalId = existingBearer.localId;
           shouldReconnectExisting = true;
           candidateClient.disconnect('已合并至已有直连环境', false, true);
+          tempStore.seal();
           const existingClient = this.clients.get(existingBearer.localId);
-          if (existingClient && typeof existingClient.clearCachedSession === 'function') {
-            existingClient.clearCachedSession();
+          if (replacedConnectRoute && existingClient && existingClient.connectedBase === normalizedTarget &&
+            !existingClient.submitting) {
+            if (typeof existingClient.clearCachedSession === 'function') {
+              existingClient.clearCachedSession();
+            }
+            existingClient.disconnect('正在更新直连配对凭据', false, false);
           }
           try { await tempStore.clear(); } catch (_) {}
           if (edited.retiredCredentialRefs?.length) {
@@ -1133,6 +1181,7 @@ export class EnvironmentRegistry {
         candidateClient.expectedEnvironmentId = entry.environmentId;
         candidateClient.recoveryBase = entry.base;
         candidateClient.store = new ScopedSession(this, tempLocalId);
+        tempStore.seal();
         candidateClient.reconnectSavedRoutes = () => this.reconnect(tempLocalId, '', false);
         candidateClient.recoveryStore = new ScopedRecovery(this, tempLocalId);
         candidateClient.onUpdate = () => this.notify();
@@ -1146,6 +1195,7 @@ export class EnvironmentRegistry {
       return resultLocalId;
     } catch (error) {
       if (!committed) {
+        tempStore.seal();
         candidateClient.disconnect('直连配对已中止', false, true);
         this.clients.delete(tempLocalId);
         try { await tempStore.clear(); } catch (_) {}
