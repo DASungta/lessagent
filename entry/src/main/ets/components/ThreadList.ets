@@ -10,7 +10,7 @@ import {
   ThreadRowRenderOptions, threadSubline, threadTone
 } from '../protocol/ThreadRow';
 import {
-  flattenThreadGroupPartition, groupThreadsByThreadGroup, resolveThreadGroupForKey,
+  BatchTriageOutcome, flattenThreadGroupPartition, groupThreadsByThreadGroup, resolveThreadGroupForKey,
   SidebarRowItemId, SidebarRowLayout, ThreadGroup, ThreadGroupIcon,
   ThreadGroupListEntry, ThreadGroupSection, threadGroupIconKey, toggleCollapsedGroupId
 } from '../protocol/ThreadGroups';
@@ -95,10 +95,10 @@ export struct ThreadList {
   onToggleSettled: () => void = () => {};
   onShowMoreSettled: () => void = () => {};
   onCloseSearch: () => void = () => {};
-  onBatchSettle: (threads: ScopedThread[]) => void | Promise<void> = () => {};
-  onBatchArchive: (threads: ScopedThread[]) => void | Promise<void> = () => {};
-  onBatchSnooze: (threads: ScopedThread[]) => void | Promise<void> = () => {};
-  onBatchGroup: (threads: ScopedThread[]) => void | Promise<void> = () => {};
+  onBatchSettle: (threads: ScopedThread[]) => Promise<BatchTriageOutcome | undefined> = async (): Promise<BatchTriageOutcome | undefined> => undefined;
+  onBatchArchive: (threads: ScopedThread[]) => Promise<BatchTriageOutcome | undefined> = async (): Promise<BatchTriageOutcome | undefined> => undefined;
+  onBatchSnooze: (threads: ScopedThread[]) => Promise<BatchTriageOutcome | undefined> = async (): Promise<BatchTriageOutcome | undefined> => undefined;
+  onBatchGroup: (threads: ScopedThread[]) => Promise<BatchTriageOutcome | undefined> = async (): Promise<BatchTriageOutcome | undefined> => undefined;
 
   private threadKey(thread: ScopedThread): string {
     return thread.localId + ':' + thread.id;
@@ -238,30 +238,67 @@ export struct ThreadList {
     }
     return out;
   }
+  private eligibleBatchTargets(
+    kind: 'settle' | 'archive' | 'snooze' | 'group',
+    selected: ScopedThread[]
+  ): ScopedThread[] {
+    if (kind === 'settle') {
+      return selected.filter((thread: ScopedThread) =>
+        !thread.archivedAt && this.caps(thread).settlement && !threadIsSettled(thread, this.caps(thread)));
+    }
+    if (kind === 'archive') {
+      return selected.filter((thread: ScopedThread) => !thread.archivedAt && threadCanArchive(thread));
+    }
+    if (kind === 'snooze') {
+      return selected.filter((thread: ScopedThread) =>
+        !thread.archivedAt && this.caps(thread).snooze && threadCanSnooze(thread, this.nowMs));
+    }
+    return selected.filter((thread: ScopedThread) => !thread.archivedAt);
+  }
   private batchCanSettle(selected: ScopedThread[]): boolean {
-    return selected.some((thread: ScopedThread) => this.caps(thread).settlement);
+    return this.eligibleBatchTargets('settle', selected).length > 0;
   }
   private batchCanArchive(selected: ScopedThread[]): boolean {
-    return selected.some((thread: ScopedThread) => threadCanArchive(thread));
+    return this.eligibleBatchTargets('archive', selected).length > 0;
   }
   private batchCanSnooze(selected: ScopedThread[]): boolean {
-    return selected.some((thread: ScopedThread) => this.caps(thread).snooze && threadCanSnooze(thread, this.nowMs));
+    return this.eligibleBatchTargets('snooze', selected).length > 0;
   }
   private async executeBatchAction(kind: 'settle' | 'archive' | 'snooze' | 'group'): Promise<boolean> {
     if (this.batchBusy) return false;
     this.pruneSelectedKeys();
-    const targets = this.selectedThreads();
+    const targets = this.eligibleBatchTargets(kind, this.selectedThreads());
     if (targets.length === 0) return false;
     this.batchBusy = true;
     try {
+      let outcome: BatchTriageOutcome | undefined = undefined;
       if (kind === 'settle') {
-        await this.onBatchSettle(targets);
+        outcome = await this.onBatchSettle(targets);
       } else if (kind === 'archive') {
-        await this.onBatchArchive(targets);
+        outcome = await this.onBatchArchive(targets);
       } else if (kind === 'snooze') {
-        await this.onBatchSnooze(targets);
+        outcome = await this.onBatchSnooze(targets);
       } else {
-        await this.onBatchGroup(targets);
+        outcome = await this.onBatchGroup(targets);
+      }
+      if (outcome !== undefined) {
+        if (!outcome.attempted) {
+          return false;
+        }
+        const succeededSet: Set<string> = new Set(outcome.succeededKeys);
+        if (outcome.failedKeys.length > 0) {
+          const remaining: string[] = [];
+          for (let i = 0; i < this.selectedKeys.length; i += 1) {
+            const key = this.selectedKeys[i];
+            if (!succeededSet.has(key)) remaining.push(key);
+          }
+          this.selectedKeys = remaining.length > 0 ? remaining : outcome.failedKeys.slice();
+          this.selectionMode = true;
+          return false;
+        }
+        if (outcome.succeededKeys.length === 0) {
+          return false;
+        }
       }
       this.exitSelectionMode();
       return true;

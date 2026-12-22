@@ -118,6 +118,11 @@ interface IssueTargetCacheMeta {
   appliedAssignee: boolean;
 }
 
+interface IssueSummaryBatchPair {
+  projectId: string;
+  summary: IssueSummaryEntry;
+}
+
 interface IssueTargetFetchResult {
   target: IssueListTarget;
   result?: IssueListResult;
@@ -309,6 +314,23 @@ function canonicalCachedIssueKey(tracker: string, host: string, scope: string, k
     projectTitle: ''
   };
   return issueRowIdentity(fallbackEntry);
+}
+
+function scopedCachedIssueKey(
+  targetKey: string,
+  sessionSig: string,
+  projectId: string,
+  tracker: string,
+  host: string,
+  scope: string,
+  key: string
+): string {
+  return (
+    targetKey + '\u0000' +
+    sessionSig + '\u0000' +
+    projectId + '\u0000' +
+    canonicalCachedIssueKey(tracker, host, scope, key)
+  );
 }
 
 const FALLBACK_TRACKER_LABELS: Record<string, string> = {
@@ -2735,6 +2757,7 @@ export struct IssuesPanel {
       let succeeded = 0;
       const failureMessages: string[] = [];
       const enabledNow = this.enabledEnvironments();
+      const loadedSummaryRefs: IssueSummaryRef[] = [];
 
       for (let i = 0; i < results.length; i += 1) {
         const item = results[i];
@@ -2782,6 +2805,27 @@ export struct IssuesPanel {
           const tagged = tagIssueEntries(item.result.entries, t.localId, t.environmentId, t.label);
           const existing = existingMatchesOwner ? (this.entriesByTarget.get(t.key) ?? []) : [];
           this.entriesByTarget.set(t.key, mergeIssueEntries(existing, tagged, snapSort));
+          if (
+            this.fetchIssueSummaries !== undefined &&
+            typeof t.client.supports === 'function' &&
+            t.client.supports('gitLabIssueSummaries') === true
+          ) {
+            for (let j = 0; j < tagged.length; j += 1) {
+              const entry = tagged[j];
+              if (entry.tracker.trim().toLowerCase() === 'gitlab' && entry.projectId && entry.scope && entry.key) {
+                const ref: IssueSummaryRef = {
+                  projectId: entry.projectId,
+                  tracker: entry.tracker,
+                  scope: entry.scope,
+                  key: entry.key,
+                  localId: t.localId,
+                  environmentId: t.environmentId
+                };
+                if (entry.host) ref.host = entry.host;
+                loadedSummaryRefs.push(ref);
+              }
+            }
+          }
           this.trackersByTarget.set(t.key, item.result.trackers.slice());
           this.scopesByTarget.set(t.key, item.result.scopes.slice());
           const errs: string[] = [];
@@ -2856,6 +2900,9 @@ export struct IssuesPanel {
 
       this.rebuildEntriesFromCache();
       this.syncViewState();
+      if (this.alive && this.listSeq === seq && loadedSummaryRefs.length > 0 && this.fetchIssueSummaries !== undefined) {
+        void this.refreshIssueSummaries(loadedSummaryRefs).catch(() => {});
+      }
       if (this.alive && this.filterSheetOpen) {
         const nextScopeSig = this.activeFilterScopesSignature();
         if (nextScopeSig !== this.lastFilterScopesSig) {
@@ -2959,6 +3006,27 @@ export struct IssuesPanel {
     this.onDetailNavigate();
     this.notifyDetailVisibility();
     this.syncViewState();
+    if (
+      cached === undefined &&
+      this.fetchIssueSummaries !== undefined &&
+      typeof strictClient.supports === 'function' &&
+      strictClient.supports('gitLabIssueSummaries') === true &&
+      tracker.trim().toLowerCase() === 'gitlab' &&
+      projectId.trim().length > 0 &&
+      scope.trim().length > 0 &&
+      key.trim().length > 0
+    ) {
+      const ref: IssueSummaryRef = {
+        projectId,
+        tracker,
+        scope,
+        key,
+        localId,
+        environmentId
+      };
+      if (targetHost.length > 0) ref.host = targetHost;
+      void this.refreshIssueSummaries([ref], localId || 'default').catch(() => {});
+    }
   }
 
   private hasMissingCachedTarget(): boolean {
@@ -5917,68 +5985,266 @@ export struct IssuesPanel {
     return resolveTrackerDisplayLabel(tracker);
   }
 
-  private cachedIssueSummary(tracker: string, host: string, scope: string, key: string): IssueSummaryEntry | undefined {
-    if (this.summaryCache === undefined) return undefined;
-    return this.summaryCache.get(canonicalCachedIssueKey(tracker, host, scope, key));
+  private resolveSummaryOwnerTargetKey(ref: IssueSummaryRef, targetKeyOverride: string): string {
+    const override = targetKeyOverride.trim();
+    if (override.length > 0) {
+      return override;
+    }
+    const refLocalId = typeof ref.localId === 'string' ? ref.localId.trim() : '';
+    const refEnvId = typeof ref.environmentId === 'string' ? ref.environmentId.trim() : '';
+    if (refLocalId.length > 0) {
+      let matchedKey = '';
+      this.targetMetaByKey.forEach((meta: IssueTargetCacheMeta, key: string) => {
+        if (matchedKey.length > 0) return;
+        if (meta.localId === refLocalId && (!refEnvId || !meta.environmentId || meta.environmentId === refEnvId)) {
+          matchedKey = key;
+        }
+      });
+      if (matchedKey.length > 0) return matchedKey;
+      this.targetLocalByKey.forEach((mappedLocal: string, key: string) => {
+        if (matchedKey.length > 0) return;
+        if (mappedLocal === refLocalId) matchedKey = key;
+      });
+      if (matchedKey.length > 0) return matchedKey;
+      if (this.entriesByTarget.has(refLocalId)) return refLocalId;
+      return refLocalId;
+    }
+    if (this.entriesByTarget.size === 1) {
+      let sole = '';
+      this.entriesByTarget.forEach((_entries: IssueListEntry[], key: string) => {
+        sole = key;
+      });
+      return sole;
+    }
+    if (this.targetMetaByKey.size === 1) {
+      let sole = '';
+      this.targetMetaByKey.forEach((_meta: IssueTargetCacheMeta, key: string) => {
+        sole = key;
+      });
+      return sole;
+    }
+    const idKey = canonicalCachedIssueKey(ref.tracker, ref.host || '', ref.scope, ref.key);
+    const matchingKeys: string[] = [];
+    this.entriesByTarget.forEach((entries: IssueListEntry[], targetKey: string) => {
+      const meta = this.targetMetaByKey.get(targetKey);
+      if (meta !== undefined && !this.isTargetMetaAuthorized(meta)) return;
+      if (refEnvId && meta !== undefined && meta.environmentId && meta.environmentId !== refEnvId) return;
+      for (let i = 0; i < entries.length; i += 1) {
+        const item = entries[i];
+        if (
+          item.projectId === ref.projectId &&
+          canonicalCachedIssueKey(item.tracker, item.host || '', item.scope, item.key) === idKey
+        ) {
+          matchingKeys.push(targetKey);
+          break;
+        }
+      }
+    });
+    return matchingKeys.length === 1 ? matchingKeys[0] : '';
   }
 
-  private async refreshIssueSummaries(refs: IssueSummaryRef[]): Promise<IssueSummaryEntry[]> {
+  private cachedIssueSummary(
+    tracker: string,
+    host: string,
+    scope: string,
+    key: string,
+    targetKey: string = '',
+    projectId: string = '',
+    sessionSig: string = ''
+  ): IssueSummaryEntry | undefined {
+    if (this.summaryCache === undefined) return undefined;
+    const cleanTarget = targetKey.trim();
+    const cleanProject = projectId.trim();
+    const cleanSession = sessionSig.trim();
+    if (cleanTarget.length > 0 || cleanProject.length > 0 || cleanSession.length > 0) {
+      const meta = cleanTarget.length > 0 ? this.targetMetaByKey.get(cleanTarget) : undefined;
+      if (meta !== undefined && !this.isTargetMetaAuthorized(meta)) return undefined;
+      const effectiveSession = cleanSession || (meta !== undefined ? meta.sessionSig : '');
+      const exactKey = scopedCachedIssueKey(cleanTarget, effectiveSession, cleanProject, tracker, host, scope, key);
+      return this.summaryCache.get(exactKey);
+    }
+    if (this.entriesByTarget.size > 1 || this.targetMetaByKey.size > 1) {
+      return undefined;
+    }
+    let soleTarget = '';
+    this.entriesByTarget.forEach((_entries: IssueListEntry[], tk: string) => {
+      soleTarget = tk;
+    });
+    if (!soleTarget) {
+      this.targetMetaByKey.forEach((_meta: IssueTargetCacheMeta, tk: string) => {
+        soleTarget = tk;
+      });
+    }
+    const meta = soleTarget ? this.targetMetaByKey.get(soleTarget) : undefined;
+    if (meta !== undefined && !this.isTargetMetaAuthorized(meta)) return undefined;
+    const expectedSession = meta !== undefined ? meta.sessionSig : '';
+    const suffix = '\u0000' + canonicalCachedIssueKey(tracker, host, scope, key);
+    const prefix = soleTarget + '\u0000' + expectedSession + '\u0000';
+    let found: IssueSummaryEntry | undefined = undefined;
+    this.summaryCache.forEach((val: IssueSummaryEntry, cacheKey: string) => {
+      if (found !== undefined) return;
+      if (cacheKey.startsWith(prefix) && cacheKey.endsWith(suffix)) {
+        found = val;
+      }
+    });
+    return found;
+  }
+
+  private async refreshIssueSummaries(
+    refs: IssueSummaryRef[],
+    targetKeyOverride: string = ''
+  ): Promise<IssueSummaryEntry[]> {
     const fetcher = this.fetchIssueSummaries;
     if (fetcher === undefined || !Array.isArray(refs) || refs.length === 0) {
       return [];
     }
     const batchLimit = typeof ISSUE_SUMMARY_BATCH_LIMIT === 'number' ? ISSUE_SUMMARY_BATCH_LIMIT : 64;
-    const batches = chunkSummaryRefsSafe(refs, batchLimit);
-    if (batches.length === 0) {
+    const groupedByOwner: Map<string, IssueSummaryRef[]> = new Map();
+    const ownerOrder: string[] = [];
+    for (let i = 0; i < refs.length; i += 1) {
+      const ref = refs[i];
+      if (
+        ref === undefined ||
+        ref === null ||
+        typeof ref.projectId !== 'string' || ref.projectId.trim().length === 0 ||
+        typeof ref.tracker !== 'string' || ref.tracker.trim().length === 0 ||
+        typeof ref.scope !== 'string' || ref.scope.trim().length === 0 ||
+        typeof ref.key !== 'string' || ref.key.trim().length === 0
+      ) {
+        continue;
+      }
+      const ownerKey = this.resolveSummaryOwnerTargetKey(ref, targetKeyOverride);
+      if (!ownerKey && (this.entriesByTarget.size > 1 || this.targetMetaByKey.size > 1)) {
+        continue;
+      }
+      const meta = ownerKey ? this.targetMetaByKey.get(ownerKey) : undefined;
+      if (meta !== undefined && !this.isTargetMetaAuthorized(meta)) {
+        continue;
+      }
+      const taggedRef: IssueSummaryRef = {
+        projectId: ref.projectId,
+        tracker: ref.tracker,
+        scope: ref.scope,
+        key: ref.key
+      };
+      if (ref.host !== undefined && ref.host.length > 0) taggedRef.host = ref.host;
+      const effectiveLocalId = (typeof ref.localId === 'string' && ref.localId.trim().length > 0)
+        ? ref.localId.trim()
+        : (meta !== undefined ? meta.localId : (ownerKey ? (this.targetLocalByKey.get(ownerKey) || '') : ''));
+      const effectiveEnvId = (typeof ref.environmentId === 'string' && ref.environmentId.trim().length > 0)
+        ? ref.environmentId.trim()
+        : (meta !== undefined ? meta.environmentId : '');
+      if (effectiveLocalId.length > 0) taggedRef.localId = effectiveLocalId;
+      if (effectiveEnvId.length > 0) taggedRef.environmentId = effectiveEnvId;
+
+      let bucket = groupedByOwner.get(ownerKey);
+      if (bucket === undefined) {
+        bucket = [];
+        groupedByOwner.set(ownerKey, bucket);
+        ownerOrder.push(ownerKey);
+      }
+      bucket.push(taggedRef);
+    }
+    if (ownerOrder.length === 0) {
       return [];
     }
+
     const seq = (this.summariesSeq || 0) + 1;
     this.summariesSeq = seq;
     this.summariesLoading = true;
     const resolved: IssueSummaryEntry[] = [];
+    let mutatedEntries = false;
     try {
-      for (let i = 0; i < batches.length; i += 1) {
+      for (let o = 0; o < ownerOrder.length; o += 1) {
         if (!this.alive || this.summariesSeq !== seq) {
           return [];
         }
-        const batchResult = await fetcher(batches[i]);
-        if (!this.alive || this.summariesSeq !== seq) {
-          return [];
+        const ownerKey = ownerOrder[o];
+        const ownerRefs = groupedByOwner.get(ownerKey) || [];
+        const capturedMeta = ownerKey ? this.targetMetaByKey.get(ownerKey) : undefined;
+        if (capturedMeta !== undefined && !this.isTargetMetaAuthorized(capturedMeta)) {
+          continue;
         }
-        if (Array.isArray(batchResult)) {
-          for (let j = 0; j < batchResult.length; j += 1) {
-            const item = batchResult[j];
-            if (item !== undefined && item !== null && typeof item.key === 'string' && item.key.trim().length > 0) {
-              resolved.push(item);
+        const batches = chunkSummaryRefsSafe(ownerRefs, batchLimit);
+        const ownerResolved: IssueSummaryBatchPair[] = [];
+        for (let i = 0; i < batches.length; i += 1) {
+          if (!this.alive || this.summariesSeq !== seq) {
+            return [];
+          }
+          const batch = batches[i];
+          const reqProjectId = batch[0].projectId;
+          const batchResult = await fetcher(batch);
+          if (!this.alive || this.summariesSeq !== seq) {
+            return [];
+          }
+          if (capturedMeta !== undefined) {
+            const liveMeta = this.targetMetaByKey.get(ownerKey);
+            if (
+              liveMeta === undefined ||
+              liveMeta.localId !== capturedMeta.localId ||
+              liveMeta.environmentId !== capturedMeta.environmentId ||
+              liveMeta.generation !== capturedMeta.generation ||
+              liveMeta.sessionSig !== capturedMeta.sessionSig ||
+              liveMeta.sessionRef !== capturedMeta.sessionRef ||
+              !this.isTargetMetaAuthorized(liveMeta)
+            ) {
+              ownerResolved.length = 0;
+              break;
+            }
+          }
+          if (Array.isArray(batchResult)) {
+            for (let j = 0; j < batchResult.length; j += 1) {
+              const item = batchResult[j];
+              if (item !== undefined && item !== null && typeof item.key === 'string' && item.key.trim().length > 0) {
+                if (item.projectId !== undefined && item.projectId.length > 0 && item.projectId !== reqProjectId) {
+                  continue;
+                }
+                ownerResolved.push({ projectId: reqProjectId, summary: item });
+                resolved.push(item);
+              }
             }
           }
         }
-      }
-      if (resolved.length > 0 && this.alive && this.summariesSeq === seq) {
+        if (ownerResolved.length === 0 || !this.alive || this.summariesSeq !== seq) {
+          continue;
+        }
         if (this.summaryCache === undefined) {
           this.summaryCache = new Map();
         }
-        const byIdentity: Map<string, IssueSummaryEntry> = new Map();
-        for (let i = 0; i < resolved.length; i += 1) {
-          const summary = resolved[i];
-          const idKey = canonicalCachedIssueKey(summary.tracker, summary.host || '', summary.scope, summary.key);
-          this.summaryCache.set(idKey, summary);
-          byIdentity.set(idKey, summary);
+        const sessionSig = capturedMeta !== undefined ? capturedMeta.sessionSig : '';
+        const byScopedKey: Map<string, IssueSummaryEntry> = new Map();
+        for (let i = 0; i < ownerResolved.length; i += 1) {
+          const pair = ownerResolved[i];
+          const summary = pair.summary;
+          const scopedKey = scopedCachedIssueKey(
+            ownerKey,
+            sessionSig,
+            pair.projectId,
+            summary.tracker,
+            summary.host || '',
+            summary.scope,
+            summary.key
+          );
+          this.summaryCache.set(scopedKey, summary);
+          byScopedKey.set(scopedKey, summary);
         }
-        let mutatedEntries = false;
-        this.entriesByTarget.forEach((entries: IssueListEntry[], targetKey: string) => {
-          const meta = this.targetMetaByKey.get(targetKey);
-          if (meta !== undefined && !this.isTargetMetaAuthorized(meta)) return;
+        const existingEntries = ownerKey ? this.entriesByTarget.get(ownerKey) : undefined;
+        if (existingEntries !== undefined) {
           let targetChanged = false;
           const nextEntries: IssueListEntry[] = [];
-          for (let i = 0; i < entries.length; i += 1) {
-            const existing = entries[i];
-            const idKey = canonicalCachedIssueKey(existing.tracker, existing.host || '', existing.scope, existing.key);
-            const updated = byIdentity.get(idKey);
-            if (
-              updated !== undefined &&
-              (updated.projectId === undefined || updated.projectId === existing.projectId)
-            ) {
+          for (let i = 0; i < existingEntries.length; i += 1) {
+            const existing = existingEntries[i];
+            const lookupKey = scopedCachedIssueKey(
+              ownerKey,
+              sessionSig,
+              existing.projectId,
+              existing.tracker,
+              existing.host || '',
+              existing.scope,
+              existing.key
+            );
+            const updated = byScopedKey.get(lookupKey);
+            if (updated !== undefined) {
               const mergedEntry: IssueListEntry = {
                 tracker: updated.tracker,
                 host: updated.host || existing.host,
@@ -6008,13 +6274,58 @@ export struct IssuesPanel {
             }
           }
           if (targetChanged) {
-            this.entriesByTarget.set(targetKey, nextEntries);
+            this.entriesByTarget.set(ownerKey, nextEntries);
             mutatedEntries = true;
           }
-        });
-        if (mutatedEntries) {
-          this.rebuildEntriesFromCache();
         }
+        if (this.selected !== undefined && ownerKey) {
+          const sel = this.selected;
+          const selLocal = sel.localId || '';
+          const ownerLocal = capturedMeta !== undefined ? capturedMeta.localId : (this.targetLocalByKey.get(ownerKey) || (ownerKey === 'default' ? '' : ownerKey));
+          if (selLocal === ownerLocal) {
+            const selLookupKey = scopedCachedIssueKey(
+              ownerKey,
+              sessionSig,
+              sel.projectId,
+              sel.tracker,
+              sel.host || '',
+              sel.scope,
+              sel.key
+            );
+            const updatedSel = byScopedKey.get(selLookupKey);
+            if (updatedSel !== undefined) {
+              const hydrated: IssueListEntry = {
+                tracker: updatedSel.tracker,
+                host: updatedSel.host || sel.host,
+                scope: updatedSel.scope,
+                key: updatedSel.key,
+                displayKey: updatedSel.displayKey || sel.displayKey,
+                title: updatedSel.title || sel.title,
+                url: updatedSel.url || sel.url,
+                author: updatedSel.author,
+                state: updatedSel.state,
+                createdAt: updatedSel.createdAt || sel.createdAt,
+                updatedAt: updatedSel.updatedAt || sel.updatedAt,
+                closedAt: updatedSel.closedAt,
+                assignees: updatedSel.assignees,
+                labels: updatedSel.labels,
+                commentCount: updatedSel.commentCount,
+                projectId: sel.projectId,
+                projectTitle: updatedSel.projectTitle || sel.projectTitle
+              };
+              if (sel.localId !== undefined) hydrated.localId = sel.localId;
+              if (sel.environmentId !== undefined) hydrated.environmentId = sel.environmentId;
+              if (sel.environmentLabel !== undefined) hydrated.environmentLabel = sel.environmentLabel;
+              this.selected = hydrated;
+              if (this.selectedInitialSummary === undefined) {
+                this.selectedInitialSummary = hydrated;
+              }
+            }
+          }
+        }
+      }
+      if (mutatedEntries && this.alive && this.summariesSeq === seq) {
+        this.rebuildEntriesFromCache();
       }
       return resolved;
     } finally {

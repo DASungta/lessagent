@@ -708,9 +708,13 @@ test('ThreadList self-contained multi-select toggles, selects all, prunes disapp
   assert.equal(await list.executeBatchAction('archive'), true);
   assert.deepEqual(calls.archive, [['t1']]);
 
+  // t3 is on linux where snooze capability is false -> ineligible alone; mixed [t1, t3] dispatches ONLY t1
   list.enterSelectionMode(t3);
+  assert.equal(await list.executeBatchAction('snooze'), false);
+  assert.deepEqual(calls.snooze, []);
+  list.toggleThreadSelection(t1);
   assert.equal(await list.executeBatchAction('snooze'), true);
-  assert.deepEqual(calls.snooze, [['t3']]);
+  assert.deepEqual(calls.snooze, [['t1']]);
 
   list.enterSelectionMode(t1);
   list.toggleThreadSelection(t3);

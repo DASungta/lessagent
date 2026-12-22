@@ -750,6 +750,67 @@ export function parseSidebarRowLayout(raw: Object | null | undefined): SidebarRo
   };
 }
 
+export interface BatchTriageOutcome {
+  attempted: boolean;
+  succeededKeys: string[];
+  failedKeys: string[];
+  skippedKeys: string[];
+}
+
+export interface AgentSidebarRowLayoutResolution {
+  layout: SidebarRowLayout;
+  setAt: string;
+}
+
+/**
+ * Resolves the newest server-configured sidebar row layout across connected server settings,
+ * matching upstream `newestAgentSidebarRowLayout` (`defaultSidebarRowLayout` + `defaultSidebarRowLayoutSetAt`),
+ * with tolerant fallback when a non-empty `defaultSidebarRowLayout` or legacy `sidebarRowLayout` has no timestamp.
+ */
+export function newestAgentSidebarRowLayout(
+  settingsList: Array<Record<string, Object> | undefined>,
+  localSetAt: string = ''
+): AgentSidebarRowLayoutResolution | null {
+  let newest: AgentSidebarRowLayoutResolution | null = null;
+  let fallbackLayout: SidebarRowLayout | null = null;
+  for (let i = 0; i < settingsList.length; i += 1) {
+    const settings = settingsList[i];
+    if (settings === undefined || settings === null || typeof settings !== 'object' || Array.isArray(settings)) {
+      continue;
+    }
+    const rawDefault = settings.defaultSidebarRowLayout;
+    const rawSetAt = typeof settings.defaultSidebarRowLayoutSetAt === 'string'
+      ? settings.defaultSidebarRowLayoutSetAt.trim()
+      : '';
+    if (rawDefault !== undefined && rawDefault !== null && typeof rawDefault === 'object' && !Array.isArray(rawDefault)) {
+      if (rawSetAt && rawSetAt > (newest !== null ? newest.setAt : localSetAt)) {
+        newest = {
+          layout: parseSidebarRowLayout(rawDefault),
+          setAt: rawSetAt
+        };
+      } else if (fallbackLayout === null && Object.keys(rawDefault as Record<string, Object>).length > 0) {
+        fallbackLayout = parseSidebarRowLayout(rawDefault);
+      }
+    }
+    const legacy = settings.sidebarRowLayout;
+    if (
+      fallbackLayout === null &&
+      legacy !== undefined &&
+      legacy !== null &&
+      typeof legacy === 'object' &&
+      !Array.isArray(legacy) &&
+      Object.keys(legacy as Record<string, Object>).length > 0
+    ) {
+      fallbackLayout = parseSidebarRowLayout(legacy);
+    }
+  }
+  if (newest !== null) return newest;
+  if (fallbackLayout !== null) {
+    return { layout: fallbackLayout, setAt: '' };
+  }
+  return null;
+}
+
 export function toStoredSidebarRowLayout(layout: SidebarRowLayout): StoredSidebarRowLayout {
   const stored: StoredSidebarRowLayout = {
     top: layout.top.slice(),

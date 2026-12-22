@@ -59,7 +59,10 @@ export interface IssueRef {
   key: string;
 }
 
-export type IssueSummaryRef = IssueRef;
+export interface IssueSummaryRef extends IssueRef {
+  localId?: string;
+  environmentId?: string;
+}
 
 export interface IssueSummaryEntry extends IssueSummary {
   projectId?: string;
@@ -1781,6 +1784,12 @@ function summaryScopeGroupKey(ref: IssueScopeRef): string {
   );
 }
 
+function summaryChunkGroupKey(ref: IssueSummaryRef): string {
+  const localNorm = typeof ref.localId === 'string' ? ref.localId.trim() : '';
+  const envNorm = typeof ref.environmentId === 'string' ? ref.environmentId.trim() : '';
+  return localNorm + '\u0000' + envNorm + '\u0000' + summaryScopeGroupKey(ref);
+}
+
 function requireSummaryKey(raw: string): string {
   if (typeof raw !== 'string' || CONTROL_CHAR_PATTERN.test(raw)) {
     throw new Error('Issue 摘要标识包含无效字符');
@@ -1817,7 +1826,7 @@ export function chunkIssueSummaryRefs(
     ) {
       continue;
     }
-    const groupKey = summaryScopeGroupKey(ref);
+    const groupKey = summaryChunkGroupKey(ref);
     let bucket = buckets.get(groupKey);
     let seen = seenKeysByScope.get(groupKey);
     if (bucket === undefined || seen === undefined) {

@@ -104,6 +104,14 @@ export interface WorktreeSetupEventView {
   worktreePath: string;
   error: string;
   hasCommits?: boolean;
+  sequence?: number;
+}
+
+export interface WorktreeSetupSnapshotDecision {
+  accept: boolean;
+  snapshot: Record<string, Object> | undefined;
+  attemptId: string;
+  released: boolean;
 }
 
 export interface WorktreeSetupMatchState {
@@ -841,6 +849,11 @@ export function extractWorktreeSetupAttemptId(value: Object | undefined | null):
   return safeAttemptId(row.attemptId);
 }
 
+function safeSetupSequence(value: Object | undefined | null): number | undefined {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return undefined;
+  return value;
+}
+
 export function parseWorktreeSetupEvent(
   value: Object | undefined | null
 ): WorktreeSetupEventView | undefined {
@@ -855,7 +868,8 @@ export function parseWorktreeSetupEvent(
     ? row.branch.trim() : '';
   const worktreePath = safeFolderPath(row.worktreePath);
   const error = typeof row.error === 'string' ? row.error.trim() : '';
-  if (!phase && !attemptId && !branch && !worktreePath && !error) return undefined;
+  const seq = safeSetupSequence(row.sequence);
+  if (!phase && !attemptId && !branch && !worktreePath && !error && seq === undefined) return undefined;
   const parsed: WorktreeSetupEventView = {
     attemptId,
     threadId,
@@ -867,6 +881,7 @@ export function parseWorktreeSetupEvent(
   const baseBranch = optionalBaseBranch(row);
   if (baseBranch !== undefined) parsed.baseBranch = baseBranch;
   if (typeof row.hasCommits === 'boolean') parsed.hasCommits = row.hasCommits;
+  if (seq !== undefined) parsed.sequence = seq;
   return parsed;
 }
 
@@ -928,5 +943,82 @@ export function acceptWorktreeSetupEvent(
     threadId: state.threadId || parsed.threadId,
     activeAttemptId: parsed.attemptId,
     latest: parsed
+  };
+}
+
+/**
+ * Applies upstream `WorktreeSetupSnapshot` ordering semantics:
+ * - Rejects snapshots belonging to a different thread or a retired/mismatched `attemptId`.
+ * - Within the same attempt (and while not released by a server `null` drop), prevents
+ *   sequence regression (`incoming.sequence < current.sequence`).
+ * - A `null` drop clears stale `running` snapshots while releasing terminal (`done`/`failed`)
+ *   snapshots so a subsequent new attempt (whose sequence restarts at 0) is accepted cleanly.
+ */
+export function evaluateWorktreeSetupSnapshot(
+  current: Record<string, Object> | undefined,
+  currentReleased: boolean,
+  incoming: Object | null | undefined,
+  expectedThreadId: string,
+  pinnedAttemptId: string = '',
+  retiredAttemptIds?: Set<string>
+): WorktreeSetupSnapshotDecision {
+  const currentAttemptId = current !== undefined ? extractWorktreeSetupAttemptId(current) : '';
+  const wantedThreadId = expectedThreadId.trim();
+  const pinnedAttempt = safeAttemptId(pinnedAttemptId);
+
+  if (incoming === undefined || incoming === null || typeof incoming !== 'object' || Array.isArray(incoming)) {
+    if (current === undefined) {
+      return { accept: false, snapshot: undefined, attemptId: '', released: false };
+    }
+    const currentPhase = optionalStr(current.phase);
+    if (currentPhase === 'running') {
+      if (currentAttemptId && retiredAttemptIds !== undefined) retiredAttemptIds.add(currentAttemptId);
+      return { accept: true, snapshot: undefined, attemptId: '', released: false };
+    }
+    if (currentReleased) {
+      return { accept: false, snapshot: current, attemptId: currentAttemptId, released: true };
+    }
+    return { accept: true, snapshot: current, attemptId: currentAttemptId, released: true };
+  }
+
+  const row = incoming as Record<string, Object>;
+  const incomingThreadId = optionalStr(row.threadId);
+  if (wantedThreadId && incomingThreadId && incomingThreadId !== wantedThreadId) {
+    return { accept: false, snapshot: current, attemptId: currentAttemptId, released: currentReleased };
+  }
+
+  const incomingAttemptId = safeAttemptId(row.attemptId);
+  if (pinnedAttempt) {
+    if (!worktreeSetupAttemptMatches(row, pinnedAttempt, wantedThreadId)) {
+      return { accept: false, snapshot: current, attemptId: currentAttemptId, released: currentReleased };
+    }
+  }
+
+  if (incomingAttemptId && retiredAttemptIds !== undefined && retiredAttemptIds.has(incomingAttemptId)) {
+    return { accept: false, snapshot: current, attemptId: currentAttemptId, released: currentReleased };
+  }
+
+  const incomingSeq = safeSetupSequence(row.sequence);
+  const currentSeq = current !== undefined ? safeSetupSequence(current.sequence) : undefined;
+
+  if (current !== undefined && !currentReleased) {
+    const sameAttempt = currentAttemptId === incomingAttemptId;
+    if (sameAttempt && currentSeq !== undefined && incomingSeq !== undefined && incomingSeq < currentSeq) {
+      return { accept: false, snapshot: current, attemptId: currentAttemptId, released: false };
+    }
+    if (!sameAttempt && currentAttemptId && incomingAttemptId && retiredAttemptIds !== undefined) {
+      retiredAttemptIds.add(currentAttemptId);
+    }
+  } else if (current !== undefined && currentReleased) {
+    if (currentAttemptId && incomingAttemptId && currentAttemptId !== incomingAttemptId && retiredAttemptIds !== undefined) {
+      retiredAttemptIds.add(currentAttemptId);
+    }
+  }
+
+  return {
+    accept: true,
+    snapshot: row,
+    attemptId: incomingAttemptId || currentAttemptId,
+    released: false
   };
 }

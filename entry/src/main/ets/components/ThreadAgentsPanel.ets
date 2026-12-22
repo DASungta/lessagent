@@ -3,6 +3,7 @@ import { formatWorkingDuration } from '../protocol/FloatingStatus';
 import { SubagentView } from '../protocol/R4';
 import {
   buildSubagentTree,
+  MAX_SUBAGENT_TREE_DEPTH,
   parseSubagentRecord,
   SubagentHierarchyInput,
   SubagentTreeNode,
@@ -36,12 +37,14 @@ function subagentStatusTone(status: string, parked: boolean = false): BadgeTone 
 export struct ThreadAgentsPanel {
   @Prop @Watch('syncTimer') subagents: SubagentView[] = [];
   @Prop @Watch('syncTimer') rawSubagents: Record<string, Object>[] = [];
+  @Prop executionNodes: Record<string, Object>[] = [];
   @Prop busy: boolean = false;
   @Prop connected: boolean = false;
   @State private nowMs: number = Date.now();
   private timerId: number = 0;
   private cachedSubagents: SubagentView[] | undefined = undefined;
   private cachedRawSubagents: Record<string, Object>[] | undefined = undefined;
+  private cachedExecutionNodes: Record<string, Object>[] | undefined = undefined;
   private cachedTree: SubagentTreeResult | undefined = undefined;
   onClose: () => void = () => {};
   onOpenThread: (threadId: string, remoteEnvironmentId: string, remoteLabel: string) => void = () => {};
@@ -62,7 +65,8 @@ export struct ThreadAgentsPanel {
     if (
       this.cachedTree !== undefined &&
       this.cachedSubagents === this.subagents &&
-      this.cachedRawSubagents === this.rawSubagents
+      this.cachedRawSubagents === this.rawSubagents &&
+      this.cachedExecutionNodes === this.executionNodes
     ) {
       return this.cachedTree;
     }
@@ -98,6 +102,7 @@ export struct ThreadAgentsPanel {
         updatedAt: agent.updatedAt,
         isWorkflow: agent.isWorkflow || (rawExtra ? rawExtra.isWorkflow === true : false),
         parentAgentId: rawExtra ? rawExtra.parentAgentId : '',
+        parentNodeId: rawExtra ? rawExtra.parentNodeId : '',
         parentThreadId: rawExtra ? rawExtra.parentThreadId : '',
         creationSource: rawExtra ? rawExtra.creationSource : ''
       };
@@ -111,9 +116,10 @@ export struct ThreadAgentsPanel {
       }
     });
 
-    const tree = buildSubagentTree(inputs);
+    const tree = buildSubagentTree(inputs, MAX_SUBAGENT_TREE_DEPTH, this.executionNodes);
     this.cachedSubagents = this.subagents;
     this.cachedRawSubagents = this.rawSubagents;
+    this.cachedExecutionNodes = this.executionNodes;
     this.cachedTree = tree;
     return tree;
   }

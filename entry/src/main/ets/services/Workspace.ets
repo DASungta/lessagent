@@ -3,9 +3,9 @@ import { EnvironmentEntry } from '../protocol/Environment';
 import { EnvironmentRegistry } from './EnvironmentRegistry';
 import { T3Client } from './T3Client';
 import {
-  ProjectGroup, ScopedProject, ScopedThread, SnoozePresetSetting,
+  HistoricalMessageJumpTarget, ProjectGroup, ScopedProject, ScopedThread, SnoozePresetSetting,
   cloneDestination, cloneDirectoryPath, inferProjectTitle, newProjectPathPreview, projectCreateCommand,
-  projectDeleteCommand, projectUpdateCommand, resolveProjectPath, threadCommand,
+  projectDeleteCommand, projectUpdateCommand, resolveHistoricalMessageJumpTarget, resolveProjectPath, threadCommand,
   threadMetadataCommand, threadRegenerateCommand, threadMovePayload, threadView, ThreadView, topOfPinnedRun
 } from '../protocol/Projects';
 import { PublishHostLookupResult, publishRepositoryInput } from '../protocol/R5';
@@ -54,6 +54,11 @@ export interface CloneView {
   detail: string;
   stalled: boolean;
   error: string;
+}
+
+export interface WorkspaceSearchResult {
+  hits: Record<string, string>;
+  targets: Record<string, HistoricalMessageJumpTarget>;
 }
 
 export interface AddProjectEnvironment {
@@ -465,10 +470,15 @@ export class WorkspaceActions {
     return false;
   }
 
-  async search(environments: EnvironmentEntry[], query: string, projectIds: string[]): Promise<Record<string, string>> {
-    const result: Record<string, string> = {};
+  async searchDetailed(
+    environments: EnvironmentEntry[],
+    query: string,
+    projectIds: string[]
+  ): Promise<WorkspaceSearchResult> {
+    const hits: Record<string, string> = {};
+    const targets: Record<string, HistoricalMessageJumpTarget> = {};
     const trimmed = query.trim().slice(0, 200);
-    if (trimmed.length < 2) return result;
+    if (trimmed.length < 2) return { hits, targets };
     await Promise.all(environments.map(async (entry: EnvironmentEntry) => {
       const client = this.registry.clients.get(entry.localId);
       if (!client?.ready) return;
@@ -480,7 +490,22 @@ export class WorkspaceActions {
           const row = record(match);
           const threadId = optional(row.threadId);
           const snippet = optional(row.snippet);
-          if (threadId && snippet) result[entry.localId + ':' + threadId] = snippet;
+          const messageId = optional(row.messageId);
+          const entryId = optional(row.entryId) || messageId;
+          const occurrence = typeof row.occurrence === 'number' && Number.isSafeInteger(row.occurrence) && row.occurrence >= 0
+            ? row.occurrence as number
+            : 0;
+          const scopedKey = entry.localId + ':' + threadId;
+          if (threadId && snippet) hits[scopedKey] = snippet;
+          if (threadId && (entryId || snippet)) {
+            const resolved = resolveHistoricalMessageJumpTarget(
+              { threadId, entryId, messageId, occurrence, snippet },
+              trimmed
+            );
+            if (resolved !== undefined && targets[scopedKey] === undefined) {
+              targets[scopedKey] = resolved;
+            }
+          }
         }
         if (Array.isArray(value.threads)) {
           for (const thread of value.threads as Object[]) {
@@ -488,13 +513,18 @@ export class WorkspaceActions {
               const row = threadView(thread);
               const existing = client.shell.threads.findIndex((item: ThreadView) => item.id === row.id);
               if (existing < 0) client.shell.threads.push(row); else client.shell.threads[existing] = row;
-              result[entry.localId + ':' + row.id] = result[entry.localId + ':' + row.id] || '';
+              hits[entry.localId + ':' + row.id] = hits[entry.localId + ':' + row.id] || '';
             } catch (_) { /* Skip an unparseable thread without discarding remaining search matches. */ }
           }
         }
       } catch (_) { /* Search is an enhancement; the local title/project filter remains. */ }
     }));
-    return result;
+    return { hits, targets };
+  }
+
+  async search(environments: EnvironmentEntry[], query: string, projectIds: string[]): Promise<Record<string, string>> {
+    const detailed = await this.searchDetailed(environments, query, projectIds);
+    return detailed.hits;
   }
 
   async archiveSnapshot(entries: EnvironmentEntry[]): Promise<Record<string, Object>> {

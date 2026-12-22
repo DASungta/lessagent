@@ -173,6 +173,7 @@ import { applyAuthAccessEvent, AuthAccess, CloudSessionExpiredError, ConnectAppr
 import { buildThreadSearchInput, capability, HistoricalMessageJumpTarget, MAX_ENTITY_ID_LENGTH, objectBool, objectText, offeredProvidersFrom, ProjectView, sessionAllows,
   snoozeSettingsFrom, SnoozePresetSetting, threadComposerReadOnlyReason, threadView, ThreadView } from '../protocol/Projects';
 import {
+  evaluateWorktreeSetupSnapshot,
   parseTaskFolder,
   parseTaskFolderResult,
   parseWorkspaceFolders,
@@ -621,6 +622,9 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
   private shellDecodeErrors: number = 0;
   private textDeltaResyncs: Map<string, number> = new Map();
   worktreeSetupThreadId: string = '';
+  private worktreeSetupAttemptId: string = '';
+  private worktreeSetupReleased: boolean = false;
+  private worktreeSetupRetiredAttempts: Set<string> = new Set();
   private shellRetryTimer: number = 0;
   private shellRetryDelay: number = 250;
   private threadRetryTimer: number = 0;
@@ -3900,6 +3904,9 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
     this.worktreeChunk = undefined;
     this.worktreeSetup = undefined;
     this.worktreeSetupThreadId = '';
+    this.worktreeSetupAttemptId = '';
+    this.worktreeSetupReleased = false;
+    this.worktreeSetupRetiredAttempts.clear();
     if (clearShell) {
       this.shell.clear();
       this.cachedCapabilities = {};
@@ -6196,6 +6203,9 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
     this.worktreeChunk = undefined;
     this.worktreeSetup = undefined;
     this.worktreeSetupThreadId = '';
+    this.worktreeSetupAttemptId = '';
+    this.worktreeSetupReleased = false;
+    this.worktreeSetupRetiredAttempts.clear();
     if (previous && this.rpc) this.rpc.cancelStream(previous);
   }
   async cancelWorktreeSetup(expectedThreadId: string = ''): Promise<void> {
@@ -6206,18 +6216,30 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
     await this.rpcRequest('worktreeSetup.cancel', payload, 10000, false);
   }
 
-  watchWorktreeSetup(targetThreadId: string = ''): void {
+  watchWorktreeSetup(targetThreadId: string = '', expectedAttemptId: string = ''): void {
     const threadId = targetThreadId.trim() || (this.thread ? this.thread.threadId : '');
     if (!threadId || !this.thread || this.thread.threadId !== threadId) return;
     const rpc = this.requireRpc();
     this.clearWorktreeSetup();
     this.worktreeSetupThreadId = threadId;
+    this.worktreeSetupAttemptId = expectedAttemptId.trim();
+    const pinnedAttemptId = this.worktreeSetupAttemptId;
     const chunk = (value: Object): void => {
       if (rpc !== this.rpc || this.worktreeChunk !== chunk || !this.thread || this.thread.threadId !== threadId) return;
-      if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-        this.worktreeSetup = undefined; return;
+      const decision = evaluateWorktreeSetupSnapshot(
+        this.worktreeSetup,
+        this.worktreeSetupReleased,
+        value,
+        threadId,
+        pinnedAttemptId,
+        this.worktreeSetupRetiredAttempts
+      );
+      if (!decision.accept) return;
+      this.worktreeSetup = decision.snapshot;
+      this.worktreeSetupReleased = decision.released;
+      if (!pinnedAttemptId) {
+        this.worktreeSetupAttemptId = decision.attemptId;
       }
-      this.worktreeSetup = record(value);
       this.onUpdate();
     };
     this.worktreeChunk = chunk;
@@ -6226,6 +6248,9 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
         this.worktreeChunk = undefined;
         this.worktreeSetup = undefined;
         this.worktreeSetupThreadId = '';
+        this.worktreeSetupAttemptId = '';
+        this.worktreeSetupReleased = false;
+        this.worktreeSetupRetiredAttempts.clear();
       }
     });
   }

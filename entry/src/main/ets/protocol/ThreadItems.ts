@@ -2566,6 +2566,7 @@ export interface SubagentHierarchyInput {
   isWorkflow?: boolean;
   parentAgentId?: string;
   parentSubagentId?: string;
+  parentNodeId?: string;
   parentId?: string;
   parentThreadId?: string;
   creationSource?: string;
@@ -2671,10 +2672,15 @@ export function parseSubagentRecord(raw: Object | undefined): SubagentHierarchyI
   const remoteEnvironmentId = (remote ? optional(remote.environmentId).trim() : '') || optional(row.remoteEnvironmentId).trim();
   const remoteThreadId = (remote ? optional(remote.threadId).trim() : '') || optional(row.remoteThreadId).trim();
   const remoteLabel = (remote ? optional(remote.label).trim() : '') || optional(row.remoteLabel).trim();
-  const rawSource = optional(row.creationSource).trim() || optional(row.source).trim();
+  const createdByObj = asObjectRecord(row.createdBy);
+  const rawCreatedBy = optional(row.createdBy).trim() ||
+    (createdByObj ? (optional(createdByObj.kind).trim() || optional(createdByObj.type).trim()) : '');
+  const rawSource = optional(row.creationSource).trim() || optional(row.source).trim() || rawCreatedBy;
+  const parentNodeId = optional(row.parentNodeId).trim();
   const parentAgentId =
     optional(row.parentAgentId).trim() ||
     optional(row.parentSubagentId).trim() ||
+    parentNodeId ||
     optional(row.parentId).trim();
   const parentThreadId =
     optional(row.parentThreadId).trim() ||
@@ -2703,6 +2709,7 @@ export function parseSubagentRecord(raw: Object | undefined): SubagentHierarchyI
     isWorkflow
   };
   if (parentAgentId) parsed.parentAgentId = parentAgentId;
+  if (parentNodeId) parsed.parentNodeId = parentNodeId;
   if (parentThreadId) parsed.parentThreadId = parentThreadId;
   if (rawSource) parsed.creationSource = rawSource;
   return parsed;
@@ -2743,7 +2750,8 @@ function createsParentCycle(
  */
 export function buildSubagentTree(
   agents: SubagentHierarchyInput[],
-  maxDepth: number = MAX_SUBAGENT_TREE_DEPTH
+  maxDepth: number = MAX_SUBAGENT_TREE_DEPTH,
+  executionNodes?: Record<string, Object>[]
 ): SubagentTreeResult {
   const safeMaxDepth = Number.isFinite(maxDepth) && maxDepth >= 0 ? Math.floor(maxDepth) : MAX_SUBAGENT_TREE_DEPTH;
   const nodeOrder: SubagentTreeNode[] = [];
@@ -2751,6 +2759,18 @@ export function buildSubagentTree(
   const byChildThreadId: Map<string, string> = new Map();
   const rawParentHintById: Map<string, string> = new Map();
   const rawParentThreadById: Map<string, string> = new Map();
+  const executionParentByNodeId: Map<string, string> = new Map();
+  if (Array.isArray(executionNodes)) {
+    for (let i = 0; i < executionNodes.length; i += 1) {
+      const execRow = asObjectRecord(executionNodes[i]);
+      if (execRow === undefined) continue;
+      const execId = optional(execRow.id).trim();
+      const execParent = optional(execRow.parentNodeId).trim();
+      if (execId && execParent && execId !== execParent && !executionParentByNodeId.has(execId)) {
+        executionParentByNodeId.set(execId, execParent);
+      }
+    }
+  }
 
   for (const agent of agents) {
     const id = (agent.id || '').trim();
@@ -2805,7 +2825,13 @@ export function buildSubagentTree(
     if (remoteThreadId && !byChildThreadId.has(remoteThreadId)) {
       byChildThreadId.set(remoteThreadId, id);
     }
-    const explicitParent = (agent.parentAgentId || agent.parentSubagentId || agent.parentId || '').trim();
+    const explicitParent = (
+      agent.parentAgentId ||
+      agent.parentSubagentId ||
+      agent.parentNodeId ||
+      agent.parentId ||
+      ''
+    ).trim();
     if (explicitParent) rawParentHintById.set(id, explicitParent);
     const parentThread = (agent.parentThreadId || '').trim();
     if (parentThread) rawParentThreadById.set(id, parentThread);
@@ -2814,8 +2840,21 @@ export function buildSubagentTree(
   const resolvedParentById: Map<string, string> = new Map();
   const roots: SubagentTreeNode[] = [];
 
+  const resolveAncestorSubagentId = (selfId: string, startNodeId: string): string => {
+    let cursor = startNodeId;
+    const visited: Set<string> = new Set([selfId]);
+    while (cursor) {
+      if (visited.has(cursor)) return '';
+      if (byId.has(cursor)) return cursor;
+      visited.add(cursor);
+      cursor = executionParentByNodeId.get(cursor) || '';
+    }
+    return '';
+  };
+
   for (const node of nodeOrder) {
-    let candidateParent = rawParentHintById.get(node.id) || '';
+    const rawHint = rawParentHintById.get(node.id) || '';
+    let candidateParent = rawHint ? resolveAncestorSubagentId(node.id, rawHint) : '';
     if (!candidateParent || !byId.has(candidateParent) || candidateParent === node.id) {
       const parentThread = rawParentThreadById.get(node.id) || '';
       const mappedParent = parentThread ? (byChildThreadId.get(parentThread) || '') : '';

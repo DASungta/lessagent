@@ -187,6 +187,20 @@ export function environmentContext(environmentId: string, label: string,
     payload: { environmentId } };
 }
 
+const KNOWN_COMPOSER_CONTEXT_KINDS: readonly string[] = [
+  'image',
+  'file',
+  'terminal',
+  'element',
+  'preview-annotation',
+  'review-comment',
+  'mention',
+  'skill',
+  'thread',
+  'environment',
+  'response'
+];
+
 export function contextPayload(context: ComposerContextRecord[]): Object {
   if (context.length > R4_MAX_CONTEXT_RECORDS) throw new Error('上下文记录过多');
   if (new Set(context.map((item: ComposerContextRecord) => item.contextId)).size !== context.length) {
@@ -194,7 +208,11 @@ export function contextPayload(context: ComposerContextRecord[]): Object {
   }
   const records: Object[] = context.map((item: ComposerContextRecord) => {
     const row: Record<string, Object> = { version: 1, kind: item.kind, contextId: item.contextId, label: item.label };
-    for (const key of Object.keys(item.payload)) row[key] = item.payload[key];
+    if (KNOWN_COMPOSER_CONTEXT_KINDS.includes(item.kind)) {
+      for (const key of Object.keys(item.payload)) row[key] = item.payload[key];
+    } else {
+      row.payload = item.payload;
+    }
     return row;
   });
   if (JSON.stringify(records).length > 16000000) throw new Error('上下文总大小超限');

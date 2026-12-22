@@ -33,8 +33,9 @@ import { FloatingVoicePill } from '../components/FloatingVoicePill';
 import { ReadAloudBar } from '../components/ReadAloudBar';
 import { PromptSuggestionBar } from '../components/PromptSuggestionBar';
 import {
+  BatchTriageOutcome,
   buildThreadGroupSetCommand,
-  parseSidebarRowLayout,
+  newestAgentSidebarRowLayout,
   parseThreadGroup,
   sameThreadGroup,
   SidebarRowLayout,
@@ -96,11 +97,13 @@ import { BranchView, branches, ComposerContextRecord, ComposerDraft, composerDra
   BranchView as R4Branch, proposedPlans, PlanView, SubagentView, GuestShareView, GuestMessageView,
   BackgroundTaskView, tokenUsage, TokenUsage, DraftAttachment } from '../protocol/R4';
 import {
-  ComposerInlineTrigger, deterministicEnvironmentContext, deterministicFileContext, deterministicThreadContext,
+  ComposerInlineTrigger, deterministicEnvironmentContext, deterministicFileContext,
+  deterministicPullRequestContext, deterministicSkillContext, deterministicThreadContext,
   detectInlineMentionTrigger, extractMentionModelCandidates, formatComposerModelMention,
-  matchMentionEnvironments, matchMentionModels, matchMentionThreads,
-  MentionEnvironmentCandidate, MentionFileEntry, mentionFileItems, MentionItem,
-  parseComposerContextHref, replaceTextRange
+  matchMentionEnvironments, matchMentionModels, matchMentionPullRequests, matchMentionSkillNames,
+  matchMentionThreads, MentionEnvironmentCandidate, MentionFileEntry, mentionFileItems,
+  MentionItem, MentionPullRequestCandidate, parseComposerContextHref, parseMentionQuery,
+  replaceTextRange
 } from '../protocol/Mentions';
 import { draftStore } from '../storage/DraftStore';
 import { ComposerCommandPanel } from '../components/ComposerCommandPanel';
@@ -165,6 +168,7 @@ import {
 import { FilesPanel } from '../components/FilesPanel';
 import { ReviewPanel } from '../components/ReviewPanel';
 import { GitPanel } from '../components/GitPanel';
+import { PullRequestRow } from '../protocol/R5';
 import { PullRequestsPanel, PullRequestOpenTarget } from '../components/PullRequestsPanel';
 import { IssuesPanel, IssuesPanelController, IssueOpenTarget } from '../components/IssuesPanel';
 import {
@@ -229,10 +233,10 @@ import { advanceConnectDeviceWatermark, ClerkSsoProvider, CloudDevice, CloudPair
   PendingNewDeviceAlert, takePendingNewDeviceAlert, unseenConnectDevices } from '../protocol/Cloud';
 import { ConnectDevicesSeenStore } from '../storage/CloudPrefsStore';
 import {
-  ArchiveEnvironmentEntry, ArchiveProjectGroup, isProviderNativeReadOnlySubagent, ProjectGroup, ProjectIconView, ProjectView, ScopedProject, ScopedThread, ThreadCapabilities,
+  ArchiveEnvironmentEntry, ArchiveProjectGroup, HistoricalMessageJumpTarget, isProviderNativeReadOnlySubagent, ProjectGroup, ProjectIconView, ProjectView, ScopedProject, ScopedThread, ThreadCapabilities,
   ThreadHandoffView, ThreadProjectRef, ThreadShelfState, ThreadView, attachPendingSubagentRequests, buildArchiveGroups, buildProjectGroups, buildThreadShelves,
   isListedThread, newTaskDestination, pickableProjectGroups, projectGroupRefs, projectView, samePath, scopedProjectView, scopedThreadView,
-  sortProjectGroups, threadComposerReadOnlyReason, threadHandoffClosesComposer, threadView, topOfPinnedRun
+  sortProjectGroups, threadCanArchive, threadCanSnooze, threadComposerReadOnlyReason, threadHandoffClosesComposer, threadIsSettled, threadView, topOfPinnedRun
 } from '../protocol/Projects';
 import {
   WorktreeRepositoryChoice,
@@ -296,7 +300,9 @@ import {
 } from '../protocol/SideThread';
 import { SideThreadPanel } from '../components/SideThreadPanel';
 import { LinkSeveralEnvironmentsPanel } from '../components/LinkSeveralEnvironmentsPanel';
-import { FrozenProjectDeleteTarget, ProjectDeleteOutcome, WorkspaceActions, WorkspaceUndo } from '../services/Workspace';
+import {
+  FrozenProjectDeleteTarget, ProjectDeleteOutcome, WorkspaceActions, WorkspaceSearchResult, WorkspaceUndo
+} from '../services/Workspace';
 import {
   localModelFavorites,
   rememberThreadProject,
@@ -358,6 +364,15 @@ interface MentionGroupsView {
   environments: MentionItem[];
   models: MentionItem[];
   files: MentionItem[];
+  skills: MentionItem[];
+  pullRequests: MentionItem[];
+}
+interface PendingSearchJumpEntry {
+  threadKey: string;
+  entryId: string;
+  query: string;
+  seq: number;
+  pagedOlder: boolean;
 }
 interface TerminalClosePayload { threadId: string; terminalId: string; deleteHistory: boolean; }
 interface ProjectUpdatePatch { title?: string; pinned?: boolean; archived?: boolean; }
@@ -732,6 +747,11 @@ struct Index {
   private inlineMentionExtraThreads: ScopedThread[] = [];
   private inlineMentionLastQuery: string = '';
   private inlineMentionLastCwd: string = '';
+  private mentionPullRequestsCache: PullRequestRow[] = [];
+  private mentionPullRequestsCacheKey: string = '';
+  private threadSearchTargets: Record<string, HistoricalMessageJumpTarget> = {};
+  private searchJumpSeq: number = 0;
+  private pendingSearchJumpEntry: PendingSearchJumpEntry | undefined = undefined;
   @State attachments: DraftAttachment[] = [];
   @State attachmentPreviewMap: Record<string, string> = {};
   @State requestAttachments: Record<string, DraftAttachment[]> = {};
@@ -1041,6 +1061,12 @@ struct Index {
       if (this.chatSearchOpen && this.chatSearchQuery && this.chatSearchQuery.trim() &&
         typeof this.recomputeChatSearchMatches === 'function') {
         this.recomputeChatSearchMatches(false);
+      }
+      if (this.pendingSearchJumpEntry &&
+        this.pendingSearchJumpEntry.threadKey === currentThreadKey &&
+        this.messages.length > 0 &&
+        typeof this.applyPendingSearchJumpIfReady === 'function') {
+        this.applyPendingSearchJumpIfReady(currentThreadKey);
       }
       this.attachmentName = client.attachment?.name || '';
       this.unknown = !!client.recovery?.pendingId;
@@ -2182,6 +2208,8 @@ struct Index {
   }
 
   private closeChatSearch(refocusChat: boolean): void {
+    this.pendingSearchJumpEntry = undefined;
+    this.searchJumpSeq += 1;
     if (!this.chatSearchOpen && !this.chatSearchQuery) return;
     try { this.chatSearchController.stopEditing(); } catch (_) {}
     this.resetChatSearch();
@@ -2194,6 +2222,172 @@ struct Index {
   private updateChatSearch(value: string): void {
     this.chatSearchQuery = value;
     this.recomputeChatSearchMatches(true);
+    const trimmed = value.trim();
+    if (
+      this.chatSearchMatches.length === 0 &&
+      !this.draftMode &&
+      client.ready &&
+      this.threadId.length > 0 &&
+      trimmed.length >= 2 &&
+      this.hasMoreHistory
+    ) {
+      void this.locateHistoricalSearchMatch(this.selectedLocalId, this.threadId, trimmed, undefined);
+    }
+  }
+
+  private scrollToResolvedSearchEntry(resolvedEntryId: string): boolean {
+    this.recomputeChatSearchMatches(false);
+    if (resolvedEntryId) {
+      const matchIdx = this.chatSearchMatches.findIndex((m: ChatSearchMatch) => m.messageId === resolvedEntryId);
+      if (matchIdx >= 0) {
+        this.applyChatSearchMatch(matchIdx, true);
+        return true;
+      }
+      const msgIdx = this.messages.findIndex((m: ChatMessage) => m.id === resolvedEntryId);
+      if (msgIdx >= 0) {
+        this.chatSearchActiveMessageId = resolvedEntryId;
+        const nextMap: Record<string, boolean> = {};
+        for (const key of Object.keys(this.chatSearchMatchMap)) {
+          nextMap[key] = this.chatSearchMatchMap[key];
+        }
+        nextMap[resolvedEntryId] = true;
+        this.chatSearchMatchMap = nextMap;
+        const targetIndex = chatMessageListIndex(msgIdx, !this.draftMode && this.hasMoreHistory);
+        try {
+          this.scroller.scrollToIndex(targetIndex, true, ScrollAlign.CENTER);
+        } catch (_) {}
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private applyPendingSearchJumpIfReady(currentThreadKey: string): void {
+    const pending = this.pendingSearchJumpEntry;
+    if (!pending || pending.threadKey !== currentThreadKey || this.draftMode) return;
+    if (this.scrollToResolvedSearchEntry(pending.entryId)) {
+      this.pendingSearchJumpEntry = undefined;
+      return;
+    }
+    if (!pending.pagedOlder && client.ready && client.thread && client.thread.hasMoreHistory) {
+      pending.pagedOlder = true;
+      const localId = this.selectedLocalId;
+      const threadId = this.threadId;
+      const target: HistoricalMessageJumpTarget | undefined = pending.entryId
+        ? {
+            threadId,
+            entryId: pending.entryId,
+            messageId: pending.entryId,
+            occurrence: 0,
+            query: pending.query,
+            snippet: ''
+          }
+        : undefined;
+      void this.locateHistoricalSearchMatch(localId, threadId, pending.query, target);
+      return;
+    }
+    if (this.chatSearchMatches.length > 0) {
+      this.applyChatSearchMatch(0, true);
+      this.pendingSearchJumpEntry = undefined;
+    }
+  }
+
+  private async locateHistoricalSearchMatch(
+    localId: string,
+    threadId: string,
+    query: string,
+    target?: HistoricalMessageJumpTarget
+  ): Promise<boolean> {
+    const cleanQuery = query.trim();
+    if (!threadId || !cleanQuery) return false;
+    const seq = ++this.searchJumpSeq;
+    const reg = this.optionalRegistry();
+    const owner = (localId && reg ? reg.clients.get(localId) : undefined) || client;
+    if (!owner || !owner.ready) return false;
+    const ownerGen = owner.generationValue();
+    const threadKey = (localId || this.selectedLocalId) + ':' + threadId;
+    const stillCurrent = (): boolean => {
+      if (!this.alive || this.searchJumpSeq !== seq || this.draftMode) return false;
+      if (this.threadId !== threadId) return false;
+      if (localId && this.selectedLocalId && this.selectedLocalId !== localId) return false;
+      if (owner !== client || owner.generationValue() !== ownerGen || !owner.ready) return false;
+      return true;
+    };
+    this.pendingScrollBottomKey = '';
+    this.chatSearchOpen = true;
+    this.chatSearchQuery = cleanQuery;
+
+    let resolvedEntryId = target ? (target.entryId || target.messageId || '') : '';
+    this.pendingSearchJumpEntry = {
+      threadKey,
+      entryId: resolvedEntryId,
+      query: cleanQuery,
+      seq,
+      pagedOlder: false
+    };
+    try {
+      const rawResult = await owner.searchThreadMessages(threadId, cleanQuery, target);
+      if (!stillCurrent()) return false;
+      const row = optionalRecord(rawResult);
+      const matchObj = row ? optionalRecord(row.match) : undefined;
+      const serverEntryId = matchObj && typeof matchObj.entryId === 'string' ? matchObj.entryId.trim() : '';
+      if (serverEntryId) {
+        resolvedEntryId = serverEntryId;
+        if (this.pendingSearchJumpEntry && this.pendingSearchJumpEntry.seq === seq) {
+          this.pendingSearchJumpEntry.entryId = serverEntryId;
+        }
+      }
+    } catch (_) {
+      // Older servers without orchestration.searchThread fall back to local message matching.
+      if (!stillCurrent()) return false;
+    }
+
+    const hasResolvedMessage = (): boolean => {
+      if (!resolvedEntryId) return false;
+      return this.messages.some((m: ChatMessage) => m.id === resolvedEntryId);
+    };
+
+    if (this.messages.length === 0 && owner.thread && owner.thread.threadId === threadId && owner.thread.messages.length > 0) {
+      this.messages = owner.thread.messages.slice();
+      this.hasMoreHistory = owner.thread.hasMoreHistory;
+    }
+
+    if (resolvedEntryId && !hasResolvedMessage() && this.messages.length > 0 && owner.thread && owner.thread.threadId === threadId) {
+      if (this.pendingSearchJumpEntry && this.pendingSearchJumpEntry.seq === seq) {
+        this.pendingSearchJumpEntry.pagedOlder = true;
+      }
+      for (let page = 0; page < 5; page += 1) {
+        if (!stillCurrent() || !owner.thread || !owner.thread.hasMoreHistory || hasResolvedMessage()) break;
+        try {
+          const loaded = await owner.loadOlderHistory();
+          if (!stillCurrent()) return false;
+          if (owner.thread && owner.thread.threadId === threadId) {
+            this.messages = owner.thread.messages.slice();
+            this.hasMoreHistory = owner.thread.hasMoreHistory;
+          }
+          if (!loaded) break;
+        } catch (_) {
+          break;
+        }
+      }
+    }
+
+    if (!stillCurrent()) return false;
+    if (this.messages.length === 0) {
+      // Initial thread snapshot has not arrived yet; keep pendingSearchJumpEntry armed for sync().
+      return false;
+    }
+    if (this.scrollToResolvedSearchEntry(resolvedEntryId)) {
+      this.pendingSearchJumpEntry = undefined;
+      return true;
+    }
+    if (this.chatSearchMatches.length > 0) {
+      this.applyChatSearchMatch(0, true);
+      this.pendingSearchJumpEntry = undefined;
+      return true;
+    }
+    this.pendingSearchJumpEntry = undefined;
+    return false;
   }
 
   private recomputeChatSearchMatches(scrollToMatch: boolean): void {
@@ -2301,12 +2495,23 @@ struct Index {
     this.listFocusedThreadKey = threadFocusKey(thread.localId, thread.id);
     this.keyboardFocusZone = 'chat';
     this.keyboardNavHighlight = false;
+    const jumpQuery = this.threadQuery.trim();
+    const jumpTarget = jumpQuery.length >= 2
+      ? this.threadSearchTargets[thread.localId + ':' + thread.id]
+      : undefined;
     if (this.page === 'chat' && !this.draftMode && this.selectedLocalId === thread.localId && this.threadId === thread.id) {
-      this.focusComposerSoon();
+      if (jumpQuery.length >= 2) {
+        void this.locateHistoricalSearchMatch(thread.localId, thread.id, jumpQuery, jumpTarget);
+      } else {
+        this.focusComposerSoon();
+      }
       return;
     }
     void this.openScopedThread(thread).then((opened: boolean) => {
-      if (opened && this.alive && this.page === 'chat') {
+      if (!opened || !this.alive || this.page !== 'chat') return;
+      if (jumpQuery.length >= 2) {
+        void this.locateHistoricalSearchMatch(thread.localId, thread.id, jumpQuery, jumpTarget);
+      } else {
         this.focusComposerSoon();
       }
     });
@@ -3403,11 +3608,22 @@ struct Index {
   }
 
   private currentSidebarRowLayout(): SidebarRowLayout | undefined {
-    const settings = optionalRecord(client.config.settings);
-    if (!settings || settings.sidebarRowLayout === undefined || settings.sidebarRowLayout === null) {
-      return undefined;
+    const settingsList: Array<Record<string, Object> | undefined> = [];
+    const reg = this.optionalRegistry();
+    if (reg && reg.clients.size > 0) {
+      reg.clients.forEach((conn: T3Client) => {
+        if (conn.ready) {
+          const s = optionalRecord(conn.config.settings);
+          if (s !== undefined) settingsList.push(s);
+        }
+      });
     }
-    return parseSidebarRowLayout(settings.sidebarRowLayout);
+    const activeSettings = optionalRecord(client.config.settings);
+    if (activeSettings !== undefined && !settingsList.includes(activeSettings)) {
+      settingsList.push(activeSettings);
+    }
+    const resolved = newestAgentSidebarRowLayout(settingsList, '');
+    return resolved !== null ? resolved.layout : undefined;
   }
 
   private activeThreadGroupsMap(): Record<string, ThreadGroup> {
@@ -3440,12 +3656,16 @@ struct Index {
   }
 
   private currentRawSubagents(): Record<string, Object>[] {
-    const details = client.thread ? optionalRecord(client.thread.details) : undefined;
-    if (!details || details.subagents === undefined || details.subagents === null) return [];
-    const list = objects(details.subagents);
+    if (!client.thread) return [];
+    const primary = Array.isArray(client.thread.subagents) ? client.thread.subagents : [];
+    const source: Object[] = primary.length > 0
+      ? primary
+      : (optionalRecord(client.thread.details)?.subagents !== undefined
+        ? objects(optionalRecord(client.thread.details)?.subagents)
+        : []);
     const out: Record<string, Object>[] = [];
-    for (let i = 0; i < list.length; i++) {
-      const row = optionalRecord(list[i]);
+    for (let i = 0; i < source.length; i++) {
+      const row = optionalRecord(source[i]);
       if (row) out.push(row);
     }
     return out;
@@ -3471,23 +3691,24 @@ struct Index {
     if (!Array.isArray(refs) || refs.length === 0) return [];
     const reg = this.optionalRegistry();
     if (!reg) return [];
-    if (pinnedLocalId) {
-      const owner = reg.clients.get(pinnedLocalId);
-      if (!owner || !owner.ready) return [];
-      return owner.fetchIssueSummaries(refs);
-    }
     const byLocalId = new Map<string, IssueSummaryRef[]>();
     for (let i = 0; i < refs.length; i++) {
       const ref = refs[i];
-      const matches = this.scopedProjects.filter((p: ScopedProject): boolean => p.id === ref.projectId);
-      let ownerLocalId = '';
-      if (matches.length === 1) {
-        ownerLocalId = matches[0].localId;
-      } else if (matches.length > 1) {
-        const selectedMatch = matches.find((p: ScopedProject): boolean => p.localId === this.selectedLocalId);
-        if (selectedMatch) ownerLocalId = selectedMatch.localId;
+      const explicitLocalId = typeof ref.localId === 'string' ? ref.localId.trim() : '';
+      const explicitEnvId = typeof ref.environmentId === 'string' ? ref.environmentId.trim() : '';
+      let ownerLocalId = explicitLocalId || pinnedLocalId.trim();
+      if (!ownerLocalId) {
+        const matches = this.scopedProjects.filter((p: ScopedProject): boolean =>
+          p.id === ref.projectId && (!explicitEnvId || p.environmentId === explicitEnvId));
+        if (matches.length === 1) {
+          ownerLocalId = matches[0].localId;
+        }
       }
       if (!ownerLocalId) continue;
+      const owner = reg.clients.get(ownerLocalId);
+      if (!owner || !owner.ready) continue;
+      const activeEnvId = owner.activeEnvironmentId();
+      if (explicitEnvId && activeEnvId && activeEnvId !== explicitEnvId) continue;
       const bucket = byLocalId.get(ownerLocalId);
       if (bucket) bucket.push(ref);
       else byLocalId.set(ownerLocalId, [ref]);
@@ -3507,18 +3728,48 @@ struct Index {
     return merged;
   }
 
+  private resolveLatestScopedThread(item: ScopedThread): ScopedThread | undefined {
+    const reg = this.optionalRegistry();
+    if (!reg) return undefined;
+    const owner = reg.clients.get(item.localId);
+    if (!owner || !owner.ready) return undefined;
+    const liveEnvId = owner.activeEnvironmentId();
+    if (item.environmentId && liveEnvId && liveEnvId !== item.environmentId) {
+      return undefined;
+    }
+    const liveRow = owner.shell.threads.find((t: ThreadView): boolean => t.id === item.id);
+    if (!liveRow) return undefined;
+    return scopedThreadView(
+      liveRow,
+      item.localId,
+      liveEnvId || item.environmentId,
+      item.environmentLabel,
+      item.projectLabel,
+      item.projectIcon
+    );
+  }
+
   private async batchTriageThreads(
     threads: ScopedThread[],
     action: 'settle' | 'archive' | 'snooze' | 'group'
-  ): Promise<void> {
-    if (this.busy || !Array.isArray(threads) || threads.length === 0) return;
+  ): Promise<BatchTriageOutcome> {
+    const emptyOutcome: BatchTriageOutcome = {
+      attempted: false,
+      succeededKeys: [],
+      failedKeys: [],
+      skippedKeys: []
+    };
+    if (this.busy || !Array.isArray(threads) || threads.length === 0) return emptyOutcome;
     this.busy = true;
-    let succeeded = 0;
-    let failed = 0;
+    const succeededKeys: string[] = [];
+    const failedKeys: string[] = [];
+    const skippedKeys: string[] = [];
     try {
+      const reg = this.optionalRegistry();
+      if (!reg) {
+        return { attempted: false, succeededKeys, failedKeys, skippedKeys };
+      }
       if (action === 'group') {
-        const reg = this.optionalRegistry();
-        if (!reg) return;
         const currentGroups = this.activeThreadGroupsMap();
         let allInSameGroup = true;
         let sharedGroup: ThreadGroup | null = null;
@@ -3536,41 +3787,75 @@ struct Index {
             : { id: 'grp-' + String(Date.now()), name: '分组' });
         for (let i = 0; i < threads.length; i++) {
           const item = threads[i];
+          const key = item.localId + ':' + item.id;
           const owner = reg.clients.get(item.localId);
-          if (!owner || !owner.ready || !owner.supports('threadGroups')) {
-            failed += 1;
+          const latest = this.resolveLatestScopedThread(item);
+          if (!owner || !owner.ready || !latest || latest.archivedAt || !owner.supports('threadGroups')) {
+            skippedKeys.push(key);
             continue;
           }
           try {
-            const expectedGroup = currentGroups[item.localId + ':' + item.id] || null;
-            const cmd = buildThreadGroupSetCommand(item.id, targetGroup, expectedGroup);
+            const rawLive = owner.shell.rawThread(latest.id);
+            const expectedGroup = rawLive && rawLive.group !== undefined && rawLive.group !== null
+              ? parseThreadGroup(rawLive.group)
+              : null;
+            const cmd = buildThreadGroupSetCommand(latest.id, targetGroup, expectedGroup);
             await owner.setThreadGroup(cmd);
-            succeeded += 1;
+            succeededKeys.push(key);
           } catch (_) {
-            failed += 1;
+            failedKeys.push(key);
           }
         }
-        this.status = failed > 0
-          ? ('批量分组完成：成功 ' + String(succeeded) + '，跳过/失败 ' + String(failed))
-          : (targetGroup === null ? ('已取消 ' + String(succeeded) + ' 个会话的分组') : ('已将 ' + String(succeeded) + ' 个会话加入分组'));
-        return;
+        this.status = (failedKeys.length > 0 || skippedKeys.length > 0)
+          ? ('批量分组完成：成功 ' + String(succeededKeys.length) +
+            (skippedKeys.length > 0 ? '，跳过 ' + String(skippedKeys.length) : '') +
+            (failedKeys.length > 0 ? '，失败 ' + String(failedKeys.length) : ''))
+          : (targetGroup === null
+            ? ('已取消 ' + String(succeededKeys.length) + ' 个会话的分组')
+            : ('已将 ' + String(succeededKeys.length) + ' 个会话加入分组'));
+        return { attempted: true, succeededKeys, failedKeys, skippedKeys };
       }
       const snoozeUntil = new Date(Date.now() + 3600000).toISOString();
       for (let i = 0; i < threads.length; i++) {
         const item = threads[i];
+        const key = item.localId + ':' + item.id;
+        const owner = reg.clients.get(item.localId);
+        const latest = this.resolveLatestScopedThread(item);
+        if (!owner || !owner.ready || !latest || latest.archivedAt) {
+          skippedKeys.push(key);
+          continue;
+        }
+        if (action === 'archive' && !threadCanArchive(latest)) {
+          skippedKeys.push(key);
+          continue;
+        }
+        if (action === 'settle') {
+          const itemCaps = this.threadCapabilities[item.localId];
+          if (!owner.supports('threadSettlement') || (itemCaps !== undefined && threadIsSettled(latest, itemCaps))) {
+            skippedKeys.push(key);
+            continue;
+          }
+        }
+        if (action === 'snooze' && (!owner.supports('threadSnooze') || !threadCanSnooze(latest, Date.now()))) {
+          skippedKeys.push(key);
+          continue;
+        }
         try {
-          if (action === 'settle') await this.workspace().settle(item);
-          else if (action === 'archive') await this.workspace().archive(item);
-          else await this.workspace().snooze(item, snoozeUntil);
-          succeeded += 1;
+          if (action === 'settle') await this.workspace().settle(latest);
+          else if (action === 'archive') await this.workspace().archive(latest);
+          else await this.workspace().snooze(latest, snoozeUntil);
+          succeededKeys.push(key);
         } catch (_) {
-          failed += 1;
+          failedKeys.push(key);
         }
       }
       const label = action === 'settle' ? '已处理' : (action === 'archive' ? '归档' : '延后 1 小时');
-      this.status = failed > 0
-        ? ('批量' + label + '：成功 ' + String(succeeded) + '，失败 ' + String(failed))
-        : ('已批量' + label + ' ' + String(succeeded) + ' 个会话');
+      this.status = (failedKeys.length > 0 || skippedKeys.length > 0)
+        ? ('批量' + label + '：成功 ' + String(succeededKeys.length) +
+          (skippedKeys.length > 0 ? '，跳过 ' + String(skippedKeys.length) : '') +
+          (failedKeys.length > 0 ? '，失败 ' + String(failedKeys.length) : ''))
+        : ('已批量' + label + ' ' + String(succeededKeys.length) + ' 个会话');
+      return { attempted: true, succeededKeys, failedKeys, skippedKeys };
     } finally {
       this.busy = false;
       this.rebuildWorkspace();
@@ -3759,6 +4044,7 @@ struct Index {
   private setThreadQuery(value: string): void {
     this.threadQuery = value;
     this.threadSearchHits = {};
+    this.threadSearchTargets = {};
     if (this.searchTimer) clearTimeout(this.searchTimer);
     const generation = ++this.searchGeneration;
     const query = value.trim();
@@ -3768,12 +4054,14 @@ struct Index {
       const group = this.selectedProjectFilter();
       if (this.projectFilterKey && !group) return;
       const projectIds = group ? group.projectRefs.map((ref) => ref.projectId) : [];
-      void this.workspace().search(this.environmentEntries.filter((entry: EnvironmentEntry) =>
+      void this.workspace().searchDetailed(this.environmentEntries.filter((entry: EnvironmentEntry) =>
         !entry.deleting && entry.enabled && this.registry().entryVisible(entry) &&
         (!this.environmentFilter || entry.localId === this.environmentFilter)), query, projectIds)
-        .then((hits: Record<string, string>) => {
+        .then((res: WorkspaceSearchResult) => {
           if (!this.alive || generation !== this.searchGeneration) return;
-          this.threadSearchHits = hits; this.bindEnvironment(); this.rebuildWorkspace();
+          this.threadSearchHits = res.hits;
+          this.threadSearchTargets = res.targets;
+          this.bindEnvironment(); this.rebuildWorkspace();
         }).catch(() => {});
     }, 300) as number;
     this.rebuildWorkspace();
@@ -4601,6 +4889,79 @@ struct Index {
       }));
   }
 
+  private currentMentionProjectId(): string {
+    if (this.draftMode) {
+      const draftProj = this.draftProject();
+      if (draftProj && draftProj.id) return draftProj.id;
+    }
+    return this.projectId || '';
+  }
+
+  private mentionPullRequestCacheKeyFor(owner: T3Client, projectId: string): string {
+    return this.selectedLocalId + ':' + String(owner.generationValue()) + ':' + projectId;
+  }
+
+  private mentionPullRequestCandidates(): MentionPullRequestCandidate[] {
+    const activeProjectId = this.currentMentionProjectId();
+    const out: MentionPullRequestCandidate[] = [];
+    const seen: Set<string> = new Set();
+    if (!this.draftMode && client.thread) {
+      const linked = client.linkedPullRequests();
+      for (let i = 0; i < linked.length; i += 1) {
+        const pr = linked[i];
+        if (!Number.isSafeInteger(pr.number) || pr.number <= 0) continue;
+        const repo = (pr.repository || '').trim();
+        const dedupeKey = repo.toLowerCase() + '#' + String(pr.number);
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        out.push({
+          number: pr.number,
+          title: pr.title || '',
+          repository: repo,
+          url: pr.url || '',
+          state: pr.state || '',
+          projectId: activeProjectId
+        });
+      }
+    }
+    const expectedKey = this.mentionPullRequestCacheKeyFor(client, activeProjectId);
+    if (this.mentionPullRequestsCacheKey === expectedKey) {
+      for (let i = 0; i < this.mentionPullRequestsCache.length; i += 1) {
+        const row = this.mentionPullRequestsCache[i];
+        if (!Number.isSafeInteger(row.number) || row.number <= 0) continue;
+        const repo = (row.repository || '').trim();
+        const dedupeKey = repo.toLowerCase() + '#' + String(row.number);
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        out.push({
+          number: row.number,
+          title: row.title || '',
+          repository: repo,
+          url: row.url || '',
+          state: row.state || '',
+          branch: row.headBranch || '',
+          projectId: row.projectId || activeProjectId
+        });
+      }
+    }
+    return out;
+  }
+
+  private async fetchMentionPullRequests(
+    owner: T3Client,
+    projectId: string,
+    rawQuery: string
+  ): Promise<PullRequestRow[]> {
+    if (!owner.ready || !owner.supports('pullRequests')) return [];
+    try {
+      const parsed = parseMentionQuery(rawQuery);
+      const page = await owner.listPullRequests('open', parsed.query, '', projectId);
+      return Array.isArray(page.rows) ? page.rows : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
   private computeMentionGroups(
     query: string,
     fileEntries: MentionFileEntry[],
@@ -4608,41 +4969,69 @@ struct Index {
     forSheet: boolean
   ): MentionGroupsView {
     const currentEnvironmentId = this.currentMentionEnvironmentId();
+    const currentProjectId = this.currentMentionProjectId();
+    const currentWorkspaceRoot = this.currentWorkspace();
     const linkedLabels = this.currentMentionLinkedLabels();
     const offersLinked = client.linkedEnvironmentsEnabled();
     const excludeThreadId = this.draftMode ? '' : this.threadId;
     const pool = extraThreads.length ? this.scopedThreads.concat(extraThreads) : this.scopedThreads;
-    const hasQuery = query.trim().length > 0;
-    const threads = currentEnvironmentId
+    const parsedQuery = parseMentionQuery(query);
+    const hasQuery = parsedQuery.query.trim().length > 0;
+    const includeGeneral = parsedQuery.category === 'all';
+    const threads = currentEnvironmentId && (includeGeneral || parsedQuery.category === 'thread')
       ? matchMentionThreads({
           threads: pool,
           currentEnvironmentId,
+          currentProjectId,
           linkedEnvironmentLabels: linkedLabels,
           excludeThreadId,
-          query,
+          query: parsedQuery.query,
           limit: forSheet ? (hasQuery ? 12 : 6) : (hasQuery ? 5 : 4),
           allowEmptyQuery: true
         })
       : [];
-    const environments = currentEnvironmentId
+    const environments = currentEnvironmentId && (includeGeneral || parsedQuery.category === 'environment')
       ? matchMentionEnvironments({
           environments: this.mentionEnvironmentCandidates(),
           linkedEnvironmentLabels: linkedLabels,
           currentEnvironmentId,
           offersLinkedEnvironments: offersLinked,
-          query,
+          query: parsedQuery.query,
           limit: 5,
           allowEmptyQuery: forSheet
         })
       : [];
-    const models = matchMentionModels(
-      extractMentionModelCandidates(client.config, this.models),
+    const models = (includeGeneral || parsedQuery.category === 'model')
+      ? matchMentionModels(
+          extractMentionModelCandidates(client.config, this.models),
+          parsedQuery.query,
+          8,
+          true
+        )
+      : [];
+    const files = (includeGeneral || parsedQuery.category === 'file')
+      ? mentionFileItems(
+          fileEntries,
+          forSheet ? 30 : 12,
+          currentProjectId || currentWorkspaceRoot
+            ? { currentProjectId, currentProjectPath: currentWorkspaceRoot, query: parsedQuery.query }
+            : undefined
+        )
+      : [];
+    const skills = matchMentionSkillNames(
+      client.providerSkills(),
       query,
-      8,
-      true
+      forSheet ? 20 : 6,
+      forSheet || parsedQuery.category === 'skill'
     );
-    const files = mentionFileItems(fileEntries, forSheet ? 30 : 12);
-    return { threads, environments, models, files };
+    const pullRequests = matchMentionPullRequests({
+      pullRequests: this.mentionPullRequestCandidates(),
+      currentProjectId,
+      query,
+      limit: forSheet ? 12 : 5,
+      allowEmptyQuery: forSheet || parsedQuery.category === 'pr'
+    });
+    return { threads, environments, models, files, skills, pullRequests };
   }
 
   private async searchOlderThreadsForMention(query: string): Promise<ScopedThread[]> {
@@ -4720,9 +5109,14 @@ struct Index {
     const seq = ++this.mentionSearchSeq;
     const cwd = this.currentWorkspace();
     const owner = client;
-    const canSearchFiles = owner.ready && !!cwd;
-    const canSearchThreads = owner.ready && query.trim().length >= 2;
-    if (!canSearchFiles && !canSearchThreads) {
+    const activeProjectId = this.currentMentionProjectId();
+    const parsedQuery = parseMentionQuery(query);
+    const canSearchFiles = owner.ready && !!cwd && (parsedQuery.category === 'all' || parsedQuery.category === 'file');
+    const canSearchThreads = owner.ready && parsedQuery.query.trim().length >= 2 &&
+      (parsedQuery.category === 'all' || parsedQuery.category === 'thread');
+    const canSearchPullRequests = owner.ready && owner.supports('pullRequests') &&
+      (parsedQuery.category === 'all' || parsedQuery.category === 'pr');
+    if (!canSearchFiles && !canSearchThreads && !canSearchPullRequests) {
       this.mentionFileEntries = [];
       this.mentionFiles = [];
       this.mentionExtraThreads = [];
@@ -4733,12 +5127,15 @@ struct Index {
     const execute = async (): Promise<void> => {
       try {
         const filesPromise: Promise<MentionFileEntry[]> = canSearchFiles
-          ? owner.searchEntries(cwd, query, 30).catch(() => [])
+          ? owner.searchEntries(cwd, parsedQuery.query, 30).catch(() => [])
           : Promise.resolve([]);
         const threadsPromise: Promise<ScopedThread[]> = canSearchThreads
-          ? this.searchOlderThreadsForMention(query).catch(() => [])
+          ? this.searchOlderThreadsForMention(parsedQuery.query).catch(() => [])
           : Promise.resolve([]);
-        const results = await Promise.all([filesPromise, threadsPromise]);
+        const prsPromise: Promise<PullRequestRow[]> = canSearchPullRequests
+          ? this.fetchMentionPullRequests(owner, activeProjectId, query)
+          : Promise.resolve([]);
+        const results = await Promise.all([filesPromise, threadsPromise, prsPromise]);
         if (seq !== this.mentionSearchSeq || owner !== client || !this.alive ||
           !this.panelOpen || this.panel !== 'composer-command' || this.commandPanel !== 'mention') {
           return;
@@ -4746,6 +5143,10 @@ struct Index {
         this.mentionFileEntries = results[0];
         this.mentionFiles = results[0].map((entry: MentionFileEntry) => entry.path);
         this.mentionExtraThreads = results[1];
+        if (canSearchPullRequests) {
+          this.mentionPullRequestsCache = results[2];
+          this.mentionPullRequestsCacheKey = this.mentionPullRequestCacheKeyFor(owner, activeProjectId);
+        }
       } finally {
         if (seq === this.mentionSearchSeq) {
           this.mentionLoading = false;
@@ -4793,7 +5194,18 @@ struct Index {
       this.inlineMentionExtraThreads,
       false
     );
-    this.inlineMentionItems = groups.threads
+    const parsed = parseMentionQuery(trigger.query);
+    if (parsed.category === 'skill') {
+      this.inlineMentionItems = groups.skills;
+      return;
+    }
+    if (parsed.category === 'pr') {
+      this.inlineMentionItems = groups.pullRequests;
+      return;
+    }
+    this.inlineMentionItems = groups.skills
+      .concat(groups.pullRequests)
+      .concat(groups.threads)
       .concat(groups.environments)
       .concat(groups.models)
       .concat(groups.files);
@@ -4839,9 +5251,15 @@ struct Index {
       this.inlineMentionTimer = 0;
     }
     const owner = client;
-    const canSearchFiles = owner.ready && !!cwd;
-    const canSearchThreads = owner.ready && trigger.query.trim().length >= 2;
-    if (!canSearchFiles && !canSearchThreads) {
+    const activeProjectId = this.currentMentionProjectId();
+    const parsedTrigger = parseMentionQuery(trigger.query);
+    const canSearchFiles = owner.ready && !!cwd &&
+      (parsedTrigger.category === 'all' || parsedTrigger.category === 'file');
+    const canSearchThreads = owner.ready && parsedTrigger.query.trim().length >= 2 &&
+      (parsedTrigger.category === 'all' || parsedTrigger.category === 'thread');
+    const canSearchPullRequests = owner.ready && owner.supports('pullRequests') &&
+      (parsedTrigger.category === 'pr' || (parsedTrigger.category === 'all' && parsedTrigger.query.trim().length >= 1));
+    if (!canSearchFiles && !canSearchThreads && !canSearchPullRequests) {
       this.inlineMentionLoading = false;
       return;
     }
@@ -4852,17 +5270,24 @@ struct Index {
       void (async (): Promise<void> => {
         try {
           const filesPromise: Promise<MentionFileEntry[]> = canSearchFiles
-            ? owner.searchEntries(cwd, trigger.query, 15).catch(() => [])
+            ? owner.searchEntries(cwd, parsedTrigger.query, 15).catch(() => [])
             : Promise.resolve([]);
           const threadsPromise: Promise<ScopedThread[]> = canSearchThreads
-            ? this.searchOlderThreadsForMention(trigger.query).catch(() => [])
+            ? this.searchOlderThreadsForMention(parsedTrigger.query).catch(() => [])
             : Promise.resolve([]);
-          const results = await Promise.all([filesPromise, threadsPromise]);
+          const prsPromise: Promise<PullRequestRow[]> = canSearchPullRequests
+            ? this.fetchMentionPullRequests(owner, activeProjectId, trigger.query)
+            : Promise.resolve([]);
+          const results = await Promise.all([filesPromise, threadsPromise, prsPromise]);
           if (seq !== this.inlineMentionSeq || owner !== client || !this.alive || !this.inlineMentionTrigger) {
             return;
           }
           this.inlineMentionFileEntries = results[0];
           this.inlineMentionExtraThreads = results[1];
+          if (canSearchPullRequests) {
+            this.mentionPullRequestsCache = results[2];
+            this.mentionPullRequestsCacheKey = this.mentionPullRequestCacheKeyFor(owner, activeProjectId);
+          }
           this.refreshInlineMentionItems();
         } finally {
           if (seq === this.inlineMentionSeq) {
@@ -4914,6 +5339,32 @@ struct Index {
         ok = this.upsertDraftContext(
           deterministicFileContext(item.path),
           '已引用文件：' + item.path
+        );
+      } else if (item.kind === 'skill') {
+        const skillName = (item.skillName || item.label || '').trim();
+        if (skillName) {
+          ok = this.upsertDraftContext(
+            deterministicSkillContext(skillName),
+            '已附加 Skill：' + skillName
+          );
+        }
+      } else if (item.kind === 'pr' && item.prNumber !== undefined && item.prNumber > 0) {
+        const numberPrefix = '#' + String(item.prNumber);
+        const rawLabel = (item.label || '').trim();
+        const cleanTitle = rawLabel.startsWith(numberPrefix)
+          ? rawLabel.slice(numberPrefix.length).trim()
+          : rawLabel;
+        const prCandidate: MentionPullRequestCandidate = {
+          number: item.prNumber,
+          title: cleanTitle,
+          repository: item.prRepository || '',
+          url: item.prUrl || '',
+          state: item.prState || '',
+          projectId: item.projectId || this.currentMentionProjectId()
+        };
+        ok = this.upsertDraftContext(
+          deterministicPullRequestContext(prCandidate),
+          '已引用 PR：' + item.label
         );
       }
     } catch (error) {
@@ -5910,6 +6361,8 @@ struct Index {
     this.canRetryAttachment = this.picker.canRetry();
     const targetKey = this.selectedLocalId + ':' + id;
     if (targetKey !== this.renderedThreadKey) {
+      this.pendingSearchJumpEntry = undefined;
+      this.searchJumpSeq += 1;
       if (typeof this.resetChatSearch === 'function') this.resetChatSearch();
       this.messages = [];
       this.source.update([]);
@@ -10488,6 +10941,8 @@ struct Index {
         mentionEnvironments: this.commandPanel === 'mention' ? this.sheetMentionGroups().environments : [],
         mentionModels: this.commandPanel === 'mention' ? this.sheetMentionGroups().models : [],
         mentionFileItems: this.commandPanel === 'mention' ? this.sheetMentionGroups().files : [],
+        mentionSkills: this.commandPanel === 'mention' ? this.sheetMentionGroups().skills : [],
+        mentionPullRequests: this.commandPanel === 'mention' ? this.sheetMentionGroups().pullRequests : [],
         mentionLoading: this.commandPanel === 'mention' ? this.mentionLoading : false,
         branches: this.branches,
         branchesHasMore: this.branchNextCursor !== null,
@@ -10566,6 +11021,7 @@ struct Index {
       ThreadAgentsPanel({
         subagents: this.turnSubagents.length ? this.turnSubagents : this.extraSubagents,
         rawSubagents: this.currentRawSubagents(),
+        executionNodes: client.thread ? client.thread.nodes.slice() : [],
         busy: this.busy,
         connected: this.ready,
         onClose: () => { this.panelOpen = false; },
@@ -11333,6 +11789,10 @@ struct Index {
         listScroller: this.threadListScroller,
         searchController: this.threadSearchController,
         onSelect: (thread: ScopedThread) => {
+          const jumpQuery = this.threadQuery.trim();
+          const jumpTarget = jumpQuery.length >= 2
+            ? this.threadSearchTargets[thread.localId + ':' + thread.id]
+            : undefined;
           this.sideThreadReturnStack = [];
           this.workflowThreadReturnTarget = undefined;
           this.issueThreadReturnTarget = undefined;
@@ -11343,7 +11803,11 @@ struct Index {
           this.listFocusedThreadKey = threadFocusKey(thread.localId, thread.id);
           this.keyboardFocusZone = 'chat';
           this.keyboardNavHighlight = false;
-          void this.openScopedThread(thread);
+          void this.openScopedThread(thread).then((opened: boolean) => {
+            if (opened && this.alive && this.page === 'chat' && jumpQuery.length >= 2) {
+              void this.locateHistoricalSearchMatch(thread.localId, thread.id, jumpQuery, jumpTarget);
+            }
+          });
         },
         onAction: (thread: ScopedThread, action: string) => { void this.threadAction(thread, action); },
         onSnooze: (thread: ScopedThread) => { this.snoozeThread = thread; this.openPanel('snooze'); },
@@ -11381,10 +11845,10 @@ struct Index {
         rowLayout: this.currentSidebarRowLayout(),
         threadGroups: this.activeThreadGroupsMap(),
         threadGroupsEnabled: this.threadGroupsEnabled(),
-        onBatchSettle: (threads: ScopedThread[]): Promise<void> => this.batchTriageThreads(threads, 'settle'),
-        onBatchArchive: (threads: ScopedThread[]): Promise<void> => this.batchTriageThreads(threads, 'archive'),
-        onBatchSnooze: (threads: ScopedThread[]): Promise<void> => this.batchTriageThreads(threads, 'snooze'),
-        onBatchGroup: (threads: ScopedThread[]): Promise<void> => this.batchTriageThreads(threads, 'group'),
+        onBatchSettle: (threads: ScopedThread[]): Promise<BatchTriageOutcome> => this.batchTriageThreads(threads, 'settle'),
+        onBatchArchive: (threads: ScopedThread[]): Promise<BatchTriageOutcome> => this.batchTriageThreads(threads, 'archive'),
+        onBatchSnooze: (threads: ScopedThread[]): Promise<BatchTriageOutcome> => this.batchTriageThreads(threads, 'snooze'),
+        onBatchGroup: (threads: ScopedThread[]): Promise<BatchTriageOutcome> => this.batchTriageThreads(threads, 'group'),
         onAddProject: () => this.openAddProject('choose-project'),
         onToggleWorking: () => {
           this.workingExpanded = !this.workingExpanded;
