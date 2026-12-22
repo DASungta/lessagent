@@ -558,7 +558,7 @@ export struct MarkdownView {
           }
         }, (span: InlineSpan, index: number) => index + ':' + span.kind + ':' + (span.bold ? 'b' : '') + (span.italic ? 'i' : '') + (span.strike ? 's' : '') + ':' + span.text + ':' + (span.href || ''))
       }.width('100%').fontSize(size).lineHeight(lineHeight + 'fp').fontColor(color).fontWeight(weight)
-        .copyOption(this.selectable ? CopyOptions.InApp : CopyOptions.None)
+        .copyOption(this.selectable ? CopyOptions.LocalDevice : CopyOptions.None)
     }
     if (this.imageSpans(spans).length > 0) {
       Column({ space: 6 }) {
@@ -650,7 +650,7 @@ export struct MarkdownView {
                 Span(token.text).fontColor(this.tokenColor(token.kind))
               }, (token: CodeToken, tokenIndex: number) => tokenIndex + ':' + token.kind)
             }.fontFamily('monospace').fontSize(FontSize.mono).lineHeight(LineHeight.mono).width('100%')
-              .copyOption(this.selectable ? CopyOptions.InApp : CopyOptions.None)
+              .copyOption(this.selectable ? CopyOptions.LocalDevice : CopyOptions.None)
           }, (tokens: CodeToken[], lineIndex: number) => String(lineIndex))
         }.width('100%').alignItems(HorizontalAlign.Start)
       } else {
@@ -662,7 +662,7 @@ export struct MarkdownView {
                   Span(token.text).fontColor(this.tokenColor(token.kind))
                 }, (token: CodeToken, tokenIndex: number) => tokenIndex + ':' + token.kind)
               }.fontFamily('monospace').fontSize(FontSize.mono).lineHeight(LineHeight.mono).constraintSize({ minHeight: LineHeight.mono })
-                .copyOption(this.selectable ? CopyOptions.InApp : CopyOptions.None)
+                .copyOption(this.selectable ? CopyOptions.LocalDevice : CopyOptions.None)
             }, (tokens: CodeToken[], lineIndex: number) => String(lineIndex))
           }.alignItems(HorizontalAlign.Start)
         }.scrollable(ScrollDirection.Horizontal).align(Alignment.Start).width('100%')
@@ -797,7 +797,7 @@ export struct MarkdownView {
     } else if (block.kind === 'math') {
       Scroll() {
         Text(mathText(block.text)).fontFamily('monospace').fontSize(FontSize.body).padding(Space.sm)
-          .copyOption(this.selectable ? CopyOptions.InApp : CopyOptions.None)
+          .copyOption(this.selectable ? CopyOptions.LocalDevice : CopyOptions.None)
       }.scrollable(ScrollDirection.Horizontal).align(Alignment.Start).width('100%')
         .backgroundColor($r('app.color.card')).borderRadius(Radius.tool).border({ width: 1, color: $r('app.color.border') })
     } else if (block.kind === 'hr') {

@@ -73,7 +73,7 @@ export struct ThreadExtrasPanel {
                 })
                 Text(plan.markdown)
                   .fontSize(FontSize.body).lineHeight(LineHeight.body).fontColor($r('app.color.ink'))
-                  .width('100%').maxLines(12).copyOption(CopyOptions.InApp)
+                  .width('100%').maxLines(12).copyOption(CopyOptions.LocalDevice)
                 AppButton({
                   label: '复制计划',
                   kind: 'secondary',

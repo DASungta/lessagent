@@ -1444,7 +1444,7 @@ export struct FilesPanel {
                     Row({ space: 0 }) {
                       ForEach(row, (cell: string, colIdx: number) => {
                         Text(cell)
-                          .fontSize(FontSize.caption).fontColor($r('app.color.ink')).copyOption(CopyOptions.InApp)
+                          .fontSize(FontSize.caption).fontColor($r('app.color.ink')).copyOption(CopyOptions.LocalDevice)
                           .width(140).padding({ left: 10, right: 10, top: 7, bottom: 7 })
                           .maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
                           .border({ width: { right: Sizes.hairline, bottom: Sizes.hairline }, color: $r('app.color.separator') })
@@ -1462,7 +1462,7 @@ export struct FilesPanel {
           Scroll() {
             Text(this.rtfText || '（空 RTF 文档）')
               .fontSize(FontSize.body).lineHeight(LineHeight.body).fontColor($r('app.color.ink'))
-              .copyOption(CopyOptions.InApp).width('100%').padding(14)
+              .copyOption(CopyOptions.LocalDevice).width('100%').padding(14)
           }.width('100%').layoutWeight(1).align(Alignment.TopStart)
             .backgroundColor($r('app.color.card')).borderRadius(Radius.card).clip(true)
             .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })

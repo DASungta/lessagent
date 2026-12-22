@@ -1306,7 +1306,7 @@ export struct ScheduledTasksPanel {
                   .fontSize(FontSize.callout).lineHeight(LineHeight.callout).fontColor($r('app.color.muted')).width('100%')
                 Text(this.selected.prompt)
                   .fontSize(FontSize.body).lineHeight(LineHeight.body).fontColor($r('app.color.ink'))
-                  .padding({ top: Space.xxs }).width('100%').copyOption(CopyOptions.InApp)
+                  .padding({ top: Space.xxs }).width('100%').copyOption(CopyOptions.LocalDevice)
               }
               .width('100%')
               .alignItems(HorizontalAlign.Start)

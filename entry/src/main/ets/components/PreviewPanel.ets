@@ -850,7 +850,7 @@ export struct PreviewPanel {
             Row({ space: Space.xs }) {
               Text(this.hostSetupCommand)
                 .fontSize(FontSize.caption).lineHeight(LineHeight.caption)
-                .fontColor($r('app.color.ink')).layoutWeight(1).copyOption(CopyOptions.InApp)
+                .fontColor($r('app.color.ink')).layoutWeight(1).copyOption(CopyOptions.LocalDevice)
               AppButton({
                 label: '复制命令',
                 kind: 'secondary',

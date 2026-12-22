@@ -15463,7 +15463,7 @@ test('Batch 7B Round 16 P1 #3: IssueDetailPanel disables native text-selection c
  for (const binding of copyOptionMatches) {
   assert.equal(
    binding,
-   '.copyOption(this.selectable ? CopyOptions.InApp : CopyOptions.None)',
+   '.copyOption(this.selectable ? CopyOptions.LocalDevice : CopyOptions.None)',
    `Unexpected unconditional copyOption in MarkdownView.ets: ${binding}`
   );
  }

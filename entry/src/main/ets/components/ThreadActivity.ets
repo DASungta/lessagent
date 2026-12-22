@@ -469,7 +469,7 @@ struct ProminentWorkRow {
               .lineHeight(LineHeight.mono)
               .fontFamily('monospace')
               .fontColor($r('app.color.ink'))
-              .copyOption(CopyOptions.InApp)
+              .copyOption(CopyOptions.LocalDevice)
           }.scrollable(ScrollDirection.Vertical).constraintSize({ maxHeight: 160 }).layoutWeight(1)
           Button({ type: ButtonType.Circle, stateEffect: true }) {
             Image($r('app.media.ui_copy')).width(14).height(14).accessibilityLevel('no')
@@ -794,7 +794,7 @@ export struct ThreadActivity {
                           .fontColor(this.diffLineColor(diffLine.tone))
                           .backgroundColor(this.diffLineBackground(diffLine.tone))
                           .padding({ left: 6, right: 6 })
-                          .copyOption(CopyOptions.InApp)
+                          .copyOption(CopyOptions.LocalDevice)
                       }, (diffLine: ColoredDiffLine, idx: number) => idx + ':' + diffLine.tone + ':' + diffLine.text)
                     }.alignItems(HorizontalAlign.Start).padding({ left: 2, right: 2, bottom: Space.xs })
                   } else {
@@ -803,7 +803,7 @@ export struct ThreadActivity {
                       .lineHeight(LineHeight.mono)
                       .fontFamily('monospace')
                       .fontColor(this.expandedBodyText(line) ? $r('app.color.ink') : $r('app.color.muted'))
-                      .copyOption(CopyOptions.InApp)
+                      .copyOption(CopyOptions.LocalDevice)
                       .padding({ left: Space.xs, right: Space.xs, top: 2, bottom: Space.xs })
                   }
                 }.scrollable(ScrollDirection.Horizontal).align(Alignment.Start).width('100%')
@@ -814,7 +814,7 @@ export struct ThreadActivity {
                   .fontSize(FontSize.callout)
                   .lineHeight(LineHeight.callout)
                   .fontColor(this.expandedBodyText(line) ? $r('app.color.ink') : $r('app.color.muted'))
-                  .copyOption(CopyOptions.InApp)
+                  .copyOption(CopyOptions.LocalDevice)
                   .width('100%')
                   .padding({ left: Space.xs, right: Space.xs, top: 2, bottom: Space.xs })
               }.scrollable(ScrollDirection.Vertical).constraintSize({ maxHeight: 240 }).width('100%')
@@ -827,7 +827,7 @@ export struct ThreadActivity {
                 .fontColor($r('app.color.muted'))
                 .padding({ left: Space.xs, right: Space.xs, bottom: Space.xxs })
                 .width('100%')
-                .copyOption(CopyOptions.InApp)
+                .copyOption(CopyOptions.LocalDevice)
             }
           }
           .width('100%')
@@ -915,7 +915,7 @@ export struct ThreadActivity {
               .backgroundColor($r('app.color.card'))
               .borderRadius(Radius.tool)
               .border({ width: 1, color: $r('app.color.border') })
-              .copyOption(CopyOptions.InApp)
+              .copyOption(CopyOptions.LocalDevice)
           }
         }.width('100%').alignItems(HorizontalAlign.Start)
       }

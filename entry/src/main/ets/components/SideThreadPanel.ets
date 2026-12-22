@@ -535,7 +535,7 @@ export struct SideThreadPanel {
                     .fontColor($r('app.color.muted'))
                     .padding({ left: Space.sm, right: Space.sm, bottom: Space.xs })
                     .width('100%')
-                    .copyOption(CopyOptions.InApp)
+                    .copyOption(CopyOptions.LocalDevice)
                 }
               }
             }
@@ -708,7 +708,7 @@ export struct SideThreadPanel {
                     .lineHeight(LineHeight.body)
                     .fontColor($r('app.color.bubble_ink'))
                     .width('100%')
-                    .copyOption(CopyOptions.InApp)
+                    .copyOption(CopyOptions.LocalDevice)
                 } else {
                   MarkdownView({
                     markdown: msg.text,

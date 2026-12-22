@@ -12075,7 +12075,7 @@ struct Index {
               Text(message.text)
                 .fontSize(FontSize.body).lineHeight(LineHeight.body)
                 .fontColor($r('app.color.bubble_ink'))
-                .copyOption(CopyOptions.InApp)
+                .copyOption(CopyOptions.LocalDevice)
             }
           }.alignItems(HorizontalAlign.Start)
             .constraintSize({ maxWidth: '84%' }).clip(true)
@@ -12785,7 +12785,7 @@ struct Index {
           ListItem() {
             Column({ space: Space.xs }) {
               Text(plan.streaming ? '正在生成计划…' : '计划').fontSize(FontSize.caption).fontWeight(Weight.semibold).fontColor($r('app.color.muted')).width('100%')
-              Text(plan.markdown).fontSize(FontSize.callout).lineHeight(LineHeight.callout).width('100%').copyOption(CopyOptions.InApp)
+              Text(plan.markdown).fontSize(FontSize.callout).lineHeight(LineHeight.callout).width('100%').copyOption(CopyOptions.LocalDevice)
               Row({ space: Space.xs }) {
                 AppButton({ label: '复制计划', kind: 'secondary', compact: true, onTap: () => { void this.copy(plan.markdown); } })
                 AppButton({ label: '保存 plan.md', kind: 'secondary', compact: true, disabled: this.busy || !client.canWriteFiles(),

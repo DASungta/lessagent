@@ -466,7 +466,7 @@ export struct ProviderSettingsPanel {
                   Column({ space: 2 }) {
                     Text('设备验证码').fontSize(FontSize.caption).fontColor($r('app.color.muted'))
                     Text(this.auth?.code || '').fontSize(FontSize.headline).fontWeight(Weight.semibold).fontFamily('monospace')
-                      .fontColor($r('app.color.ink')).copyOption(CopyOptions.InApp)
+                      .fontColor($r('app.color.ink')).copyOption(CopyOptions.LocalDevice)
                   }
                   .width('100%')
                   .alignItems(HorizontalAlign.Start)

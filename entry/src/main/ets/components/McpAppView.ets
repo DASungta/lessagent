@@ -124,7 +124,7 @@ struct McpAppConfirmDialog {
     .fontFamily('monospace')
     .fontColor($r('app.color.ink'))
     .wordBreak(WordBreak.BREAK_ALL)
-    .copyOption(CopyOptions.InApp)
+    .copyOption(CopyOptions.LocalDevice)
     .width('100%')
   }
 
