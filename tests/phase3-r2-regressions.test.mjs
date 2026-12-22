@@ -1817,10 +1817,19 @@ test('H-01 R4 #1 & R6: Immutable manual ref rotation + DPoP renewal CAS eliminat
   });
   await pausedSaveEnteredPromise;
   // Trigger manual promotion of altRouteBefore while pausedWrite is inside async save()
-  // Wait deterministically for the clear() queued on withSessionLock rather than using a fixed timer.
+  // Wait on an explicit lock-queue event signal when finishRetiredCredentials queues clear() on altRouteBefore.credentialRef.
+  const origWithSessionLock = regLock.withSessionLock.bind(regLock);
+  let signalClearQueued;
+  const clearQueuedPromise = new Promise((r) => { signalClearQueued = r; });
+  regLock.withSessionLock = (alias, fn) => {
+    if (alias === altRouteBefore.credentialRef) {
+      signalClearQueued();
+    }
+    return origWithSessionLock(alias, fn);
+  };
   const promotePromise = regLock.add(altRouteBefore.base, 'MANUAL_ALT_PROMOTE', 'env-1');
-  await new Promise((r) => setImmediate(r));
-  await new Promise((r) => setImmediate(r));
+  await clearQueuedPromise;
+  regLock.withSessionLock = origWithSessionLock;
   releasePausedSave();
   await pausedWrite;
   await promotePromise;
@@ -2034,6 +2043,94 @@ test('H-01 R8: Cross-gen 401 HTTP/Voice retries blocked, LockedProbeSession prev
   await assert.rejects(() => reg.addRoute(dId, 'http://192.168.1.122:3773', 'PROMOTE_THEN_503'), /503/);
   activeClient.connect = origConnect;
   for (const c of reg.clients.values()) c.disconnect();
+});
+
+test('H-01 R9: Re-pairing active submitting Connect route aborts before commit/retirement; ordinary & existing manual addRoute() guard mid-probe submissions without overwriting credentials', async () => {
+  // 1. P1-3 R9: Re-pairing active submitting route A via pairDirectFromConnect MUST abort before commit/retire,
+  //    preserving route A credential in store & memory; adding unrelated route B still succeeds and preserves A.
+  const { reg, records } = await setupRegistryHarness();
+  await reg.setCloudAccount('acct-A', () => ({ accountId: 'acct-A', environmentId: 'env-1' }));
+  const cloudId = await reg.addCloud('env-1', 'My Mac', 'https://relay.example.test', 'acct-A');
+  reg.clients.get(cloudId).ready = true;
+  reg.clients.get(cloudId).directEndpointCandidates = [
+    { httpBaseUrl: 'http://192.168.1.131:3773', network: 'lan', label: 'Route A' },
+    { httpBaseUrl: 'http://192.168.1.132:3773', network: 'lan', label: 'Route B' }
+  ];
+  const directId = await reg.pairDirectFromConnect(cloudId, 'http://192.168.1.131:3773');
+  const liveClient = reg.clients.get(directId);
+  liveClient.ready = true;
+  liveClient.connectedBase = 'http://192.168.1.131:3773';
+  const refABefore = reg.entry(directId).credentialRef;
+  const credABefore = structuredClone(records.get(refABefore));
+  const recordKeysBefore = new Set(records.keys());
+  let clearCacheCalls = 0;
+  liveClient.clearCachedSession = () => { clearCacheCalls += 1; };
+
+  liveClient.submitting = true;
+  // (a) Re-pairing active submitting route A MUST fail before commit/retirement!
+  await assert.rejects(
+    () => reg.pairDirectFromConnect(cloudId, 'http://192.168.1.131:3773'),
+    /正在提交/
+  );
+  assert.equal(reg.entry(directId).credentialRef, refABefore, 'route A credentialRef unchanged when re-pair aborted mid-submit');
+  assert.deepEqual(records.get(refABefore), credABefore, 'route A stored credential intact and NOT deleted');
+  assert.deepEqual(new Set(records.keys()), recordKeysBefore, 'no orphan temp/final credentials leaked after abort');
+  assert.equal(clearCacheCalls, 0, 'cached session untouched on aborted re-pair');
+  assert.equal(liveClient.ready, true, 'live client stays connected to finish submission');
+
+  // (b) Adding unrelated route B while A is submitting still succeeds and preserves A!
+  await reg.pairDirectFromConnect(cloudId, 'http://192.168.1.132:3773');
+  assert.equal(clearCacheCalls, 0, 'adding unrelated route B preserves active route A cached session');
+  assert.equal(liveClient.ready, true);
+  assert.ok(records.has(refABefore), 'route A credential remains intact when adding route B');
+  liveClient.submitting = false;
+
+  // 2. P2-1 R9: Ordinary addRoute() (brand-new route AND existing manual route update) paused mid-probe
+  //    MUST abort when submission starts mid-probe with 0 directory change and 0 credential overwrite/leak!
+  const { reg: regAdd, records: recAdd, setOnConnectHook } = await setupRegistryHarness();
+  const manualId = await regAdd.add('http://192.168.1.141:3773', 'INITIAL_MANUAL_CODE');
+  const manualClient = regAdd.clients.get(manualId);
+  manualClient.ready = true;
+  const origManualRef = regAdd.entry(manualId).credentialRef;
+  const origManualCred = structuredClone(recAdd.get(origManualRef));
+
+  // (a) Brand-new ordinary route paused mid-probe -> start submission -> release -> rejects cleanly!
+  const recKeysBeforeNew = new Set(recAdd.keys());
+  setOnConnectHook(async ({ code }) => {
+    if (code === 'NEW_ORDINARY_MID_SUBMIT') {
+      manualClient.submitting = true;
+    }
+  });
+  await assert.rejects(
+    () => regAdd.addRoute(manualId, 'http://192.168.1.142:3773', 'NEW_ORDINARY_MID_SUBMIT'),
+    /正在提交/
+  );
+  setOnConnectHook(null);
+  assert.equal((regAdd.entry(manualId).alternateRoutes || []).length, 0, 'brand-new ordinary route NOT committed when submission started mid-probe');
+  assert.deepEqual(new Set(recAdd.keys()), recKeysBeforeNew, 'temp credential for aborted ordinary addRoute cleared');
+  assert.equal(manualClient.ready, true, 'live client not disconnected');
+  manualClient.submitting = false;
+
+  // (b) Existing manual route update paused mid-probe -> start submission -> release -> original credential UNTOUCHED!
+  const recKeysBeforeUpd = new Set(recAdd.keys());
+  setOnConnectHook(async ({ code }) => {
+    if (code === 'UPDATE_MANUAL_MID_SUBMIT') {
+      manualClient.submitting = true;
+    }
+  });
+  await assert.rejects(
+    () => regAdd.addRoute(manualId, 'http://192.168.1.141:3773', 'UPDATE_MANUAL_MID_SUBMIT'),
+    /正在提交/
+  );
+  setOnConnectHook(null);
+  assert.equal(regAdd.entry(manualId).credentialRef, origManualRef, 'existing manual credentialRef unchanged after mid-probe submit abort');
+  assert.deepEqual(recAdd.get(origManualRef), origManualCred, 'existing manual stored credential 100% untouched (NOT overwritten during probe!)');
+  assert.deepEqual(new Set(recAdd.keys()), recKeysBeforeUpd, 'isolated probe credential cleaned up on abort');
+  assert.equal(manualClient.ready, true, 'live client stays connected');
+  manualClient.submitting = false;
+
+  for (const c of reg.clients.values()) c.disconnect();
+  for (const c of regAdd.clients.values()) c.disconnect();
 });
 
 test('H-01 R4 #2 & #3: Isolated pendingId recovery never blocks Account B login, directory EIO never corrupts store, and failed active-ref clear retries on reload', async () => {

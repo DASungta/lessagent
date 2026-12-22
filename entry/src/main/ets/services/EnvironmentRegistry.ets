@@ -587,14 +587,16 @@ export class EnvironmentRegistry {
   }
   private replaceRouteWithManualRefLocked(
     edited: EnvironmentEntry,
-    oldConnectRef: string,
+    oldRef: string,
     targetBase: string,
-    manualRef: string
+    manualRef: string,
+    requireConnectOnly: boolean = true
   ): boolean {
     const routes = environmentRoutes(edited);
     let replaced = false;
     const updated = routes.map((route: DirectRoute): DirectRoute => {
-      if (route.base === targetBase && route.credentialRef === oldConnectRef && isConnectPairedRoute(route)) {
+      if (route.base === targetBase && route.credentialRef === oldRef &&
+        (!requireConnectOnly || isConnectPairedRoute(route))) {
         replaced = true;
         return { base: targetBase, credentialRef: manualRef };
       }
@@ -602,7 +604,7 @@ export class EnvironmentRegistry {
     });
     if (!replaced) return false;
     this.replaceRoutes(edited, updated);
-    edited.retiredCredentialRefs = (edited.retiredCredentialRefs || []).concat([oldConnectRef]);
+    edited.retiredCredentialRefs = (edited.retiredCredentialRefs || []).concat([oldRef]);
     return true;
   }
   async add(input: string, code: string, expectedEnvironmentId: string = ''): Promise<string> {
@@ -925,8 +927,9 @@ export class EnvironmentRegistry {
       const owner = this.clients.get(localId);
       if (owner?.connectionPending || owner?.submitting) throw new Error('正在连接或提交，请稍候添加路径');
       const existing = environmentRoutes(entry).find((route: DirectRoute) => route.base === target.base);
-      if (existing && manualCodeProvided && isConnectPairedRoute(existing)) {
-        const oldConnectRef = existing.credentialRef;
+      if (existing && manualCodeProvided) {
+        const oldRouteRef = existing.credentialRef;
+        const requireConnectOnly = isConnectPairedRoute(existing);
         const replacement = await this.probeManualReplacementRoute(
           localId, entry.environmentId, target.base, target.code, requireDpop
         );
@@ -937,26 +940,26 @@ export class EnvironmentRegistry {
           }
           const next = this.copy();
           const edited = next.entries.find((e: EnvironmentEntry) => e.localId === localId) as EnvironmentEntry;
-          if (!this.replaceRouteWithManualRefLocked(edited, oldConnectRef, target.base, replacement.credentialRef)) {
+          if (!this.replaceRouteWithManualRefLocked(edited, oldRouteRef, target.base, replacement.credentialRef, requireConnectOnly)) {
             throw new Error('连接路径状态已变更，请重试');
           }
           edited.enabled = true;
-            await this.commit(next);
-            committed = true;
-          } finally {
-            if (!committed) {
-              try {
-                await this.withSessionLock(replacement.credentialRef, async (): Promise<void> => {
-                  await replacement.store.clear();
-                });
-              } catch (_) {}
-            }
+          await this.commit(next);
+          committed = true;
+        } finally {
+          if (!committed) {
+            try {
+              await this.withSessionLock(replacement.credentialRef, async (): Promise<void> => {
+                await replacement.store.clear();
+              });
+            } catch (_) {}
           }
-          if (owner && typeof owner.clearCachedSession === 'function') owner.clearCachedSession();
-          owner?.disconnect('正在切换至手动直连凭据', false, false);
-          try { await this.finishRetiredCredentials(localId); } catch (_) {}
-          promotedBase = target.base;
-          return;
+        }
+        if (owner && typeof owner.clearCachedSession === 'function') owner.clearCachedSession();
+        owner?.disconnect('正在切换至手动直连凭据', false, false);
+        try { await this.finishRetiredCredentials(localId); } catch (_) {}
+        promotedBase = target.base;
+        return;
       }
       const reference = existing?.credentialRef || 't3-v2-' + localId + '-route-' + util.generateRandomUUID() + '-session';
       const probeStore = new LockedProbeSession(this, reference); const probe = new T3Client();
@@ -972,6 +975,9 @@ export class EnvironmentRegistry {
         const saved = savedSession(await probeStore.load() as SavedSession);
         if (saved.base !== target.base || saved.environmentId !== entry.environmentId) throw new Error('路径凭据回读身份不一致');
         if (requireDpop && saved.kind !== 'dpop') throw new Error('直连配对未返回 DPoP 密钥绑定凭据');
+        if (owner?.submitting) {
+          throw new Error('正在提交，请稍候添加路径');
+        }
         if (!existing || !entry.enabled) {
           const next = this.copy(); const edited = next.entries.find((e: EnvironmentEntry) => e.localId === localId) as EnvironmentEntry;
           if (!existing) {
@@ -1112,6 +1118,12 @@ export class EnvironmentRegistry {
         this.checkDirectRouteConflict(expectedEnvironmentId, normalizedTarget);
         const existingBearer = this.findEnvironmentOfKind(expectedEnvironmentId, 'bearer');
         if (existingBearer) {
+          const existingClient = this.clients.get(existingBearer.localId);
+          const existingTargetRoute = environmentRoutes(existingBearer).find((r: DirectRoute) => r.base === normalizedTarget);
+          if (existingTargetRoute && existingClient && existingClient.connectedBase === normalizedTarget &&
+            existingClient.submitting) {
+            throw new Error('当前路径有请求正在提交，请稍候再重新配对');
+          }
           const finalRef = 't3-v2-' + existingBearer.localId + '-route-' + util.generateRandomUUID() + '-session';
           const finalStore = this.assets.session(finalRef);
           extraStoresToClear.push(finalStore);
@@ -1119,6 +1131,10 @@ export class EnvironmentRegistry {
           const readBack = savedSession(await finalStore.load() as SavedSession);
           if (readBack.base !== saved.base || readBack.environmentId !== saved.environmentId || readBack.kind !== 'dpop') {
             throw new Error('路径凭据回读身份不一致');
+          }
+          if (existingTargetRoute && existingClient && existingClient.connectedBase === normalizedTarget &&
+            existingClient.submitting) {
+            throw new Error('当前路径有请求正在提交，请稍候再重新配对');
           }
           const next = this.copy();
           const edited = next.entries.find((e: EnvironmentEntry) => e.localId === existingBearer.localId) as EnvironmentEntry;
@@ -1144,9 +1160,7 @@ export class EnvironmentRegistry {
           shouldReconnectExisting = true;
           candidateClient.disconnect('已合并至已有直连环境', false, true);
           tempStore.seal();
-          const existingClient = this.clients.get(existingBearer.localId);
-          if (replacedConnectRoute && existingClient && existingClient.connectedBase === normalizedTarget &&
-            !existingClient.submitting) {
+          if (replacedConnectRoute && existingClient && existingClient.connectedBase === normalizedTarget) {
             if (typeof existingClient.clearCachedSession === 'function') {
               existingClient.clearCachedSession();
             }
