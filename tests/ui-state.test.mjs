@@ -316,7 +316,7 @@ test('locked startup retries on foreground without concurrent reconnect or lost 
  const restore=source.slice(source.indexOf('  private async restoreAddress()'),source.indexOf('  aboutToDisappear()'));
  const foreground=source.slice(source.indexOf('  private refreshLinkedOnForeground()'),source.indexOf('  private refreshLinkedWhenChanged()'));
  const compiled=ts.transpileModule('return class { '+restore+foreground+' }',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
- const Page=new Function(compiled)();const page=new Page();let attempts=0,reconnects=0,release;
+ const Page=new Function('readAloudController',compiled)({setForeground(){}});const page=new Page();let attempts=0,reconnects=0,release;
  const registry={initialized:false,directory:{entries:[{localId:'saved',enabled:true}]},entryVisible:()=>true,resolvePriorityWakeLocalId:()=>'',onUpdate(){},
   async initialize(){if(++attempts===1)throw Error('locked');await new Promise(r=>release=r);this.initialized=true},async reconnect(){reconnects++}};
  Object.assign(page,{alive:true,loaded:false,restoringEnvironments:false,appForeground:true,registry:()=>registry,openNotificationTarget:async()=>{},openShortcut:async()=>{},startClockTimer(){},stopClockTimer(){},rebuildWorkspace(){},refreshFloatingCapsule(){},ensureDeviceWatch(){},drainNewConnectDeviceAlerts(){},refreshLinkedWhenChanged(){},ensureBrowserPreviewWatch(){},workflowFailedSubKeys:new Map(),stopAllWorkflowSubscriptions(){},syncWorkflowsLifecycle(){}});
