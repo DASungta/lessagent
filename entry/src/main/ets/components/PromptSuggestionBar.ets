@@ -16,7 +16,7 @@ export struct PromptSuggestionBar {
   @StorageLink('t3Foreground') @Watch('onSubscriptionDepsChanged') foreground: boolean = true;
   @Prop @Watch('onSubscriptionDepsChanged') threadScopeKey: string = '';
   @Prop @Watch('onSubscriptionDepsChanged') threadId: string = '';
-  @Prop @Watch('onSubscriptionDepsChanged') enabled: boolean = true;
+  @Prop @Watch('onSubscriptionDepsChanged') suggestionsEnabled: boolean = true;
   @Prop @Watch('onSubscriptionDepsChanged') ready: boolean = true;
   subscribe: (threadId: string, onUpdate: (raw: Object | null) => void) => (() => void) = () => (): void => {};
   onAccept: (text: string) => void = () => {};
@@ -87,7 +87,7 @@ export struct PromptSuggestionBar {
       this.teardownSubscription(true);
     }
 
-    if (!this.alive || !shouldSubscribePromptSuggestion(this.enabled, this.foreground, this.ready, nextThreadId)) {
+    if (!this.alive || !shouldSubscribePromptSuggestion(this.suggestionsEnabled, this.foreground, this.ready, nextThreadId)) {
       if (this.activeUnsubscribe !== undefined || this.suggestion !== null) {
         this.teardownSubscription(scopeChanged);
       }
@@ -117,7 +117,7 @@ export struct PromptSuggestionBar {
         const currentThreadId = this.resolvedThreadId();
         const currentScopeKey = this.effectiveScopeKey(currentThreadId);
         if (currentThreadId !== expectedThreadId || currentScopeKey !== expectedScopeKey) return;
-        if (!shouldSubscribePromptSuggestion(this.enabled, this.foreground, this.ready, currentThreadId)) return;
+        if (!shouldSubscribePromptSuggestion(this.suggestionsEnabled, this.foreground, this.ready, currentThreadId)) return;
         const parsed = parsePromptSuggestionEvent(raw);
         if (!parsed.valid) return;
         if (parsed.threadId.length > 0 && parsed.threadId !== expectedThreadId) return;
@@ -144,7 +144,7 @@ export struct PromptSuggestionBar {
   }
 
   private visibleSuggestion(): PromptSuggestion | null {
-    if (!this.enabled || !this.foreground || !this.ready) return null;
+    if (!this.suggestionsEnabled || !this.foreground || !this.ready) return null;
     const current = this.suggestion;
     if (current === null) return null;
     if (this.dismissedRunId.length > 0 && current.runId === this.dismissedRunId) return null;

@@ -243,7 +243,7 @@ test('PromptSuggestionBar: lifecycle subscribes/unsubscribes cleanly, rejects st
   const bar = new PromptSuggestionBar();
   bar.foreground = true;
   bar.ready = true;
-  bar.enabled = true;
+  bar.suggestionsEnabled = true;
   bar.threadScopeKey = 'loc-1:thr-1';
   bar.subscribe = (threadId, onUpdate) => {
     const entry = { threadId, onUpdate, unsubscribed: false };
@@ -316,13 +316,13 @@ test('PromptSuggestionBar: lifecycle subscribes/unsubscribes cleanly, rejects st
   assert.equal(bar.visibleSuggestion(), null);
 
   // 6. Disable unsubscribes immediately; does not resubscribe while disabled
-  bar.enabled = false;
+  bar.suggestionsEnabled = false;
   bar.onSubscriptionDepsChanged();
   assert.equal(subs[2].unsubscribed, true);
   assert.equal(bar.isSubscribed(), false);
 
   // 7. Re-enable and unmount tears down cleanly
-  bar.enabled = true;
+  bar.suggestionsEnabled = true;
   bar.onSubscriptionDepsChanged();
   assert.equal(subs.length, 4);
   assert.equal(subs[3].unsubscribed, false);

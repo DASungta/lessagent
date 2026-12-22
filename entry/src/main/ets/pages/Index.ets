@@ -3416,11 +3416,11 @@ struct Index {
     if (!reg) return out;
     const allLists: ScopedThread[][] = [
       this.shelves.pinned,
+      this.shelves.active,
       this.shelves.working,
-      this.shelves.needsYou,
-      this.shelves.ready,
       this.shelves.snoozed,
-      this.shelves.settled
+      this.shelves.settled,
+      this.shelves.matches
     ];
     for (let i = 0; i < allLists.length; i++) {
       const list = allLists[i];
@@ -12532,7 +12532,7 @@ struct Index {
         PromptSuggestionBar({
           threadScopeKey: this.selectedLocalId + ':' + this.threadId + ':' + this.scheduledConnectionKey,
           threadId: this.threadId,
-          enabled: this.promptSuggestionsEnabled(),
+          suggestionsEnabled: this.promptSuggestionsEnabled(),
           ready: this.ready,
           subscribe: (tid: string, onUpdate: (raw: Object | null) => void): (() => void) =>
             client.subscribePromptSuggestion(tid, onUpdate),
@@ -13777,8 +13777,6 @@ struct Index {
                 projects: this.scopedProjects,
                 activeLocalId: this.issuesLocalId || this.selectedLocalId,
                 connectionFor: (localId: string): T3Client | undefined => this.registry().clients.get(localId),
-                fetchIssueSummaries: (refs: IssueSummaryRef[]): Promise<IssueSummaryEntry[]> =>
-                  this.fetchIssuesPanelSummaries(this.issuesLocalId || this.selectedLocalId, refs),
                 projectId: this.issuesProjectId,
                 projectLabel: this.issuesProjectLabel,
                 embedded: false,
@@ -13847,7 +13845,9 @@ struct Index {
                 },
                 onAccessDeniedOrDisabled: (localId: string, sourceClient: T3Client, clientGen: number, error: Object) => {
                   this.handleIssueAccessOrUnavailableError(localId, sourceClient, clientGen, error);
-                }
+                },
+                fetchIssueSummaries: (refs: IssueSummaryRef[]): Promise<IssueSummaryEntry[]> =>
+                  this.fetchIssuesPanelSummaries(this.issuesLocalId || this.selectedLocalId, refs)
               })
             }
             .width('100%')
@@ -14120,8 +14120,6 @@ struct Index {
                 projects: this.scopedProjects,
                 activeLocalId: this.issuesLocalId || this.selectedLocalId,
                 connectionFor: (localId: string): T3Client | undefined => this.registry().clients.get(localId),
-                fetchIssueSummaries: (refs: IssueSummaryRef[]): Promise<IssueSummaryEntry[]> =>
-                  this.fetchIssuesPanelSummaries(this.issuesLocalId || this.selectedLocalId, refs),
                 projectId: this.issuesProjectId || this.projectId,
                 projectLabel: this.issuesProjectLabel || this.projects.find((project: ProjectView) => project.id === this.projectId)?.label || '',
                 embedded: false,
@@ -14190,7 +14188,9 @@ struct Index {
                 },
                 onAccessDeniedOrDisabled: (localId: string, sourceClient: T3Client, clientGen: number, error: Object) => {
                   this.handleIssueAccessOrUnavailableError(localId, sourceClient, clientGen, error);
-                }
+                },
+                fetchIssueSummaries: (refs: IssueSummaryRef[]): Promise<IssueSummaryEntry[]> =>
+                  this.fetchIssuesPanelSummaries(this.issuesLocalId || this.selectedLocalId, refs)
               })
             }
             .width('100%')

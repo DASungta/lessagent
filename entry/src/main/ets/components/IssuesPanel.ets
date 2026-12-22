@@ -332,8 +332,9 @@ function resolveTrackerDisplayLabel(tracker: string): string {
   const trimmed = tracker.trim();
   if (trimmed.length === 0) return '';
   const lower = trimmed.toLowerCase();
-  if (Object.prototype.hasOwnProperty.call(FALLBACK_TRACKER_LABELS, lower)) {
-    return FALLBACK_TRACKER_LABELS[lower];
+  const knownLabel = FALLBACK_TRACKER_LABELS[lower];
+  if (typeof knownLabel === 'string' && knownLabel.length > 0) {
+    return knownLabel;
   }
   const parts = lower.split('-');
   const words: string[] = [];

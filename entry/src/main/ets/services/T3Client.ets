@@ -992,7 +992,7 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
       try { rpc.cancelStream(receive); } catch (_) {}
     };
   }
-  async setThreadGroup(command: Record<string, Object>): Promise<void> {
+  async setThreadGroup(command: Object): Promise<void> {
     const rpc = this.requireRpc();
     const generation = this.generation;
     if (!this.supports('threadGroups')) {
