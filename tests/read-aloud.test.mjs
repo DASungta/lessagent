@@ -1270,3 +1270,485 @@ test('generation isolation ignores stale synthesis/timings responses and formats
   assert.equal(controller.getSnapshot().messageId, 'msg-rejected');
   controller.dispose();
 });
+
+// --- 8. Round 2 Regressions: H1 (Voice Focus), B1 (Synthesis Catalog & Speed), D2 (Temp File FD Isolation) ---
+
+test('H1 regression: ReadAloud preserves transcribing/post_processing voice input, blocks while mic active, and skips hooks on empty text', async () => {
+  const voiceSrc = (await readFile(new URL('../entry/src/main/ets/protocol/Voice.ts', import.meta.url), 'utf8'));
+  const Voice = await import(data(compile(voiceSrc)));
+  assert.equal(Voice.isVoiceMicrophoneActive('idle'), false);
+  assert.equal(Voice.isVoiceMicrophoneActive('error'), false);
+  assert.equal(Voice.isVoiceMicrophoneActive('preparing'), true);
+  assert.equal(Voice.isVoiceMicrophoneActive('recording'), true);
+  assert.equal(Voice.isVoiceMicrophoneActive('transcribing'), false);
+  assert.equal(Voice.isVoiceMicrophoneActive('post_processing'), false);
+
+  const tts = createFakeSystemTts();
+  const controller = new RC.ReadAloudController({ systemTts: tts.adapter, idleCleanupTimeoutMs: 5000 });
+  controller.setSettings({
+    provider: 'system',
+    environmentId: null,
+    model: '',
+    voice: '',
+    speed: 1,
+    language: 'zh-CN',
+    skipCodeBlocks: true,
+    backgroundPlayback: true
+  });
+
+  let voicePhase = 'transcribing';
+  let cancelCalls = 0;
+  let guardCalls = 0;
+  let startHookCalls = 0;
+  controller.setCanStartHook(() => {
+    guardCalls += 1;
+    return Voice.isVoiceMicrophoneActive(voicePhase) ? '正在语音输入，请先结束录音后再朗读' : '';
+  });
+  controller.setOnStartHook(() => {
+    startHookCalls += 1;
+  });
+
+  // 1) Code-only markdown with skipCodeBlocks=true -> fails BEFORE calling canStartHook or onStartHook
+  voicePhase = 'recording';
+  await controller.speak('msg-empty', '```ts\nconst onlyCode = 1;\n```');
+  assert.equal(controller.getSnapshot().phase, 'error');
+  assert.equal(controller.getSnapshot().error, '没有可朗读的文本内容');
+  assert.equal(guardCalls, 0, 'empty spoken text must fail before invoking focus guard');
+  assert.equal(startHookCalls, 0);
+  assert.equal(cancelCalls, 0);
+
+  // 2) While preparing or recording -> Read Aloud is refused without cancelling voice input or starting TTS
+  for (const activeMicPhase of ['preparing', 'recording']) {
+    voicePhase = activeMicPhase;
+    await controller.speak('msg-mic', '你好世界。');
+    assert.equal(controller.getSnapshot().phase, 'error');
+    assert.match(controller.getSnapshot().error, /正在语音输入/);
+    assert.equal(tts.calls.length, 0, `must not start TTS during ${activeMicPhase}`);
+    assert.equal(cancelCalls, 0);
+    assert.equal(startHookCalls, 0);
+  }
+
+  // 3) During transcribing and post_processing -> Read Aloud starts cleanly WITHOUT cancelling voice session
+  for (const bgVoicePhase of ['transcribing', 'post_processing']) {
+    voicePhase = bgVoicePhase;
+    await controller.speak('msg-' + bgVoicePhase, '这是一段正常朗读内容。');
+    assert.equal(controller.getSnapshot().phase, 'playing', `must allow Read Aloud during ${bgVoicePhase}`);
+    assert.equal(cancelCalls, 0, `must never cancel voice input during ${bgVoicePhase}`);
+  }
+
+  // 4) Pause, enter recording, attempt resume -> stays paused with error, does NOT call TTS or cancel voice
+  controller.pause();
+  assert.equal(controller.getSnapshot().phase, 'paused');
+  const speaksBefore = tts.calls.filter((c) => c.op === 'speak').length;
+  voicePhase = 'recording';
+  await controller.resume();
+  assert.equal(controller.getSnapshot().phase, 'paused');
+  assert.match(controller.getSnapshot().error, /正在语音输入/);
+  assert.equal(tts.calls.filter((c) => c.op === 'speak').length, speaksBefore);
+
+  // Once recording finishes -> enters transcribing -> resume succeeds cleanly
+  voicePhase = 'transcribing';
+  await controller.resume();
+  assert.equal(controller.getSnapshot().phase, 'playing');
+  assert.equal(controller.getSnapshot().error, '');
+  assert.equal(tts.calls.filter((c) => c.op === 'speak').length, speaksBefore + 1);
+  controller.dispose();
+
+  // 5) Static wiring check on Index.ets: uses setCanStartHook + isVoiceMicrophoneActive, never cancels voiceSession on readAloud start
+  const indexSrc = await readFile(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
+  assert.match(indexSrc, /readAloudController\.setCanStartHook\([\s\S]{0,220}isVoiceMicrophoneActive\(/);
+  assert.ok(indexSrc.includes('readAloudController.setCanStartHook(undefined);'));
+  assert.doesNotMatch(indexSrc, /readAloudController\.setOnStartHook\([\s\S]{0,160}voiceSession\.cancel/);
+});
+
+test('B1 regression: OpenRouter resolves default model from catalog (never sends empty model) and xAI avoids double speed', async () => {
+  const av = createFakeAvPlayerAdapter();
+  const fs = createFakeFileStore();
+  const downloadedUrls = [];
+  const downloader = {
+    async downloadStream(req) {
+      downloadedUrls.push(req.url);
+      req.onChunk(new Uint8Array([0x49, 0x44, 0x33, 0x10]).buffer);
+      return 200;
+    }
+  };
+
+  let orModelsFetches = 0;
+  let xaiModelsFetches = 0;
+  let localModelsFetches = 0;
+  const httpEnv1 = createFakeHttpClient({
+    base: 'https://env1.example.com',
+    environmentId: 'env-1',
+    handler: async (path, method, body) => {
+      if (path === '/api/voice/synthesis/openrouter/models') {
+        assert.equal(method, 'GET');
+        orModelsFetches += 1;
+        return {
+          defaultModel: 'openai/gpt-audio-mini',
+          apiKeyProvider: 'openrouter',
+          supportsModelSelection: true,
+          supportsVoiceSelection: true,
+          speedAppliedByProvider: false,
+          models: [
+            { id: 'openai/gpt-audio-mini', name: 'GPT Audio Mini', voices: ['alloy', 'nova'] }
+          ]
+        };
+      }
+      if (path === '/api/voice/synthesis/openrouter/stream') {
+        assert.equal(method, 'POST');
+        assert.equal(body.model, 'openai/gpt-audio-mini', 'OpenRouter MUST send non-empty resolved model');
+        return { token: 'or-tok-1' };
+      }
+      if (path === '/api/voice/synthesis/xai/models') {
+        assert.equal(method, 'GET');
+        xaiModelsFetches += 1;
+        return {
+          defaultModel: 'grok-tts',
+          apiKeyProvider: 'xai',
+          supportsModelSelection: true,
+          supportsVoiceSelection: true,
+          speedAppliedByProvider: true,
+          models: [
+            { id: 'grok-tts', name: 'Grok TTS', voices: ['eve', 'rex'] }
+          ]
+        };
+      }
+      if (path === '/api/voice/synthesis/xai/stream') {
+        assert.equal(method, 'POST');
+        assert.equal(body.model, 'grok-tts');
+        assert.equal(body.speed, 1.5);
+        return { token: 'xai-tok-1' };
+      }
+      if (path === '/api/voice/synthesis/local/models') {
+        assert.equal(method, 'GET');
+        localModelsFetches += 1;
+        return {
+          defaultModel: 'kokoro-fast',
+          apiKeyProvider: null,
+          supportsModelSelection: true,
+          supportsVoiceSelection: true,
+          speedAppliedByProvider: true,
+          models: [
+            { id: 'kokoro-fast', name: 'Kokoro Fast', voices: ['af'], speedAppliedByProvider: false }
+          ]
+        };
+      }
+      if (path === '/api/voice/synthesis/local/stream') {
+        assert.equal(body.model, 'kokoro-fast');
+        return { token: 'local-tok-1' };
+      }
+      if (path === '/api/voice/synthesis/timings') {
+        return { words: [], done: true, durationSeconds: 1.0 };
+      }
+      throw new Error('unexpected ' + path);
+    }
+  });
+
+  const controller = new RC.ReadAloudController({
+    avPlayer: av.adapter,
+    downloader,
+    fileStore: fs.adapter,
+    cacheDir: '/data/cache',
+    timingsPollDelayMs: 5
+  });
+
+  // 1) OpenRouter with default empty model -> fetches catalog, resolves defaultModel, sends non-empty model
+  controller.setSettings({
+    provider: 'openrouter',
+    environmentId: 'env-1',
+    model: '',
+    voice: '',
+    speed: 1,
+    language: 'auto',
+    skipCodeBlocks: true,
+    backgroundPlayback: true
+  });
+  await controller.speak('msg-or-1', 'Hello from OpenRouter.', { client: httpEnv1.client });
+  await sleep(20);
+  assert.equal(orModelsFetches, 1);
+  assert.equal(controller.getSnapshot().phase, 'playing');
+  assert.equal(controller.getSnapshot().tier, 'stream');
+
+  // Second speak on same env+provider reuses cached catalog (still 1 /models fetch)
+  await controller.speak('msg-or-2', 'Second OpenRouter call.', { client: httpEnv1.client });
+  await sleep(20);
+  assert.equal(orModelsFetches, 1);
+  controller.stop();
+  await settle();
+
+  // 2) xAI at 1.5x speed -> fetches xAI catalog (speedAppliedByProvider: true), plays at 1.0x Tier 2A (NO double speed!)
+  controller.setSettings({
+    provider: 'xai',
+    environmentId: 'env-1',
+    model: '',
+    voice: 'alloy', // stale voice from OpenRouter -> must be cleared cleanly against xAI catalog
+    speed: 1.5,
+    language: 'auto',
+    skipCodeBlocks: true,
+    backgroundPlayback: true
+  });
+  await controller.speak('msg-xai-1', 'Hello from xAI at 1.5x.', { client: httpEnv1.client });
+  await sleep(20);
+  assert.equal(xaiModelsFetches, 1);
+  assert.equal(controller.getSnapshot().phase, 'playing');
+  assert.equal(controller.getSnapshot().tier, 'stream', 'xAI server-applied speed must NOT force client file speed-up');
+  const xaiStreamCall = httpEnv1.calls.find((c) => c.path === '/api/voice/synthesis/xai/stream');
+  assert.equal(xaiStreamCall.body.model, 'grok-tts');
+  assert.equal(xaiStreamCall.body.voice, '', 'incompatible voice from previous provider must be cleared');
+  assert.equal(xaiStreamCall.body.speed, 1.5);
+  assert.deepEqual(av.instances[av.instances.length - 1].speeds, [], 'AVPlayer must NOT apply a second 1.5x speed multiplier');
+  controller.stop();
+  await settle();
+
+  // 3) Local model with per-model speedAppliedByProvider: false overrides catalog default true -> client applies 1.5x via Tier 2B
+  controller.setSettings({
+    provider: 'local',
+    environmentId: 'env-1',
+    model: '',
+    voice: '',
+    speed: 1.5,
+    language: 'auto',
+    skipCodeBlocks: true,
+    backgroundPlayback: true
+  });
+  await controller.speak('msg-local-1', 'Local per-model speed override.', { client: httpEnv1.client });
+  await sleep(20);
+  assert.equal(localModelsFetches, 1);
+  assert.equal(controller.getSnapshot().tier, 'file');
+  assert.deepEqual(av.instances[av.instances.length - 1].speeds, [1.5]);
+  controller.stop();
+  await settle();
+
+  // 4) OpenRouter on a second environment whose catalog has error / no models -> fails cleanly with ZERO /stream POSTs
+  const httpEnv2 = createFakeHttpClient({
+    base: 'https://env2.example.com',
+    environmentId: 'env-2',
+    handler: async (path) => {
+      if (path === '/api/voice/synthesis/openrouter/models') {
+        return {
+          defaultModel: '',
+          apiKeyProvider: 'openrouter',
+          supportsModelSelection: true,
+          supportsVoiceSelection: true,
+          speedAppliedByProvider: false,
+          error: 'Add your OpenRouter API key in Settings → Voice.',
+          models: []
+        };
+      }
+      throw new Error('must not reach ' + path);
+    }
+  });
+  controller.setSettings({
+    provider: 'openrouter',
+    environmentId: 'env-2',
+    model: '',
+    voice: '',
+    speed: 1,
+    language: 'auto',
+    skipCodeBlocks: true,
+    backgroundPlayback: true
+  });
+  await controller.speak('msg-or-empty', 'Should fail before stream.', { client: httpEnv2.client });
+  assert.equal(controller.getSnapshot().phase, 'error');
+  assert.match(controller.getSnapshot().error, /OpenRouter API key/);
+  assert.equal(
+    httpEnv2.calls.filter((c) => c.path.endsWith('/stream')).length,
+    0,
+    'must NEVER POST /stream with empty model on OpenRouter'
+  );
+  controller.dispose();
+});
+
+test('B1 production settings wiring: VoiceSettingsPanel loads synthesis catalog, clears stale model across providers, and updates controller', async () => {
+  const panelSrc = await readFile(new URL('../entry/src/main/ets/components/VoiceSettingsPanel.ets', import.meta.url), 'utf8');
+  assert.ok(panelSrc.includes('selectReadAloudProvider('));
+  assert.ok(panelSrc.includes('selectReadAloudModel('));
+  assert.ok(panelSrc.includes('selectReadAloudVoice('));
+  assert.ok(panelSrc.includes('readAloudController.fetchCatalog('));
+
+  const start = panelSrc.indexOf('  private readAloudTargetEntry(');
+  const end = panelSrc.indexOf('  @Builder\n  GrantedEnvironmentSection');
+  assert.ok(start > 0 && end > start, 'locate VoiceSettingsPanel Read Aloud methods slice');
+  const methodsSlice = panelSrc.slice(start, end);
+
+  const controller = new RC.ReadAloudController({
+    avPlayer: createFakeAvPlayerAdapter().adapter,
+    fileStore: createFakeFileStore().adapter,
+    cacheDir: '/data/cache'
+  });
+  controller.setSettings({
+    provider: 'xai',
+    environmentId: 'env-1',
+    model: 'grok-tts',
+    voice: 'eve',
+    speed: 1.5,
+    language: 'auto',
+    skipCodeBlocks: true,
+    backgroundPlayback: true
+  });
+
+  const PanelKlass = new Function(
+    'readAloudController',
+    'asSpeechSynthesisProvider',
+    'isSpeechSynthesisProvider',
+    'resolveSynthesisModel',
+    'resolveSynthesisVoice',
+    'VoiceAbortController',
+    'VoiceCancelledError',
+    compile('return class { ' + methodsSlice + ' }')
+  )(
+    controller,
+    RA.asSpeechSynthesisProvider,
+    RA.isSpeechSynthesisProvider,
+    RA.resolveSynthesisModel,
+    RA.resolveSynthesisVoice,
+    VP.VoiceAbortController,
+    VP.VoiceCancelledError
+  );
+
+  const env1 = { localId: 'loc-1', environmentId: 'env-1', label: 'Mac Studio', enabled: true };
+  const conn1 = createFakeHttpClient({
+    base: 'https://env1.example.com',
+    environmentId: 'env-1',
+    handler: async (path) => {
+      if (path === '/api/voice/synthesis/openrouter/models') {
+        return {
+          defaultModel: 'openai/gpt-audio-mini',
+          apiKeyProvider: 'openrouter',
+          supportsModelSelection: true,
+          supportsVoiceSelection: true,
+          speedAppliedByProvider: false,
+          models: [
+            { id: 'openai/gpt-audio-mini', name: 'GPT Audio Mini', voices: ['alloy', 'nova'] },
+            { id: 'google/gemini-tts', name: 'Gemini TTS', voices: ['kore'] }
+          ]
+        };
+      }
+      throw new Error('unexpected ' + path);
+    }
+  });
+
+  const panel = Object.assign(new PanelKlass(), {
+    alive: true,
+    activeLocalId: 'loc-1',
+    readAloudSettings: controller.getSettings(),
+    readAloudModelExpanded: false,
+    readAloudVoiceExpanded: false,
+    readAloudCatalogLoading: false,
+    readAloudCatalog: null,
+    readAloudCatalogError: '',
+    readAloudCatalogRev: 0,
+    readAloudCatalogAbort: undefined,
+    readAloudCatalogKey: '',
+    visibleEnvironments: () => [env1],
+    entryByLocalId: (id) => (id === 'loc-1' ? env1 : undefined),
+    grantedEntry: () => undefined,
+    clientForEntry: (entry) => (entry && entry.localId === 'loc-1' ? conn1.client : undefined)
+  });
+
+  panel.selectReadAloudProvider('openrouter');
+  assert.equal(controller.getSettings().model, '', 'switching provider clears stale xAI model immediately');
+  assert.equal(controller.getSettings().voice, '', 'switching provider clears stale xAI voice immediately');
+  await settle();
+  await settle();
+
+  assert.equal(panel.readAloudCatalogLoading, false);
+  assert.equal(panel.readAloudCatalogError, '');
+  assert.equal(controller.getSettings().model, 'openai/gpt-audio-mini');
+  assert.ok(controller.getCatalogFor('env-1', 'https://env1.example.com', 'openrouter'));
+
+  panel.selectReadAloudModel('google/gemini-tts');
+  assert.equal(controller.getSettings().model, 'google/gemini-tts');
+  panel.selectReadAloudVoice('kore');
+  assert.equal(controller.getSettings().voice, 'kore');
+  controller.dispose();
+});
+
+test('D2 regression: delayed AVPlayer release never closes or unlinks temp file owned by newer playback', async () => {
+  let resolveFirstRelease;
+  const instances = [];
+  const avAdapter = {
+    async create(callbacks) {
+      const idx = instances.length;
+      const inst = {
+        idx,
+        callbacks,
+        fdSrc: null,
+        setUrl() {},
+        setFdSrc(fd, offset, length) {
+          this.fdSrc = { fd, offset, length };
+          queueMicrotask(() => callbacks.onStateChange('initialized'));
+        },
+        async prepare() {
+          queueMicrotask(() => callbacks.onStateChange('prepared'));
+        },
+        async play() {
+          queueMicrotask(() => callbacks.onStateChange('playing'));
+        },
+        async pause() {},
+        async stop() {},
+        setSpeed() {},
+        release() {
+          if (idx === 0) {
+            return new Promise((resolve) => { resolveFirstRelease = resolve; });
+          }
+          return Promise.resolve();
+        }
+      };
+      instances.push(inst);
+      return inst;
+    }
+  };
+
+  const fs = createFakeFileStore();
+  const downloader = {
+    async downloadStream(req) {
+      req.onChunk(new Uint8Array([1, 2, 3, 4]).buffer);
+      return 200;
+    }
+  };
+  const httpMock = createFakeHttpClient({ token: 'tok-fd-race' });
+  const controller = new RC.ReadAloudController({
+    avPlayer: avAdapter,
+    downloader,
+    fileStore: fs.adapter,
+    cacheDir: '/data/cache',
+    timingsPollDelayMs: 5
+  });
+  controller.setSettings({
+    provider: 'openrouter',
+    environmentId: 'env-1',
+    model: 'or-tts',
+    voice: 'alloy',
+    speed: 1.25,
+    language: 'auto',
+    skipCodeBlocks: true,
+    backgroundPlayback: true
+  });
+
+  await controller.speak('msg-race-1', 'First playback.', { client: httpMock.client, speedAppliedByProvider: false });
+  await sleep(20);
+  const firstFd = instances[0].fdSrc.fd;
+  assert.equal(fs.openFds.has(firstFd), true);
+
+  // Trigger completion of playback 1 (starts async release of player 0), then immediately start playback 2 before release 0 resolves
+  instances[0].callbacks.onStateChange('completed');
+  await settle();
+  await controller.speak('msg-race-2', 'Second playback.', { client: httpMock.client, speedAppliedByProvider: false });
+  await sleep(20);
+  const secondFd = instances[1].fdSrc.fd;
+  assert.equal(fs.openFds.has(secondFd), true);
+
+  // Now delayed release of player 0 completes -> must close ONLY firstFd, NEVER secondFd!
+  resolveFirstRelease();
+  await settle();
+  await settle();
+  assert.equal(fs.openFds.has(firstFd), false, 'old fd must be closed');
+  assert.equal(fs.openFds.has(secondFd), true, 'new playback fd must remain open');
+  assert.equal(fs.files.size, 1, 'new playback temp file must remain intact');
+
+  controller.dispose();
+  await settle();
+  assert.equal(fs.openFds.size, 0);
+  assert.equal(fs.files.size, 0);
+});

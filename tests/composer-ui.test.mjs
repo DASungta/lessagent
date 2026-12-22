@@ -715,6 +715,8 @@ test('VoiceSettingsPanel stays reactive to settings:write updates, foreground re
     pollingInFlight: false,
     downloadAbort: undefined,
     stopOpenRouterSignInPolling: () => {},
+    stopReadAloudCatalogFetch: () => {},
+    syncReadAloudCatalogOnStateChange: () => {},
     connectionFor: () => connA
   });
 

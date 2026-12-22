@@ -36,6 +36,7 @@ import { readAloudController, ReadAloudSpeakOptions } from '../services/ReadAlou
 import {
   ComposerVoiceSlotLayout,
   createInitialVoiceSessionSnapshot,
+  isVoiceMicrophoneActive,
   isVoiceSessionActive,
   parseVoiceOwnerKey,
   resolveComposerVoiceSlotLayout,
@@ -918,11 +919,11 @@ struct Index {
     voiceSession.setOnBeforeStartHook(() => {
       readAloudController.stopForVoiceInput();
     });
-    readAloudController.setOnStartHook(() => {
-      if (isVoiceSessionActive(voiceSession.getSnapshot().state.phase)) {
-        void voiceSession.cancel();
-      }
+    readAloudController.setCanStartHook((): string => {
+      const phase = voiceSession.getSnapshot().state.phase;
+      return isVoiceMicrophoneActive(phase) ? '正在语音输入，请先结束录音后再朗读' : '';
     });
+    readAloudController.setOnStartHook(undefined);
     voiceSession.setEnvironmentLookup({
       getEntry: (localId: string): VoiceSendEntrySnapshot | undefined => {
         const found = this.registry().directory.entries.find((e: EnvironmentEntry) => e.localId === localId);
@@ -3670,6 +3671,7 @@ struct Index {
     voiceSession.setEnvironmentLookup(undefined);
     voiceSession.setOnBeforeStartHook(undefined);
     voiceSession.setFocusedOwner(null);
+    readAloudController.setCanStartHook(undefined);
     readAloudController.setOnStartHook(undefined);
     readAloudController.stop();
     this.registry().onUpdate = () => {};
@@ -7935,10 +7937,30 @@ struct Index {
     this.linkedSignature = ''; this.linkedGeneration++;
     this.refreshLinkedWhenChanged();
   }
+  private resolveReadAloudClient(preferredEnvironmentId: string | null): T3Client | undefined {
+    if (preferredEnvironmentId) {
+      const entries = this.registry().directory.entries;
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (!entry.enabled || entry.deleting || entry.pendingBase) continue;
+        if (entry.environmentId !== preferredEnvironmentId) continue;
+        const conn = this.registry().clients.get(entry.localId);
+        if (conn && conn.ready && conn.activeEnvironmentId() === preferredEnvironmentId) {
+          return conn;
+        }
+      }
+    }
+    return this.ready ? client : undefined;
+  }
+
   private readMessageAloud(messageId: string, markdown: string): void {
     const trimmed = markdown.trim();
     if (!trimmed) {
       this.status = '该消息没有可朗读的文本';
+      return;
+    }
+    if (isVoiceMicrophoneActive(voiceSession.getSnapshot().state.phase)) {
+      this.status = '正在语音输入，请先结束录音后再朗读';
       return;
     }
     const current = readAloudController.getSettings();
@@ -7955,21 +7977,22 @@ struct Index {
       };
       readAloudController.setSettings(nextSettings);
     }
+    const active = readAloudController.getSettings();
     const speakOptions: ReadAloudSpeakOptions = {
-      client: this.ready ? client : undefined
+      client: this.resolveReadAloudClient(active.environmentId)
     };
     void readAloudController.speak(messageId, trimmed, speakOptions);
   }
 
-  private async attachPreviewCapture(capture: PreviewCaptureAttachment): Promise<void> {
+  private async attachPreviewCapture(capture: PreviewCaptureAttachment): Promise<boolean> {
     if (!this.previewCurrent() || !this.previewConnection || !this.previewConnection.ready) {
       this.status = '预览环境已变化，无法附加截图';
-      return;
+      return false;
     }
     const bytes = decodeDataUriBytes(capture.dataUri);
     if (!bytes || bytes.byteLength === 0) {
       this.status = '预览截图数据无效';
-      return;
+      return false;
     }
     const targetOwner = this.previewConnection;
     try {
@@ -7980,12 +8003,14 @@ struct Index {
         'image',
         (): boolean => this.previewCurrent() && targetOwner === this.previewConnection
       );
-      if (!this.previewCurrent() || targetOwner !== this.previewConnection) return;
+      if (!this.previewCurrent() || targetOwner !== this.previewConnection) return false;
       this.refreshAttachments();
       this.scheduleDraftSave();
       this.status = '已将预览截图附加到当前会话草稿';
+      return true;
     } catch (error) {
       this.status = error instanceof Error ? error.message : '预览截图附加失败';
+      return false;
     }
   }
 
@@ -14011,7 +14036,7 @@ struct Index {
                     await client.rpcRequest('preview.close', { threadId: this.previewThreadId, tabId } as PreviewRefPayload, 15000, false);
                   }, prepareConnection: () => this.rebindPreviewConnection(), isCurrent: (): boolean => this.previewCurrent(),
                   onTab: (tabId: string) => { this.previewTabs.set(this.previewKey, tabId); },
-                  onAttachCapture: (capture: PreviewCaptureAttachment) => { void this.attachPreviewCapture(capture); },
+                  onAttachCapture: (capture: PreviewCaptureAttachment): Promise<boolean> => this.attachPreviewCapture(capture),
                   onBack: () => this.page = 'chat' })
               } else if (this.page === 'terminal') {
                 TerminalPanel({ threadId: this.terminalThreadId,

@@ -34,7 +34,7 @@ export struct PreviewPanel {
   prepareConnection: () => void = () => {};
   isCurrent: () => boolean = () => false;
   onTab: (tabId: string) => void = () => {};
-  onAttachCapture: (attachment: PreviewCaptureAttachment) => void = () => {};
+  onAttachCapture: (attachment: PreviewCaptureAttachment) => Promise<boolean> = async (): Promise<boolean> => true;
   onBack: () => void = () => {};
   @State frame: image.PixelMap | undefined = undefined;
   @State status: string = '选择已有页面后连接，或输入地址后前往';
@@ -80,7 +80,11 @@ export struct PreviewPanel {
   private firstFrameTimer: number = 0;
   private firstFrameRetryTimer: number = 0;
   private retiredFrame: image.PixelMap | undefined = undefined;
+  private capturingFrame: image.PixelMap | undefined = undefined;
+  private latestFrameSeq: number = 0;
   private latestFrameBytes: ArrayBuffer | undefined = undefined;
+  private cachedFrameBytesSeq: number = 0;
+  private cachedFrameBytesSize: PreviewViewport = { width: 0, height: 0 };
   private latestFrameSize: PreviewViewport = { width: 0, height: 0 };
   private viewport: PreviewViewport = { width: 0, height: 0 };
   private generation: number = 0;
@@ -157,12 +161,15 @@ export struct PreviewPanel {
     this.expectedViewport = undefined; this.pendingAdjustment = ''; this.viewportLabel = '';
     this.capturing = false;
     if (!keepFrame) {
-      if (this.frame) void this.frame.release().catch(() => {});
+      this.latestFrameSeq++;
+      if (this.frame && this.frame !== this.capturingFrame) void this.frame.release().catch(() => {});
       this.frame = undefined; this.frameSkipped = false;
       this.latestFrameBytes = undefined;
+      this.cachedFrameBytesSeq = 0;
+      this.cachedFrameBytesSize = { width: 0, height: 0 };
       this.latestFrameSize = { width: 0, height: 0 };
     }
-    if (this.retiredFrame) void this.retiredFrame.release().catch(() => {});
+    if (this.retiredFrame && this.retiredFrame !== this.capturingFrame) void this.retiredFrame.release().catch(() => {});
     this.retiredFrame = undefined;
   }
   private async connect(expectedViewport?: PreviewViewport, adjustment: string = '', tolerance: number = 0,
@@ -216,10 +223,13 @@ export struct PreviewPanel {
         if (this.waitingForFrame) this.finishFirstFrameWait();
         if (matchesViewport) this.viewportLabel = this.viewport.width + ' × ' + this.viewport.height;
         else this.viewportLabel = '触控坐标待同步';
-        if (this.retiredFrame) void this.retiredFrame.release().catch(() => {});
+        if (this.retiredFrame && this.retiredFrame !== this.capturingFrame) void this.retiredFrame.release().catch(() => {});
         this.retiredFrame = this.frame; this.frame = frame; this.frameCount++;
-        this.latestFrameSize = size;
+        this.latestFrameSeq++;
+        this.latestFrameSize = { width: size.width, height: size.height };
         this.latestFrameBytes = undefined;
+        this.cachedFrameBytesSeq = 0;
+        this.cachedFrameBytesSize = { width: 0, height: 0 };
         this.viewportPending = !matchesViewport;
         if (!matchesViewport) this.hasTouch = false;
         this.status = '实时画面';
@@ -662,8 +672,19 @@ export struct PreviewPanel {
       }
     }
   }
-  private recordLatestFrameBytes(bytes: ArrayBuffer | undefined): void {
+  private recordLatestFrameBytes(bytes: ArrayBuffer | undefined, frameSeq?: number): void {
+    if (bytes === undefined) {
+      this.latestFrameBytes = undefined;
+      this.cachedFrameBytesSeq = 0;
+      this.cachedFrameBytesSize = { width: 0, height: 0 };
+      return;
+    }
+    if (frameSeq !== undefined && frameSeq !== this.latestFrameSeq) {
+      return;
+    }
     this.latestFrameBytes = bytes;
+    this.cachedFrameBytesSeq = this.latestFrameSeq;
+    this.cachedFrameBytesSize = { width: this.latestFrameSize.width, height: this.latestFrameSize.height };
   }
   private async captureCurrentFrame(
     packPixelMap?: (pixelMap: image.PixelMap) => Promise<ArrayBuffer>
@@ -672,31 +693,51 @@ export struct PreviewPanel {
       this.error = formatPreviewCaptureFailure('recording-conflict', 'screenshot');
       return;
     }
+    const generation = this.generation;
+    const frameSeq = this.latestFrameSeq;
     const frame = this.frame;
-    if (!frame && this.latestFrameBytes === undefined) {
+    const hasMatchingCache = this.latestFrameBytes !== undefined && this.cachedFrameBytesSeq === frameSeq;
+    if (!frame && !hasMatchingCache) {
       this.error = formatPreviewCaptureFailure('capture-unavailable', 'screenshot');
       return;
     }
-    const generation = this.generation;
-    const size: PreviewViewport = this.latestFrameSize.width > 0 && this.latestFrameSize.height > 0
-      ? this.latestFrameSize
-      : (this.viewport.width > 0 && this.viewport.height > 0 ? this.viewport : { width: 1, height: 1 });
+    const size: PreviewViewport = hasMatchingCache &&
+      this.cachedFrameBytesSize.width > 0 && this.cachedFrameBytesSize.height > 0
+      ? { width: this.cachedFrameBytesSize.width, height: this.cachedFrameBytesSize.height }
+      : (this.latestFrameSize.width > 0 && this.latestFrameSize.height > 0
+        ? { width: this.latestFrameSize.width, height: this.latestFrameSize.height }
+        : (this.viewport.width > 0 && this.viewport.height > 0
+          ? { width: this.viewport.width, height: this.viewport.height }
+          : { width: 1, height: 1 }));
     const pageUrl = this.address.trim();
     this.capturing = true;
     this.error = '';
+    let pinnedFrame: image.PixelMap | undefined = undefined;
     try {
-      let jpegBytes: ArrayBuffer | undefined = this.latestFrameBytes;
+      let jpegBytes: ArrayBuffer | undefined = hasMatchingCache ? this.latestFrameBytes : undefined;
       if (jpegBytes === undefined && frame !== undefined && packPixelMap !== undefined) {
+        pinnedFrame = frame;
+        this.capturingFrame = frame;
         jpegBytes = await packPixelMap(frame);
         if (generation !== this.generation || !this.foreground || !this.isCurrent()) return;
-        this.latestFrameBytes = jpegBytes;
+        // Only populate frame cache if this encoded result still belongs to the active frameSeq.
+        if (frameSeq === this.latestFrameSeq) {
+          this.latestFrameBytes = jpegBytes;
+          this.cachedFrameBytesSeq = frameSeq;
+          this.cachedFrameBytesSize = size;
+        }
       }
       if (jpegBytes === undefined) {
         this.error = formatPreviewCaptureFailure('capture-unavailable', 'screenshot');
         return;
       }
       const attachment = buildPreviewCaptureAttachment(jpegBytes, size, pageUrl);
-      this.onAttachCapture(attachment);
+      const attached = await this.onAttachCapture(attachment);
+      if (generation !== this.generation || !this.foreground || !this.isCurrent()) return;
+      if (attached === false) {
+        this.error = formatPreviewCaptureFailure('capture-failed', 'screenshot');
+        return;
+      }
       this.status = '已将当前预览截图附加到草稿';
     } catch (reason) {
       if (generation === this.generation) {
@@ -706,6 +747,14 @@ export struct PreviewPanel {
           : formatPreviewCaptureFailure('capture-failed', 'screenshot');
       }
     } finally {
+      if (pinnedFrame !== undefined) {
+        if (this.capturingFrame === pinnedFrame) {
+          this.capturingFrame = undefined;
+        }
+        if (pinnedFrame !== this.frame && pinnedFrame !== this.retiredFrame) {
+          void pinnedFrame.release().catch(() => {});
+        }
+      }
       if (generation === this.generation) this.capturing = false;
     }
   }

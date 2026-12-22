@@ -223,6 +223,11 @@ export function isVoiceSessionActive(phase: VoiceInputPhase): boolean {
   return phase === 'preparing' || phase === 'recording' || phase === 'transcribing' || phase === 'post_processing';
 }
 
+/** True only while the microphone capture path is actively acquiring or recording audio. */
+export function isVoiceMicrophoneActive(phase: VoiceInputPhase): boolean {
+  return phase === 'preparing' || phase === 'recording';
+}
+
 export function voiceInputBlocksSubmission(state: VoiceInputState): boolean {
   return isVoiceSessionActive(state.phase);
 }

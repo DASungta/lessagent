@@ -468,7 +468,7 @@ test('PreviewPanel.ets captures current frame via onAttachCapture, handles local
   const previewUrl = new URL('../entry/src/main/ets/protocol/Preview.ts', import.meta.url).href;
   const rawPanel = await readFile(new URL('../entry/src/main/ets/components/PreviewPanel.ets', import.meta.url), 'utf8');
   assert.ok(rawPanel.includes('截图附加到草稿'));
-  assert.ok(rawPanel.includes('onAttachCapture: (attachment: PreviewCaptureAttachment) => void'));
+  assert.ok(rawPanel.includes('onAttachCapture: (attachment: PreviewCaptureAttachment) => Promise<boolean>'));
 
   const panelBody = rawPanel.split('  build() {')[0] + '}';
   const panelJs = panelBody
@@ -485,7 +485,7 @@ test('PreviewPanel.ets captures current frame via onAttachCapture, handles local
   const panel = new PreviewPanel();
   const attached = [];
   panel.isCurrent = () => true;
-  panel.onAttachCapture = (att) => attached.push(att);
+  panel.onAttachCapture = async (att) => { attached.push(att); return true; };
   panel.address = 'http://localhost:5173/app';
   panel.viewport = { width: 1280, height: 800 };
 
@@ -497,6 +497,7 @@ test('PreviewPanel.ets captures current frame via onAttachCapture, handles local
   // Valid frame packed into JPEG -> calls onAttachCapture, caches only latest single buffer
   const fakeJpeg = Uint8Array.from([0xff, 0xd8, 0x01, 0x02, 0x03, 0xff, 0xd9]).buffer;
   panel.frame = { release: async () => {} };
+  panel.latestFrameSeq = 1;
   panel.latestFrameSize = { width: 640, height: 480 };
   await panel.captureCurrentFrame(async () => fakeJpeg);
   assert.equal(panel.error, '');
@@ -519,6 +520,117 @@ test('PreviewPanel.ets captures current frame via onAttachCapture, handles local
   panel.aboutToDisappear();
   assert.equal(panel.latestFrameBytes, undefined);
   assert.equal(panel.frame, undefined);
+});
+
+test('H2 regression: async JPEG encode of frame A never pollutes frame B cache and capture awaits async upload confirmation', async () => {
+  const previewUrl = new URL('../entry/src/main/ets/protocol/Preview.ts', import.meta.url).href;
+  const rawPanel = await readFile(new URL('../entry/src/main/ets/components/PreviewPanel.ets', import.meta.url), 'utf8');
+  const panelBody = rawPanel.split('  build() {')[0] + '}';
+  const panelJs = panelBody
+    .replace("import { image } from '@kit.ImageKit';", '')
+    .replace("import { pasteboard } from '@kit.BasicServicesKit';", '')
+    .replace(/^import\s+[^\n]*?from\s+['"](?:\.\/ui\/|\.\.\/common\/Theme)[^'"]*['"];\n/gm, '')
+    .replace("import { PreviewStream } from '../services/PreviewStream';", 'class PreviewStream {}')
+    .replace("'../protocol/Preview'", JSON.stringify(previewUrl))
+    .replace(/@(?:Prop|State)\s+/g, '')
+    .replace(/@(?:StorageLink|Watch)\([^)]*\)\s*/g, '')
+    .replace('@Component\nexport struct PreviewPanel', 'export class PreviewPanel');
+  const { PreviewPanel } = await import(data(compile(panelJs)));
+
+  const panel = new PreviewPanel();
+  panel.isCurrent = () => true;
+  panel.foreground = true;
+  panel.address = 'http://localhost:5173/demo';
+  panel.viewport = { width: 800, height: 600 };
+
+  const jpegA = Uint8Array.from([0xff, 0xd8, 0xaa, 0xaa, 0xff, 0xd9]).buffer;
+  const jpegB = Uint8Array.from([0xff, 0xd8, 0xbb, 0xbb, 0xbb, 0xff, 0xd9]).buffer;
+  let releasedA = 0;
+  const frameA = { id: 'A', release: async () => { releasedA += 1; } };
+  const frameB = { id: 'B', release: async () => {} };
+
+  const attached = [];
+  let resolveUploadA;
+  let resolveUploadB;
+  panel.onAttachCapture = (att) => {
+    attached.push(att);
+    return new Promise((resolve) => {
+      if (attached.length === 1) resolveUploadA = resolve;
+      else resolveUploadB = resolve;
+    });
+  };
+
+  // Frame A arrives -> start capture A, pause during JPEG encoding
+  panel.frame = frameA;
+  panel.latestFrameSeq = 1;
+  panel.latestFrameSize = { width: 400, height: 300 };
+  panel.status = '实时画面';
+
+  let resolvePackA;
+  const captureA = panel.captureCurrentFrame((pm) => {
+    assert.equal(pm, frameA);
+    return new Promise((resolve) => { resolvePackA = resolve; });
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(panel.capturing, true);
+
+  // While frame A is encoding, frame B arrives (same generation, new latestFrameSeq)
+  panel.retiredFrame = panel.frame;
+  panel.frame = frameB;
+  panel.latestFrameSeq = 2;
+  panel.latestFrameSize = { width: 1024, height: 768 };
+  panel.latestFrameBytes = undefined;
+  panel.cachedFrameBytesSeq = 0;
+  panel.cachedFrameBytesSize = { width: 0, height: 0 };
+
+  // Frame A finishes encoding -> must NOT write A's bytes into B's cache, and must stay capturing until upload confirms
+  resolvePackA(jpegA);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(panel.latestFrameBytes, undefined, 'stale encode from frame A must never populate cache for frame B');
+  assert.equal(panel.cachedFrameBytesSeq, 0);
+  assert.equal(attached.length, 1);
+  assert.equal(attached[0].width, 400);
+  assert.equal(attached[0].height, 300);
+  assert.equal(panel.capturing, true, 'capturing must stay true until async upload settles');
+  assert.notEqual(panel.status, '已将当前预览截图附加到草稿', 'must not claim success before upload confirms');
+
+  // Confirm upload A -> now status updates and capturing clears
+  resolveUploadA(true);
+  await captureA;
+  assert.equal(panel.capturing, false);
+  assert.equal(panel.status, '已将当前预览截图附加到草稿');
+  assert.equal(releasedA, 0, 'frame A still referenced as retiredFrame, not prematurely double-released');
+
+  // Now capture frame B -> must encode frame B (NOT reuse frame A's bytes!) and reflect upload failure if rejected/false
+  let packedFramesForB = [];
+  const captureB = panel.captureCurrentFrame(async (pm) => {
+    packedFramesForB.push(pm);
+    return jpegB;
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(packedFramesForB, [frameB], 'frame B capture must pack frame B, not stale frame A cache');
+  assert.equal(attached.length, 2);
+  assert.equal(attached[1].width, 1024);
+  assert.equal(attached[1].height, 768);
+  assert.notEqual(attached[1].dataUri, attached[0].dataUri, 'frame B bytes must differ from frame A bytes');
+  assert.deepEqual(
+    new Uint8Array(Buffer.from(attached[1].dataUri.slice('data:image/jpeg;base64,'.length), 'base64')),
+    new Uint8Array(jpegB)
+  );
+  assert.equal(panel.capturing, true);
+
+  // Simulate upload failure returning false -> surfaces localized error and does NOT report success
+  panel.status = '实时画面';
+  resolveUploadB(false);
+  await captureB;
+  assert.equal(panel.capturing, false);
+  assert.notEqual(panel.status, '已将当前预览截图附加到草稿');
+  assert.ok(panel.error.length > 0, 'failed async upload must surface error');
+
+  // Stale recordLatestFrameBytes with mismatched frameSeq is ignored
+  panel.recordLatestFrameBytes(jpegA, 1);
+  assert.equal(panel.cachedFrameBytesSeq, 2);
+  assert.equal(panel.latestFrameBytes, jpegB);
 });
 
 // ============================================================================

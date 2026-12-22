@@ -154,6 +154,14 @@ export function isSpeechSynthesisProvider(value: string): boolean {
   return value === 'local' || isCloudSpeechSynthesisProvider(value);
 }
 
+export function asSpeechSynthesisProvider(value: string): SpeechSynthesisProvider | undefined {
+  if (value === 'local') return 'local';
+  if (value === 'xai') return 'xai';
+  if (value === 'openrouter') return 'openrouter';
+  if (value === 'elevenlabs') return 'elevenlabs';
+  return undefined;
+}
+
 export function isReadAloudProvider(value: string): boolean {
   return value === 'off' || value === 'system' || isSpeechSynthesisProvider(value);
 }
@@ -410,6 +418,65 @@ export function speechSpeedAppliedByProvider(catalog: SpeechSynthesisCatalog, mo
     }
   }
   return catalog.speedAppliedByProvider;
+}
+
+/** Builds a scoped cache key binding a synthesis catalog to a specific environment, base URL, and provider. */
+export function buildSynthesisCatalogCacheKey(
+  environmentId: string,
+  base: string,
+  provider: SpeechSynthesisProvider
+): string {
+  const normEnv = typeof environmentId === 'string' ? environmentId.trim() : '';
+  const normBase = typeof base === 'string' ? base.trim().replace(/\/+$/, '') : '';
+  return normEnv + '\n' + normBase + '\n' + provider;
+}
+
+/** Resolves a synthesis model ID against the provider's catalog without leaking models across providers. */
+export function resolveSynthesisModel(
+  _provider: SpeechSynthesisProvider,
+  requestedModel: string,
+  catalog: SpeechSynthesisCatalog
+): string {
+  const trimmed = typeof requestedModel === 'string' ? requestedModel.trim() : '';
+  if (trimmed.length > 0) {
+    if (catalog.models.length === 0) {
+      return trimmed;
+    }
+    for (let i = 0; i < catalog.models.length; i++) {
+      if (catalog.models[i].id === trimmed) {
+        return trimmed;
+      }
+    }
+  }
+  if (catalog.defaultModel.length > 0) {
+    return catalog.defaultModel;
+  }
+  if (catalog.models.length > 0) {
+    return catalog.models[0].id;
+  }
+  return '';
+}
+
+/** Resolves a synthesis voice ID against the chosen model in the catalog so incompatible voices are cleared. */
+export function resolveSynthesisVoice(
+  requestedVoice: string,
+  resolvedModel: string,
+  catalog: SpeechSynthesisCatalog
+): string {
+  const trimmed = typeof requestedVoice === 'string' ? requestedVoice.trim() : '';
+  if (trimmed.length === 0) return '';
+  if (catalog.models.length === 0) return trimmed;
+  for (let i = 0; i < catalog.models.length; i++) {
+    const entry = catalog.models[i];
+    if (entry.id === resolvedModel) {
+      if (entry.voices.length === 0) return trimmed;
+      for (let j = 0; j < entry.voices.length; j++) {
+        if (entry.voices[j] === trimmed) return trimmed;
+      }
+      return '';
+    }
+  }
+  return '';
 }
 
 export function parseSpeechSynthesisTimings(value: Object | undefined | null): SpeechSynthesisTimings {

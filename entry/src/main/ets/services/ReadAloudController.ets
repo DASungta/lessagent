@@ -14,6 +14,7 @@ import {
 } from '../protocol/VoiceProtocol';
 import {
   buildSynthesisAudioUrl,
+  buildSynthesisCatalogCacheKey,
   clampReadAloudSpeed,
   CORE_SPEECH_MAX_CHUNK_CHARS,
   defaultReadAloudSettings,
@@ -26,6 +27,7 @@ import {
   isSpeechSynthesisErrorReason,
   needsClientSpeedAdjustment,
   nextReadAloudSpeed,
+  parseSpeechSynthesisCatalog,
   parseSpeechSynthesisTimings,
   READ_ALOUD_TEMP_DIR_NAME,
   ReadAloudProvider,
@@ -33,6 +35,8 @@ import {
   ReadAloudSettings,
   ReadAloudTextSpan,
   resolveEffectivePlaybackRate,
+  resolveSynthesisModel,
+  resolveSynthesisVoice,
   SPEECH_SYNTHESIS_MAX_TEXT,
   SpeechSynthesisCatalog,
   SpeechSynthesisLevel,
@@ -696,9 +700,12 @@ export class ReadAloudController {
 
   private settings: ReadAloudSettings = defaultReadAloudSettings();
   private catalog: SpeechSynthesisCatalog = EMPTY_SPEECH_SYNTHESIS_CATALOG;
+  private hasExplicitCatalog: boolean = false;
+  private catalogCache: Map<string, SpeechSynthesisCatalog> = new Map();
   private state: ReadAloudSnapshot = createIdleReadAloudSnapshot();
   private listeners: Set<(snapshot: ReadAloudSnapshot) => void> = new Set();
   private onStartHook: (() => void) | undefined = undefined;
+  private canStartHook: (() => string) | undefined = undefined;
 
   private generation: number = 0;
   private utteranceSeq: number = 0;
@@ -727,6 +734,8 @@ export class ReadAloudController {
   private tier2SpeedAppliedByProvider: boolean = false;
   private tier2ActiveText: string = '';
   private tier2Client: ReadAloudHttpClient | undefined = undefined;
+  private tier2ClientGen: number = 0;
+  private tier2ClientEnvId: string = '';
   private tier2Provider: SpeechSynthesisProvider = 'local';
   private tier2Settings: ReadAloudSettings = defaultReadAloudSettings();
   private tier2Catalog: SpeechSynthesisCatalog = EMPTY_SPEECH_SYNTHESIS_CATALOG;
@@ -761,6 +770,10 @@ export class ReadAloudController {
     this.onStartHook = fn;
   }
 
+  setCanStartHook(fn: (() => string) | undefined): void {
+    this.canStartHook = fn;
+  }
+
   setSettings(settings: ReadAloudSettings): void {
     this.settings = cloneSettings(settings);
     this.activeSystemSettings.backgroundPlayback = this.settings.backgroundPlayback;
@@ -778,6 +791,60 @@ export class ReadAloudController {
 
   setCatalog(catalog: SpeechSynthesisCatalog): void {
     this.catalog = catalog;
+    this.hasExplicitCatalog = true;
+  }
+
+  setCatalogFor(
+    environmentId: string,
+    base: string,
+    provider: SpeechSynthesisProvider,
+    catalog: SpeechSynthesisCatalog
+  ): void {
+    const key = buildSynthesisCatalogCacheKey(environmentId, base, provider);
+    if (!catalog.error && (catalog.models.length > 0 || catalog.defaultModel.length > 0)) {
+      this.catalogCache.set(key, catalog);
+    } else {
+      this.catalogCache.delete(key);
+    }
+  }
+
+  getCatalogFor(
+    environmentId: string,
+    base: string,
+    provider: SpeechSynthesisProvider
+  ): SpeechSynthesisCatalog | undefined {
+    const key = buildSynthesisCatalogCacheKey(environmentId, base, provider);
+    return this.catalogCache.get(key);
+  }
+
+  clearCatalogCache(): void {
+    this.catalogCache.clear();
+  }
+
+  async fetchCatalog(
+    client: ReadAloudHttpClient,
+    provider: SpeechSynthesisProvider,
+    signal?: VoiceAbortSignal
+  ): Promise<SpeechSynthesisCatalog> {
+    if (!client.ready) {
+      throw new Error('当前环境未连接，无法获取朗读模型目录');
+    }
+    const clientGen = client.generationValue();
+    const clientEnvId = client.activeEnvironmentId();
+    const httpBase = client.activeBase();
+    const raw = await client.voiceHttpJson(
+      '/api/voice/synthesis/' + provider + '/models',
+      'GET',
+      '',
+      SYNTHESIS_START_TIMEOUT_MS,
+      signal
+    );
+    const parsed = parseSpeechSynthesisCatalog(raw);
+    if (client.ready && client.generationValue() === clientGen &&
+      client.activeEnvironmentId() === clientEnvId && client.activeBase() === httpBase) {
+      this.setCatalogFor(clientEnvId, httpBase, provider, parsed);
+    }
+    return parsed;
   }
 
   getSnapshot(): ReadAloudSnapshot {
@@ -802,6 +869,17 @@ export class ReadAloudController {
       try {
         currentListeners[i](snap);
       } catch (_) {}
+    }
+  }
+
+  private checkCanStart(): string {
+    const hook = this.canStartHook;
+    if (!hook) return '';
+    try {
+      const reason = hook();
+      return typeof reason === 'string' ? reason.trim() : '';
+    } catch (_) {
+      return '';
     }
   }
 
@@ -869,11 +947,16 @@ export class ReadAloudController {
   private async releaseAvPlayerAndTempFile(releaseTempFile: boolean): Promise<void> {
     const player = this.avPlayer;
     this.avPlayer = undefined;
+    const tempFile = releaseTempFile ? this.activeTempFile : undefined;
+    if (releaseTempFile) {
+      this.activeTempFile = undefined;
+    }
     if (player) {
       try { await player.release(); } catch (_) {}
     }
-    if (releaseTempFile) {
-      this.cleanupActiveTempFile();
+    if (tempFile) {
+      this.fileStore.closeFd(tempFile.fd);
+      this.fileStore.unlink(tempFile.path);
     }
   }
 
@@ -963,14 +1046,11 @@ export class ReadAloudController {
       return;
     }
 
-    this.invokeOnStartHook();
-    const gen = ++this.generation;
-    this.sentences = [];
-    this.resetRuntimeResources(provider === 'system');
-    this.clearIdleCleanupTimer();
-
     const extracted = extractReadAloudSpeech(markdown, activeSettings.skipCodeBlocks);
     if (extracted.sentences.length === 0 || !extracted.text.trim()) {
+      ++this.generation;
+      this.sentences = [];
+      this.resetRuntimeResources(provider === 'system');
       this.state = {
         phase: 'error',
         tier: 'none',
@@ -990,13 +1070,65 @@ export class ReadAloudController {
       return;
     }
 
+    const blockedReason = this.checkCanStart();
+    if (blockedReason.length > 0) {
+      if (this.state.phase === 'idle' || this.state.phase === 'error') {
+        this.state = {
+          phase: 'error',
+          tier: 'none',
+          messageId,
+          provider,
+          speed: activeSettings.speed,
+          sentenceIndex: 0,
+          sentenceCount: 0,
+          activeText: '',
+          activeWordIndex: -1,
+          elapsedSeconds: 0,
+          durationSeconds: 0,
+          error: blockedReason
+        };
+      } else {
+        this.state.error = blockedReason;
+      }
+      this.emit();
+      return;
+    }
+
+    const client = options ? options.client : undefined;
+    if (provider !== 'system' && (!client || !client.ready)) {
+      ++this.generation;
+      this.sentences = [];
+      this.resetRuntimeResources(false);
+      this.state = {
+        phase: 'error',
+        tier: 'none',
+        messageId,
+        provider,
+        speed: activeSettings.speed,
+        sentenceIndex: 0,
+        sentenceCount: 0,
+        activeText: '',
+        activeWordIndex: -1,
+        elapsedSeconds: 0,
+        durationSeconds: 0,
+        error: '当前环境未连接，无法使用服务端朗读'
+      };
+      this.emit();
+      return;
+    }
+
+    this.invokeOnStartHook();
+    const gen = ++this.generation;
+    this.sentences = [];
+    this.resetRuntimeResources(provider === 'system');
+    this.clearIdleCleanupTimer();
+
     if (provider === 'system') {
       await this.startTier1System(gen, messageId, extracted.sentences, activeSettings);
       return;
     }
 
-    const client = options ? options.client : undefined;
-    const catalog = options && options.catalog ? options.catalog : this.catalog;
+    const explicitCatalog = options ? options.catalog : undefined;
     const speedOverride = options ? options.speedAppliedByProvider : undefined;
     const fromOffset = options ? options.from : undefined;
     await this.startTier2Synthesis(
@@ -1006,7 +1138,7 @@ export class ReadAloudController {
       extracted.text,
       activeSettings,
       client,
-      catalog,
+      explicitCatalog,
       speedOverride,
       fromOffset
     );
@@ -1158,7 +1290,7 @@ export class ReadAloudController {
     spokenText: string,
     activeSettings: ReadAloudSettings,
     client: ReadAloudHttpClient | undefined,
-    catalog: SpeechSynthesisCatalog,
+    explicitCatalog: SpeechSynthesisCatalog | undefined,
     speedOverride: boolean | undefined,
     fromOffset: number | undefined
   ): Promise<void> {
@@ -1188,12 +1320,18 @@ export class ReadAloudController {
       return;
     }
 
+    const clientGen = client.generationValue();
+    const clientEnvId = client.activeEnvironmentId();
+    const httpBase = client.activeBase();
+
     this.tier2Spans = spans;
     this.tier2SpanIndex = 0;
     this.tier2Client = client;
+    this.tier2ClientGen = clientGen;
+    this.tier2ClientEnvId = clientEnvId;
     this.tier2Provider = provider;
     this.tier2Settings = activeSettings;
-    this.tier2Catalog = catalog;
+    this.tier2Catalog = EMPTY_SPEECH_SYNTHESIS_CATALOG;
     this.tier2SpeedOverride = speedOverride;
 
     this.state = {
@@ -1212,6 +1350,39 @@ export class ReadAloudController {
     };
     this.emit();
 
+    let resolvedCatalog: SpeechSynthesisCatalog | undefined = explicitCatalog;
+    if (resolvedCatalog === undefined) {
+      resolvedCatalog = this.getCatalogFor(clientEnvId, httpBase, provider);
+    }
+    if (resolvedCatalog === undefined && this.hasExplicitCatalog) {
+      resolvedCatalog = this.catalog;
+    }
+    const needsCatalogFetch = resolvedCatalog === undefined &&
+      (speedOverride === undefined || activeSettings.model.trim().length === 0);
+    if (needsCatalogFetch) {
+      const catalogAbort = new VoiceAbortController();
+      this.activeAbort = catalogAbort;
+      try {
+        resolvedCatalog = await this.fetchCatalog(client, provider, catalogAbort.signal);
+        if (gen !== this.generation || catalogAbort.signal.aborted) return;
+        if (!client.ready || client.generationValue() !== clientGen || client.activeEnvironmentId() !== clientEnvId) {
+          this.failTier2(gen, '环境连接已变化，请重新开始朗读');
+          return;
+        }
+      } catch (err) {
+        if (gen !== this.generation || catalogAbort.signal.aborted || err instanceof VoiceCancelledError) return;
+        this.failTier2(gen, extractSynthesisErrorMessage(err as Object, provider));
+        return;
+      } finally {
+        if (this.activeAbort === catalogAbort) {
+          this.activeAbort = undefined;
+        }
+      }
+    }
+
+    const finalCatalog = resolvedCatalog !== undefined ? resolvedCatalog : EMPTY_SPEECH_SYNTHESIS_CATALOG;
+    this.tier2Catalog = finalCatalog;
+
     await this.synthesizeAndPlaySpan(gen, 0, fromOffset);
   }
 
@@ -1224,7 +1395,9 @@ export class ReadAloudController {
       return;
     }
     const client = this.tier2Client;
-    if (!client || !client.ready) {
+    if (!client || !client.ready ||
+      client.generationValue() !== this.tier2ClientGen ||
+      client.activeEnvironmentId() !== this.tier2ClientEnvId) {
       this.failTier2(gen, '当前环境连接已断开，朗读已停止');
       return;
     }
@@ -1232,7 +1405,19 @@ export class ReadAloudController {
     const span = this.tier2Spans[spanIndex];
     const provider = this.tier2Provider;
     const activeSettings = this.tier2Settings;
-    const model = activeSettings.model || this.tier2Catalog.defaultModel;
+    if (this.tier2Catalog.error && this.tier2Catalog.error.length > 0 && this.tier2Catalog.models.length === 0) {
+      this.failTier2(gen, this.tier2Catalog.error);
+      return;
+    }
+    const model = resolveSynthesisModel(provider, activeSettings.model, this.tier2Catalog);
+    if (provider === 'openrouter' && !model) {
+      const msg = this.tier2Catalog.error && this.tier2Catalog.error.length > 0
+        ? this.tier2Catalog.error
+        : formatSpeechSynthesisError('openrouter', 'model-unavailable');
+      this.failTier2(gen, msg);
+      return;
+    }
+    const voice = resolveSynthesisVoice(activeSettings.voice, model, this.tier2Catalog);
     const speedApplied = this.tier2SpeedOverride !== undefined
       ? this.tier2SpeedOverride
       : speechSpeedAppliedByProvider(this.tier2Catalog, model);
@@ -1260,14 +1445,14 @@ export class ReadAloudController {
 
     const abort = new VoiceAbortController();
     this.activeAbort = abort;
-    const clientGen = client.generationValue();
-    const clientEnvId = client.activeEnvironmentId();
+    const clientGen = this.tier2ClientGen;
+    const clientEnvId = this.tier2ClientEnvId;
     const httpBase = client.activeBase();
 
     const payload: SynthesisStreamPayload = {
       text: span.text,
       model,
-      voice: activeSettings.voice,
+      voice,
       speed: activeSettings.speed,
       language: activeSettings.language
     };
@@ -1610,7 +1795,9 @@ export class ReadAloudController {
       const player = await this.avPlayerAdapter.create(callbacks);
       if (gen !== this.generation || abort.signal.aborted) {
         await player.release().catch(() => {});
-        this.cleanupActiveTempFile();
+        if (this.activeTempFile === opened) {
+          this.cleanupActiveTempFile();
+        }
         return;
       }
       this.avPlayer = player;
@@ -1708,6 +1895,13 @@ export class ReadAloudController {
 
   async resume(): Promise<void> {
     if (this.state.phase !== 'paused') return;
+    const blockedReason = this.checkCanStart();
+    if (blockedReason.length > 0) {
+      this.state.error = blockedReason;
+      this.emit();
+      return;
+    }
+    this.state.error = '';
     this.invokeOnStartHook();
     if (this.state.tier === 'system') {
       // API 20 safe: NEVER call resume(); re-speak from remembered sentenceIndex.

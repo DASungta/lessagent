@@ -53,11 +53,18 @@ import {
   unloadVoiceModel
 } from '../services/VoiceTransporters';
 import {
+  asSpeechSynthesisProvider,
   formatReadAloudSpeed,
+  isSpeechSynthesisProvider,
   READ_ALOUD_SPEEDS,
   ReadAloudProvider,
   ReadAloudSettings,
-  readAloudProviderLabel
+  readAloudProviderLabel,
+  resolveSynthesisModel,
+  resolveSynthesisVoice,
+  SpeechSynthesisCatalog,
+  SpeechSynthesisCatalogModel,
+  SpeechSynthesisProvider
 } from '../protocol/ReadAloud';
 import { readAloudController } from '../services/ReadAloudController';
 
@@ -122,8 +129,16 @@ export struct VoiceSettingsPanel {
   @State private readAloudSettings: ReadAloudSettings = readAloudController.getSettings();
   @State private readAloudProviderExpanded: boolean = false;
   @State private readAloudSpeedExpanded: boolean = false;
+  @State private readAloudModelExpanded: boolean = false;
+  @State private readAloudVoiceExpanded: boolean = false;
+  @State private readAloudCatalogLoading: boolean = false;
+  @State private readAloudCatalog: SpeechSynthesisCatalog | null = null;
+  @State private readAloudCatalogError: string = '';
 
   private unsubscribePrefs: (() => void) | undefined = undefined;
+  private readAloudCatalogRev: number = 0;
+  private readAloudCatalogAbort: VoiceAbortController | undefined = undefined;
+  private readAloudCatalogKey: string = '';
   private hostTargetRev: number = 0;
   private hostTargetKey: string = '';
   private hostRequestRev: number = 0;
@@ -152,12 +167,14 @@ export struct VoiceSettingsPanel {
       });
     }
     this.refreshSelectedHostData();
+    this.refreshReadAloudCatalog(false);
   }
 
   aboutToDisappear(): void {
     this.alive = false;
     this.invalidateHostTarget();
     this.resetOpenRouterSignIn(true);
+    this.stopReadAloudCatalogFetch();
     if (this.unsubscribePrefs) {
       this.unsubscribePrefs();
       this.unsubscribePrefs = undefined;
@@ -246,12 +263,14 @@ export struct VoiceSettingsPanel {
         this.hostLoading = false;
         this.unloadTimeoutExpanded = false;
       }
+      this.syncReadAloudCatalogOnStateChange();
       return;
     }
     if (this.subPage === '' && this.audioGrant !== null && this.audioGrant.destination.kind === 'environment' &&
       this.hostStatus === null && !this.hostLoading && this.hostError.length === 0) {
       this.refreshSelectedHostData();
     }
+    this.syncReadAloudCatalogOnStateChange();
   }
 
   private onForegroundChanged(): void {
@@ -259,6 +278,7 @@ export struct VoiceSettingsPanel {
     if (!this.appForeground) {
       this.stopPolling();
       this.stopOpenRouterSignInPolling();
+      this.stopReadAloudCatalogFetch();
       return;
     }
     const granted = this.grantedEntry();
@@ -278,6 +298,7 @@ export struct VoiceSettingsPanel {
     } else if (this.audioGrant !== null && this.audioGrant.destination.kind === 'environment') {
       this.refreshSelectedHostData();
     }
+    this.syncReadAloudCatalogOnStateChange();
   }
 
   private visibleEnvironments(): EnvironmentEntry[] {
@@ -1308,6 +1329,10 @@ export struct VoiceSettingsPanel {
       this.resetOpenRouterSignIn(true);
       this.subPage = '';
       this.cloudError = '';
+      if (isSpeechSynthesisProvider(this.readAloudSettings.provider) &&
+        (this.readAloudCatalog === null || this.readAloudCatalogError.length > 0)) {
+        this.refreshReadAloudCatalog(true);
+      }
       return;
     }
     this.onBack();
@@ -1451,16 +1476,72 @@ export struct VoiceSettingsPanel {
             label: readAloudProviderLabel(provider),
             checked: this.readAloudSettings.provider === provider,
             onTap: () => {
-              this.updateReadAloudSettings(
-                provider,
-                this.readAloudSettings.speed,
-                this.readAloudSettings.skipCodeBlocks,
-                this.readAloudSettings.backgroundPlayback
-              );
+              this.selectReadAloudProvider(provider);
               this.readAloudProviderExpanded = false;
             }
           })
         }, (provider: ReadAloudProvider) => provider + ':' + String(this.readAloudSettings.provider === provider))
+      }
+      if (isSpeechSynthesisProvider(this.readAloudSettings.provider)) {
+        FormRow({
+          kind: 'value',
+          label: '朗读模型',
+          subtitle: this.readAloudModelSubtitle(),
+          value: this.readAloudModelLabel(),
+          valueMuted: true,
+          onTap: () => {
+            if (this.readAloudCatalog !== null && this.readAloudCatalog.models.length > 0) {
+              this.readAloudModelExpanded = !this.readAloudModelExpanded;
+            } else {
+              this.refreshReadAloudCatalog(true);
+            }
+          }
+        })
+        if (this.readAloudModelExpanded && this.readAloudCatalog !== null && this.readAloudCatalog.models.length > 0) {
+          ForEach(this.readAloudCatalog.models, (item: SpeechSynthesisCatalogModel) => {
+            FormRow({
+              kind: 'choice',
+              label: item.name,
+              subtitle: item.description || item.id,
+              checked: this.resolvedReadAloudModelId() === item.id,
+              onTap: () => {
+                this.selectReadAloudModel(item.id);
+                this.readAloudModelExpanded = false;
+              }
+            })
+          }, (item: SpeechSynthesisCatalogModel) => item.id + ':' + String(this.resolvedReadAloudModelId() === item.id))
+        }
+        if (this.readAloudCatalog !== null && this.readAloudCatalog.supportsVoiceSelection &&
+          this.activeReadAloudVoices().length > 0) {
+          FormRow({
+            kind: 'value',
+            label: '朗读音色',
+            value: this.readAloudVoiceLabel(),
+            valueMuted: true,
+            onTap: () => { this.readAloudVoiceExpanded = !this.readAloudVoiceExpanded; }
+          })
+          if (this.readAloudVoiceExpanded) {
+            ForEach(this.activeReadAloudVoices(), (voiceId: string) => {
+              FormRow({
+                kind: 'choice',
+                label: this.readAloudVoiceDisplayName(voiceId),
+                checked: this.readAloudSettings.voice === voiceId,
+                onTap: () => {
+                  this.selectReadAloudVoice(voiceId);
+                  this.readAloudVoiceExpanded = false;
+                }
+              })
+            }, (voiceId: string) => voiceId + ':' + String(this.readAloudSettings.voice === voiceId))
+          }
+        }
+        if (this.readAloudCatalogError.length > 0) {
+          Text(this.readAloudCatalogError)
+            .fontSize(FontSize.caption)
+            .lineHeight(LineHeight.caption)
+            .fontColor($r('app.color.danger'))
+            .padding({ left: 14, right: 14, top: Space.xxs, bottom: Space.xs })
+            .width('100%')
+        }
       }
       FormRow({
         kind: 'value',
@@ -1518,13 +1599,268 @@ export struct VoiceSettingsPanel {
     }
   }
 
+  private readAloudTargetEntry(): EnvironmentEntry | undefined {
+    const visible = this.visibleEnvironments();
+    const preferredEnvId = this.readAloudSettings.environmentId;
+    if (preferredEnvId) {
+      for (let i = 0; i < visible.length; i++) {
+        if (visible[i].environmentId === preferredEnvId && this.clientForEntry(visible[i]) !== undefined) {
+          return visible[i];
+        }
+      }
+    }
+    const active = this.entryByLocalId(this.activeLocalId);
+    if (active && this.clientForEntry(active) !== undefined) {
+      return active;
+    }
+    const granted = this.grantedEntry();
+    if (granted && this.clientForEntry(granted) !== undefined) {
+      return granted;
+    }
+    for (let i = 0; i < visible.length; i++) {
+      if (this.clientForEntry(visible[i]) !== undefined) {
+        return visible[i];
+      }
+    }
+    return undefined;
+  }
+
+  private stopReadAloudCatalogFetch(): void {
+    ++this.readAloudCatalogRev;
+    if (this.readAloudCatalogAbort) {
+      this.readAloudCatalogAbort.abort();
+      this.readAloudCatalogAbort = undefined;
+    }
+    this.readAloudCatalogLoading = false;
+  }
+
+  private syncReadAloudCatalogOnStateChange(): void {
+    if (!isSpeechSynthesisProvider(this.readAloudSettings.provider)) return;
+    const entry = this.readAloudTargetEntry();
+    const conn = this.clientForEntry(entry);
+    const nextKey = entry && conn
+      ? entry.environmentId + '\n' + conn.activeBase() + '\n' + this.readAloudSettings.provider
+      : '';
+    if (nextKey !== this.readAloudCatalogKey || (this.readAloudCatalog === null && !this.readAloudCatalogLoading)) {
+      this.refreshReadAloudCatalog(false);
+    }
+  }
+
+  private applyReadAloudCatalog(
+    provider: SpeechSynthesisProvider,
+    envId: string,
+    catalog: SpeechSynthesisCatalog
+  ): void {
+    this.readAloudCatalog = catalog;
+    this.readAloudCatalogError = catalog.error ? catalog.error : '';
+    const current = readAloudController.getSettings();
+    if (current.provider !== provider) return;
+    const nextModel = resolveSynthesisModel(provider, current.model, catalog);
+    const nextVoice = resolveSynthesisVoice(current.voice, nextModel, catalog);
+    if (nextModel !== current.model || nextVoice !== current.voice || current.environmentId !== envId) {
+      const reconciled: ReadAloudSettings = {
+        provider: current.provider,
+        environmentId: envId,
+        model: nextModel,
+        voice: nextVoice,
+        speed: current.speed,
+        language: current.language,
+        skipCodeBlocks: current.skipCodeBlocks,
+        backgroundPlayback: current.backgroundPlayback
+      };
+      readAloudController.setSettings(reconciled);
+      this.readAloudSettings = readAloudController.getSettings();
+    }
+  }
+
+  private refreshReadAloudCatalog(force: boolean): void {
+    const provider = asSpeechSynthesisProvider(this.readAloudSettings.provider);
+    if (provider === undefined) {
+      this.stopReadAloudCatalogFetch();
+      this.readAloudCatalog = null;
+      this.readAloudCatalogError = '';
+      this.readAloudCatalogKey = '';
+      return;
+    }
+    const entry = this.readAloudTargetEntry();
+    const conn = this.clientForEntry(entry);
+    if (!entry || !conn) {
+      this.stopReadAloudCatalogFetch();
+      this.readAloudCatalog = null;
+      this.readAloudCatalogError = '当前无已连接环境，无法加载朗读模型目录';
+      this.readAloudCatalogKey = '';
+      return;
+    }
+    const envId = entry.environmentId;
+    const base = conn.activeBase();
+    const scopeKey = envId + '\n' + base + '\n' + provider;
+    this.readAloudCatalogKey = scopeKey;
+    if (!force) {
+      const cached = readAloudController.getCatalogFor(envId, base, provider);
+      if (cached !== undefined) {
+        this.stopReadAloudCatalogFetch();
+        this.applyReadAloudCatalog(provider, envId, cached);
+        return;
+      }
+    }
+    this.stopReadAloudCatalogFetch();
+    const rev = this.readAloudCatalogRev;
+    const clientGen = conn.generationValue();
+    const abort = new VoiceAbortController();
+    this.readAloudCatalogAbort = abort;
+    this.readAloudCatalogLoading = true;
+    this.readAloudCatalogError = '';
+    void readAloudController.fetchCatalog(conn, provider, abort.signal).then((catalog: SpeechSynthesisCatalog) => {
+      if (!this.alive || rev !== this.readAloudCatalogRev || this.readAloudSettings.provider !== provider) return;
+      if (!conn.ready || conn.generationValue() !== clientGen || conn.activeEnvironmentId() !== envId) return;
+      this.readAloudCatalogLoading = false;
+      if (this.readAloudCatalogAbort === abort) this.readAloudCatalogAbort = undefined;
+      this.applyReadAloudCatalog(provider, envId, catalog);
+    }).catch((err: Object) => {
+      if (!this.alive || rev !== this.readAloudCatalogRev || err instanceof VoiceCancelledError) return;
+      this.readAloudCatalogLoading = false;
+      if (this.readAloudCatalogAbort === abort) this.readAloudCatalogAbort = undefined;
+      this.readAloudCatalog = null;
+      this.readAloudCatalogError = err instanceof Error && err.message ? err.message : '加载朗读模型目录失败';
+    });
+  }
+
+  private selectReadAloudProvider(provider: ReadAloudProvider): void {
+    const current = readAloudController.getSettings();
+    const providerChanged = provider !== current.provider;
+    const targetEntry = isSpeechSynthesisProvider(provider) ? this.readAloudTargetEntry() : undefined;
+    const next: ReadAloudSettings = {
+      provider,
+      environmentId: isSpeechSynthesisProvider(provider)
+        ? (targetEntry ? targetEntry.environmentId : current.environmentId)
+        : null,
+      model: providerChanged ? '' : current.model,
+      voice: providerChanged ? '' : current.voice,
+      speed: current.speed,
+      language: current.language,
+      skipCodeBlocks: current.skipCodeBlocks,
+      backgroundPlayback: current.backgroundPlayback
+    };
+    readAloudController.setSettings(next);
+    this.readAloudSettings = readAloudController.getSettings();
+    if (providerChanged) {
+      this.readAloudModelExpanded = false;
+      this.readAloudVoiceExpanded = false;
+      this.readAloudCatalog = null;
+      this.readAloudCatalogError = '';
+      this.readAloudCatalogKey = '';
+    }
+    this.refreshReadAloudCatalog(false);
+  }
+
+  private selectReadAloudModel(modelId: string): void {
+    const current = readAloudController.getSettings();
+    const nextVoice = this.readAloudCatalog !== null
+      ? resolveSynthesisVoice(current.voice, modelId, this.readAloudCatalog)
+      : '';
+    const next: ReadAloudSettings = {
+      provider: current.provider,
+      environmentId: current.environmentId,
+      model: modelId,
+      voice: nextVoice,
+      speed: current.speed,
+      language: current.language,
+      skipCodeBlocks: current.skipCodeBlocks,
+      backgroundPlayback: current.backgroundPlayback
+    };
+    readAloudController.setSettings(next);
+    this.readAloudSettings = readAloudController.getSettings();
+    this.readAloudVoiceExpanded = false;
+  }
+
+  private selectReadAloudVoice(voiceId: string): void {
+    const current = readAloudController.getSettings();
+    const next: ReadAloudSettings = {
+      provider: current.provider,
+      environmentId: current.environmentId,
+      model: current.model,
+      voice: voiceId,
+      speed: current.speed,
+      language: current.language,
+      skipCodeBlocks: current.skipCodeBlocks,
+      backgroundPlayback: current.backgroundPlayback
+    };
+    readAloudController.setSettings(next);
+    this.readAloudSettings = readAloudController.getSettings();
+  }
+
+  private resolvedReadAloudModelId(): string {
+    const provider = asSpeechSynthesisProvider(this.readAloudSettings.provider);
+    if (provider === undefined) return '';
+    if (this.readAloudCatalog !== null) {
+      return resolveSynthesisModel(
+        provider,
+        this.readAloudSettings.model,
+        this.readAloudCatalog
+      );
+    }
+    return this.readAloudSettings.model;
+  }
+
+  private readAloudModelLabel(): string {
+    if (this.readAloudCatalogLoading) return '加载中…';
+    const modelId = this.resolvedReadAloudModelId();
+    if (this.readAloudCatalog !== null) {
+      for (let i = 0; i < this.readAloudCatalog.models.length; i++) {
+        if (this.readAloudCatalog.models[i].id === modelId) {
+          return this.readAloudCatalog.models[i].name;
+        }
+      }
+      if (this.readAloudCatalog.models.length === 0) return '暂无可用模型';
+    }
+    return modelId || '点击加载';
+  }
+
+  private readAloudModelSubtitle(): string {
+    const entry = this.readAloudTargetEntry();
+    if (!entry) return '需要已连接的环境提供朗读合成目录';
+    return '来自环境「' + entry.label + '」的合成模型目录';
+  }
+
+  private activeReadAloudModelEntry(): SpeechSynthesisCatalogModel | undefined {
+    if (this.readAloudCatalog === null) return undefined;
+    const modelId = this.resolvedReadAloudModelId();
+    for (let i = 0; i < this.readAloudCatalog.models.length; i++) {
+      if (this.readAloudCatalog.models[i].id === modelId) {
+        return this.readAloudCatalog.models[i];
+      }
+    }
+    return undefined;
+  }
+
+  private activeReadAloudVoices(): string[] {
+    const entry = this.activeReadAloudModelEntry();
+    return entry ? entry.voices : [];
+  }
+
+  private readAloudVoiceDisplayName(voiceId: string): string {
+    const entry = this.activeReadAloudModelEntry();
+    if (entry && entry.voiceNames && typeof entry.voiceNames[voiceId] === 'string' && entry.voiceNames[voiceId].length > 0) {
+      return entry.voiceNames[voiceId];
+    }
+    return voiceId;
+  }
+
+  private readAloudVoiceLabel(): string {
+    if (this.readAloudSettings.voice.length > 0) {
+      return this.readAloudVoiceDisplayName(this.readAloudSettings.voice);
+    }
+    const voices = this.activeReadAloudVoices();
+    return voices.length > 0 ? this.readAloudVoiceDisplayName(voices[0]) : '默认';
+  }
+
   private updateReadAloudSettings(
     provider: ReadAloudProvider,
     speed: number,
     skipCodeBlocks: boolean,
     backgroundPlayback: boolean
   ): void {
-    const current = this.readAloudSettings;
+    const current = readAloudController.getSettings();
     const next: ReadAloudSettings = {
       provider,
       environmentId: current.environmentId,
