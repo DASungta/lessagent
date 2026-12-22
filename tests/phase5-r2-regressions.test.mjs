@@ -1499,6 +1499,298 @@ test('B-01 #5: Workspace.searchDetailed preserves jump targets and Index.locateH
     } finally {
       scrollClient.disconnect('test-done', false, true);
     }
+
+    // R5-1: Same-cursor replacement snapshot during in-flight history HTTP MUST discard stale page (historyEpoch bump),
+    // while normal incremental event (unchanged historyEpoch) MUST still allow valid history page commit.
+    const epochClient = new T3Client();
+    epochClient.ready = true;
+    epochClient.saved = { base: 'https://host.test', token: 'tok', environmentId: 'env-1' };
+    epochClient.saveRecovery = async () => {};
+    epochClient.activeBase = () => 'https://host.test';
+    let epochStreamChunk;
+    epochClient.rpc = {
+      request(method, _payload, onChunk) {
+        if (method === 'orchestration.subscribeThread') {
+          epochStreamChunk = onChunk;
+          return new Promise(() => {});
+        }
+        return Promise.resolve({});
+      },
+      cancelStream() {},
+      fail() {}
+    };
+    const makeWindowItems = (start, end) =>
+      Array.from({ length: end - start }, (_, idx) => {
+        const n = start + idx;
+        const pad = String(n).padStart(3, '0');
+        return {
+          id: 'item-' + pad,
+          messageId: 'id-' + pad,
+          type: n % 2 === 0 ? 'user_message' : 'assistant_message',
+          text: 'msg ' + pad,
+          createdAt: '2026-01-01T00:' + String(Math.floor(n / 60)).padStart(2, '0') + ':' + String(n % 60).padStart(2, '0') + '.000Z'
+        };
+      });
+    try {
+      await epochClient.watch('thr-epoch');
+      assert.ok(typeof epochStreamChunk === 'function');
+      // Initial snapshot: 10 messages (id-090..id-099), cursor='cursor-90', epoch=1
+      epochStreamChunk({
+        kind: 'snapshot',
+        snapshotSequence: 10,
+        historyCursor: 'cursor-90',
+        hasMoreHistory: true,
+        projection: {
+          thread: { id: 'thr-epoch', projectId: 'proj-1', title: 'Epoch v1' },
+          runs: [],
+          messages: [],
+          turnItems: makeWindowItems(90, 100)
+        }
+      });
+      assert.equal(epochClient.thread.historyEpoch, 1);
+      assert.equal(epochClient.thread.historyCursor, 'cursor-90');
+      assert.equal(epochClient.thread.messages.length, 10);
+
+      let resolveEpochHttp;
+      epochClient.httpJson = () => new Promise((resolve) => { resolveEpochHttp = resolve; });
+      let epochUpdates = 0;
+      epochClient.onUpdate = () => { epochUpdates += 1; };
+
+      // Start history load from epoch=1, cursor='cursor-90'
+      const staleFetch = epochClient.loadOlderHistory('id-021');
+      assert.ok(typeof resolveEpochHttp === 'function');
+
+      // Replacement snapshot arrives on the SAME ThreadState with the EXACT SAME cursor='cursor-90' -> historyEpoch becomes 2
+      epochStreamChunk({
+        kind: 'snapshot',
+        snapshotSequence: 20,
+        historyCursor: 'cursor-90',
+        hasMoreHistory: true,
+        projection: {
+          thread: { id: 'thr-epoch', projectId: 'proj-1', title: 'Epoch v2' },
+          runs: [],
+          messages: [],
+          turnItems: makeWindowItems(90, 100)
+        }
+      });
+      assert.equal(epochClient.thread.historyEpoch, 2);
+      assert.equal(epochClient.thread.historyCursor, 'cursor-90');
+      const updatesAfterReplacement = epochUpdates;
+
+      // Stale HTTP response from epoch=1 arrives with 69 items -> MUST be discarded!
+      resolveEpochHttp({
+        items: makeWindowItems(21, 90).map((item) => ({ item })),
+        nextCursor: 'cursor-21',
+        hasMoreHistory: true
+      });
+      assert.equal(await staleFetch, false);
+      assert.equal(epochUpdates, updatesAfterReplacement);
+      assert.equal(epochClient.thread.messages.length, 10);
+      assert.equal(epochClient.thread.historyCursor, 'cursor-90');
+      assert.equal(epochClient.thread.hasMoreHistory, true);
+
+      // Control: normal incremental event during in-flight history HTTP (epoch stays 2) MUST still commit!
+      let resolveControlHttp;
+      epochClient.httpJson = () => new Promise((resolve) => { resolveControlHttp = resolve; });
+      const validFetch = epochClient.loadOlderHistory('id-070');
+      assert.ok(typeof resolveControlHttp === 'function');
+      epochStreamChunk({
+        kind: 'event',
+        sequence: 21,
+        event: {
+          threadId: 'thr-epoch',
+          type: 'turn-item.updated',
+          payload: {
+            id: 'item-100',
+            messageId: 'id-100',
+            type: 'assistant_message',
+            text: 'live incremental event',
+            createdAt: '2026-01-01T00:02:00.000Z'
+          }
+        }
+      });
+      assert.equal(epochClient.thread.historyEpoch, 2);
+      assert.equal(epochClient.thread.messages.length, 11);
+      resolveControlHttp({
+        items: makeWindowItems(70, 90).map((item) => ({ item })),
+        nextCursor: 'cursor-70',
+        hasMoreHistory: true
+      });
+      assert.equal(await validFetch, true);
+      assert.equal(epochClient.thread.messages.length, 31);
+      assert.equal(epochClient.thread.historyCursor, 'cursor-70');
+      assert.equal(epochClient.thread.messages[0].id, 'id-070');
+      assert.equal(epochClient.thread.messages[30].id, 'id-100');
+    } finally {
+      epochClient.disconnect('test-done', false, true);
+    }
+
+    // R5-2: Concurrent manual loadOlderHistory committing first MUST NOT fail active search (both manual-first & search-first orderings).
+    // Uses 100-message history (initial 10 id-090..id-099, manual page returns 40 -> cursor 50, search target id-021 -> 79 total, cursor 21).
+    for (const ordering of ['manual-first', 'search-first']) {
+      const concClient = new T3Client();
+      concClient.ready = true;
+      concClient.activeBase = () => 'https://host.test';
+      concClient.thread = new Wire.ThreadState('thr-conc-' + ordering);
+      concClient.thread.apply({
+        kind: 'snapshot',
+        snapshotSequence: 10,
+        historyCursor: 'cursor-90',
+        hasMoreHistory: true,
+        projection: {
+          thread: { id: 'thr-conc-' + ordering, projectId: 'proj-1', title: 'Concurrent ' + ordering },
+          runs: [],
+          messages: [],
+          turnItems: makeWindowItems(90, 100)
+        }
+      });
+      concClient.rpc = {
+        request(method) {
+          if (method === 'orchestration.searchThread') {
+            return Promise.resolve({
+              snapshotSequence: 10,
+              totalMatches: 1,
+              activeIndex: 0,
+              match: { entryId: 'id-021', runId: null, occurrence: 0 }
+            });
+          }
+          return Promise.resolve({});
+        },
+        cancelStream() {},
+        fail() {}
+      };
+
+      const historyRequests = [];
+      concClient.httpJson = (_base, reqPath) => {
+        const url = new URL('https://host.test' + reqPath);
+        const cursor = url.searchParams.get('cursor') || '';
+        const through = url.searchParams.get('throughEntryId') || '';
+        const cursorNum = Number(cursor.replace('cursor-', ''));
+        const startIdx = through ? Number(through.replace('id-', '')) : Math.max(0, cursorNum - 40);
+        const response = {
+          items: makeWindowItems(startIdx, cursorNum).map((item) => ({ item })),
+          nextCursor: startIdx > 0 ? 'cursor-' + String(startIdx) : '',
+          hasMoreHistory: startIdx > 0
+        };
+        if (cursor === 'cursor-90') {
+          let resolveReq;
+          const promise = new Promise((resolve) => { resolveReq = resolve; });
+          historyRequests.push({ cursor, through, resolve: () => resolveReq(response) });
+          return promise;
+        }
+        historyRequests.push({ cursor, through, resolvedImmediately: true });
+        return Promise.resolve(response);
+      };
+
+      const ConcHarness = await loadIndexMethodHarness(
+        [
+          '  private resetChatSearch(',
+          '  private updateChatSearch(',
+          '  private recomputeChatSearchMatches(',
+          '  private applyChatSearchMatch(',
+          '  private scrollToResolvedSearchEntry(',
+          '  private async pageOlderHistoryForSearchEntry(',
+          '  private applyPendingSearchJumpIfReady(',
+          '  private async locateHistoricalSearchMatch('
+        ],
+        {
+          client: concClient,
+          optionalRecord: Wire.optionalRecord,
+          findChatSearchMatches: Keyboard.findChatSearchMatches,
+          chatMessageListIndex: Keyboard.chatMessageListIndex,
+          ScrollAlign: { START: 0, CENTER: 1, END: 2, AUTO: 3 }
+        }
+      );
+      const cIdx = new ConcHarness();
+      cIdx.alive = true;
+      cIdx.draftMode = false;
+      cIdx.selectedLocalId = 'loc-1';
+      cIdx.threadId = 'thr-conc-' + ordering;
+      cIdx.messages = concClient.thread.messages.slice();
+      cIdx.hasMoreHistory = true;
+      cIdx.chatSearchOpen = true;
+      cIdx.chatSearchQuery = '';
+      cIdx.chatSearchMatches = [];
+      cIdx.chatSearchMatchCount = 0;
+      cIdx.chatSearchIndex = -1;
+      cIdx.chatSearchActiveMessageId = '';
+      cIdx.chatSearchMatchMap = {};
+      cIdx.pendingScrollBottomKey = '';
+      cIdx.searchJumpSeq = 0;
+      cIdx.pendingSearchJumpEntry = undefined;
+      cIdx.status = '';
+      cIdx.optionalRegistry = () => ({ clients: new Map([['loc-1', concClient]]) });
+      const concScrolls = [];
+      cIdx.scroller = { scrollToIndex: (index, smooth, align) => concScrolls.push({ index, smooth, align }) };
+      concClient.onUpdate = () => {
+        cIdx.messages = concClient.thread.messages.slice();
+        cIdx.hasMoreHistory = concClient.thread.hasMoreHistory;
+      };
+
+      try {
+        let manualPromise;
+        let searchPromise;
+        if (ordering === 'manual-first') {
+          manualPromise = concClient.loadOlderHistory();
+          searchPromise = cIdx.locateHistoricalSearchMatch('loc-1', 'thr-conc-' + ordering, 'msg 021', undefined);
+        } else {
+          searchPromise = cIdx.locateHistoricalSearchMatch('loc-1', 'thr-conc-' + ordering, 'msg 021', undefined);
+          await new Promise((r) => setTimeout(r, 10));
+          manualPromise = concClient.loadOlderHistory();
+        }
+        await new Promise((r) => setTimeout(r, 10));
+        const manualReq = historyRequests.find((r) => r.cursor === 'cursor-90' && r.through === '');
+        const searchReq1 = historyRequests.find((r) => r.cursor === 'cursor-90' && r.through === 'id-021');
+        assert.ok(manualReq && searchReq1, ordering + ': both manual and initial search requests must be in flight');
+
+        // Manual finishes FIRST -> commits 40 items (total 50, cursor-50)
+        manualReq.resolve();
+        assert.equal(await manualPromise, true);
+        assert.equal(concClient.thread.messages.length, 50);
+        assert.equal(concClient.thread.historyCursor, 'cursor-50');
+
+        // Stale searchReq1 finishes SECOND -> rejected (returns false), loop retries from cursor-50 and loads remaining 29 items!
+        searchReq1.resolve();
+        const located = await searchPromise;
+        assert.equal(located, true, ordering + ': search must recover from concurrent manual commit and locate id-021');
+        assert.equal(concClient.thread.messages.length, 79);
+        assert.equal(concClient.thread.historyCursor, 'cursor-21');
+        assert.equal(cIdx.chatSearchActiveMessageId, 'id-021');
+        assert.equal(cIdx.status, '');
+        assert.equal(concScrolls.length, 1);
+        assert.ok(historyRequests.some((r) => r.cursor === 'cursor-50' && r.through === 'id-021'));
+      } finally {
+        concClient.disconnect('test-done', false, true);
+      }
+    }
+
+    // R5-3: Zero-progress safety guard still exits immediately when loadOlderHistory returns false without cursor/epoch progress
+    const stallClient = new T3Client();
+    stallClient.ready = true;
+    stallClient.thread = new Wire.ThreadState('thr-stall');
+    stallClient.thread.messages = [recentMessage];
+    stallClient.thread.historyCursor = '';
+    stallClient.thread.hasMoreHistory = true;
+    let stallAttempts = 0;
+    const origLoadOlder = stallClient.loadOlderHistory.bind(stallClient);
+    stallClient.loadOlderHistory = async (through, shouldCommit) => {
+      stallAttempts += 1;
+      return origLoadOlder(through, shouldCommit);
+    };
+    const StallHarness = await loadIndexMethodHarness(
+      ['  private async pageOlderHistoryForSearchEntry('],
+      { client: stallClient }
+    );
+    const stIdx = new StallHarness();
+    stIdx.messages = [recentMessage];
+    stIdx.hasMoreHistory = true;
+    try {
+      const found = await stIdx.pageOlderHistoryForSearchEntry(stallClient, 'thr-stall', 'id-missing', () => true);
+      assert.equal(found, false);
+      assert.equal(stallAttempts, 1, 'Zero-progress loadOlderHistory returning false must exit after 1 attempt');
+    } finally {
+      stallClient.disconnect('test-done', false, true);
+    }
   } finally {
     liveClient.disconnect('test-done', false, true);
   }

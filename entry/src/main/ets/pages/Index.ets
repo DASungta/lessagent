@@ -2279,8 +2279,10 @@ struct Index {
     let pages = 0;
     while (pages < 50 && stillCurrent() && owner.thread && owner.thread.threadId === threadId &&
       owner.thread.hasMoreHistory && !hasResolved()) {
-      const prevCount = this.messages.length;
-      const prevCursor = owner.thread.historyCursor;
+      const prevCount: number = this.messages.length;
+      const prevCursor: string = owner.thread.historyCursor;
+      const prevEpoch: number = owner.thread.historyEpoch;
+      const prevCommitSeq: number = owner.historyCommitSeq;
       pages += 1;
       try {
         const loaded = await owner.loadOlderHistory(resolvedEntryId, stillCurrent);
@@ -2289,9 +2291,21 @@ struct Index {
           this.messages = owner.thread.messages.slice();
           this.hasMoreHistory = owner.thread.hasMoreHistory;
         }
-        if (!loaded) break;
-        const noProgress = this.messages.length === prevCount &&
-          (!owner.thread || owner.thread.historyCursor === prevCursor);
+        if (hasResolved()) return true;
+        if (!loaded) {
+          const historyChanged: boolean = owner.thread !== undefined && (
+            owner.thread.historyCursor !== prevCursor ||
+            owner.thread.historyEpoch !== prevEpoch ||
+            owner.historyCommitSeq !== prevCommitSeq
+          );
+          if (!historyChanged) break;
+          continue;
+        }
+        const noProgress: boolean = this.messages.length === prevCount &&
+          (!owner.thread || (
+            owner.thread.historyCursor === prevCursor &&
+            owner.thread.historyEpoch === prevEpoch
+          ));
         if (noProgress) break;
       } catch (_) {
         break;
@@ -2428,7 +2442,7 @@ struct Index {
         this.pendingSearchJumpEntry.searchCompleted = true;
       }
 
-      if (this.messages.length === 0 && owner.thread && owner.thread.threadId === threadId && owner.thread.messages.length > 0) {
+      if (owner.thread && owner.thread.threadId === threadId && owner.thread.messages.length > 0) {
         this.messages = owner.thread.messages.slice();
         this.hasMoreHistory = owner.thread.hasMoreHistory;
       }

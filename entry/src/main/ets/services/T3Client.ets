@@ -625,7 +625,7 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
   private worktreeSetupAttemptId: string = '';
   private worktreeSetupReleased: boolean = false;
   private worktreeSetupRetiredAttempts: Set<string> = new Set();
-  private historyCommitSeq: number = 0;
+  historyCommitSeq: number = 0;
   private shellRetryTimer: number = 0;
   private shellRetryDelay: number = 250;
   private threadRetryTimer: number = 0;
@@ -6031,6 +6031,7 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
     const requestedCursor = state.historyCursor;
     const startGen = this.generation;
     const startCommitSeq = this.historyCommitSeq;
+    const startHistoryEpoch = state.historyEpoch;
     const targetEntryId = throughEntryId.trim();
     let path = '/api/orchestration/threads/' + encodeURIComponent(requestedThreadId) +
       '/history?cursor=' + encodeURIComponent(requestedCursor);
@@ -6046,6 +6047,7 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
       this.historyCommitSeq !== startCommitSeq ||
       this.thread !== state ||
       state.threadId !== requestedThreadId ||
+      state.historyEpoch !== startHistoryEpoch ||
       !state.hasMoreHistory ||
       state.historyCursor !== requestedCursor ||
       (shouldCommit !== undefined && !shouldCommit())
