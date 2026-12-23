@@ -245,6 +245,8 @@ export class CloudManager {
       entry.cloudAccountId === session.accountId && entry.enabled && !entry.deleting);
     await Promise.all(entries.map(async (entry: EnvironmentEntry) => {
       if (generation !== this.generation) return;
+      const existing = environments?.clients.get(entry.localId);
+      if (existing && (existing.ready || existing.connectionPending)) return;
       try { await environments?.reconnect(entry.localId); }
       catch (error) { if (generation === this.generation) { this.error = errorText(error as Object); this.notify(); } }
     }));

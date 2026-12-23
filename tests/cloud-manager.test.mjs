@@ -35,10 +35,11 @@ async function loadManager(options = {}) {
   }];
   let refreshError = options.refreshError;
   const entries = options.entries ? structuredClone(options.entries) : [];
+  const reconnectCalls = [];
 
   const registry = {
     directory: { entries },
-    clients: new Map(),
+    clients: options.clients || new Map(),
     invalidateCloudPairing() {},
     async initialize() {},
     async setCloudAccount(accountId, factory) {
@@ -59,7 +60,7 @@ async function loadManager(options = {}) {
       return localId;
     },
     async syncCloudEndpoint() {},
-    async reconnect() {}
+    async reconnect(localId) { reconnectCalls.push(localId); }
   };
 
   class FakeAuth {
@@ -201,6 +202,7 @@ async function loadManager(options = {}) {
     getSignOutCalls: () => signOutCalls,
     getListCalls: () => listCalls,
     getStatusCalls: () => statusCalls,
+    getReconnectCalls: () => reconnectCalls,
     setRefreshError: (err) => { refreshError = err; }
   };
 }
@@ -312,4 +314,24 @@ test('CloudManager onForeground retries immediately when initial refresh failed 
   await ctx.manager.onForeground();
   assert.equal(ctx.getListCalls(), 2);
   assert.equal(ctx.manager.environments.length, 1);
+});
+
+test('CloudManager activate skips reconnecting cloud environments that are already ready or connecting', async () => {
+  const clients = new Map([
+    ['cloud-busy', { ready: false, connectionPending: true }],
+    ['cloud-ready', { ready: true, connectionPending: false }],
+    ['cloud-idle', { ready: false, connectionPending: false }]
+  ]);
+  const ctx = await loadManager({
+    directComplete: true,
+    clients,
+    entries: [
+      { localId: 'cloud-busy', environmentId: 'env-busy', label: 'Busy', base: 'https://busy.t3.codes', enabled: true, kind: 'cloud', cloudAccountId: 'user-alice' },
+      { localId: 'cloud-ready', environmentId: 'env-ready', label: 'Ready', base: 'https://ready.t3.codes', enabled: true, kind: 'cloud', cloudAccountId: 'user-alice' },
+      { localId: 'cloud-idle', environmentId: 'env-idle', label: 'Idle', base: 'https://idle.t3.codes', enabled: true, kind: 'cloud', cloudAccountId: 'user-alice' }
+    ]
+  });
+  await ctx.manager.initialize();
+  await ctx.manager.startEmailSignIn('alice@example.test');
+  assert.deepEqual(ctx.getReconnectCalls(), ['cloud-idle']);
 });

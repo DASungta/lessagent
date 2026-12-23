@@ -606,8 +606,22 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
     new Map<string, Promise<Record<string, Object> | undefined>>();
   private threadChunk: ((value: Object) => void) | undefined = undefined;
   private lastWatchedThreadId: string = '';
+  private pendingSelectedThreadId: string = '';
   private resumingWatchThreadId: string = '';
-  get pendingWatchThreadId(): string { return this.thread?.threadId || this.resumingWatchThreadId; }
+  private watchingThreadId: string = '';
+  private watchSeq: number = 0;
+  get pendingWatchThreadId(): string { return this.watchingThreadId || this.thread?.threadId || this.resumingWatchThreadId; }
+  selectPendingThread(threadId: string): void {
+    const normalizedId = threadId.trim();
+    if (!normalizedId) return;
+    if (this.recovery?.pendingId && this.recovery.threadId !== normalizedId) return;
+    this.draftScope = '';
+    this.pendingSelectedThreadId = normalizedId;
+    this.lastWatchedThreadId = normalizedId;
+    if (this.preservedThread && this.preservedThread.threadId !== normalizedId) {
+      this.preservedThread = undefined;
+    }
+  }
   private shellChunk: ((value: Object) => void) | undefined = undefined;
   private configChunk: ((value: Object) => void) | undefined = undefined;
   private worktreeChunk: ((value: Object) => void) | undefined = undefined;
@@ -1456,7 +1470,8 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
         if (!this.shell.liveSynced && !this.shellChunk) {
           try { this.subscribeShell(); } catch (_) { this.scheduleShellResubscribe(this.generation); }
         }
-        if (this.thread && !this.threadChunk && !this.mutating && !this.launching) {
+        if (this.thread && !this.threadChunk && !this.watchingThreadId && !this.resumingWatchThreadId &&
+          !this.mutating && !this.launching) {
           void this.watch(this.thread.threadId).catch(() => {});
         }
         this.emitUpdate();
@@ -1506,7 +1521,8 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
         if (!this.shell.liveSynced) {
           try { this.subscribeShell(); } catch (_) { this.scheduleShellResubscribe(this.generation); }
         }
-        if (this.thread && !this.threadChunk && !this.mutating && !this.launching) {
+        if (this.thread && !this.threadChunk && !this.watchingThreadId && !this.resumingWatchThreadId &&
+          !this.mutating && !this.launching) {
           void this.watch(this.thread.threadId).catch(() => {});
         }
         if (this.cloud) this.scheduleCloudRenewal(this.generation);
@@ -1851,7 +1867,8 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
       const deferred = this.deferredResumeThreadId;
       this.deferredResumeThreadId = '';
       this.onUpdate();
-      if (deferred && !launchOwned && this.ready && !this.threadChunk && !this.launching) {
+      if (deferred && !launchOwned && this.ready && !this.threadChunk && !this.watchingThreadId &&
+        !this.resumingWatchThreadId && !this.launching) {
         void this.watch(deferred).catch(() => {});
       }
     }
@@ -3707,7 +3724,12 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
     this.subscribeShell();
     this.status = '已连接';
     void this.refreshSessionAccess();
-    const resumeThreadId = this.recovery?.threadId || (!this.draftScope ? this.lastWatchedThreadId : '');
+    const hasPendingRecovery = !!this.recovery?.pendingId && !!this.recovery.threadId;
+    const resumeThreadId = hasPendingRecovery
+      ? (this.recovery as RecoveryState).threadId
+      : (this.pendingSelectedThreadId
+        ? this.pendingSelectedThreadId
+        : (!this.draftScope ? (this.recovery?.threadId || this.lastWatchedThreadId) : ''));
     if (this.awaitingResend) {
       this.deferredResumeThreadId = resumeThreadId;
       this.onUpdate();
@@ -3717,13 +3739,23 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
       return;
     }
     this.resumingWatchThreadId = resumeThreadId;
+    const watchSeqBeforeUpdate = this.watchSeq;
     this.onUpdate();
     if (this.cloud) this.scheduleCloudRenewal(generation);
     else if (saved?.kind === 'dpop') this.scheduleDirectDpopRenewal(generation);
     this.notifySessionWaiters();
     if (resumeThreadId) {
-      try { await this.watch(resumeThreadId); }
-      finally { if (this.resumingWatchThreadId === resumeThreadId) this.resumingWatchThreadId = ''; }
+      if (generation !== this.generation || !this.ready || this.watchSeq !== watchSeqBeforeUpdate) {
+        if (this.resumingWatchThreadId === resumeThreadId) this.resumingWatchThreadId = '';
+        return;
+      }
+      const targetThreadId = !hasPendingRecovery && this.pendingSelectedThreadId
+        ? this.pendingSelectedThreadId
+        : resumeThreadId;
+      if (this.pendingSelectedThreadId === targetThreadId) this.pendingSelectedThreadId = '';
+      this.resumingWatchThreadId = targetThreadId;
+      try { await this.watch(targetThreadId); }
+      finally { if (this.resumingWatchThreadId === targetThreadId) this.resumingWatchThreadId = ''; }
     }
   }
 
@@ -3864,8 +3896,12 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
       this.preservedThread = this.thread;
     } else if (clearShell) {
       this.preservedThread = undefined;
+      this.pendingSelectedThreadId = '';
       this.forceThreadSnapshotId = '';
     }
+    this.watchSeq++;
+    this.watchingThreadId = '';
+    this.resumingWatchThreadId = '';
     this.threadSyncError = '';
     this.connectedAt = 0;
     this.resumeWanted = recover;
@@ -3994,6 +4030,9 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
       }
     }
     this.launching = true;
+    this.watchSeq++;
+    this.watchingThreadId = '';
+    this.pendingSelectedThreadId = '';
     try {
       await this.selectRecovery(threadId);
       // Retain the allocated identity if the launch acknowledgement is lost.
@@ -4151,6 +4190,9 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
     const rpc = this.requireRpc();
     if (this.launching) throw new Error('新任务正在提交，请稍候');
     if (this.mutating || this.recovery?.pendingId) throw new Error('请求正在提交，请稍候');
+    this.watchSeq++;
+    this.watchingThreadId = '';
+    this.pendingSelectedThreadId = '';
     const previousChunk = this.threadChunk;
     this.threadChunk = undefined;
     if (previousChunk) rpc.cancelStream(previousChunk);
@@ -4184,9 +4226,15 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
     const rpc = this.requireRpc();
     if (this.mutating || this.launching) throw new Error('请求正在提交，请稍候');
     const normalizedId = threadId.trim();
+    if (this.recovery?.pendingId && this.recovery.threadId !== normalizedId) {
+      throw new Error('请先核对原会话的未知提交');
+    }
     const generation = this.generation;
+    const seq = ++this.watchSeq;
     clearTimeout(this.threadRetryTimer); this.threadRetryTimer = 0;
     this.lastWatchedThreadId = normalizedId;
+    if (this.pendingSelectedThreadId === normalizedId) this.pendingSelectedThreadId = '';
+    this.watchingThreadId = normalizedId;
     const previousChunk = this.threadChunk;
     this.threadChunk = undefined;
     if (previousChunk) rpc.cancelStream(previousChunk);
@@ -4195,8 +4243,12 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
     }
     this.recoveredMessageId = '';
     this.historyCommitSeq += 1;
-    await this.selectRecovery(normalizedId);
-    if (rpc !== this.rpc || generation !== this.generation) return;
+    try {
+      await this.selectRecovery(normalizedId);
+    } finally {
+      if (this.watchSeq === seq) this.watchingThreadId = '';
+    }
+    if (rpc !== this.rpc || generation !== this.generation || seq !== this.watchSeq) return;
     const hasPendingRecovery = !!this.recovery?.pendingId && this.recovery.threadId === normalizedId;
     if (this.forceThreadSnapshotId && this.forceThreadSnapshotId !== normalizedId) {
       this.forceThreadSnapshotId = '';
@@ -4301,6 +4353,7 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
       }
       this.notify();
     };
+    if (this.threadChunk) rpc.cancelStream(this.threadChunk);
     this.threadChunk = chunk;
     const textDeltaResyncCount = this.textDeltaResyncs.get(state.threadId) || 0;
     const subscribePayload: SubscribeThreadPayload = {
@@ -6378,7 +6431,10 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
     clearServerClock(this.activeEnvironmentId());
     this.disconnect('已断开；提交中的请求结果未知，请重连并同步会话', false, true);
     this.lastWatchedThreadId = '';
+    this.pendingSelectedThreadId = '';
     this.resumingWatchThreadId = '';
+    this.watchingThreadId = '';
+    this.watchSeq++;
     this.preservedThread = undefined;
     this.forceThreadSnapshotId = '';
     this.threadSyncError = '';

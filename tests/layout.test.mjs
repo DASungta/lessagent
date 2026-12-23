@@ -68,6 +68,46 @@ test('computeHorizontalCutoutInsetsPx handles left/right camera punch-holes and 
     layout.computeHorizontalCutoutInsetsPx(1000, { left: 0, top: 0, width: 450, height: 100 }),
     { leftPx: 200, rightPx: 0 }
   );
+  // Tablet top-left corner punch-hole enclosed by visible status bar (e.g. MatePad Mini landscape) -> no left dead strip
+  assert.deepEqual(
+    layout.computeHorizontalCutoutInsetsPx(
+      2000,
+      { left: 20, top: 15, width: 64, height: 64 },
+      { left: 0, top: 0, width: 0, height: 0 },
+      { topAvoidEndPx: 81, bottomAvoidStartPx: 0, edgeTolerancePx: 8 }
+    ),
+    { leftPx: 0, rightPx: 0 }
+  );
+  // Corner cutout flush with status bar seam (within 4vp tolerance) -> still excluded
+  assert.deepEqual(
+    layout.computeHorizontalCutoutInsetsPx(
+      2000,
+      { left: 0, top: 0, width: 84, height: 84 },
+      undefined,
+      { topAvoidEndPx: 81, bottomAvoidStartPx: 0, edgeTolerancePx: 8 }
+    ),
+    { leftPx: 0, rightPx: 0 }
+  );
+  // Reverse landscape tablet: bottom-right corner punch-hole when navigation indicator is hidden -> still avoided
+  assert.deepEqual(
+    layout.computeHorizontalCutoutInsetsPx(
+      2000,
+      undefined,
+      { left: 1916, top: 1166, width: 64, height: 64 },
+      { topAvoidEndPx: 81, bottomAvoidStartPx: 0, edgeTolerancePx: 8 }
+    ),
+    { leftPx: 0, rightPx: 84 }
+  );
+  // Phone landscape mid-edge cutout still avoided even if status bar is visible
+  assert.deepEqual(
+    layout.computeHorizontalCutoutInsetsPx(
+      2720,
+      { left: 0, top: 480, width: 124, height: 300 },
+      undefined,
+      { topAvoidEndPx: 81, bottomAvoidStartPx: 0, edgeTolerancePx: 12 }
+    ),
+    { leftPx: 124, rightPx: 0 }
+  );
 });
 
 test('orientation validation and quick toggle state machine guarantee predictable landscape/portrait switches', () => {
@@ -169,6 +209,14 @@ test('HarmonyOS manifest, EntryAbility, Index, and Settings wire landscape orien
   assert.ok(index.includes('this.splitSidebarVisible()'));
   assert.ok(index.includes('this.sheetPreferType()'));
   assert.ok(index.includes('this.orientationQuickButton()'));
+  // Composer must declare explicit .width('100%') before .constraintSize({ maxWidth: ... CHAT_READING_MAX_WIDTH_VP })
+  // inside a full-width centering wrapper so ArkUI does not size inner Stack('100%') past 840vp and clip buttons on tablets.
+  assert.match(
+    index,
+    /\.width\('100%'\)\s*\.constraintSize\(\{\s*maxWidth: this\.usesSplitView\(\) \? CHAT_READING_MAX_WIDTH_VP : '100%',\s*maxHeight: this\.compactHeightWindow \? 148 : '100%'\s*\}\)/
+  );
+  assert.ok(windowLayout.includes('AvoidAreaType.TYPE_SYSTEM'));
+  assert.ok(windowLayout.includes('topAvoidEndPx'));
 
   const settingsPanel = await readFile(new URL('../entry/src/main/ets/components/SettingsPanel.ets', import.meta.url), 'utf8');
   assert.ok(settingsPanel.includes("this.sectionLabel('屏幕方向与横屏视图')"));

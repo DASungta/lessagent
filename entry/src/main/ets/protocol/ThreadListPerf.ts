@@ -223,7 +223,11 @@ export function stableThreadRowKey(thread: ScopedThread, opts: ThreadRowKeyOptio
     (thread.snoozedUntil || '') + '\u001f' +
     (thread.pinnedAt || '') + '\u001f' +
     (thread.label || '') + '\u001f' +
+    (thread.projectId || '') + '\u001f' +
     (thread.projectLabel || '') + '\u001f' +
+    (thread.environmentLabel || '') + '\u001f' +
+    (thread.providerInstanceId || '') + '\u001f' +
+    (thread.model || '') + '\u001f' +
     compactProjectIconKey(thread.projectIcon) + '\u001f' +
     (thread.lastError || '') + '\u001f' +
     (opts.snippet || '');

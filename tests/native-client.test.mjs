@@ -4621,3 +4621,123 @@ test('Voice HTTP transport: httpBinary, voiceHttpJson structured errors, 204 emp
     s.client.disconnect();
   }
 });
+
+test('selectPendingThread wins over stale non-pending recovery on connect, while pending recovery stays protected and concurrent watch calls never cross-subscribe', async () => {
+  // 1. User selects thread-clicked while connecting -> overrides stale non-pending recovery thread-old
+  const s1 = await setup();
+  let savedRecovery = {
+    base: 'https://test',
+    environmentId: 'env',
+    threadId: 'thread-old',
+    pendingId: '',
+    pendingKind: ''
+  };
+  s1.client.recoveryStore = {
+    async load() { return savedRecovery; },
+    async save(next) { savedRecovery = structuredClone(next); },
+    async clear() { savedRecovery = undefined; }
+  };
+  try {
+    s1.client.selectPendingThread('thread-clicked');
+    await s1.client.connect('https://test', 'synthetic');
+    await new Promise(setImmediate);
+    const subs = s1.frames.filter((f) => f.tag === 'orchestration.subscribeThread').map((f) => f.payload.threadId);
+    assert.deepEqual(subs, ['thread-clicked'], 'connect must watch the user-clicked thread instead of stale recovery');
+    assert.equal(s1.client.thread?.threadId, 'thread-clicked');
+    assert.equal(savedRecovery?.threadId, 'thread-clicked');
+  } finally {
+    s1.client.disconnect();
+  }
+
+  // 2. Unresolved pending recovery (pendingId non-empty) still takes priority over selectPendingThread
+  const s2 = await setup();
+  let pendingRec = {
+    base: 'https://test',
+    environmentId: 'env',
+    threadId: 'thread-unknown',
+    pendingId: 'msg-pending-1',
+    pendingKind: 'message'
+  };
+  s2.client.recoveryStore = {
+    async load() { return pendingRec; },
+    async save(next) { pendingRec = structuredClone(next); },
+    async clear() { pendingRec = undefined; }
+  };
+  try {
+    s2.client.selectPendingThread('thread-clicked');
+    await s2.client.connect('https://test', 'synthetic');
+    await new Promise(setImmediate);
+    const subs = s2.frames.filter((f) => f.tag === 'orchestration.subscribeThread').map((f) => f.payload.threadId);
+    assert.deepEqual(subs, ['thread-unknown'], 'unresolved pending submission must still reconcile its original thread');
+    assert.equal(s2.client.thread?.threadId, 'thread-unknown');
+  } finally {
+    s2.client.disconnect();
+  }
+
+  // 3. Concurrent watch('thread-a') and watch('thread-b') across async selectRecovery never lets stale watch-a win
+  const s3 = await setup();
+  const resolvers = new Map();
+  s3.client.recoveryStore = {
+    async load() { return undefined; },
+    async save(next) {
+      await new Promise((resolve) => {
+        const list = resolvers.get(next.threadId) || [];
+        list.push(resolve);
+        resolvers.set(next.threadId, list);
+      });
+    },
+    async clear() {}
+  };
+  try {
+    await s3.client.connect('https://test', 'synthetic');
+    const watchA = s3.client.watch('thread-a');
+    await new Promise(setImmediate);
+    assert.equal(s3.client.pendingWatchThreadId, 'thread-a');
+    const watchB = s3.client.watch('thread-b');
+    await new Promise(setImmediate);
+    assert.equal(s3.client.pendingWatchThreadId, 'thread-b');
+    // Finish thread-b first, then thread-a late -> thread-a must abort cleanly without subscribing or replacing thread-b
+    (resolvers.get('thread-b') || []).forEach((r) => r());
+    await watchB;
+    (resolvers.get('thread-a') || []).forEach((r) => r());
+    await watchA;
+    await new Promise(setImmediate);
+    const subs = s3.frames.filter((f) => f.tag === 'orchestration.subscribeThread').map((f) => f.payload.threadId);
+    assert.deepEqual(subs, ['thread-b'], 'superseded watch(thread-a) must never subscribe or overwrite thread-b');
+    assert.equal(s3.client.thread?.threadId, 'thread-b');
+  } finally {
+    s3.client.disconnect();
+  }
+
+  // 4. If onUpdate() during finishConnection triggers a newer watch(thread-newer), finishConnection does not overwrite it with stale thread-old
+  const s4 = await setup();
+  let rec4 = {
+    base: 'https://test',
+    environmentId: 'env',
+    threadId: 'thread-old',
+    pendingId: '',
+    pendingKind: ''
+  };
+  s4.client.recoveryStore = {
+    async load() { return rec4; },
+    async save(next) { rec4 = structuredClone(next); },
+    async clear() { rec4 = undefined; }
+  };
+  let triggeredNewer = false;
+  s4.client.onUpdate = () => {
+    if (s4.client.ready && !triggeredNewer) {
+      triggeredNewer = true;
+      void s4.client.watch('thread-newer');
+    }
+  };
+  try {
+    await s4.client.connect('https://test', 'synthetic');
+    await new Promise(setImmediate);
+    await new Promise((r) => setTimeout(r, 20));
+    const subs = s4.frames.filter((f) => f.tag === 'orchestration.subscribeThread').map((f) => f.payload.threadId);
+    assert.deepEqual(subs, ['thread-newer'], 'finishConnection must not clobber a watch started during onUpdate');
+    assert.equal(s4.client.thread?.threadId, 'thread-newer');
+  } finally {
+    s4.client.disconnect();
+  }
+});

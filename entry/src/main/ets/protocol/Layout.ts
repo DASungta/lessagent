@@ -33,6 +33,12 @@ export interface HorizontalCutoutInsetsPx {
   rightPx: number;
 }
 
+export interface HorizontalCutoutBoundsPx {
+  topAvoidEndPx?: number;
+  bottomAvoidStartPx?: number;
+  edgeTolerancePx?: number;
+}
+
 export interface WindowMetricsInput {
   widthVp: number;
   heightVp: number;
@@ -130,23 +136,47 @@ export function nextQuickOrientation(
   };
 }
 
+function cutoutOverlapsContentVertically(
+  rect: AvoidRectPx,
+  bounds?: HorizontalCutoutBoundsPx
+): boolean {
+  const rectTop = nonNegativeFinite(rect.top);
+  const rectHeight = nonNegativeFinite(rect.height);
+  if (rectHeight <= 0) return false;
+  if (!bounds) return true;
+  const rectBottom = rectTop + rectHeight;
+  const tolerance = nonNegativeFinite(bounds.edgeTolerancePx);
+  const topAvoidEnd = nonNegativeFinite(bounds.topAvoidEndPx);
+  if (topAvoidEnd > 0 && rectBottom <= topAvoidEnd + tolerance) {
+    return false;
+  }
+  const bottomAvoidStart = nonNegativeFinite(bounds.bottomAvoidStartPx);
+  if (bottomAvoidStart > 0 && rectTop >= Math.max(0, bottomAvoidStart - tolerance)) {
+    return false;
+  }
+  return true;
+}
+
 export function computeHorizontalCutoutInsetsPx(
   windowWidthPx: number,
   leftRect?: AvoidRectPx,
-  rightRect?: AvoidRectPx
+  rightRect?: AvoidRectPx,
+  bounds?: HorizontalCutoutBoundsPx
 ): HorizontalCutoutInsetsPx {
   const width = nonNegativeFinite(windowWidthPx);
   if (width <= 0) return { leftPx: 0, rightPx: 0 };
   const maxEdgePx = Math.floor(width * 0.2);
 
   let leftPx = 0;
-  if (leftRect && nonNegativeFinite(leftRect.width) > 0 && nonNegativeFinite(leftRect.height) > 0) {
+  if (leftRect && nonNegativeFinite(leftRect.width) > 0 &&
+    cutoutOverlapsContentVertically(leftRect, bounds)) {
     const end = nonNegativeFinite(leftRect.left) + nonNegativeFinite(leftRect.width);
     leftPx = clamp(Math.round(end), 0, maxEdgePx);
   }
 
   let rightPx = 0;
-  if (rightRect && nonNegativeFinite(rightRect.width) > 0 && nonNegativeFinite(rightRect.height) > 0) {
+  if (rightRect && nonNegativeFinite(rightRect.width) > 0 &&
+    cutoutOverlapsContentVertically(rightRect, bounds)) {
     const rectLeft = nonNegativeFinite(rightRect.left);
     const rectWidth = nonNegativeFinite(rightRect.width);
     const distanceFromRight = rectLeft > 0 && rectLeft < width ? width - rectLeft : rectWidth;

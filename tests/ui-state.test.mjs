@@ -15001,7 +15001,7 @@ test('Batch 7B Round 15 P1 #3: Linked-thread navigation rejects Account A thread
   panelOpen: false,
   showTools: false,
   sideThreadReturnStack: [],
-  source: { update: () => {} },
+  source: { update: () => {}, updateWithDelta: () => ({ kind: 'replace', prependedCount: 0 }) },
   picker: { canRetry: () => false },
   optionalRegistry: () => registry,
   registry: () => registry,
@@ -17099,4 +17099,459 @@ test('Batch 7B Round 26 P2: Mounted IssuesPanel refreshes savedViews on preferen
   prefs.WorkspacePrefsStore.prototype.save = origSave;
   globalThis.AppStorage = prevAppStorage;
  }
+});
+
+test('clicking threads while environments are loading clears stale state, honors latest tap, keeps cross-env select coherent, and guards mismatched client.thread reads', async () => {
+ const bindEnvMethod = source.slice(
+  source.indexOf('  private bindEnvironment(): void'),
+  source.indexOf('  private workspace(): WorkspaceActions')
+ );
+ const watchMethod = source.slice(
+  source.indexOf('  private async watch('),
+  source.indexOf('  private async send()')
+ );
+ const resetPendingMethod = source.slice(
+  source.indexOf('  private resetChatForPendingThread('),
+  source.indexOf('  private worktreeRecoveryDraftFor(')
+ );
+ const openScopedMethod = source.slice(
+  source.indexOf('  private async openScopedThread('),
+  source.indexOf('  private environmentOptions()')
+ );
+ const restoreMethod = source.slice(
+  source.indexOf('  private async restoreAddress()'),
+  source.indexOf('  aboutToDisappear()')
+ );
+ const currentWorkspaceMethod = source.slice(
+  source.indexOf('  private currentWorkspace(): string'),
+  source.indexOf('  private async openPreview()')
+ );
+ const extrasMethods = source.slice(
+  source.indexOf('  private currentChatTitle(): string'),
+  source.indexOf('  private syncDelayedConnectionUi(): void')
+ );
+ const compiled = ts.transpileModule(
+  'let client = initialClient;\n' +
+  'const bindClient = (next) => { if (next) client = next; };\n' +
+  'return class {\n' +
+  bindEnvMethod + '\n' +
+  watchMethod + '\n' +
+  resetPendingMethod + '\n' +
+  openScopedMethod + '\n' +
+  restoreMethod + '\n' +
+  currentWorkspaceMethod + '\n' +
+  extrasMethods + '\n' +
+  '  getBoundClient() { return client; }\n' +
+  '}',
+  { compilerOptions: { target: ts.ScriptTarget.ES2022 } }
+ ).outputText;
+
+ const pendingSelections = [];
+ const reconnects = [];
+ const watchedCalls = [];
+ const sourceUpdates = [];
+ const connA = {
+  id: 'loc-a',
+  ready: false,
+  connectionPending: true,
+  reconnectPending: true,
+  status: '正在连接与校验服务器',
+  draftScope: '',
+  scratchWorkspaceRoot: '',
+  thread: { threadId: 't-old-a', cursor: 5, details: { title: 'Old A' }, items: [], plans: [{ id: 'p-old' }], messageRecords: [], subagents: [] },
+  shell: {
+   liveSynced: false,
+   hasSnapshot: true,
+   threads: [{ id: 't-new-a', projectId: 'proj-a', label: 'New Thread A', providerInstanceId: 'codex', model: 'gpt-5' }],
+   projects: [{ id: 'proj-a', label: 'Project A', workspaceRoot: '/a' }]
+  },
+  generationValue: () => 2,
+  supports: () => false,
+  canScope: () => true,
+  threadCwd: () => '/old-a',
+  threadSubagents: () => [{ id: 'sub-old' }],
+  threadBackgroundTasks: () => [],
+  threadGuestShare: () => undefined,
+  currentUsage: () => undefined,
+  selectPendingThread: (tid) => { pendingSelections.push(['loc-a', tid]); },
+  watch: async (tid) => { watchedCalls.push(['loc-a', tid]); }
+ };
+ const connB = {
+  id: 'loc-b',
+  ready: true,
+  connectionPending: false,
+  reconnectPending: false,
+  status: '已连接',
+  draftScope: '',
+  scratchWorkspaceRoot: '',
+  thread: { threadId: 't-old-b', cursor: 3, details: { title: 'Old B' }, items: [], plans: [], messageRecords: [], subagents: [] },
+  shell: {
+   liveSynced: true,
+   hasSnapshot: true,
+   threads: [
+    { id: 't-target-b', projectId: 'proj-b', label: 'Target Thread B', providerInstanceId: 'claude', model: 'sonnet' },
+    { id: 't-second-b', projectId: 'proj-b', label: 'Second Thread B', providerInstanceId: 'claude', model: 'sonnet' }
+   ],
+   projects: [{ id: 'proj-b', label: 'Project B', workspaceRoot: '/b' }]
+  },
+  generationValue: () => 1,
+  supports: () => false,
+  canScope: () => true,
+  threadCwd: () => '/old-b',
+  threadSubagents: () => [],
+  threadBackgroundTasks: () => [],
+  threadGuestShare: () => undefined,
+  currentUsage: () => undefined,
+  selectPendingThread: (tid) => { pendingSelections.push(['loc-b', tid]); },
+  watch: async (tid) => { watchedCalls.push(['loc-b', tid]); }
+ };
+ class FakePicker {
+  constructor(owner) { this.owner = owner; }
+  belongsTo(owner) { return this.owner === owner; }
+  canRetry() { return false; }
+ }
+ const Page = new Function(
+  'initialClient',
+  'AttachmentPicker',
+  'attachPendingSubagentRequests',
+  'scopedProjectView',
+  'scopedThreadView',
+  'samePath',
+  'buildProjectGroups',
+  'workspacePrefs',
+  'emptyWorkMap',
+  'emptyFloatingCapsule',
+  'emptyLiveThinkingRow',
+  'proposedPlans',
+  'parseMcpSignInNotices',
+  'extractLinkedEnvironmentIdsFromThread',
+  compiled
+ )(
+  connA,
+  FakePicker,
+  attachPendingSubagentRequests,
+  (project, localId, environmentId, environmentLabel, isScratch) => ({ ...project, localId, environmentId, environmentLabel, isScratch }),
+  (thread, localId, environmentId, environmentLabel, projectLabel, projectIcon) => ({ ...thread, localId, environmentId, environmentLabel, projectLabel, projectIcon }),
+  (a, b) => a === b,
+  () => [],
+  { projectGroupingMode: 'repository' },
+  emptyWorkMap,
+  () => ({ visible: false }),
+  emptyLiveThinkingRow,
+  (plans) => plans || [],
+  () => [{ id: 'm1', server: 'srv' }],
+  () => []
+ );
+
+ const entries = [
+  { localId: 'loc-a', environmentId: 'env-a', label: 'Env A', base: 'https://a', enabled: true, deleting: false },
+  { localId: 'loc-b', environmentId: 'env-b', label: 'Env B', base: 'https://b', enabled: true, deleting: false }
+ ];
+ const selectHooks = [];
+ const registry = {
+  initialized: true,
+  directory: { entries, selectedLocalId: 'loc-a' },
+  clients: new Map([['loc-a', connA], ['loc-b', connB]]),
+  entryVisible: () => true,
+  resolvePriorityWakeLocalId: () => '',
+  onUpdate: () => {},
+  select: async (localId) => {
+   const hook = selectHooks.shift();
+   if (hook) await hook(localId);
+   registry.directory.selectedLocalId = localId;
+   page.bindEnvironment();
+  },
+  reconnect: async (localId) => { reconnects.push(localId); }
+ };
+
+ const threadNewA = {
+  localId: 'loc-a', id: 't-new-a', projectId: 'proj-a',
+  label: 'New Thread A', projectLabel: 'Project A', providerInstanceId: 'codex', model: 'gpt-5'
+ };
+ const threadTargetB = {
+  localId: 'loc-b', id: 't-target-b', projectId: 'proj-b',
+  label: 'Target Thread B', projectLabel: 'Project B', providerInstanceId: 'claude', model: 'sonnet'
+ };
+ const threadSecondB = {
+  localId: 'loc-b', id: 't-second-b', projectId: 'proj-b',
+  label: 'Second Thread B', projectLabel: 'Project B', providerInstanceId: 'claude', model: 'sonnet'
+ };
+ const visitResolvers = new Map();
+ const page = Object.assign(new Page(), {
+  alive: true,
+  loaded: true,
+  restoringEnvironments: false,
+  page: 'sessions',
+  selectedLocalId: 'loc-a',
+  threadId: 't-old-a',
+  projectId: 'proj-old',
+  draftMode: false,
+  prompt: 'unsent draft for old A',
+  draftContext: [{ contextId: 'ctx-old-a' }],
+  textDrafts: new Map([['loc-a\nT:t-new-a', 'saved draft for new A']]),
+  contextDrafts: new Map(),
+  renderedThreadKey: 'loc-a:t-old-a',
+  lastAutoWatchKey: 'loc-a:2:t-old-a',
+  messages: [{ id: 'm-old', role: 'assistant', text: 'stale old A message' }],
+  actions: [{ id: 'act-old' }],
+  queued: [{ id: 'q-old' }],
+  tools: ['tool-old'],
+  linkItems: [{ id: 'link-old' }],
+  workMap: { hasVisible: true },
+  extraPlans: [{ id: 'p-old' }],
+  mcpSignInNotices: [{ id: 'm1', server: 'srv' }],
+  mcpSignedInAtByScope: {},
+  mcpGatewaySignedInByEnv: {},
+  threads: [],
+  scopedThreads: [threadNewA, threadTargetB, threadSecondB],
+  scopedProjects: [
+   { localId: 'loc-a', id: 'proj-a', label: 'Project A' },
+   { localId: 'loc-b', id: 'proj-b', label: 'Project B' }
+  ],
+  environmentEntries: entries,
+  pickers: new Map(),
+  picker: new FakePicker(connA),
+  source: { update: (rows) => { sourceUpdates.push(rows.slice()); } },
+  optionalRegistry: () => registry,
+  registry: () => registry,
+  workspace: () => ({
+   visit: (thread) => new Promise((resolve) => { visitResolvers.set(thread.id, resolve); })
+  }),
+  draftKey: () => page.selectedLocalId + '\nT:' + page.threadId,
+  clearInlineMention: () => {},
+  persistDraft: async () => {},
+  syncProjectFilter: () => {},
+  resetChatSearch: () => {},
+  resolveActiveModel: () => {},
+  ensureBrowserPreviewWatch: () => {},
+  refreshFloatingCapsule: () => {},
+  rememberProject: () => {},
+  incomingPairing: () => {},
+  mcpSignInScopeKey: (tid) => page.selectedLocalId + ':' + tid
+ });
+
+ // 1. Clicking a thread on a loading environment clears all stale thread UI, swaps drafts, and records selectPendingThread
+ const openedOffline = await page.openScopedThread(threadNewA);
+ assert.equal(openedOffline, true);
+ assert.equal(page.page, 'chat');
+ assert.equal(page.threadId, 't-new-a');
+ assert.equal(page.cachedChatTitle, 'New Thread A');
+ assert.equal(page.cachedChatProject, 'Project A');
+ assert.deepEqual(page.messages, []);
+ assert.deepEqual(sourceUpdates.at(-1), []);
+ assert.deepEqual(page.actions, []);
+ assert.deepEqual(page.queued, []);
+ assert.deepEqual(page.tools, []);
+ assert.deepEqual(page.linkItems, []);
+ assert.equal(page.renderedThreadKey, '');
+ assert.equal(page.lastAutoWatchKey, '');
+ assert.equal(page.pendingScrollBottomKey, 'loc-a:t-new-a');
+ assert.equal(page.prompt, 'saved draft for new A');
+ assert.equal(page.textDrafts.get('loc-a\nT:t-old-a'), 'unsent draft for old A');
+ assert.deepEqual(pendingSelections, [['loc-a', 't-new-a'], ['loc-a', 't-new-a']]);
+ assert.deepEqual(reconnects, [], 'must not trigger duplicate reconnect while connectionPending is already true');
+
+ // Mismatched client.thread (still t-old-a) must never leak workspace, title, extras, or MCP notices into t-new-a
+ assert.equal(page.currentWorkspace(), '');
+ assert.equal(page.currentChatTitle(), 'New Thread A');
+ page.refreshExtras();
+ assert.deepEqual(page.extraPlans, []);
+ assert.deepEqual(page.extraSubagents, []);
+ page.recomputeMcpSignInNotices();
+ assert.deepEqual(page.mcpSignInNotices, []);
+
+ // 2. Cross-env open sets pendingEnvSelectThreadId during select so bindEnvironment never flashes connB's stale t-old-b
+ let observedThreadIdDuringBind = '';
+ const origBind = page.bindEnvironment.bind(page);
+ page.bindEnvironment = () => {
+  origBind();
+  if (page.selectedLocalId === 'loc-b' && !observedThreadIdDuringBind) {
+   observedThreadIdDuringBind = page.threadId;
+  }
+ };
+ const tapFirst = page.openScopedThread(threadTargetB);
+ await new Promise(setImmediate);
+ assert.equal(observedThreadIdDuringBind, 't-target-b', 'bindEnvironment must adopt target thread instead of flashing t-old-b');
+
+ // 3. Rapid second tap while first tap is awaiting visit() supersedes the first tap cleanly
+ const tapSecond = page.openScopedThread(threadSecondB);
+ await new Promise(setImmediate);
+ visitResolvers.get('t-second-b')();
+ assert.equal(await tapSecond, true);
+ visitResolvers.get('t-target-b')();
+ assert.equal(await tapFirst, false);
+ assert.equal(page.threadId, 't-second-b');
+ assert.equal(page.cachedChatTitle, 'Second Thread B');
+ assert.deepEqual(watchedCalls, [['loc-b', 't-second-b']]);
+
+ // 4. restoreAddress skips already-ready and already-connecting environments so it never tears down live/connecting clients
+ await page.restoreAddress();
+ assert.deepEqual(reconnects, [], 'restoreAddress must not reconnect ready or connectionPending environments');
+});
+
+test('Index update() never overwrites selected threadId with stale client.thread, never leaks mismatched thread data, and suppresses auto-watch during env select', () => {
+ const updateBlock = source.slice(
+  source.indexOf('    const update = (): void => {'),
+  source.indexOf('    this.registry().onUpdate = update;')
+ );
+ const compiled = ts.transpileModule(
+  'return function(page) { return (function() { ' + updateBlock + '\n return update; }).call(page); };',
+  { compilerOptions: { target: ts.ScriptTarget.ES2022 } }
+ ).outputText;
+
+ const watched = [];
+ let liveClient = {
+  status: '已连接',
+  server: 'Mac',
+  ready: true,
+  submitting: false,
+  pendingWatchThreadId: 't-old',
+  recoveredMessageId: '',
+  attachment: undefined,
+  recovery: { threadId: 't-old', pendingId: '' },
+  thread: {
+   threadId: 't-old',
+   cursor: 10,
+   resumeCursor: 10,
+   hasMoreHistory: true,
+   messages: [{ id: 'm-old', role: 'assistant', text: 'old message' }],
+   runs: [{ id: 'r1', status: 'running' }],
+   items: [{ id: 'i1', type: 'tool', status: 'running' }],
+   requests: [{ id: 'req1' }],
+   checkpoints: [],
+   messageRecords: [],
+   providerThreads: [],
+   providerSessions: [],
+   details: { title: 'Old Thread' }
+  },
+  worktreeSetupThreadId: 't-old',
+  worktreeSetup: { phase: 'preparing' },
+  shell: { projects: [{ id: 'p1', label: 'Proj 1' }], threads: [{ id: 't-old', projectId: 'p1', label: 'Old Thread' }, { id: 't-clicked', projectId: 'p1', label: 'Clicked Thread' }] },
+  models: [],
+  generationValue: () => 5,
+  canScope: () => true,
+  threadCwd: () => '/repo',
+  unconfirmedStopRunId: () => '',
+  resumableRunId: () => 'r1',
+  threadWorktreePath: () => '',
+  watch: async (tid) => { watched.push(tid); }
+ };
+
+ const buildUpdate = new Function(
+  'client',
+  'voiceSession',
+  'queuedRuns',
+  'runStopRequested',
+  'cards',
+  'parseAgentFeedbackRequests',
+  'extractMcpAppEntries',
+  'linkRequests',
+  'groupWorkByMessage',
+  'emptyWorkMap',
+  'buildMessageFooterMap',
+  'visibleWorkItems',
+  'Edge',
+  compiled
+ )(
+  liveClient,
+  { onEnvironmentsChanged: () => {} },
+  () => [{ id: 'q-old' }],
+  () => true,
+  () => [{ id: 'act-old' }],
+  () => [{ id: 'fb-old' }],
+  () => [{ id: 'app-old' }],
+  () => [{ id: 'link-old', status: 'pending', visibility: 'local' }],
+  () => ({ hasVisible: true }),
+  emptyWorkMap,
+  () => ({ 'm-old': { canFork: true } }),
+  () => [{ type: 'tool', status: 'running' }],
+  { Bottom: 1 }
+ );
+
+ const page = {
+  alive: true,
+  page: 'chat',
+  draftMode: false,
+  busy: false,
+  selectedLocalId: 'loc-a',
+  threadId: 't-clicked',
+  projectId: 'p1',
+  renderedThreadKey: '',
+  lastAutoWatchKey: '',
+  lastWorkThreadKey: '',
+  linkPermissionKey: '',
+  cachedChatTitle: 'Clicked Thread',
+  cachedChatProject: 'Proj 1',
+  preservePageDuringEnvSelectDepth: 1,
+  messages: [{ id: 'stale-msg', role: 'user', text: 'stale' }],
+  hasMoreHistory: true,
+  prompt: '',
+  textDrafts: new Map(),
+  scopedThreads: [],
+  scopedProjects: [],
+  panel: '',
+  panelOpen: false,
+  activeLink: undefined,
+  linkOwner: undefined,
+  fullscreenMcpApp: undefined,
+  chatSearchOpen: false,
+  chatSearchQuery: '',
+  pendingScrollRestore: undefined,
+  pendingScrollBottomKey: '',
+  source: { update: () => {}, updateWithDelta: () => ({ kind: 'replace', prependedCount: 0 }) },
+  draftKey: () => 'loc-a\nT:' + page.threadId,
+  bindEnvironment: () => {},
+  invalidateSecretPasteIfStale: () => {},
+  recomputeMcpSignInNotices: () => {},
+  refreshExtras: () => {},
+  clearPersistedWorktreeRecovery: () => {},
+  refreshAttachments: () => {},
+  refreshPeerPermission: async () => {},
+  currentWorkspace: () => '',
+  resolveActiveModel: () => {},
+  ensureDeviceWatch: () => {},
+  ensureBrowserPreviewWatch: () => {},
+  syncWorkflowsLifecycle: () => {},
+  refreshLinkedWhenChanged: () => {},
+  rebuildWorkspace: () => {},
+  syncDelayedConnectionUi: () => {},
+  refreshFloatingCapsule: () => {},
+  updateTaskNotifications: () => {},
+  openNotificationTarget: async () => {},
+  openShortcut: async () => {}
+ };
+ const update = buildUpdate(page);
+
+ // 1. While preservePageDuringEnvSelectDepth > 0 and client.thread is stale t-old:
+ //    threadId stays t-clicked, all thread-scoped arrays/maps stay empty, and auto-watch is suppressed
+ update();
+ assert.equal(page.threadId, 't-clicked', 'update() must not overwrite selected threadId with stale client.thread');
+ assert.deepEqual(page.messages, []);
+ assert.equal(page.hasMoreHistory, false);
+ assert.deepEqual(page.queued, []);
+ assert.equal(page.threadRunning, false);
+ assert.equal(page.canOperateChat, false);
+ assert.equal(page.canResumeLatestRun, false);
+ assert.equal(page.threadTerminalEnabled, false);
+ assert.deepEqual(page.actions, []);
+ assert.deepEqual(page.feedbackItems, []);
+ assert.deepEqual(page.mcpAppEntries, []);
+ assert.deepEqual(page.linkItems, []);
+ assert.equal(page.worktreeSetup, undefined);
+ assert.deepEqual(page.tools, []);
+ assert.deepEqual(watched, [], 'auto-watch must be suppressed while preservePageDuringEnvSelectDepth > 0');
+
+ // 2. Once env select finishes (preservePageDuringEnvSelectDepth === 0), update() auto-watches t-clicked (not t-old)
+ page.preservePageDuringEnvSelectDepth = 0;
+ update();
+ assert.equal(page.threadId, 't-clicked');
+ assert.deepEqual(watched, ['t-clicked']);
+
+ // 3. If recovery.pendingId IS set on t-old, update() MUST adopt t-old for unknown-submission reconciliation and clear stale cached header
+ liveClient.recovery = { threadId: 't-old', pendingId: 'msg-unknown-1' };
+ update();
+ assert.equal(page.threadId, 't-old');
+ assert.equal(page.messages.length, 1);
+ assert.equal(page.messages[0].id, 'm-old');
+ assert.equal(page.cachedChatTitle, 'Old Thread');
 });

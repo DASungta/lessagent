@@ -645,6 +645,11 @@ struct Index {
   private workflowRunHistory: string[] = [];
   private workflowNavEpoch: number = 0;
   private preservePageDuringEnvSelectDepth: number = 0;
+  private pendingEnvSelectLocalId: string = '';
+  private pendingEnvSelectThreadId: string = '';
+  private threadOpenEpoch: number = 0;
+  private watchEpoch: number = 0;
+  private watchBusyCount: number = 0;
   private workflowPeerLinkNamesLoadedGen: Map<string, number> = new Map();
   @State linkedThreadReturnPage: string = 'chat';
   @State pullRequestsLocalId: string = '';
@@ -1018,37 +1023,54 @@ struct Index {
       this.status = client.status;
       this.server = client.server;
       this.ready = client.ready;
-      this.threadTerminalEnabled = client.ready && !this.draftMode && !!client.threadCwd() && client.canScope('terminal:read') !== false;
+      if (!this.draftMode && client.thread) {
+        const mustAdoptRecovery = !!client.recovery?.pendingId && client.recovery.threadId === client.thread.threadId;
+        const shouldAdoptInitial = !this.threadId && (this.preservePageDuringEnvSelectDepth || 0) === 0;
+        if (mustAdoptRecovery || shouldAdoptInitial) {
+          if (mustAdoptRecovery && this.threadId !== client.thread.threadId) {
+            this.cachedChatTitle = '';
+            this.cachedChatProject = '';
+            this.renderedThreadKey = '';
+          }
+          this.threadId = client.thread.threadId;
+        }
+        if (this.page === 'chat' && client.thread.threadId === this.threadId) {
+          this.projectId = this.threads.find((t: Choice) => t.id === this.threadId)?.projectId || this.projectId;
+        }
+      }
+      const activeThread = !this.draftMode && client.thread && !!this.threadId &&
+        client.thread.threadId === this.threadId ? client.thread : undefined;
+      this.threadTerminalEnabled = client.ready && !this.draftMode && !!activeThread && !!client.threadCwd() && client.canScope('terminal:read') !== false;
       this.settingsWriteAllowed = client.ready ? client.canScope('settings:write') : false;
       this.scheduledConnectionKey = this.selectedLocalId + ':' + client.generationValue() + ':' +
         String(client.ready) + ':' + String(client.canScope('orchestration:operate') === true) + ':' +
         String(client.canScope('providers:manage') === true);
       this.invalidateSecretPasteIfStale();
       const currentThreadKey = this.selectedLocalId + ':' + this.threadId;
-      const keepRenderedOnSync = !this.draftMode && this.renderedThreadKey === currentThreadKey &&
-        (!client.thread || (client.thread.threadId === this.threadId && client.thread.cursor < 0));
+      const keepRenderedOnSync = !this.draftMode && !!this.threadId && this.renderedThreadKey === currentThreadKey &&
+        (!activeThread || activeThread.cursor < 0);
       if (this.draftMode) {
         this.messages = [];
         this.renderedThreadKey = '';
         this.hasMoreHistory = false;
-      } else if (client.thread && client.thread.threadId === this.threadId) {
-        if (client.thread.cursor >= 0 || (client.thread.resumeCursor >= 0 && client.thread.messages.length > 0)) {
-          this.messages = client.thread.messages.slice();
+      } else if (activeThread) {
+        if (activeThread.cursor >= 0 || (activeThread.resumeCursor >= 0 && activeThread.messages.length > 0)) {
+          this.messages = activeThread.messages.slice();
           this.renderedThreadKey = currentThreadKey;
-          this.hasMoreHistory = client.thread.hasMoreHistory;
+          this.hasMoreHistory = activeThread.hasMoreHistory;
         } else if (!keepRenderedOnSync) {
           this.messages = [];
           this.hasMoreHistory = false;
         }
-      } else if (!client.thread && !keepRenderedOnSync) {
+      } else if (!keepRenderedOnSync) {
         this.messages = [];
         this.hasMoreHistory = false;
       }
-      this.queued = !this.draftMode && client.thread ? queuedRuns(client.thread.runs, client.thread.messageRecords) : [];
-      this.threadRunning = !this.draftMode && !!client.thread?.runs.some((run: Record<string, Object>) =>
+      this.queued = activeThread ? queuedRuns(activeThread.runs, activeThread.messageRecords) : [];
+      this.threadRunning = !!activeThread?.runs.some((run: Record<string, Object>) =>
         ['preparing', 'starting', 'running', 'waiting'].includes(String(run.status)));
-      this.threadStopPending = this.threadRunning && !!client.thread &&
-        runStopRequested(client.thread.runs, client.thread.items, client.unconfirmedStopRunId());
+      this.threadStopPending = this.threadRunning && !!activeThread &&
+        runStopRequested(activeThread.runs, activeThread.items, client.unconfirmedStopRunId());
       if (client.recoveredMessageId && this.messages.some((m: ChatMessage) =>
         m.id === client.recoveredMessageId && m.text === this.prompt)) {
         this.prompt = '';
@@ -1072,27 +1094,27 @@ struct Index {
       }
       this.attachmentName = client.attachment?.name || '';
       this.unknown = !!client.recovery?.pendingId;
-      this.canOperateChat = !this.draftMode && client.ready && !this.unknown && client.canScope('orchestration:operate') !== false;
+      this.canOperateChat = !this.draftMode && client.ready && !!activeThread && !this.unknown && client.canScope('orchestration:operate') !== false;
       this.canUseSecretReferences = !this.draftMode && client.ready && !this.unknown && client.canScope('providers:manage') === true;
-      this.canResumeLatestRun = !this.draftMode && !!client.thread && client.resumableRunId().length > 0;
+      this.canResumeLatestRun = !!activeThread && client.resumableRunId().length > 0;
       this.projects = client.shell.projects.slice();
       this.threads = client.shell.threads.slice();
       this.models = client.models.slice();
-      this.actions = !this.draftMode && client.thread ? cards(client.thread.requests, client.thread.items) : [];
-      this.feedbackItems = !this.draftMode && client.thread
-        ? parseAgentFeedbackRequests(client.thread.items, client.thread.threadId) : [];
+      this.actions = activeThread ? cards(activeThread.requests, activeThread.items) : [];
+      this.feedbackItems = activeThread
+        ? parseAgentFeedbackRequests(activeThread.items, activeThread.threadId) : [];
       this.recomputeMcpSignInNotices();
-      this.mcpAppEntries = !this.draftMode && client.thread
-        ? extractMcpAppEntries(client.thread.items) : [];
+      this.mcpAppEntries = activeThread
+        ? extractMcpAppEntries(activeThread.items) : [];
       if (this.fullscreenMcpApp) {
         const liveFullscreen = this.mcpAppEntries.find((e: McpAppEntry) => e.id === this.fullscreenMcpApp?.id);
         if (liveFullscreen) this.fullscreenMcpApp = liveFullscreen;
       }
       this.refreshExtras();
-      this.worktreeSetup = (!this.draftMode && client.thread &&
-        client.worktreeSetupThreadId === client.thread.threadId)
+      this.worktreeSetup = (activeThread &&
+        client.worktreeSetupThreadId === activeThread.threadId)
         ? client.worktreeSetup : undefined;
-      if (client.thread) {
+      if (activeThread && client.thread) {
         const worktreePhase = this.worktreeSetup ? this.worktreeSetup.phase : undefined;
         if (worktreePhase === 'done' || worktreePhase === 'ready' || worktreePhase === 'completed' ||
           (!this.worktreeSetup && !!client.threadWorktreePath())) {
@@ -1100,7 +1122,7 @@ struct Index {
         }
       }
       if (!this.busy) this.refreshAttachments();
-      try { this.linkItems = !this.draftMode && client.thread ? linkRequests(client.thread.items, client.thread.threadId) : []; }
+      try { this.linkItems = activeThread ? linkRequests(activeThread.items, activeThread.threadId) : []; }
       catch (_) { this.linkItems = []; this.status = '环境链接请求格式无效'; }
       const permissionKey = this.selectedLocalId + ':' + String(client.ready) + ':' + this.linkItems.filter((item: LinkRequestView) => item.status === 'pending' && item.visibility === 'local').map((item: LinkRequestView) => item.id).join(',');
       if (permissionKey !== this.linkPermissionKey) { this.linkPermissionKey = permissionKey; void this.refreshPeerPermission(); }
@@ -1108,44 +1130,38 @@ struct Index {
         const current = this.linkItems.find((item: LinkRequestView) => item.id === this.activeLink?.id);
         if (current && current.status !== 'pending') this.panelOpen = false;
       }
-      const workKey = this.selectedLocalId + ':' + (client.thread ? client.thread.threadId : '');
+      const workKey = this.selectedLocalId + ':' + (activeThread ? activeThread.threadId : this.threadId);
       if (workKey !== this.lastWorkThreadKey) {
         this.lastWorkThreadKey = workKey;
         this.expandedWorkGroups = {};
         this.expandedUserMessages = {};
       }
       if (!keepRenderedOnSync) {
-        this.workMap = !this.draftMode && client.thread
-          ? groupWorkByMessage(client.thread.items, client.thread.runs, client.thread.checkpoints, this.messages)
+        this.workMap = activeThread
+          ? groupWorkByMessage(activeThread.items, activeThread.runs, activeThread.checkpoints, this.messages)
           : emptyWorkMap();
-        this.messageFooterMap = !this.draftMode && client.thread
+        this.messageFooterMap = activeThread
           ? buildMessageFooterMap(
-              client.thread.threadId,
+              activeThread.threadId,
               this.messages,
-              client.thread.items,
-              client.thread.runs,
-              client.thread.providerThreads,
-              client.thread.providerSessions
+              activeThread.items,
+              activeThread.runs,
+              activeThread.providerThreads,
+              activeThread.providerSessions
             )
           : {};
       }
-      this.tools = !this.draftMode && client.thread && this.workMap.hasVisible
-        ? visibleWorkItems(client.thread.items).map((row: Record<string, Object>) => String(row.type) + ' · ' + String(row.status))
+      this.tools = activeThread && this.workMap.hasVisible
+        ? visibleWorkItems(activeThread.items).map((row: Record<string, Object>) => String(row.type) + ' · ' + String(row.status))
         : [];
       this.canOpenDiff = !this.draftMode && !!this.currentWorkspace();
-      if (client.thread && !this.draftMode) {
-        this.threadId = client.thread.threadId;
-        if (this.page === 'chat') {
-          this.projectId = this.threads.find((t: Choice) => t.id === this.threadId)?.projectId || this.projectId;
-        }
-      }
       if (this.page === 'chat' && !this.draftMode && this.threadId) {
         const matchedThread = this.threads.find((t: ThreadView) => t.id === this.threadId);
         const matchedScopedThread = this.scopedThreads.find((t: ScopedThread) =>
           t.localId === this.selectedLocalId && t.id === this.threadId);
-        const snapshotTitle = client.thread && client.thread.threadId === this.threadId &&
-          typeof client.thread.details['title'] === 'string'
-          ? (client.thread.details['title'] as string).trim() : '';
+        const snapshotTitle = activeThread &&
+          typeof activeThread.details['title'] === 'string'
+          ? (activeThread.details['title'] as string).trim() : '';
         const resolvedTitle = matchedThread?.label || matchedScopedThread?.label || snapshotTitle;
         if (resolvedTitle) this.cachedChatTitle = resolvedTitle;
         const resolvedProjId = matchedThread?.projectId || matchedScopedThread?.projectId || this.projectId;
@@ -1156,17 +1172,25 @@ struct Index {
       }
       this.resolveActiveModel(client);
       if (this.page === 'chat' && !this.draftMode && this.threadId && client.ready && !client.submitting && !this.busy &&
+        (this.preservePageDuringEnvSelectDepth || 0) === 0 &&
         client.pendingWatchThreadId !== this.threadId) {
         const watchKey = this.selectedLocalId + ':' + client.generationValue() + ':' + this.threadId;
         if (watchKey !== this.lastAutoWatchKey) {
           this.lastAutoWatchKey = watchKey;
-          void client.watch(this.threadId).catch((error: Error) => { if (this.alive) this.status = error.message; });
+          const watchLocalId = this.selectedLocalId;
+          const watchThreadId = this.threadId;
+          const watchOwner = client;
+          void watchOwner.watch(watchThreadId).catch((error: Error) => {
+            if (this.alive && this.selectedLocalId === watchLocalId && this.threadId === watchThreadId && client === watchOwner) {
+              this.status = error.message;
+            }
+          });
         }
       }
       if (this.page === 'chat' && !this.draftMode && this.pendingScrollRestore &&
         this.pendingScrollRestore.localId === this.selectedLocalId &&
         this.pendingScrollRestore.threadId === this.threadId &&
-        client.thread && client.thread.threadId === this.threadId && client.thread.cursor >= 0 && this.messages.length > 0) {
+        activeThread && activeThread.cursor >= 0 && this.messages.length > 0) {
         const restore = this.pendingScrollRestore;
         this.pendingScrollRestore = undefined;
         const applyRestore = (): void => {
@@ -1181,7 +1205,7 @@ struct Index {
         setTimeout(applyRestore, 80);
         setTimeout(applyRestore, 240);
       } else if (this.page === 'chat' && !this.draftMode && this.pendingScrollBottomKey === currentThreadKey &&
-        client.thread && client.thread.threadId === this.threadId && client.thread.cursor >= 0 && this.messages.length > 0) {
+        activeThread && activeThread.cursor >= 0 && this.messages.length > 0) {
         const scrolledThreadId = this.threadId;
         this.pendingScrollBottomKey = '';
         setTimeout(() => {
@@ -1269,6 +1293,7 @@ struct Index {
     if (!this.alive) return;
     this.syncCloudState();
     this.bindEnvironment();
+    this.rebuildWorkspace();
     this.incomingCloudCallback();
   }
   private syncCloudState(): void {
@@ -1863,7 +1888,9 @@ struct Index {
       this.canOpenDiff = false;
       this.projectId = ''; this.modelIndex = 0;
       if ((this.preservePageDuringEnvSelectDepth || 0) === 0 && (!this.savingShare || this.page !== 'share')) this.page = 'sessions';
-      this.threadId = next?.thread?.threadId || next?.recovery?.threadId || '';
+      const pendingTargetThread = (this.preservePageDuringEnvSelectDepth || 0) > 0 &&
+        this.pendingEnvSelectLocalId === localId ? (this.pendingEnvSelectThreadId || '') : '';
+      this.threadId = pendingTargetThread || next?.thread?.threadId || next?.recovery?.threadId || '';
       this.prompt = this.draftMode ? '' : this.textDrafts.get(this.draftKey()) || '';
       this.draftContext = (this.contextDrafts.get(this.draftKey()) || []).slice();
       if (this.panel !== 'connection-new') this.address = registry.directory.entries.find((e: EnvironmentEntry) => e.localId === localId)?.base || '';
@@ -3388,6 +3415,8 @@ struct Index {
   }
   private async startNewTask(): Promise<void> {
     if (this.startingNewTask || this.shareId || this.choosingShare) return;
+    this.threadOpenEpoch = (this.threadOpenEpoch || 0) + 1;
+    this.watchEpoch = (this.watchEpoch || 0) + 1;
     if (this.busy || this.unknown) { this.openProjectPicker(); return; }
     const registry = this.registry();
     const sourcePage = this.page;
@@ -3621,19 +3650,37 @@ struct Index {
     }));
   }
   private async openArchivedThread(thread: ScopedThread, isStillValid?: () => boolean): Promise<void> {
+    const openEpoch = (this.threadOpenEpoch || 0) + 1;
+    this.threadOpenEpoch = openEpoch;
+    const stillLatestOpen = (): boolean => this.threadOpenEpoch === openEpoch && (!isStillValid || isStillValid());
     try {
-      if (isStillValid && !isStillValid()) return;
+      if (!stillLatestOpen()) return;
       this.workflowThreadReturnTarget = undefined;
       this.issueThreadReturnTarget = undefined;
       this.issueNavEpoch = (this.issueNavEpoch || 0) + 1;
       this.workflowReturnPage = 'workflows';
-      await this.registry().select(thread.localId);
-      if (isStillValid && !isStillValid()) return;
+      this.preservePageDuringEnvSelectDepth = (this.preservePageDuringEnvSelectDepth || 0) + 1;
+      this.pendingEnvSelectLocalId = thread.localId;
+      this.pendingEnvSelectThreadId = thread.id;
+      try {
+        await this.registry().select(thread.localId);
+        if (!stillLatestOpen()) return;
+        if (this.selectedLocalId !== thread.localId && typeof this.bindEnvironment === 'function') {
+          this.bindEnvironment();
+        }
+      } finally {
+        this.preservePageDuringEnvSelectDepth = Math.max(0, (this.preservePageDuringEnvSelectDepth || 0) - 1);
+        if (this.preservePageDuringEnvSelectDepth === 0) {
+          this.pendingEnvSelectLocalId = '';
+          this.pendingEnvSelectThreadId = '';
+        }
+      }
+      if (!stillLatestOpen()) return;
       this.projectId = thread.projectId;
       await this.workspace().visit(thread, true, '');
-      if (isStillValid && !isStillValid()) return;
-      await this.watch(thread.id, false, isStillValid);
-    } catch (error) { this.status = (error as Error).message; }
+      if (!stillLatestOpen()) return;
+      await this.watch(thread.id, false, stillLatestOpen);
+    } catch (error) { if (stillLatestOpen()) this.status = (error as Error).message; }
   }
   private showUndo(undo: WorkspaceUndo): void {
     this.undoNotice = undo;
@@ -4226,6 +4273,8 @@ struct Index {
         });
       await Promise.all(enabledEntries
         .map(async (e: EnvironmentEntry) => {
+          const existing = registry.clients?.get(e.localId);
+          if (existing && (existing.ready || existing.connectionPending)) return;
           try { await registry.reconnect(e.localId); }
           catch (_) {}
         }));
@@ -4542,6 +4591,8 @@ struct Index {
     }
     if (this.alive === false) return false;
     if (canCommit && !canCommit()) return false;
+    this.threadOpenEpoch = (this.threadOpenEpoch || 0) + 1;
+    this.watchEpoch = (this.watchEpoch || 0) + 1;
     if (this.draftMode && this.activeDraftId && this.activeDraftId !== draftId) void this.persistDraft().catch(() => {});
     else if (this.threadId) {
       this.textDrafts.set(this.draftKey(), this.prompt);
@@ -5546,7 +5597,8 @@ struct Index {
     const matched = this.threads.find((t: ThreadView) => t.id === this.threadId);
     if (matched?.label) return matched.label.trim();
     if (this.cachedChatTitle) return this.cachedChatTitle.trim();
-    if (client.thread && typeof client.thread.details.title === 'string') {
+    if (client.thread && (!this.threadId || client.thread.threadId === this.threadId) &&
+      typeof client.thread.details.title === 'string') {
       return client.thread.details.title.trim();
     }
     return '';
@@ -5600,7 +5652,7 @@ struct Index {
   }
 
   private recomputeMcpSignInNotices(): void {
-    if (this.draftMode || !client.thread) {
+    if (this.draftMode || !client.thread || !this.threadId || client.thread.threadId !== this.threadId) {
       this.mcpSignInNotices = [];
       return;
     }
@@ -5642,8 +5694,10 @@ struct Index {
   }
 
   private refreshExtras(): void {
-    if (!client.thread) { this.extraPlans = []; this.extraSubagents = []; this.extraBackground = [];
-      this.extraGuest = undefined; this.extraUsage = undefined; return; }
+    if (this.draftMode || !client.thread || !this.threadId || client.thread.threadId !== this.threadId) {
+      this.extraPlans = []; this.extraSubagents = []; this.extraBackground = [];
+      this.extraGuest = undefined; this.extraUsage = undefined; return;
+    }
     this.extraPlans = proposedPlans(client.thread.plans);
     this.extraSubagents = client.threadSubagents();
     this.extraBackground = client.threadBackgroundTasks();
@@ -6444,13 +6498,16 @@ struct Index {
     isStillValid?: () => boolean,
     onBeforeCommit?: () => void
   ): Promise<boolean> {
-    if (isStillValid && !isStillValid()) return false;
+    const watchEpoch = (this.watchEpoch || 0) + 1;
+    this.watchEpoch = watchEpoch;
+    const stillValid = (): boolean => this.watchEpoch === watchEpoch && (!isStillValid || isStillValid());
+    if (!stillValid()) return false;
     this.clearInlineMention();
     const previousKey = this.draftKey();
     if (this.draftMode) {
       await this.persistDraft();
-      if (isStillValid && !isStillValid()) return false;
-    } else {
+      if (!stillValid()) return false;
+    } else if (this.threadId) {
       this.textDrafts.set(previousKey, this.prompt);
       this.contextDrafts.set(previousKey, this.draftContext.slice());
     }
@@ -6461,9 +6518,11 @@ struct Index {
     if (liveSelectedClient && liveSelectedClient !== client) {
       bindClient(liveSelectedClient);
     }
-    this.draftMode = false; client.draftScope = '';
+    const watchOwner = client;
+    const watchLocalId = this.selectedLocalId;
+    this.draftMode = false; watchOwner.draftScope = '';
     this.canRetryAttachment = this.picker.canRetry();
-    const targetKey = this.selectedLocalId + ':' + id;
+    const targetKey = watchLocalId + ':' + id;
     if (targetKey !== this.renderedThreadKey) {
       this.pendingSearchJumpEntry = undefined;
       this.searchJumpSeq += 1;
@@ -6474,6 +6533,14 @@ struct Index {
       this.feedbackItems = [];
       this.mcpSignInNotices = [];
       this.mcpAppEntries = [];
+      this.queued = [];
+      this.tools = [];
+      this.linkItems = [];
+      this.extraPlans = [];
+      this.extraSubagents = [];
+      this.extraBackground = [];
+      this.extraGuest = undefined;
+      this.extraUsage = undefined;
       this.workMap = emptyWorkMap();
       this.messageFooterMap = {};
       this.forkingMessageId = '';
@@ -6481,7 +6548,9 @@ struct Index {
       this.hasMoreHistory = false;
       this.cachedChatTitle = '';
       this.cachedChatProject = '';
-      const matched = this.scopedThreads.find((item: ScopedThread) => item.localId === this.selectedLocalId && item.id === id);
+      const matched = this.scopedThreads.find((item: ScopedThread) => item.localId === watchLocalId && item.id === id);
+      if (matched?.label) this.cachedChatTitle = matched.label;
+      if (matched?.projectLabel) this.cachedChatProject = matched.projectLabel;
       this.activeModelInstanceId = matched?.providerInstanceId || '';
       this.activeModelDriver = '';
       this.activeModelSlug = matched?.model || '';
@@ -6496,7 +6565,7 @@ struct Index {
     this.threadRunning = false;
     this.pendingScrollBottomKey = preserveScroll ? '' : targetKey;
     if (!preserveScroll) this.pendingScrollRestore = undefined;
-    this.lastAutoWatchKey = this.selectedLocalId + ':' + client.generationValue() + ':' + id;
+    this.lastAutoWatchKey = watchLocalId + ':' + watchOwner.generationValue() + ':' + id;
     if (this.fullscreenMcpApp && id !== this.threadId) {
       this.fullscreenMcpApp = undefined;
       if (this.panel === 'mcp-app') this.panelOpen = false;
@@ -6511,25 +6580,37 @@ struct Index {
     this.listFocusedThreadKey = targetKey;
     this.ensureBrowserPreviewWatch();
     this.refreshFloatingCapsule();
+    this.watchBusyCount = (this.watchBusyCount || 0) + 1;
     this.busy = true;
     try {
-      await client.watch(id);
-      this.resolveActiveModel(client);
+      await watchOwner.watch(id);
+      if (!stillValid() || this.selectedLocalId !== watchLocalId || this.threadId !== id || this.draftMode || client !== watchOwner) {
+        return false;
+      }
+      this.resolveActiveModel(watchOwner);
       this.expandedWorkGroups = {};
       this.expandedUserMessages = {};
-      this.lastWorkThreadKey = this.selectedLocalId + ':' + id;
+      this.lastWorkThreadKey = watchLocalId + ':' + id;
       this.canOpenDiff = !this.draftMode && !!this.currentWorkspace();
-      this.threadTerminalEnabled = this.ready && !this.draftMode && !!this.currentWorkspace() && client.canScope('terminal:read') !== false;
-      const thread = this.scopedThreads.find((item: ScopedThread) => item.localId === this.selectedLocalId && item.id === id);
+      this.threadTerminalEnabled = this.ready && !this.draftMode && !!this.currentWorkspace() && watchOwner.canScope('terminal:read') !== false;
+      const thread = this.scopedThreads.find((item: ScopedThread) => item.localId === watchLocalId && item.id === id);
       if (thread) {
         if (thread.label) this.cachedChatTitle = thread.label;
-        const proj = this.scopedProjects.find((p: ScopedProject) => p.localId === this.selectedLocalId && p.id === thread.projectId);
+        const proj = this.scopedProjects.find((p: ScopedProject) => p.localId === watchLocalId && p.id === thread.projectId);
         if (proj?.label) this.cachedChatProject = proj.label;
         if (!thread.archivedAt) this.rememberProject(thread.projectId);
       }
     }
-    catch (error) { this.status = (error as Error).message; }
-    finally { this.busy = false; this.incomingPairing(); }
+    catch (error) {
+      if (stillValid() && this.selectedLocalId === watchLocalId && this.threadId === id && client === watchOwner) {
+        this.status = (error as Error).message;
+      }
+    }
+    finally {
+      this.watchBusyCount = Math.max(0, (this.watchBusyCount || 1) - 1);
+      if (this.watchBusyCount === 0) this.busy = false;
+      this.incomingPairing();
+    }
     return true;
   }
 
@@ -6631,6 +6712,9 @@ struct Index {
         }
         await owner.watch(id);
       } else {
+        if (this.threadId && owner.thread && owner.thread.threadId !== this.threadId) {
+          throw new Error('会话仍在同步中，请稍候再发送');
+        }
         const runs = owner.thread ? owner.thread.runs : [];
         const items = owner.thread ? owner.thread.items : [];
         const running = runs.some((run: Record<string, Object>) => ['preparing', 'starting', 'running', 'waiting'].includes(String(run.status)));
@@ -6670,6 +6754,89 @@ struct Index {
     try { await client.stop(); this.status = '停止请求已确认'; }
     catch (error) { this.status = (error as Error).message; }
     finally { this.busy = false; this.incomingPairing(); }
+  }
+
+  private resetChatForPendingThread(
+    threadId: string,
+    projectId: string,
+    label: string,
+    projectLabel: string,
+    providerInstanceId: string,
+    model: string,
+    owner: T3Client | undefined
+  ): void {
+    if (owner && owner !== client) {
+      bindClient(owner);
+    }
+    this.draftMode = false;
+    if (owner) owner.draftScope = '';
+    if (this.picker && typeof this.picker.canRetry === 'function') {
+      this.canRetryAttachment = this.picker.canRetry();
+    }
+    const targetKey = this.selectedLocalId + ':' + threadId;
+    if (targetKey !== this.renderedThreadKey) {
+      if (typeof this.resetChatSearch === 'function') this.resetChatSearch();
+      this.messages = [];
+      if (this.source && typeof this.source.update === 'function') this.source.update([]);
+      this.actions = [];
+      this.feedbackItems = [];
+      this.mcpSignInNotices = [];
+      this.mcpAppEntries = [];
+      this.queued = [];
+      this.tools = [];
+      this.linkItems = [];
+      this.extraPlans = [];
+      this.extraSubagents = [];
+      this.extraBackground = [];
+      this.extraGuest = undefined;
+      this.extraUsage = undefined;
+      this.workMap = emptyWorkMap();
+      this.messageFooterMap = {};
+      this.forkingMessageId = '';
+      this.renderedThreadKey = '';
+      this.hasMoreHistory = false;
+      this.activeModelInstanceId = providerInstanceId;
+      this.activeModelDriver = '';
+      this.activeModelSlug = model;
+      this.activeModelLabel = '';
+      this.activeModelSummary = '';
+      this.turnSubagents = [];
+      this.pendingBackgroundItems = [];
+      this.floatingCapsule = emptyFloatingCapsule();
+      this.liveThinking = emptyLiveThinkingRow();
+      this.expandedWorkGroups = {};
+      this.expandedUserMessages = {};
+      this.lastWorkThreadKey = targetKey;
+      this.canOperateChat = false;
+      this.canOpenDiff = false;
+      this.threadTerminalEnabled = false;
+      this.worktreeSetup = undefined;
+    }
+    if (this.fullscreenMcpApp && threadId !== this.threadId) {
+      this.fullscreenMcpApp = undefined;
+      if (this.panel === 'mcp-app') this.panelOpen = false;
+    }
+    if (projectId) this.projectId = projectId;
+    this.threadId = threadId;
+    this.cachedChatTitle = label;
+    this.cachedChatProject = projectLabel;
+    this.chatAwayFromBottom = false;
+    this.threadRunning = false;
+    this.pendingScrollBottomKey = targetKey;
+    this.pendingScrollRestore = undefined;
+    this.lastAutoWatchKey = '';
+    const nextKey = typeof this.draftKey === 'function' ? this.draftKey() : '';
+    if (this.textDrafts && nextKey) this.prompt = this.textDrafts.get(nextKey) || '';
+    if (this.contextDrafts && nextKey) this.draftContext = (this.contextDrafts.get(nextKey) || []).slice();
+    this.page = 'chat';
+    this.showTools = false;
+    this.panelOpen = false;
+    this.keyboardFocusZone = 'chat';
+    this.keyboardNavHighlight = false;
+    this.listFocusedThreadKey = targetKey;
+    if (owner && typeof this.resolveActiveModel === 'function') this.resolveActiveModel(owner);
+    if (typeof this.ensureBrowserPreviewWatch === 'function') this.ensureBrowserPreviewWatch();
+    if (typeof this.refreshFloatingCapsule === 'function') this.refreshFloatingCapsule();
   }
 
   private worktreeRecoveryDraftFor(localId: string, threadId: string): ComposerDraft | undefined {
@@ -6948,6 +7115,8 @@ struct Index {
   private async returnToParentThread(): Promise<boolean> {
     const popped = popSideThreadReturn(this.sideThreadReturnStack);
     if (!popped.point) return false;
+    const openEpoch = (this.threadOpenEpoch || 0) + 1;
+    this.threadOpenEpoch = openEpoch;
     this.sideThreadReturnStack = popped.rest;
     const point = popped.point;
     this.panelOpen = false;
@@ -6956,10 +7125,23 @@ struct Index {
     this.pendingScrollRestore = point;
     this.page = 'chat';
     if (point.localId !== this.selectedLocalId) {
-      await this.registry().select(point.localId);
-      this.bindEnvironment();
+      this.preservePageDuringEnvSelectDepth = (this.preservePageDuringEnvSelectDepth || 0) + 1;
+      this.pendingEnvSelectLocalId = point.localId;
+      this.pendingEnvSelectThreadId = point.threadId;
+      try {
+        await this.registry().select(point.localId);
+        if (this.threadOpenEpoch !== openEpoch) return false;
+        this.bindEnvironment();
+      } finally {
+        this.preservePageDuringEnvSelectDepth = Math.max(0, (this.preservePageDuringEnvSelectDepth || 0) - 1);
+        if (this.preservePageDuringEnvSelectDepth === 0) {
+          this.pendingEnvSelectLocalId = '';
+          this.pendingEnvSelectThreadId = '';
+        }
+      }
       this.page = 'chat';
     }
+    if (this.threadOpenEpoch !== openEpoch) return false;
     if (this.threadId === point.threadId && client.thread && client.thread.threadId === point.threadId && this.messages.length > 0) {
       const restore = this.pendingScrollRestore;
       this.pendingScrollRestore = undefined;
@@ -7020,6 +7202,8 @@ struct Index {
     this.pendingScrollRestore = undefined;
     this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
     this.issueNavEpoch = (this.issueNavEpoch || 0) + 1;
+    this.threadOpenEpoch = (this.threadOpenEpoch || 0) + 1;
+    this.watchEpoch = (this.watchEpoch || 0) + 1;
     this.workflowReturnPage = 'workflows';
     this.keyboardNavHighlight = false;
     this.page = 'sessions';
@@ -7083,15 +7267,30 @@ struct Index {
       if (parentPos && (parentPos.localId !== targetLocalId || parentPos.threadId !== targetThreadId)) {
         this.sideThreadReturnStack = pushSideThreadReturn(this.sideThreadReturnStack, parentPos);
       }
+      const openEpoch = (this.threadOpenEpoch || 0) + 1;
+      this.threadOpenEpoch = openEpoch;
       this.sideThreadTarget = undefined;
       this.panelOpen = false;
       this.page = 'chat';
       if (targetLocalId !== this.selectedLocalId) {
-        await this.registry().select(targetLocalId);
-        this.bindEnvironment();
+        this.preservePageDuringEnvSelectDepth = (this.preservePageDuringEnvSelectDepth || 0) + 1;
+        this.pendingEnvSelectLocalId = targetLocalId;
+        this.pendingEnvSelectThreadId = targetThreadId;
+        try {
+          await this.registry().select(targetLocalId);
+          if (this.threadOpenEpoch !== openEpoch) return;
+          this.bindEnvironment();
+        } finally {
+          this.preservePageDuringEnvSelectDepth = Math.max(0, (this.preservePageDuringEnvSelectDepth || 0) - 1);
+          if (this.preservePageDuringEnvSelectDepth === 0) {
+            this.pendingEnvSelectLocalId = '';
+            this.pendingEnvSelectThreadId = '';
+          }
+        }
         this.page = 'chat';
       }
-      await this.watch(targetThreadId);
+      if (this.threadOpenEpoch !== openEpoch) return;
+      await this.watch(targetThreadId, false, () => this.threadOpenEpoch === openEpoch);
     };
 
     if (!envId || envId === viaEnvId) {
@@ -7182,6 +7381,8 @@ struct Index {
         }
       });
       if (outcome.type === 'already_connected') {
+        const openEpoch = (this.threadOpenEpoch || 0) + 1;
+        this.threadOpenEpoch = openEpoch;
         this.linkedConnectNotice = '';
         this.linkedConnectError = false;
         this.linkedThreadTarget = undefined;
@@ -7189,10 +7390,23 @@ struct Index {
         this.panelOpen = false;
         this.page = 'chat';
         if (outcome.localId !== this.selectedLocalId) {
-          await this.registry().select(outcome.localId);
-          this.bindEnvironment();
+          this.preservePageDuringEnvSelectDepth = (this.preservePageDuringEnvSelectDepth || 0) + 1;
+          this.pendingEnvSelectLocalId = outcome.localId;
+          this.pendingEnvSelectThreadId = target.threadId;
+          try {
+            await this.registry().select(outcome.localId);
+            if (this.threadOpenEpoch !== openEpoch) return;
+            this.bindEnvironment();
+          } finally {
+            this.preservePageDuringEnvSelectDepth = Math.max(0, (this.preservePageDuringEnvSelectDepth || 0) - 1);
+            if (this.preservePageDuringEnvSelectDepth === 0) {
+              this.pendingEnvSelectLocalId = '';
+              this.pendingEnvSelectThreadId = '';
+            }
+          }
         }
-        await this.watch(target.threadId);
+        if (this.threadOpenEpoch !== openEpoch) return;
+        await this.watch(target.threadId, false, () => this.threadOpenEpoch === openEpoch);
         return;
       }
       if (outcome.type === 'unreachable') {
@@ -8167,7 +8381,9 @@ struct Index {
     }
   }
   private currentWorkspace(): string {
-    return this.draftMode ? this.draftCwd() : client.threadCwd();
+    if (this.draftMode) return this.draftCwd();
+    if (!this.threadId || !client.thread || client.thread.threadId !== this.threadId) return '';
+    return client.threadCwd();
   }
   private async openLocalPreviewUrl(targetUrl: string): Promise<void> {
     if (this.busy || this.draftMode || !this.ready || !targetUrl.trim()) return;
@@ -8490,6 +8706,8 @@ struct Index {
       }
       this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
       this.issueNavEpoch = (this.issueNavEpoch || 0) + 1;
+      this.threadOpenEpoch = (this.threadOpenEpoch || 0) + 1;
+      this.watchEpoch = (this.watchEpoch || 0) + 1;
       this.workflowReturnPage = 'workflows';
       this.page = 'sessions';
       if (this.isLandscapeWindow !== true) {
@@ -8612,21 +8830,40 @@ struct Index {
     isStillValid?: () => boolean,
     onBeforeCommit?: () => void
   ): Promise<boolean> {
+    const openEpoch = (this.threadOpenEpoch || 0) + 1;
+    this.threadOpenEpoch = openEpoch;
+    const stillLatestOpen = (): boolean => this.threadOpenEpoch === openEpoch && (!isStillValid || isStillValid());
     try {
-      if (isStillValid && !isStillValid()) return false;
+      if (!stillLatestOpen()) return false;
+      const registry = this.registry();
+      const initialOwner = registry.clients.get(thread.localId);
+      if (!isStillValid && initialOwner && !initialOwner.ready &&
+        typeof initialOwner.selectPendingThread === 'function') {
+        initialOwner.selectPendingThread(thread.id);
+      }
       this.preservePageDuringEnvSelectDepth = (this.preservePageDuringEnvSelectDepth || 0) + 1;
+      this.pendingEnvSelectLocalId = thread.localId;
+      this.pendingEnvSelectThreadId = thread.id;
       try {
-        await this.registry().select(thread.localId);
+        await registry.select(thread.localId);
+        if (!stillLatestOpen()) return false;
+        if (this.selectedLocalId !== thread.localId && typeof this.bindEnvironment === 'function') {
+          this.bindEnvironment();
+        }
       } finally {
         this.preservePageDuringEnvSelectDepth = Math.max(0, (this.preservePageDuringEnvSelectDepth || 0) - 1);
+        if (this.preservePageDuringEnvSelectDepth === 0) {
+          this.pendingEnvSelectLocalId = '';
+          this.pendingEnvSelectThreadId = '';
+        }
       }
-      if (isStillValid && !isStillValid()) return false;
-      const owner = this.registry().clients.get(thread.localId);
+      if (!stillLatestOpen()) return false;
+      const owner = registry.clients.get(thread.localId);
       const ownerGen = owner ? owner.generationValue() : -1;
       const targetStillValid = (): boolean => {
-        if (isStillValid && !isStillValid()) return false;
+        if (!stillLatestOpen()) return false;
         if (this.selectedLocalId !== thread.localId) return false;
-        const live = this.registry().clients.get(thread.localId);
+        const live = registry.clients.get(thread.localId);
         if (live !== owner || (owner && live && live.generationValue() !== ownerGen)) return false;
         return true;
       };
@@ -8638,23 +8875,83 @@ struct Index {
           if (onBeforeCommit) onBeforeCommit();
           this.projectId = thread.projectId;
         });
+        if (committed !== false && targetStillValid() && this.threadId === thread.id) {
+          if (!this.cachedChatTitle && thread.label) this.cachedChatTitle = thread.label;
+          if (!this.cachedChatProject && thread.projectLabel) this.cachedChatProject = thread.projectLabel;
+        }
         return committed !== false;
       } else {
-        if (!targetStillValid()) return false;
+        if (typeof this.clearInlineMention === 'function') this.clearInlineMention();
+        const previousKey = typeof this.draftKey === 'function' ? this.draftKey() : '';
+        if (this.draftMode) {
+          if (typeof this.persistDraft === 'function') await this.persistDraft();
+        } else if (this.threadId && this.textDrafts && this.contextDrafts && previousKey) {
+          this.textDrafts.set(previousKey, this.prompt || '');
+          this.contextDrafts.set(previousKey, Array.isArray(this.draftContext) ? this.draftContext.slice() : []);
+        }
+        const offlineStillValid = (): boolean => {
+          if (!stillLatestOpen()) return false;
+          if (this.selectedLocalId !== thread.localId) return false;
+          const live = registry.clients.get(thread.localId);
+          if (live !== owner) return false;
+          return true;
+        };
+        if (!offlineStillValid()) return false;
+        if (owner && typeof owner.selectPendingThread === 'function') {
+          owner.selectPendingThread(thread.id);
+        }
         if (onBeforeCommit) onBeforeCommit();
-        this.projectId = thread.projectId;
-        this.draftMode = false;
-        this.threadId = thread.id;
-        this.cachedChatTitle = thread.label;
-        this.cachedChatProject = thread.projectLabel;
-        this.page = 'chat';
+        if (typeof this.resetChatForPendingThread === 'function') {
+          this.resetChatForPendingThread(
+            thread.id,
+            thread.projectId,
+            thread.label,
+            thread.projectLabel,
+            thread.providerInstanceId || '',
+            thread.model || '',
+            owner
+          );
+        } else {
+          const targetKey = this.selectedLocalId + ':' + thread.id;
+          if (targetKey !== this.renderedThreadKey) {
+            this.messages = [];
+            if (this.source && typeof this.source.update === 'function') this.source.update([]);
+            this.actions = [];
+            this.feedbackItems = [];
+            this.mcpSignInNotices = [];
+            this.mcpAppEntries = [];
+            this.queued = [];
+            this.tools = [];
+            this.linkItems = [];
+            this.renderedThreadKey = '';
+            this.hasMoreHistory = false;
+          }
+          this.projectId = thread.projectId;
+          this.draftMode = false;
+          this.threadId = thread.id;
+          this.cachedChatTitle = thread.label;
+          this.cachedChatProject = thread.projectLabel;
+          this.chatAwayFromBottom = false;
+          this.threadRunning = false;
+          this.pendingScrollBottomKey = targetKey;
+          this.pendingScrollRestore = undefined;
+          this.lastAutoWatchKey = '';
+          const nextKey = typeof this.draftKey === 'function' ? this.draftKey() : '';
+          if (this.textDrafts && nextKey) this.prompt = this.textDrafts.get(nextKey) || '';
+          if (this.contextDrafts && nextKey) this.draftContext = (this.contextDrafts.get(nextKey) || []).slice();
+          this.page = 'chat';
+        }
+        if (owner?.ready) {
+          const committed = await this.watch(thread.id, false, offlineStillValid);
+          return committed !== false;
+        }
         if (owner && !owner.connectionPending) {
-          void this.registry().reconnect(thread.localId).catch(() => {});
+          void registry.reconnect(thread.localId).catch(() => {});
         }
         return true;
       }
     } catch (error) {
-      if (!isStillValid || isStillValid()) {
+      if (stillLatestOpen()) {
         this.status = (error as Error).message;
       }
       return false;
@@ -9924,12 +10221,18 @@ struct Index {
         }
         if (targetLocalId && registry.clients.has(targetLocalId)) {
           this.preservePageDuringEnvSelectDepth = (this.preservePageDuringEnvSelectDepth || 0) + 1;
+          this.pendingEnvSelectLocalId = targetLocalId;
+          this.pendingEnvSelectThreadId = tid;
           try {
             await registry.select(targetLocalId);
             if (!stillCurrent()) return;
             this.bindEnvironment();
           } finally {
             this.preservePageDuringEnvSelectDepth = Math.max(0, (this.preservePageDuringEnvSelectDepth || 0) - 1);
+            if (this.preservePageDuringEnvSelectDepth === 0) {
+              this.pendingEnvSelectLocalId = '';
+              this.pendingEnvSelectThreadId = '';
+            }
           }
         }
         if (!stillCurrent()) return;
@@ -9948,10 +10251,22 @@ struct Index {
         if (!targetClient || targetClient.ready) {
           await this.watch(tid, false, targetStillValid, prepareChatCommit);
         } else {
+          this.threadOpenEpoch = (this.threadOpenEpoch || 0) + 1;
+          if (typeof targetClient.selectPendingThread === 'function') {
+            targetClient.selectPendingThread(tid);
+          }
           prepareChatCommit();
-          this.draftMode = false;
-          this.threadId = tid;
-          this.page = 'chat';
+          if (typeof this.resetChatForPendingThread === 'function') {
+            this.resetChatForPendingThread(tid, '', '', '', '', '', targetClient);
+          } else {
+            this.messages = [];
+            if (this.source && typeof this.source.update === 'function') this.source.update([]);
+            this.renderedThreadKey = '';
+            this.lastAutoWatchKey = '';
+            this.draftMode = false;
+            this.threadId = tid;
+            this.page = 'chat';
+          }
           if (!targetClient.connectionPending && typeof registry.reconnect === 'function') {
             void registry.reconnect(targetLocalId).catch(() => {});
           }
@@ -10206,12 +10521,18 @@ struct Index {
       }
       if (registry.clients.has(targetLocalId)) {
         this.preservePageDuringEnvSelectDepth = (this.preservePageDuringEnvSelectDepth || 0) + 1;
+        this.pendingEnvSelectLocalId = targetLocalId;
+        this.pendingEnvSelectThreadId = tid;
         try {
           await registry.select(targetLocalId);
           if (!stillCurrent()) return;
           this.bindEnvironment();
         } finally {
           this.preservePageDuringEnvSelectDepth = Math.max(0, (this.preservePageDuringEnvSelectDepth || 0) - 1);
+          if (this.preservePageDuringEnvSelectDepth === 0) {
+            this.pendingEnvSelectLocalId = '';
+            this.pendingEnvSelectThreadId = '';
+          }
         }
       }
       if (!stillCurrent()) return;
@@ -10230,10 +10551,22 @@ struct Index {
       if (!targetClient || targetClient.ready) {
         await this.watch(tid, false, targetStillValid, prepareChatCommit);
       } else {
+        this.threadOpenEpoch = (this.threadOpenEpoch || 0) + 1;
+        if (typeof targetClient.selectPendingThread === 'function') {
+          targetClient.selectPendingThread(tid);
+        }
         prepareChatCommit();
-        this.draftMode = false;
-        this.threadId = tid;
-        this.page = 'chat';
+        if (typeof this.resetChatForPendingThread === 'function') {
+          this.resetChatForPendingThread(tid, '', '', '', '', '', targetClient);
+        } else {
+          this.messages = [];
+          if (this.source && typeof this.source.update === 'function') this.source.update([]);
+          this.renderedThreadKey = '';
+          this.lastAutoWatchKey = '';
+          this.draftMode = false;
+          this.threadId = tid;
+          this.page = 'chat';
+        }
         if (!targetClient.connectionPending && typeof registry.reconnect === 'function') {
           void registry.reconnect(targetLocalId).catch(() => {});
         }
@@ -12478,7 +12811,9 @@ struct Index {
             .accessibilityDescription('选择新工作树包含的关联仓库')
             .onClick(() => this.openComposerCommand('repositories'))
         }
-      }.width('100%').padding({ left: Space.md, right: Space.md, top: this.compactHeightWindow ? Space.xs : Space.sm, bottom: this.compactHeightWindow ? 2 : Space.xs })
+      }.width('100%')
+        .constraintSize({ maxWidth: this.usesSplitView() ? CHAT_READING_MAX_WIDTH_VP : '100%' })
+        .padding({ left: Space.md, right: Space.md, top: this.compactHeightWindow ? Space.xs : Space.sm, bottom: this.compactHeightWindow ? 2 : Space.xs })
     }
     Stack({ alignContent: Alignment.Bottom }) {
       List({ space: 14, scroller: this.scroller }) {
@@ -12493,7 +12828,7 @@ struct Index {
         }
       }
       if (!this.messages.length) {
-        if (!this.draftMode && (this.status === '正在同步会话' || !this.ready || !client.thread || client.thread.cursor < 0)) {
+        if (!this.draftMode && (this.status === '正在同步会话' || !this.ready || !client.thread || client.thread.threadId !== this.threadId || client.thread.cursor < 0)) {
           ListItem() {
             Column({ space: Space.xs }) {
               Text(this.status === '无法同步消息' && client.threadSyncError
@@ -12909,7 +13244,8 @@ struct Index {
           }.padding(Space.md).width('100%').backgroundColor($r('app.color.card')).border({ width: 1, color: $r('app.color.border') }).borderRadius(Radius.card)
         }
       }
-      if (!this.draftMode && client.thread && typeof client.thread.details.usageLimitResetAt === 'string') {
+      if (!this.draftMode && client.thread && client.thread.threadId === this.threadId &&
+        typeof client.thread.details.usageLimitResetAt === 'string') {
         ListItem() {
           Column({ space: Space.xs }) {
             Text('用量限制').fontSize(FontSize.callout).fontWeight(Weight.semibold).width('100%')
@@ -12994,20 +13330,28 @@ struct Index {
     }.width('100%').layoutWeight(1)
     if (this.inlineMentionTrigger !== undefined && !this.busy && !this.unknown && !this.panelOpen) {
       Column() {
-        ComposerMentionPopover({
-          items: this.inlineMentionItems,
-          query: this.inlineMentionTrigger.query,
-          loading: this.inlineMentionLoading,
-          onSelect: (item: MentionItem) => {
-            if (this.inlineMentionTrigger) {
-              this.applyMentionItem(item, this.inlineMentionTrigger);
-            }
-          },
-          onDismiss: () => this.dismissInlineMention()
-        })
-      }.width('100%').padding({ left: Space.sm, right: Space.sm, top: Space.xxs, bottom: Space.xxs })
+        Column() {
+          ComposerMentionPopover({
+            items: this.inlineMentionItems,
+            query: this.inlineMentionTrigger.query,
+            loading: this.inlineMentionLoading,
+            onSelect: (item: MentionItem) => {
+              if (this.inlineMentionTrigger) {
+                this.applyMentionItem(item, this.inlineMentionTrigger);
+              }
+            },
+            onDismiss: () => this.dismissInlineMention()
+          })
+        }
+        .width('100%')
+        .constraintSize({ maxWidth: this.usesSplitView() ? CHAT_READING_MAX_WIDTH_VP : '100%' })
+      }
+      .width('100%')
+      .padding({ left: Space.sm, right: Space.sm, top: Space.xxs, bottom: Space.xxs })
+      .alignItems(HorizontalAlign.Center)
     }
-    Column({ space: 0 }) {
+    Column() {
+      Column({ space: 0 }) {
       if (!this.draftMode && this.ready && client.canStorePastedSecrets() &&
         this.prompt.length >= 16 && detectSecretPasteKind(this.prompt).length > 0) {
         Row({ space: Space.xs }) {
@@ -13430,13 +13774,17 @@ struct Index {
         if (Number.isFinite(w) && w > 0 && Math.abs(w - this.composerRowWidth) > 0.5) {
           const widthChanged = this.composerRowWidth > 0 && Math.abs(w - this.composerRowWidth) > 2;
           this.composerRowWidth = w;
-          if (widthChanged && this.composerExpanded) {
+          if (widthChanged) {
             this.compactSlotWidth = 0;
+            if (!this.composerExpanded) {
+              this.expandedModelSlotWidth = 0;
+            }
           }
           this.syncComposerExpanded();
         }
       })
-    }.margin({ left: Space.sm, right: Space.sm, top: Space.xxs, bottom: this.composerFocused || this.compactHeightWindow ? Space.xs : Space.sm })
+      }
+      .width('100%')
       .constraintSize({
         maxWidth: this.usesSplitView() ? CHAT_READING_MAX_WIDTH_VP : '100%',
         maxHeight: this.compactHeightWindow ? 148 : '100%'
@@ -13450,6 +13798,15 @@ struct Index {
           this.composerAreaHeight = h;
         }
       })
+    }
+    .width('100%')
+    .padding({
+      left: Space.sm,
+      right: Space.sm,
+      top: Space.xxs,
+      bottom: this.composerFocused || this.compactHeightWindow ? Space.xs : Space.sm
+    })
+    .alignItems(HorizontalAlign.Center)
   }
 
   private measureTextVp(value: string, fontSize: number, fontWeight: number = Weight.regular): number {
@@ -13766,6 +14123,8 @@ struct Index {
     this.workflowReturnPage = 'workflows';
     this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
     this.issueNavEpoch = (this.issueNavEpoch || 0) + 1;
+    this.threadOpenEpoch = (this.threadOpenEpoch || 0) + 1;
+    this.watchEpoch = (this.watchEpoch || 0) + 1;
     if (tab === 'settings') {
       this.settingsSection = '';
       void this.refreshSessions();
@@ -13787,6 +14146,8 @@ struct Index {
     this.workflowReturnPage = 'workflows';
     this.workflowNavEpoch = (this.workflowNavEpoch || 0) + 1;
     this.issueNavEpoch = (this.issueNavEpoch || 0) + 1;
+    this.threadOpenEpoch = (this.threadOpenEpoch || 0) + 1;
+    this.watchEpoch = (this.watchEpoch || 0) + 1;
     this.page = subTab === 'issues' ? 'home-issues' : 'home-pulls';
   }
 
@@ -14637,7 +14998,9 @@ struct Index {
               if (this.showChatStatusBanner()) {
                 Text(this.status).fontSize(FontSize.caption).lineHeight(LineHeight.caption)
                   .fontColor($r('app.color.muted')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .width('100%').padding({ left: Space.md, right: Space.md, top: Space.xs, bottom: Space.xxs })
+                  .width('100%')
+                  .constraintSize({ maxWidth: this.usesSplitView() ? CHAT_READING_MAX_WIDTH_VP : '100%' })
+                  .padding({ left: Space.md, right: Space.md, top: Space.xs, bottom: Space.xxs })
                   .accessibilityText('状态：' + this.status).onClick(() => this.openPanel('thread'))
               }
               this.chatPage()

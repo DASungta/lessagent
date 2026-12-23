@@ -38,6 +38,29 @@ function pxToVp(main: window.Window | undefined, px: number): number {
   return px;
 }
 
+function vpToPx(main: window.Window | undefined, vp: number): number {
+  if (!Number.isFinite(vp) || vp <= 0) return 0;
+  if (main) {
+    try {
+      const converted = main.getUIContext().vp2px(vp);
+      if (Number.isFinite(converted) && converted >= 0) return converted;
+    } catch (_) {}
+  }
+  try {
+    const density = display.getDefaultDisplaySync().densityPixels;
+    if (Number.isFinite(density) && density > 0) {
+      return vp * density;
+    }
+  } catch (_) {}
+  return vp;
+}
+
+function bottomAvoidStartFromRect(rect: window.Rect | undefined, heightPx: number): number {
+  if (!rect || !Number.isFinite(rect.height) || rect.height <= 0) return 0;
+  if (Number.isFinite(rect.top) && rect.top > 0) return rect.top;
+  return heightPx > rect.height ? heightPx - rect.height : 0;
+}
+
 function toAvoidRect(rect: window.Rect | undefined): AvoidRectPx | undefined {
   if (!rect) return undefined;
   return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
@@ -90,10 +113,48 @@ export function syncWindowLayoutMetrics(explicitSizePx?: window.Size, forceSyste
     let rightCutoutPx = 0;
     try {
       const cutout = main.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT);
+      let topAvoidEndPx = 0;
+      let bottomAvoidStartPx = 0;
+      if (props.isLayoutFullScreen !== true) {
+        if (props.drawableRect && Number.isFinite(props.drawableRect.top) && props.drawableRect.top > 0) {
+          topAvoidEndPx = Math.max(topAvoidEndPx, props.drawableRect.top);
+        }
+        try {
+          const systemArea = main.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+          if (systemArea?.visible !== false) {
+            if (systemArea?.topRect && systemArea.topRect.height > 0) {
+              const topEnd = Math.max(0, systemArea.topRect.top) + systemArea.topRect.height;
+              topAvoidEndPx = Math.max(topAvoidEndPx, topEnd);
+            }
+            const sysBottomStart = bottomAvoidStartFromRect(systemArea?.bottomRect, heightPx);
+            if (sysBottomStart > 0) {
+              bottomAvoidStartPx = bottomAvoidStartPx > 0
+                ? Math.min(bottomAvoidStartPx, sysBottomStart)
+                : sysBottomStart;
+            }
+          }
+        } catch (_) {}
+        try {
+          const navArea = main.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
+          if (navArea?.visible !== false) {
+            const navBottomStart = bottomAvoidStartFromRect(navArea?.bottomRect, heightPx);
+            if (navBottomStart > 0) {
+              bottomAvoidStartPx = bottomAvoidStartPx > 0
+                ? Math.min(bottomAvoidStartPx, navBottomStart)
+                : navBottomStart;
+            }
+          }
+        } catch (_) {}
+      }
       const insets = computeHorizontalCutoutInsetsPx(
         widthPx,
         toAvoidRect(cutout?.leftRect),
-        toAvoidRect(cutout?.rightRect)
+        toAvoidRect(cutout?.rightRect),
+        {
+          topAvoidEndPx,
+          bottomAvoidStartPx,
+          edgeTolerancePx: Math.round(vpToPx(main, 4))
+        }
       );
       leftCutoutPx = insets.leftPx;
       rightCutoutPx = insets.rightPx;
