@@ -35,7 +35,7 @@ struct NavRailTabButton {
             .width(8)
             .height(8)
             .fill($r('app.color.warning'))
-            .stroke(this.selected ? $r('app.color.tab_bar_active') : $r('app.color.group'))
+            .stroke(this.selected ? $r('app.color.tab_bar_active') : $r('app.color.shell'))
             .strokeWidth(1.5)
             .offset({ x: 9, y: -8 })
             .accessibilityLevel('no')
@@ -211,7 +211,8 @@ export struct WorkspaceNavRail {
     .width(this.railWidth)
     .height('100%')
     .padding({ top: this.compactHeight ? Space.xs : Space.sm, bottom: this.compactHeight ? Space.xs : Space.sm })
-    .backgroundColor($r('app.color.group'))
+    .backgroundColor($r('app.color.shell'))
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
     .border({ width: { right: Sizes.hairline }, color: { right: $r('app.color.border_subtle') } })
     .alignItems(HorizontalAlign.Center)
   }

@@ -181,7 +181,7 @@ export struct McpSignInPanel {
                 .fontSize(FontSize.body)
                 .fontColor($r('app.color.ink'))
                 .placeholderColor($r('app.color.placeholder'))
-                .backgroundColor($r('app.color.group'))
+                .backgroundColor($r('app.color.control'))
                 .borderRadius(Radius.tool)
                 .padding({ left: 10, right: 10 })
                 .enabled(!this.busy)

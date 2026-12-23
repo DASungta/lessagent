@@ -2731,7 +2731,7 @@ export struct PullRequestsPanel {
                   .fontSize(FontSize.caption)
                   .fontWeight(this.involvementFilter === pair[0] ? Weight.semibold : Weight.medium)
                   .constraintSize({ minHeight: 34 }).padding({ left: Space.sm, right: Space.sm }).margin({ right: 6, bottom: 6 })
-                  .backgroundColor(this.involvementFilter === pair[0] ? $r('app.color.info_bg') : $r('app.color.group'))
+                  .backgroundColor(this.involvementFilter === pair[0] ? $r('app.color.info_bg') : $r('app.color.control'))
                   .fontColor(this.involvementFilter === pair[0] ? $r('app.color.primary_text') : $r('app.color.ink'))
                   .border({ width: Sizes.hairline, color: this.involvementFilter === pair[0] ? $r('app.color.primary') : $r('app.color.border'), radius: Radius.tool })
                   .borderRadius(Radius.tool)
@@ -2749,7 +2749,7 @@ export struct PullRequestsPanel {
                     .fontSize(FontSize.caption)
                     .fontWeight(this.draftFilter === pair[0] ? Weight.semibold : Weight.medium)
                     .constraintSize({ minHeight: 32 }).padding({ left: Space.sm, right: Space.sm }).margin({ right: 6, bottom: 6 })
-                    .backgroundColor(this.draftFilter === pair[0] ? $r('app.color.info_bg') : $r('app.color.group'))
+                    .backgroundColor(this.draftFilter === pair[0] ? $r('app.color.info_bg') : $r('app.color.control'))
                     .fontColor(this.draftFilter === pair[0] ? $r('app.color.primary_text') : $r('app.color.ink'))
                     .border({ width: Sizes.hairline, color: this.draftFilter === pair[0] ? $r('app.color.primary') : $r('app.color.border'), radius: Radius.tool })
                     .borderRadius(Radius.tool)
@@ -2764,7 +2764,7 @@ export struct PullRequestsPanel {
                     .fontSize(FontSize.caption)
                     .fontWeight(this.reviewFilter === pair[0] ? Weight.semibold : Weight.medium)
                     .constraintSize({ minHeight: 32 }).padding({ left: Space.sm, right: Space.sm }).margin({ right: 6, bottom: 6 })
-                    .backgroundColor(this.reviewFilter === pair[0] ? $r('app.color.info_bg') : $r('app.color.group'))
+                    .backgroundColor(this.reviewFilter === pair[0] ? $r('app.color.info_bg') : $r('app.color.control'))
                     .fontColor(this.reviewFilter === pair[0] ? $r('app.color.primary_text') : $r('app.color.ink'))
                     .border({ width: Sizes.hairline, color: this.reviewFilter === pair[0] ? $r('app.color.primary') : $r('app.color.border'), radius: Radius.tool })
                     .borderRadius(Radius.tool)
@@ -2779,7 +2779,7 @@ export struct PullRequestsPanel {
                     .fontSize(FontSize.caption)
                     .fontWeight(this.checksFilter === pair[0] ? Weight.semibold : Weight.medium)
                     .constraintSize({ minHeight: 32 }).padding({ left: Space.sm, right: Space.sm }).margin({ right: 6, bottom: 6 })
-                    .backgroundColor(this.checksFilter === pair[0] ? $r('app.color.info_bg') : $r('app.color.group'))
+                    .backgroundColor(this.checksFilter === pair[0] ? $r('app.color.info_bg') : $r('app.color.control'))
                     .fontColor(this.checksFilter === pair[0] ? $r('app.color.primary_text') : $r('app.color.ink'))
                     .border({ width: Sizes.hairline, color: this.checksFilter === pair[0] ? $r('app.color.primary') : $r('app.color.border'), radius: Radius.tool })
                     .borderRadius(Radius.tool)
@@ -2790,7 +2790,7 @@ export struct PullRequestsPanel {
               Text('按作者筛选').fontSize(FontSize.caption).fontColor($r('app.color.muted')).width('100%')
               TextInput({ placeholder: '输入作者账号（留空不限）', text: this.authorFilter })
                 .height(38).width('100%').fontSize(FontSize.body).fontColor($r('app.color.ink'))
-                .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.group'))
+                .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.control'))
                 .borderRadius(Radius.tool).padding({ left: 10, right: 10 })
                 .onChange((value: string) => { this.authorFilter = value; })
                 .onSubmit(() => { void this.loadList(); })
@@ -2802,7 +2802,7 @@ export struct PullRequestsPanel {
               Row({ space: Space.xs }) {
                 TextInput({ placeholder: '为当前筛选命名…', text: this.saveViewName })
                   .layoutWeight(1).height(38).fontSize(FontSize.body).fontColor($r('app.color.ink'))
-                  .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.group'))
+                  .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.control'))
                   .borderRadius(Radius.tool).padding({ left: 10, right: 10 })
                   .onChange((value: string) => { this.saveViewName = value; })
                 AppButton({
@@ -3376,13 +3376,13 @@ export struct PullRequestsPanel {
               Flex({ wrap: FlexWrap.Wrap }) {
                 if (this.detail.draft && this.detail.actions.includes('ready')) {
                   Button('标记就绪').fontSize(FontSize.callout).fontWeight(Weight.medium)
-                    .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).borderRadius(Radius.button)
+                    .backgroundColor($r('app.color.control')).fontColor($r('app.color.ink')).borderRadius(Radius.button)
                     .constraintSize({ minHeight: 38 }).padding({ left: Space.sm, right: Space.sm }).margin({ right: 6, bottom: 6 })
                     .onClick(() => { void this.runAction('ready'); })
                 }
                 if (!this.detail.draft && this.detail.actions.includes('draft')) {
                   Button('转草稿').fontSize(FontSize.callout).fontWeight(Weight.medium)
-                    .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).borderRadius(Radius.button)
+                    .backgroundColor($r('app.color.control')).fontColor($r('app.color.ink')).borderRadius(Radius.button)
                     .constraintSize({ minHeight: 38 }).padding({ left: Space.sm, right: Space.sm }).margin({ right: 6, bottom: 6 })
                     .onClick(() => { void this.runAction('draft'); })
                 }
@@ -3394,12 +3394,12 @@ export struct PullRequestsPanel {
                 }
                 if (this.detail.actions.includes('reopen')) {
                   Button('重新打开').fontSize(FontSize.callout).fontWeight(Weight.medium)
-                    .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).borderRadius(Radius.button)
+                    .backgroundColor($r('app.color.control')).fontColor($r('app.color.ink')).borderRadius(Radius.button)
                     .constraintSize({ minHeight: 38 }).padding({ left: Space.sm, right: Space.sm }).margin({ right: 6, bottom: 6 })
                     .onClick(() => { void this.runAction('reopen'); })
                 }
                 Button('编辑').fontSize(FontSize.callout).fontWeight(Weight.medium)
-                  .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).borderRadius(Radius.button)
+                  .backgroundColor($r('app.color.control')).fontColor($r('app.color.ink')).borderRadius(Radius.button)
                   .constraintSize({ minHeight: 38 }).padding({ left: Space.sm, right: Space.sm }).margin({ right: 6, bottom: 6 })
                   .onClick(() => {
                     if (!this.editDirty && this.detail) {
@@ -3430,7 +3430,7 @@ export struct PullRequestsPanel {
                 if (this.detail.actions.includes('disable-auto-merge') && this.disableAutoMergeTarget().allowed) {
                   Button(this.disableAutoMergeTarget().isStackCancel ? '取消 Stack 自动合并' : '取消自动合并')
                     .fontSize(FontSize.callout).fontWeight(Weight.medium)
-                    .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink')).borderRadius(Radius.button)
+                    .backgroundColor($r('app.color.control')).fontColor($r('app.color.ink')).borderRadius(Radius.button)
                     .constraintSize({ minHeight: 38 }).padding({ left: Space.sm, right: Space.sm }).margin({ right: 6, bottom: 6 })
                     .enabled(!this.busy)
                     .onClick(() => { this.confirmDisableAutoMerge(); })
@@ -3446,7 +3446,7 @@ export struct PullRequestsPanel {
                   ForEach(this.detail.mergeMethods, (method: string, index: number) => {
                     Button(method)
                       .fontSize(FontSize.callout).fontWeight(index === 0 ? Weight.semibold : Weight.medium)
-                      .backgroundColor(index === 0 ? $r('app.color.prominent') : $r('app.color.group'))
+                      .backgroundColor(index === 0 ? $r('app.color.prominent') : $r('app.color.control'))
                       .fontColor(index === 0 ? $r('app.color.on_prominent') : $r('app.color.ink'))
                       .borderRadius(Radius.button).constraintSize({ minHeight: 38 })
                       .padding({ left: Space.sm, right: Space.sm }).margin({ right: 6, bottom: 6 })
@@ -3497,13 +3497,13 @@ export struct PullRequestsPanel {
             GroupCard({ title: '编辑标题与描述' }) {
               Column({ space: Space.xs }) {
                 TextInput({ text: this.editTitle }).height(40).width('100%').fontSize(FontSize.body).fontColor($r('app.color.ink'))
-                  .backgroundColor($r('app.color.group')).borderRadius(Radius.tool).padding({ left: 10, right: 10 })
+                  .backgroundColor($r('app.color.control')).borderRadius(Radius.tool).padding({ left: 10, right: 10 })
                   .onChange((value: string) => {
                     if (value !== this.editTitle) this.editDirty = true;
                     this.editTitle = value;
                   })
                 TextArea({ text: this.editBody }).constraintSize({ minHeight: 110 }).width('100%').fontSize(FontSize.body)
-                  .fontColor($r('app.color.ink')).backgroundColor($r('app.color.group')).borderRadius(Radius.tool).padding(Space.xs)
+                  .fontColor($r('app.color.ink')).backgroundColor($r('app.color.control')).borderRadius(Radius.tool).padding(Space.xs)
                   .onChange((value: string) => {
                     if (value !== this.editBody) this.editDirty = true;
                     this.editBody = value;
@@ -3590,7 +3590,7 @@ export struct PullRequestsPanel {
             ListItem() {
               Column({ space: 0 }) {
                 Text(hunk.header).fontSize(Math.max(8, this.codeFontSize - 2)).fontFamily('monospace').fontColor($r('app.color.muted'))
-                  .width('100%').padding({ left: 10, right: 10, top: 6, bottom: 6 }).backgroundColor($r('app.color.group'))
+                  .width('100%').padding({ left: 10, right: 10, top: 6, bottom: 6 }).backgroundColor($r('app.color.control'))
                 ForEach(hunk.rows, (row: DiffRow, index: number) => {
                   Row({ space: 0 }) {
                     if (hunk.lastOldLine) {
@@ -3636,7 +3636,7 @@ export struct PullRequestsPanel {
           GroupCard({ title: '行内评论' }) {
             Column({ space: Space.xs }) {
               TextArea({ placeholder: '行内评论', text: this.lineComment }).constraintSize({ minHeight: 80 }).width('100%')
-                .fontSize(FontSize.body).fontColor($r('app.color.ink')).backgroundColor($r('app.color.group'))
+                .fontSize(FontSize.body).fontColor($r('app.color.ink')).backgroundColor($r('app.color.control'))
                 .borderRadius(Radius.tool).padding(Space.xs).onChange((value: string) => { this.lineComment = value; })
               Row({ space: Space.xs }) {
                 AppButton({ label: '取消', kind: 'secondary', compact: true, onTap: () => { this.commenting = false; } })
@@ -3807,7 +3807,7 @@ export struct PullRequestsPanel {
                     onOpenLink: (url: string) => this.onCopy(url), onOpenImage: (url: string) => this.onCopy(url) })
                   Row({ space: Space.xs }) {
                     ForEach([['thumbs-up', '👍'], ['heart', '❤️'], ['laugh', '😄']], (entry: string[]) => {
-                      Button(entry[1]).fontSize(FontSize.callout).backgroundColor($r('app.color.group'))
+                      Button(entry[1]).fontSize(FontSize.callout).backgroundColor($r('app.color.control'))
                         .borderRadius(Radius.badge).constraintSize({ minHeight: 32 }).padding({ left: 10, right: 10 })
                         .enabled(!this.isReactionInFlight('comment', comment.id, entry[0]))
                         .opacity(this.isReactionInFlight('comment', comment.id, entry[0]) ? 0.5 : 1)
@@ -3831,7 +3831,7 @@ export struct PullRequestsPanel {
                   }, (comment: PullRequestThreadCommentView) => comment.id)
                   if (this.replyThread === thread.id) {
                     TextArea({ placeholder: '回复讨论', text: this.replyBody }).constraintSize({ minHeight: 68 }).width('100%')
-                      .fontSize(FontSize.body).fontColor($r('app.color.ink')).backgroundColor($r('app.color.group'))
+                      .fontSize(FontSize.body).fontColor($r('app.color.ink')).backgroundColor($r('app.color.control'))
                       .borderRadius(Radius.tool).padding(Space.xs).onChange((value: string) => { this.replyBody = value; })
                     Row({ space: Space.xs }) {
                       AppButton({ label: '取消', kind: 'secondary', compact: true, onTap: () => { this.replyThread = ''; this.replyBody = ''; } })
@@ -3860,7 +3860,7 @@ export struct PullRequestsPanel {
           GroupCard({ title: '添加讨论评论' }) {
             Column({ space: Space.xs }) {
               TextArea({ placeholder: '添加讨论评论', text: this.commentBody }).constraintSize({ minHeight: 80 }).width('100%')
-                .fontSize(FontSize.body).fontColor($r('app.color.ink')).backgroundColor($r('app.color.group'))
+                .fontSize(FontSize.body).fontColor($r('app.color.ink')).backgroundColor($r('app.color.control'))
                 .borderRadius(Radius.tool).padding(Space.xs).onChange((value: string) => { this.commentBody = value; })
               AppButton({
                 label: '提交评论', kind: 'primary', compact: true, fill: true,
@@ -3906,7 +3906,7 @@ export struct PullRequestsPanel {
                 }.width('100%').padding(Space.xs).backgroundColor($r('app.color.danger_bg')).borderRadius(Radius.tool)
               }
               TextArea({ placeholder: '审阅说明（可留空）', text: this.reviewBody }).constraintSize({ minHeight: 100 }).width('100%')
-                .fontSize(FontSize.body).fontColor($r('app.color.ink')).backgroundColor($r('app.color.group'))
+                .fontSize(FontSize.body).fontColor($r('app.color.ink')).backgroundColor($r('app.color.control'))
                 .borderRadius(Radius.tool).padding(Space.xs).onChange((value: string) => { this.reviewBody = value; })
               if (this.approvalAdvisoryText() && this.detail.reviewVerdicts.includes('approve')) {
                 Column({ space: 4 }) {
@@ -3922,7 +3922,7 @@ export struct PullRequestsPanel {
                     ? (this.approvalAdvisoryText() ? '批准（仅参考）' : '批准')
                     : verdict === 'request-changes' ? '请求修改' : '评论')
                     .fontSize(FontSize.callout).fontWeight(Weight.medium)
-                    .backgroundColor(verdict === 'approve' ? $r('app.color.prominent') : $r('app.color.group'))
+                    .backgroundColor(verdict === 'approve' ? $r('app.color.prominent') : $r('app.color.control'))
                     .fontColor(verdict === 'approve' ? $r('app.color.on_prominent') : $r('app.color.ink'))
                     .borderRadius(Radius.button).constraintSize({ minHeight: 38 })
                     .padding({ left: Space.sm, right: Space.sm }).margin({ right: 6, bottom: 6 })

@@ -275,7 +275,7 @@ export struct HostRequestsPanel {
                     }
                     .width('100%')
                     .padding(Space.sm)
-                    .backgroundColor($r('app.color.group'))
+                    .backgroundColor($r('app.color.control'))
                     .borderRadius(Radius.tool)
                     .alignItems(VerticalAlign.Center)
                   }

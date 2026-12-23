@@ -2,6 +2,26 @@ export function settingsMatch(query: string, keywords: string): boolean {
   return query.trim().toLowerCase().split(/\s+/).every(word => keywords.toLowerCase().includes(word));
 }
 
+export interface SystemBarTheme {
+  windowBackgroundColor: string;
+  statusBarContentColor: string;
+  navigationBarContentColor: string;
+}
+
+export function isEffectiveDarkMode(appearance: string, systemColorMode: number): boolean {
+  if (appearance === 'dark') return true;
+  if (appearance === 'light') return false;
+  return systemColorMode === 0;
+}
+
+export function systemBarThemeForDark(isDark: boolean): SystemBarTheme {
+  return {
+    windowBackgroundColor: isDark ? '#000000' : '#f1f3f5',
+    statusBarContentColor: isDark ? '#E6FFFFFF' : '#181818',
+    navigationBarContentColor: isDark ? '#E6FFFFFF' : '#181818'
+  };
+}
+
 export function appearanceMode(value: string): number {
   if (value === 'system') return -1;
   if (value === 'light') return 1;

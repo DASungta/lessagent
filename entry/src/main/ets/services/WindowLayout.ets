@@ -1,5 +1,6 @@
 import { display, window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { isEffectiveDarkMode, systemBarThemeForDark } from '../protocol/Settings';
 import {
   AdaptiveLayoutMetrics,
   AvoidRectPx,
@@ -20,6 +21,31 @@ let currentSavedOrientation: DisplayOrientationMode = 'auto';
 let currentQuickOverride: QuickOrientationOverride = '';
 let lastMetrics: AdaptiveLayoutMetrics = deriveAdaptiveLayout({ widthVp: 0, heightVp: 0 });
 let lastNavigationIndicatorVisible: boolean | undefined = undefined;
+let lastAppliedDarkMode: boolean | undefined = undefined;
+
+export function syncWindowAppearance(systemColorMode?: number, force: boolean = false): void {
+  const main = boundWindow;
+  if (!main) return;
+  const appearance = AppStorage.get<string>('t3AppearanceMode') || 'system';
+  const resolvedSystemMode = systemColorMode !== undefined
+    ? systemColorMode
+    : (AppStorage.get<number>('t3SystemColorMode') ?? -1);
+  const isDark = isEffectiveDarkMode(appearance, resolvedSystemMode);
+  if (!force && lastAppliedDarkMode === isDark) return;
+  lastAppliedDarkMode = isDark;
+  const theme = systemBarThemeForDark(isDark);
+  try {
+    main.setWindowBackgroundColor(theme.windowBackgroundColor);
+  } catch (_) {
+    hilog.warn(0x0000, 'WindowLayout', 'setWindowBackgroundColor failed');
+  }
+  void main.setWindowSystemBarProperties({
+    statusBarContentColor: theme.statusBarContentColor,
+    navigationBarContentColor: theme.navigationBarContentColor
+  }).catch(() => {
+    hilog.warn(0x0000, 'WindowLayout', 'setWindowSystemBarProperties failed');
+  });
+}
 
 function pxToVp(main: window.Window | undefined, px: number): number {
   if (!Number.isFinite(px) || px <= 0) return 0;
@@ -225,6 +251,7 @@ export function attachMainWindow(main: window.Window, savedOrientation: DisplayO
   } catch (_) {}
 
   syncWindowLayoutMetrics();
+  syncWindowAppearance(undefined, true);
   void applyOrientationEnum(resolveEffectiveWindowOrientation(currentSavedOrientation, currentQuickOverride));
 }
 
@@ -242,6 +269,7 @@ export function detachMainWindow(): void {
   sizeChangeHandler = undefined;
   avoidAreaHandler = undefined;
   lastNavigationIndicatorVisible = undefined;
+  lastAppliedDarkMode = undefined;
 }
 
 export async function applySavedDisplayOrientation(mode: string): Promise<void> {

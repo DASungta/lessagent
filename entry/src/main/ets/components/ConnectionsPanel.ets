@@ -154,7 +154,7 @@ export struct ConnectionsPanel {
                 Column() {
                   Image($r('app.media.ui_globe')).width(24).height(24).accessibilityLevel('no')
                 }.width(48).height(48).justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
-                  .backgroundColor($r('app.color.group')).borderRadius(24)
+                  .backgroundColor($r('app.color.control')).borderRadius(24)
                 Text('还没有连接环境\n点右上角 + 添加一个')
                   .fontSize(FontSize.body).lineHeight(LineHeight.body)
                   .fontColor($r('app.color.muted')).textAlign(TextAlign.Center)
@@ -229,7 +229,7 @@ export struct ConnectionsPanel {
                               compact: true,
                               onTap: () => this.onCopy(this.approvalCodes[entry.localId])
                             })
-                          }.width('100%').padding(Space.xs).backgroundColor($r('app.color.group')).borderRadius(Radius.tool)
+                          }.width('100%').padding(Space.xs).backgroundColor($r('app.color.control')).borderRadius(Radius.tool)
                             .alignItems(VerticalAlign.Center)
                         }
                         Text('此地址由 T3 Connect 管理；凭据按账号与设备隔离，不在目录中保存。')
@@ -306,7 +306,7 @@ export struct ConnectionsPanel {
                                 }
                               })
                             }
-                          }.width('100%').padding(Space.xs).backgroundColor($r('app.color.group')).borderRadius(Radius.tool)
+                          }.width('100%').padding(Space.xs).backgroundColor($r('app.color.control')).borderRadius(Radius.tool)
                         }, (route: DirectRoute) => route.credentialRef)
                         AppButton({
                           label: '添加路径', kind: 'secondary', compact: true, disabled: this.busy || !entry.enabled,
@@ -315,11 +315,11 @@ export struct ConnectionsPanel {
 
                         Text('名称').fontSize(FontSize.caption).fontColor($r('app.color.muted')).width('100%').padding({ top: Space.xxs })
                         TextInput({ text: this.label, placeholder: '我的电脑' }).height(40).fontSize(FontSize.body)
-                          .backgroundColor($r('app.color.group')).borderRadius(Radius.tool).padding({ left: 10, right: 10 })
+                          .backgroundColor($r('app.color.control')).borderRadius(Radius.tool).padding({ left: 10, right: 10 })
                           .enabled(!this.busy).onChange((v: string) => this.label = v)
                         Text('URL').fontSize(FontSize.caption).fontColor($r('app.color.muted')).width('100%')
                         TextInput({ text: this.address, placeholder: 'https://your-server' }).height(40).fontSize(FontSize.body)
-                          .backgroundColor($r('app.color.group')).borderRadius(Radius.tool).padding({ left: 10, right: 10 })
+                          .backgroundColor($r('app.color.control')).borderRadius(Radius.tool).padding({ left: 10, right: 10 })
                           .enabled(!this.busy).onChange((v: string) => this.address = v)
                         if (this.cloudSignedIn) {
                           AppButton({

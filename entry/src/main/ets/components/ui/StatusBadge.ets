@@ -16,7 +16,7 @@ export struct StatusBadge {
     if (this.tone === 'warning') return $r('app.color.warning_bg');
     if (this.tone === 'danger') return $r('app.color.danger_bg');
     if (this.tone === 'info') return $r('app.color.info_bg');
-    return $r('app.color.group');
+    return $r('app.color.control');
   }
 
   private textColorOf(): ResourceColor {

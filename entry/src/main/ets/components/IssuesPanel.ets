@@ -7249,7 +7249,7 @@ export struct IssuesPanel {
                           .margin({ right: 5, bottom: 2 })
                           .constraintSize({ maxWidth: '100%' })
                           .clip(true)
-                          .backgroundColor($r('app.color.group'))
+                          .backgroundColor($r('app.color.control'))
                           .border({ width: Sizes.hairline, color: $r('app.color.border'), radius: Radius.full })
                           .borderRadius(Radius.full)
                           .alignItems(VerticalAlign.Center)
@@ -7268,7 +7268,7 @@ export struct IssuesPanel {
                         .height(22)
                         .padding({ left: 7, right: 7 })
                         .margin({ bottom: 2 })
-                        .backgroundColor($r('app.color.group'))
+                        .backgroundColor($r('app.color.control'))
                         .border({ width: Sizes.hairline, color: $r('app.color.border'), radius: Radius.full })
                         .borderRadius(Radius.full)
                         .alignItems(VerticalAlign.Center)
@@ -7589,7 +7589,7 @@ export struct IssuesPanel {
                     .height(32)
                     .padding({ left: 12, right: 12 })
                     .margin({ right: 6, bottom: 6 })
-                    .backgroundColor(this.stateFilter === opt.value ? $r('app.color.info_bg') : $r('app.color.group'))
+                    .backgroundColor(this.stateFilter === opt.value ? $r('app.color.info_bg') : $r('app.color.control'))
                     .border({
                       width: Sizes.hairline,
                       color: this.stateFilter === opt.value ? $r('app.color.primary') : $r('app.color.border'),
@@ -7627,7 +7627,7 @@ export struct IssuesPanel {
                     .padding({ left: 12, right: 12 })
                     .margin({ right: 6, bottom: 6 })
                     .backgroundColor(
-                      this.involvementFilter === opt.value ? $r('app.color.info_bg') : $r('app.color.group')
+                      this.involvementFilter === opt.value ? $r('app.color.info_bg') : $r('app.color.control')
                     )
                     .border({
                       width: Sizes.hairline,
@@ -7663,7 +7663,7 @@ export struct IssuesPanel {
                     .height(32)
                     .padding({ left: 12, right: 12 })
                     .margin({ right: 6, bottom: 6 })
-                    .backgroundColor(this.sortOrder === opt.value ? $r('app.color.info_bg') : $r('app.color.group'))
+                    .backgroundColor(this.sortOrder === opt.value ? $r('app.color.info_bg') : $r('app.color.control'))
                     .border({
                       width: Sizes.hairline,
                       color: this.sortOrder === opt.value ? $r('app.color.primary') : $r('app.color.border'),
@@ -7748,7 +7748,7 @@ export struct IssuesPanel {
                       .constraintSize({ maxWidth: '100%' })
                       .clip(true)
                       .backgroundColor(
-                        this.labelFilters.includes(cand.name) ? $r('app.color.info_bg') : $r('app.color.group')
+                        this.labelFilters.includes(cand.name) ? $r('app.color.info_bg') : $r('app.color.control')
                       )
                       .border({
                         width: Sizes.hairline,
@@ -7782,7 +7782,7 @@ export struct IssuesPanel {
                 .fontSize(FontSize.callout)
                 .fontColor($r('app.color.ink'))
                 .placeholderColor($r('app.color.placeholder'))
-                .backgroundColor($r('app.color.group'))
+                .backgroundColor($r('app.color.control'))
                 .borderRadius(Radius.tool)
                 .padding({ left: 10, right: 10 })
                 .onChange((val: string) => this.onFilterAssigneeSearchChange(val))
@@ -7797,7 +7797,7 @@ export struct IssuesPanel {
                 .height(30)
                 .padding({ left: 10, right: 10 })
                 .margin({ right: 6, bottom: 6 })
-                .backgroundColor(this.assigneeFilter === null ? $r('app.color.info_bg') : $r('app.color.group'))
+                .backgroundColor(this.assigneeFilter === null ? $r('app.color.info_bg') : $r('app.color.control'))
                 .border({
                   width: Sizes.hairline,
                   color: this.assigneeFilter === null ? $r('app.color.primary') : $r('app.color.border'),
@@ -7839,7 +7839,7 @@ export struct IssuesPanel {
                     .backgroundColor(
                       this.assigneeFilter !== null && this.assigneeFilter.login === cand.login
                         ? $r('app.color.info_bg')
-                        : $r('app.color.group')
+                        : $r('app.color.control')
                     )
                     .border({
                       width: Sizes.hairline,
@@ -7878,7 +7878,7 @@ export struct IssuesPanel {
                   .fontSize(FontSize.body)
                   .fontColor($r('app.color.ink'))
                   .placeholderColor($r('app.color.placeholder'))
-                  .backgroundColor($r('app.color.group'))
+                  .backgroundColor($r('app.color.control'))
                   .borderRadius(Radius.tool)
                   .padding({ left: 10, right: 10 })
                   .onChange((val: string) => this.onSaveViewNameChange(val))
@@ -8094,7 +8094,7 @@ export struct IssuesPanel {
                       .backgroundColor(
                         this.createSelectedScopeKey === opt.key && !this.createTargetInvalid
                           ? $r('app.color.info_bg')
-                          : $r('app.color.group')
+                          : $r('app.color.control')
                       )
                       .border({
                         width: Sizes.hairline,
@@ -8222,7 +8222,7 @@ export struct IssuesPanel {
                         .constraintSize({ maxWidth: '100%' })
                         .clip(true)
                         .backgroundColor(
-                          this.isCreateTemplateSelected(tpl.key) ? $r('app.color.info_bg') : $r('app.color.group')
+                          this.isCreateTemplateSelected(tpl.key) ? $r('app.color.info_bg') : $r('app.color.control')
                         )
                         .border({
                           width: Sizes.hairline,
@@ -8508,7 +8508,7 @@ export struct IssuesPanel {
                       .constraintSize({ maxWidth: '100%' })
                       .clip(true)
                       .backgroundColor(
-                        this.createSelectedLabels.includes(cand.name) ? $r('app.color.info_bg') : $r('app.color.group')
+                        this.createSelectedLabels.includes(cand.name) ? $r('app.color.info_bg') : $r('app.color.control')
                       )
                       .border({
                         width: Sizes.hairline,
@@ -8545,7 +8545,7 @@ export struct IssuesPanel {
                   .fontSize(FontSize.callout)
                   .fontColor($r('app.color.ink'))
                   .placeholderColor($r('app.color.placeholder'))
-                  .backgroundColor($r('app.color.group'))
+                  .backgroundColor($r('app.color.control'))
                   .borderRadius(Radius.tool)
                   .padding({ left: 10, right: 10 })
                   .enabled(!this.createSubmitting)
@@ -8581,7 +8581,7 @@ export struct IssuesPanel {
                       .constraintSize({ maxWidth: '100%' })
                       .clip(true)
                       .backgroundColor(
-                        this.isCreateAssigneeSelected(cand.login) ? $r('app.color.info_bg') : $r('app.color.group')
+                        this.isCreateAssigneeSelected(cand.login) ? $r('app.color.info_bg') : $r('app.color.control')
                       )
                       .border({
                         width: Sizes.hairline,

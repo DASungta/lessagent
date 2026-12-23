@@ -39,7 +39,7 @@ import { PRIVACY_POLICY_DETAIL } from '../services/PrivacyConsent';
 import { diagnosticSummary, settingsMatch } from '../protocol/Settings';
 import { setUseLastProjectForNewThreads, workspacePrefs, setCodeFontSize, setCodeWordBreak, setDisplayOrientation, DEFAULT_CODE_FONT_SIZE,
   MIN_CODE_FONT_SIZE, MAX_CODE_FONT_SIZE } from '../services/WorkspacePrefs';
-import { applySavedDisplayOrientation, toggleQuickOrientation } from '../services/WindowLayout';
+import { applySavedDisplayOrientation, syncWindowAppearance, toggleQuickOrientation } from '../services/WindowLayout';
 import { displayOrientationLabel, parseDisplayOrientation } from '../protocol/Layout';
 
 const CODE_APPEARANCE_SEARCH = '外观 代码 字号 字体 差异 自动换行 diff code font size word break wrap';
@@ -323,6 +323,7 @@ export struct SettingsPanel {
       await saveAppearance(this.getUIContext().getHostContext() as common.Context, mode);
       this.appearance = mode;
       AppStorage.setOrCreate('t3AppearanceMode', mode);
+      syncWindowAppearance(undefined, true);
       this.notice = '';
     } catch (_) { this.notice = '外观保存失败，请重试'; }
     finally { this.savingAppearance = false; }
@@ -738,6 +739,7 @@ export struct SettingsPanel {
       .justifyContent(FlexAlign.Center)
       .alignItems(HorizontalAlign.Center)
       .backgroundColor($r('app.color.group'))
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
       .foregroundColor($r('app.color.ink'))
     } else {
     Column({ space: 0 }) {
@@ -861,6 +863,7 @@ export struct SettingsPanel {
           .padding({ left: Space.sm, right: Space.sm, top: Space.xxs, bottom: 20 + (this.embedded && !this.section ? this.bottomInset : 0) })
       }.width('100%').layoutWeight(1).align(Alignment.TopStart).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
     }.width('100%').height('100%').foregroundColor($r('app.color.ink')).backgroundColor($r('app.color.group'))
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
     }
   }
 

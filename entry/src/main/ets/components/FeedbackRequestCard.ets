@@ -109,7 +109,7 @@ export struct FeedbackRequestCard {
         }
         .width('100%')
         .padding(Space.sm)
-        .backgroundColor($r('app.color.group'))
+        .backgroundColor($r('app.color.control'))
         .borderRadius(Radius.tool)
         .alignItems(HorizontalAlign.Start)
       }

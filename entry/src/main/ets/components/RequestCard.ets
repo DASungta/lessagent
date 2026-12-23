@@ -1083,7 +1083,7 @@ export struct RequestCard {
                   Button(name, { type: ButtonType.Normal }).constraintSize({ minHeight: 38 }).fontSize(FontSize.callout)
                     .fontWeight(this.referenceProvider === name ? Weight.semibold : Weight.medium)
                     .margin({ right: Space.xs, bottom: Space.xs })
-                    .backgroundColor(this.referenceProvider === name ? $r('app.color.info_bg') : $r('app.color.group'))
+                    .backgroundColor(this.referenceProvider === name ? $r('app.color.info_bg') : $r('app.color.control'))
                     .fontColor(this.referenceProvider === name ? $r('app.color.primary_text') : $r('app.color.ink'))
                     .border({ width: Sizes.hairline, color: this.referenceProvider === name ? $r('app.color.primary') : Color.Transparent, radius: Radius.button })
                     .borderRadius(Radius.button)
@@ -1216,7 +1216,7 @@ export struct RequestCard {
             .alignItems(HorizontalAlign.Start)
             .justifyContent(FlexAlign.Center)
             .borderRadius(Radius.button)
-            .backgroundColor(option.decision === 'accept' ? $r('app.color.info_bg') : $r('app.color.group'))
+            .backgroundColor(option.decision === 'accept' ? $r('app.color.info_bg') : $r('app.color.control'))
             .border({
               width: option.decision === 'accept' ? 1.5 : Sizes.hairline,
               color: option.decision === 'accept' ? $r('app.color.primary') : $r('app.color.border_subtle')
@@ -1278,7 +1278,7 @@ export struct RequestCard {
                 }
                 .padding({ left: Space.xs, right: Space.xs, top: 4, bottom: 4 })
                 .borderRadius(Radius.badge)
-                .backgroundColor($r('app.color.group'))
+                .backgroundColor($r('app.color.control'))
                 .enabled(!this.busy && !this.submitted && this.uploadBusy !== display.question.id)
                 .opacity(this.busy || this.submitted || this.uploadBusy === display.question.id ? Opacity.disabled : 1)
                 .accessibilityText('添加补充说明附件')
@@ -1395,7 +1395,7 @@ export struct RequestCard {
                     .constraintSize({ minHeight: 46 })
                     .padding({ left: Space.sm, right: Space.sm, top: 11, bottom: 11 })
                     .alignItems(VerticalAlign.Top)
-                    .backgroundColor(this.selected(display.question, opt.value) ? $r('app.color.info_bg') : $r('app.color.group'))
+                    .backgroundColor(this.selected(display.question, opt.value) ? $r('app.color.info_bg') : $r('app.color.control'))
                     .borderRadius(Radius.button)
                     .border({
                       width: this.selected(display.question, opt.value) ? 1.5 : Sizes.hairline,
@@ -1414,7 +1414,7 @@ export struct RequestCard {
                         .fontColor($r('app.color.ink'))
                         .width('100%')
                         .padding(Space.xs)
-                        .backgroundColor($r('app.color.group'))
+                        .backgroundColor($r('app.color.control'))
                         .borderRadius(Radius.tool)
                     }
                   }
@@ -1446,7 +1446,7 @@ export struct RequestCard {
                   }
                   .padding({ left: Space.xs, right: Space.xs, top: 4, bottom: 4 })
                   .borderRadius(Radius.badge)
-                  .backgroundColor($r('app.color.group'))
+                  .backgroundColor($r('app.color.control'))
                   .enabled(!this.busy && !this.submitted && this.uploadBusy !== display.question.id)
                   .opacity(this.busy || this.submitted || this.uploadBusy === display.question.id ? Opacity.disabled : 1)
                   .accessibilityText('添加问题附件')
@@ -1498,7 +1498,7 @@ export struct RequestCard {
                   .padding({ left: Space.xs, right: Space.xs, top: 4, bottom: 4 })
                   .margin({ right: Space.xs, bottom: Space.xs })
                   .borderRadius(Radius.badge)
-                  .backgroundColor($r('app.color.group'))
+                  .backgroundColor($r('app.color.control'))
                   .border({ width: Sizes.hairline, color: $r('app.color.border_subtle') })
                   .accessibilityText('移除附件：' + item.name)
                   .onClick(() => this.removeQuestionAttachment(display.question.id, item.id))

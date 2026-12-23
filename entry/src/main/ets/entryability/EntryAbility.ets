@@ -2,7 +2,7 @@ import { prepareLocalNotifications, acceptNotificationWant, peekNotificationTarg
 import { preparePushRegistration, disposePushRegistration } from '../services/PushRegistration';
 import { acceptIncomingShare } from '../services/ShareInbox';
 import { acceptShortcutWant } from '../services/ShortcutInbox';
-import { prepareAppearance } from '../services/Appearance';
+import { currentAppearance, prepareAppearance } from '../services/Appearance';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { acceptPairingLink } from '../services/PairingInbox';
 import { acceptCloudCallback } from '../services/CloudCallbackInbox';
@@ -13,7 +13,7 @@ import { environments, prepareEnvironments } from '../services/EnvironmentRegist
 import { startNetworkMonitor, stopNetworkMonitor } from '../services/NetworkMonitor';
 import { preparePrivacyConsent, isPrivacyConsentAccepted } from '../services/PrivacyConsent';
 import { prepareWorkspacePreferences, workspacePrefs } from '../services/WorkspacePrefs';
-import { attachMainWindow, detachMainWindow, initializeWindowLayoutStorage, syncWindowLayoutMetrics } from '../services/WindowLayout';
+import { attachMainWindow, detachMainWindow, initializeWindowLayoutStorage, syncWindowAppearance, syncWindowLayoutMetrics } from '../services/WindowLayout';
 import { parseDisplayOrientation } from '../protocol/Layout';
 import { prepareDrafts } from '../storage/DraftStore';
 import { prepareVoicePrefs } from '../storage/VoicePrefsStore';
@@ -152,6 +152,7 @@ export default class EntryAbility extends UIAbility {
     }).then(() => prefsReady).then(() => {
       const savedOrientation = parseDisplayOrientation(workspacePrefs.displayOrientation);
       initializeWindowLayoutStorage(savedOrientation);
+      AppStorage.setOrCreate('t3AppearanceMode', currentAppearance);
       AppStorage.setOrCreate('t3SystemColorMode', this.context.config?.colorMode ?? -1);
       stage.loadContent('pages/Index').then(() => {
         this.mainWindow = stage.getMainWindowSync(); this.applyKeepAwake();
@@ -178,6 +179,7 @@ export default class EntryAbility extends UIAbility {
     voiceSession.appMovedToForeground();
     this.applyKeepAwake();
     syncWindowLayoutMetrics(undefined, true);
+    syncWindowAppearance(undefined, true);
     if (!isPrivacyConsentAccepted()) return;
     void cloud?.onForeground().catch(() => {});
     void environments?.resume(true).catch(() => { client.status = '请解锁后安全重连'; client.onUpdate(); });
@@ -190,8 +192,10 @@ export default class EntryAbility extends UIAbility {
     environments?.suspend();
   }
   onConfigurationUpdate(newConfig: Configuration): void {
-    AppStorage.setOrCreate('t3SystemColorMode', newConfig.colorMode ?? -1);
+    const colorMode = newConfig.colorMode ?? -1;
+    AppStorage.setOrCreate('t3SystemColorMode', colorMode);
     syncWindowLayoutMetrics();
+    syncWindowAppearance(colorMode, true);
   }
   onWindowStageDestroy(): void {
     detachMainWindow();

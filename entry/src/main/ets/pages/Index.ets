@@ -12619,7 +12619,7 @@ struct Index {
       }
         .width('100%')
         .constraintSize({ maxWidth: this.usesSplitView() ? CHAT_READING_MAX_WIDTH_VP : '100%' })
-        .backgroundColor($r('app.color.group'))
+        .backgroundColor($r('app.color.control'))
         .borderRadius(Radius.button)
         .border({ width: Sizes.hairline, color: $r('app.color.border') })
         .padding({ right: Space.xxs })
@@ -12766,7 +12766,7 @@ struct Index {
               Image($r('app.media.ui_chevron_right')).width(12).height(12).accessibilityLevel('no')
             }.width('100%').alignItems(VerticalAlign.Center)
           }.constraintSize({ minHeight: 38 }).padding({ left: Space.sm, right: Space.xs })
-            .backgroundColor($r('app.color.group')).borderRadius(Radius.button).layoutWeight(1).enabled(!this.busy && !this.unknown)
+            .backgroundColor($r('app.color.control')).borderRadius(Radius.button).layoutWeight(1).enabled(!this.busy && !this.unknown)
             .accessibilityDescription('切换项目').onClick(() => this.openProjectPicker(false, true))
           Button({ type: ButtonType.Normal }) {
             Row({ space: 6 }) {
@@ -12776,7 +12776,7 @@ struct Index {
               Image($r('app.media.ui_chevron_right')).width(12).height(12).accessibilityLevel('no')
             }.width('100%').alignItems(VerticalAlign.Center)
           }.constraintSize({ minHeight: 38 }).padding({ left: Space.sm, right: Space.xs })
-            .backgroundColor($r('app.color.group')).borderRadius(Radius.button).layoutWeight(1).enabled(!this.busy && !this.unknown)
+            .backgroundColor($r('app.color.control')).borderRadius(Radius.button).layoutWeight(1).enabled(!this.busy && !this.unknown)
             .accessibilityDescription('选择环境').onClick(() => this.openComposerCommand('environment'))
         }.width('100%')
         Button({ type: ButtonType.Normal }) {
@@ -12789,7 +12789,7 @@ struct Index {
             Image($r('app.media.ui_chevron_right')).width(12).height(12).accessibilityLevel('no')
           }.width('100%').alignItems(VerticalAlign.Center)
         }.width('100%').constraintSize({ minHeight: 36 }).padding({ left: Space.sm, right: Space.xs })
-          .backgroundColor($r('app.color.group')).borderRadius(Radius.button).enabled(!this.busy)
+          .backgroundColor($r('app.color.control')).borderRadius(Radius.button).enabled(!this.busy)
           .accessibilityDescription('选择分支与工作区').onClick(() => this.openComposerCommand('branch'))
         if (this.draftWorkspace.mode === 'worktree' && (this.draftRepoChoices.length > 0 || !this.draftRepoChoicesLoaded)) {
           Button({ type: ButtonType.Normal }) {
@@ -12807,7 +12807,7 @@ struct Index {
               Image($r('app.media.ui_chevron_right')).width(12).height(12).accessibilityLevel('no')
             }.width('100%').alignItems(VerticalAlign.Center)
           }.width('100%').constraintSize({ minHeight: 36 }).padding({ left: Space.sm, right: Space.xs })
-            .backgroundColor($r('app.color.group')).borderRadius(Radius.button).enabled(!this.busy)
+            .backgroundColor($r('app.color.control')).borderRadius(Radius.button).enabled(!this.busy)
             .accessibilityDescription('选择新工作树包含的关联仓库')
             .onClick(() => this.openComposerCommand('repositories'))
         }
@@ -13789,7 +13789,7 @@ struct Index {
         maxWidth: this.usesSplitView() ? CHAT_READING_MAX_WIDTH_VP : '100%',
         maxHeight: this.compactHeightWindow ? 148 : '100%'
       })
-      .backgroundColor($r('app.color.group')).borderRadius(Radius.composer)
+      .backgroundColor($r('app.color.bubble')).borderRadius(Radius.composer)
       .border({ width: 1, color: $r('app.color.border') })
       .clip(true)
       .onAreaChange((_, area: Area) => {
@@ -14373,10 +14373,12 @@ struct Index {
         this.sessionsPage()
       }.width('100%').layoutWeight(1).backgroundColor($r('app.color.screen'))
         .borderRadius(this.usesSplitView() ? { topLeft: 18, topRight: 18 } : { topLeft: 26, topRight: 26 }).clip(true)
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
     }
     .width('100%')
     .height('100%')
-    .backgroundColor($r('app.color.group'))
+    .backgroundColor($r('app.color.shell'))
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
     .onTouch(() => {
       if (this.usesSplitView()) this.keyboardFocusZone = 'list';
       this.keyboardNavHighlight = false;
@@ -14439,6 +14441,7 @@ struct Index {
     .justifyContent(FlexAlign.Center)
     .alignItems(HorizontalAlign.Center)
     .backgroundColor($r('app.color.screen'))
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
   }
 
   @Builder
@@ -14522,6 +14525,18 @@ struct Index {
     })
   }
 
+  private rootSurfaceColor(): ResourceColor {
+    if (this.usesSplitView()) return $r('app.color.shell');
+    if (this.page === 'html-viewer') return $r('app.color.screen');
+    if (this.page === 'sessions' || this.page === 'chat' || this.page === 'usage') {
+      return $r('app.color.shell');
+    }
+    if (this.page === 'settings' && this.settingsSection === 'usage') {
+      return $r('app.color.shell');
+    }
+    return $r('app.color.group');
+  }
+
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
       Row({ space: 0 }) {
@@ -14568,7 +14583,8 @@ struct Index {
           }
           .width(this.sidebarWidthVp)
           .height('100%')
-          .backgroundColor($r('app.color.group'))
+          .backgroundColor(this.splitSidebarMode() === 'sessions' ? $r('app.color.shell') : $r('app.color.group'))
+          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
           .border({ width: { right: Sizes.hairline }, color: { right: $r('app.color.border_subtle') } })
         }
 
@@ -14789,6 +14805,7 @@ struct Index {
             .width('100%')
             .height('100%')
             .backgroundColor($r('app.color.group'))
+            .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
             .visibility(this.page === 'project-issues' ? Visibility.Visible : Visibility.None)
             .enabled(this.page === 'project-issues')
             .hitTestBehavior(this.page === 'project-issues' ? HitTestMode.Default : HitTestMode.None)
@@ -15006,9 +15023,12 @@ struct Index {
               this.chatPage()
             }.width('100%').layoutWeight(1).backgroundColor($r('app.color.screen'))
               .borderRadius(this.usesSplitView() ? { topLeft: 18, topRight: 18 } : { topLeft: 26, topRight: 26 }).clip(true)
+              .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
           }
           .width('100%')
           .height('100%')
+          .backgroundColor($r('app.color.shell'))
+          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
           .visibility(this.page === 'chat' ? Visibility.Visible : Visibility.Hidden)
           .enabled(this.page === 'chat')
           .hitTestBehavior(this.page === 'chat' ? HitTestMode.Default : HitTestMode.Block)
@@ -15043,6 +15063,7 @@ struct Index {
             .width('100%')
             .height('100%')
             .backgroundColor($r('app.color.group'))
+            .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
             .visibility(this.page === 'pull-requests' ? Visibility.Visible : Visibility.None)
             .enabled(this.page === 'pull-requests')
             .hitTestBehavior(this.page === 'pull-requests' ? HitTestMode.Default : HitTestMode.None)
@@ -15134,6 +15155,7 @@ struct Index {
             .width('100%')
             .height('100%')
             .backgroundColor($r('app.color.group'))
+            .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
             .visibility(this.page === 'issues' ? Visibility.Visible : Visibility.None)
             .enabled(this.page === 'issues')
             .hitTestBehavior(this.page === 'issues' ? HitTestMode.Default : HitTestMode.None)
@@ -15321,6 +15343,7 @@ struct Index {
                     .alignItems(HorizontalAlign.Center)
                   }
                 }.width('100%').height('100%').backgroundColor($r('app.color.screen')).foregroundColor($r('app.color.ink'))
+                  .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
               } else if (this.page === 'files') {
                 FilesPanel({ cacheScope: this.selectedLocalId, connection: client, cwd: this.filesOverrideCwd || this.currentWorkspace(),
                   threadId: this.draftMode ? '' : this.threadId,
@@ -15394,7 +15417,8 @@ struct Index {
             }
             .width('100%')
             .height('100%')
-            .backgroundColor($r('app.color.group'))
+            .backgroundColor(this.page === 'html-viewer' ? $r('app.color.screen') : $r('app.color.group'))
+            .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
             .hitTestBehavior(HitTestMode.Default)
           }
         }
@@ -15410,7 +15434,7 @@ struct Index {
             }
             .width('100%')
             .height('100%')
-            .backgroundColor($r('app.color.group'))
+            .backgroundColor(Color.Transparent)
           }
         }
         .width('100%')
@@ -15532,6 +15556,7 @@ struct Index {
         .height('100%')
         .padding(Space.md)
         .backgroundColor($r('app.color.backdrop'))
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
         .justifyContent(FlexAlign.Center)
         .alignItems(HorizontalAlign.Center)
         .onClick(() => {})
@@ -15548,7 +15573,8 @@ struct Index {
       .focusable(true)
       .focusBox({ strokeWidth: LengthMetrics.vp(0) })
       .onKeyEvent((event: KeyEvent): boolean => this.keyboardEvent(event, false))
-      .backgroundColor($r('app.color.group'))
+      .backgroundColor(this.rootSurfaceColor())
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
       .foregroundColor($r('app.color.ink'))
       .bindSheet($$this.panelOpen, this.panelContent(), {
         preferType: this.sheetPreferType(),

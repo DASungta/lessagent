@@ -233,7 +233,7 @@ export struct ThreadExtrasPanel {
                           })
                         }.layoutWeight(1)
                       }.width('100%')
-                    }.padding(Space.sm).width('100%').backgroundColor($r('app.color.group')).borderRadius(Radius.tool)
+                    }.padding(Space.sm).width('100%').backgroundColor($r('app.color.control')).borderRadius(Radius.tool)
                   }, (message: GuestMessageView) => message.id)
                 AppButton({
                   label: '停止共享',

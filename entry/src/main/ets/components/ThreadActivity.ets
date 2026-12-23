@@ -227,7 +227,7 @@ struct WorkGeneratedImageCard {
       }
       .width('100%')
       .padding(10)
-      .backgroundColor($r('app.color.group'))
+      .backgroundColor($r('app.color.bubble'))
       .borderRadius(10)
       .alignItems(VerticalAlign.Center)
     } else if (this.resolvedItems.length > 0) {
@@ -260,7 +260,7 @@ struct WorkGeneratedImageCard {
       }
       .width('100%')
       .padding(10)
-      .backgroundColor($r('app.color.group'))
+      .backgroundColor($r('app.color.bubble'))
       .borderRadius(10)
       .alignItems(VerticalAlign.Center)
     } else if (this.fetchFailed) {
@@ -281,7 +281,7 @@ struct WorkGeneratedImageCard {
       }
       .width('100%')
       .padding(10)
-      .backgroundColor($r('app.color.group'))
+      .backgroundColor($r('app.color.bubble'))
       .borderRadius(10)
       .alignItems(VerticalAlign.Center)
     }
@@ -483,7 +483,7 @@ struct ProminentWorkRow {
       }
     }
     .width('100%')
-    .backgroundColor(this.isError() ? $r('app.color.danger_bg') : $r('app.color.group'))
+    .backgroundColor(this.isError() ? $r('app.color.danger_bg') : $r('app.color.bubble'))
     .borderRadius(Radius.tool)
     .border({ width: 1, color: this.isError() ? $r('app.color.danger_border') : $r('app.color.border') })
   }
@@ -1053,7 +1053,7 @@ export struct ThreadActivity {
                     .width('100%')
                     .height(96)
                     .padding(10)
-                    .backgroundColor($r('app.color.group'))
+                    .backgroundColor($r('app.color.bubble'))
                     .borderRadius(10)
                     .alignItems(VerticalAlign.Center)
                   } else {

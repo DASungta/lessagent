@@ -237,7 +237,7 @@ struct ComposerAttachmentTile {
           }
           .width('100%')
           .padding({ left: 6, right: 6, top: 3, bottom: 4 })
-          .backgroundColor($r('app.color.group'))
+          .backgroundColor($r('app.color.control'))
           .justifyContent(FlexAlign.Center)
         }
         .width(TILE_SIZE)
@@ -269,7 +269,7 @@ struct ComposerAttachmentTile {
           .width(38)
           .height(38)
           .borderRadius(8)
-          .backgroundColor($r('app.color.group'))
+          .backgroundColor($r('app.color.control'))
           .border({ width: 0.5, color: $r('app.color.border') })
           .justifyContent(FlexAlign.Center)
           .alignItems(HorizontalAlign.Center)

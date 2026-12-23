@@ -169,7 +169,7 @@ export struct ProjectWorktreeSettingsPanel {
           Select(labels.map((label: string): SelectOption => ({ value: label })))
             .value(this.displayValue(key, values, labels)).accessibilityDescription(title)
             .width('100%').constraintSize({ minHeight: Sizes.buttonHeightCompact })
-            .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink'))
+            .backgroundColor($r('app.color.control')).fontColor($r('app.color.ink'))
             .onSelect((index: number) => { if (values[index] !== undefined) void this.save(key, values[index]); })
         } else if (this.editingKey === key) {
           TextArea({ text: this.draft, placeholder: title }).width('100%')
@@ -177,7 +177,7 @@ export struct ProjectWorktreeSettingsPanel {
             .constraintSize({ minHeight: 44, maxHeight: 120 })
             .barState(BarState.Auto)
             .fontSize(FontSize.body).fontColor($r('app.color.ink')).placeholderColor($r('app.color.placeholder'))
-            .backgroundColor($r('app.color.group')).borderRadius(Radius.tool).padding(10)
+            .backgroundColor($r('app.color.control')).borderRadius(Radius.tool).padding(10)
             .accessibilityText(title).onChange((value: string) => { this.draft = value; })
           Row({ space: Space.xs }) {
             AppButton({

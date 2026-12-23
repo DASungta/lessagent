@@ -366,7 +366,7 @@ export struct MarkdownMediaBlock {
       }
       .padding(10)
       .width('100%')
-      .backgroundColor($r('app.color.group'))
+      .backgroundColor($r('app.color.bubble'))
       .borderRadius(10)
       .alignItems(VerticalAlign.Center)
     } else if (this.loadFailed) {
@@ -406,7 +406,7 @@ export struct MarkdownMediaBlock {
       }
       .padding(10)
       .width('100%')
-      .backgroundColor($r('app.color.group'))
+      .backgroundColor($r('app.color.bubble'))
       .borderRadius(10)
       .alignItems(VerticalAlign.Center)
       .onClick(() => this.onOpenImage(this.source))
@@ -415,7 +415,7 @@ export struct MarkdownMediaBlock {
         Text(this.mediaTypeLabel()).fontSize(12).fontColor($r('app.color.muted'))
         Text(this.alt || this.source).fontSize(13).fontColor($r('app.color.primary_text'))
           .layoutWeight(1).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-      }.padding(10).width('100%').backgroundColor($r('app.color.group')).borderRadius(10)
+      }.padding(10).width('100%').backgroundColor($r('app.color.bubble')).borderRadius(10)
         .onClick(() => this.onOpenImage(this.source))
     }
   }
@@ -513,7 +513,7 @@ export struct MarkdownView {
                   type: span.strike ? TextDecorationType.LineThrough : TextDecorationType.Underline,
                   color: $r('app.color.primary_text')
                 })
-                .backgroundColor($r('app.color.group'))
+                .backgroundColor($r('app.color.control'))
                 .onClick(() => { this.onOpenLink(span.text); })
             } else {
               Span(span.text).fontFamily('monospace').fontSize(size - 2)
@@ -523,7 +523,7 @@ export struct MarkdownView {
                   type: span.strike ? TextDecorationType.LineThrough : TextDecorationType.None,
                   color: $r('app.color.muted')
                 })
-                .backgroundColor($r('app.color.group'))
+                .backgroundColor($r('app.color.control'))
             }
           } else if (span.kind === 'link') {
             if (span.href && span.href.startsWith('t3-context://')) {
@@ -615,7 +615,7 @@ export struct MarkdownView {
               this.inline(inlineSpans(cell), 13, 19, $r('app.color.ink'), FontWeight.Medium)
             }.width(136).padding(8).alignItems(this.cellAlign(block, index) === TextAlign.End ? HorizontalAlign.End : HorizontalAlign.Start)
           }, (cell: string, index: number) => 'h' + index)
-        }.backgroundColor($r('app.color.group'))
+        }.backgroundColor($r('app.color.bubble'))
         ForEach(block.rows, (row: string[], rowIndex: number) => {
           Row() {
             ForEach(row, (cell: string, index: number) => {

@@ -140,7 +140,7 @@ struct McpAppConfirmDialog {
         .scrollable(ScrollDirection.Vertical)
         .align(Alignment.TopStart)
         .padding(Space.xs)
-        .backgroundColor($r('app.color.group'))
+        .backgroundColor($r('app.color.bubble'))
         .borderRadius(Radius.tool)
         .border({ width: Sizes.hairline, color: $r('app.color.border_subtle') })
         Text('… 中间已隐藏 ' + scan.hiddenLength + ' 个字符（UTF-16 单元），末尾内容如下：')
@@ -158,7 +158,7 @@ struct McpAppConfirmDialog {
           .scrollable(ScrollDirection.Vertical)
           .align(Alignment.TopStart)
           .padding(Space.xs)
-          .backgroundColor($r('app.color.group'))
+          .backgroundColor($r('app.color.bubble'))
           .borderRadius(Radius.tool)
           .border({ width: Sizes.hairline, color: $r('app.color.border_subtle') })
         }
@@ -174,7 +174,7 @@ struct McpAppConfirmDialog {
       .scrollable(ScrollDirection.Vertical)
       .align(Alignment.TopStart)
       .padding(Space.xs)
-      .backgroundColor($r('app.color.group'))
+      .backgroundColor($r('app.color.bubble'))
       .borderRadius(Radius.tool)
       .border({ width: Sizes.hairline, color: $r('app.color.border_subtle') })
     }

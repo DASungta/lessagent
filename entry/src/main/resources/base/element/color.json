@@ -2,11 +2,11 @@
   "color": [
     {
       "name": "ink",
-      "value": "#27272a"
+      "value": "#181818"
     },
     {
       "name": "muted",
-      "value": "#6f6f79"
+      "value": "#666666"
     },
     {
       "name": "danger",
@@ -14,15 +14,15 @@
     },
     {
       "name": "border",
-      "value": "#e4e4e7"
+      "value": "#e2e5ea"
     },
     {
       "name": "start_window_background",
-      "value": "#fcfcfc"
+      "value": "#f1f3f5"
     },
     {
       "name": "primary",
-      "value": "#1b4ed8"
+      "value": "#0a59f7"
     },
     {
       "name": "diff_add",
@@ -42,51 +42,59 @@
     },
     {
       "name": "screen",
-      "value": "#fcfcfc"
+      "value": "#ffffff"
     },
     {
       "name": "group",
-      "value": "#f4f4f5"
+      "value": "#f1f3f5"
+    },
+    {
+      "name": "shell",
+      "value": "#f1f3f5"
     },
     {
       "name": "card",
       "value": "#ffffff"
     },
     {
+      "name": "control",
+      "value": "#e9ecf0"
+    },
+    {
       "name": "muted_tertiary",
-      "value": "#71717b"
+      "value": "#666666"
     },
     {
       "name": "placeholder",
-      "value": "#6f6f79"
+      "value": "#666666"
     },
     {
       "name": "icon",
-      "value": "#27272a"
+      "value": "#181818"
     },
     {
       "name": "icon_muted",
-      "value": "#71717b"
+      "value": "#666666"
     },
     {
       "name": "border_subtle",
-      "value": "#B3E4E4E7"
+      "value": "#B3E2E5EA"
     },
     {
       "name": "separator",
-      "value": "#B3E4E4E7"
+      "value": "#B3E2E5EA"
     },
     {
       "name": "chevron",
-      "value": "#6B71717B"
+      "value": "#6B666666"
     },
     {
       "name": "dot_separator",
-      "value": "#5971717B"
+      "value": "#59666666"
     },
     {
       "name": "primary_text",
-      "value": "#1b4ed8"
+      "value": "#0a59f7"
     },
     {
       "name": "on_primary_fill",
@@ -94,23 +102,23 @@
     },
     {
       "name": "prominent",
-      "value": "#27272a"
+      "value": "#181818"
     },
     {
       "name": "on_prominent",
-      "value": "#fcfcfc"
+      "value": "#ffffff"
     },
     {
       "name": "bubble",
-      "value": "#efeff1"
+      "value": "#f1f3f5"
     },
     {
       "name": "bubble_transparent",
-      "value": "#00efeff1"
+      "value": "#00f1f3f5"
     },
     {
       "name": "bubble_ink",
-      "value": "#27272a"
+      "value": "#181818"
     },
     {
       "name": "danger_bg",
@@ -142,11 +150,11 @@
     },
     {
       "name": "info",
-      "value": "#1b4ed8"
+      "value": "#0a59f7"
     },
     {
       "name": "info_bg",
-      "value": "#e0e6f7"
+      "value": "#e2ebfd"
     },
     {
       "name": "input_bg",
@@ -154,11 +162,11 @@
     },
     {
       "name": "input_border",
-      "value": "#d4d4d8"
+      "value": "#d5d9e0"
     },
     {
       "name": "switch_track_off",
-      "value": "#e4e4e7"
+      "value": "#e2e5ea"
     },
     {
       "name": "backdrop",
@@ -230,11 +238,11 @@
     },
     {
       "name": "tab_bar_bg",
-      "value": "#f4f4f5"
+      "value": "#f1f3f5"
     },
     {
       "name": "tab_bar_active",
-      "value": "#e0e0e5"
+      "value": "#e2e6ec"
     },
     {
       "name": "usage_codex",

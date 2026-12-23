@@ -65,7 +65,7 @@ export struct PullRequestRoutingSettings {
                     onTap: () => { void this.select(entry.localId, option.value); }
                   })
                 }, (option: RoutingOption) => option.value)
-              }.width('100%').backgroundColor($r('app.color.group')).padding({ left: Space.xs })
+              }.width('100%').backgroundColor($r('app.color.control')).padding({ left: Space.xs })
             }
           }.width('100%')
         }, (entry: EnvironmentEntry) => entry.localId)

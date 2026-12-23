@@ -544,7 +544,7 @@ export struct ThreadList {
           }.constraintSize({ minHeight: 40 }).padding({ left: Space.sm, right: Space.sm }).backgroundColor(Color.Transparent)
             .accessibilityText(this.query ? '清除搜索' : '关闭搜索')
             .onClick(() => { if (this.query) this.onSearch(''); else this.onCloseSearch(); })
-        }.width('100%').backgroundColor($r('app.color.group')).borderRadius(Radius.button)
+        }.width('100%').backgroundColor($r('app.color.control')).borderRadius(Radius.button)
       }
       if (this.environmentFilter || this.projectFiltered) {
         Row({ space: Space.xs }) {
@@ -556,7 +556,7 @@ export struct ThreadList {
           }.constraintSize({ minHeight: 32 }).padding({ left: Space.xs, right: Space.xs }).backgroundColor(Color.Transparent)
             .accessibilityText('清除筛选').onClick(this.onClearFilters)
         }.width('100%').padding({ left: Space.sm, right: Space.xxs }).constraintSize({ minHeight: 40 })
-          .backgroundColor($r('app.color.group')).borderRadius(Radius.button)
+          .backgroundColor($r('app.color.control')).borderRadius(Radius.button)
           .accessibilityText('筛选：' + this.filterLabel()).onClick(this.onFilterEnvironment)
       }
     }.width('100%').padding({ left: Space.md, right: Space.md, top: (this.searchOpen || this.query || this.environmentFilter || this.projectFiltered) ? Space.xs : 0 })
@@ -982,20 +982,20 @@ export struct ThreadList {
         Column() {
           Text('唤醒').fontSize(FontSize.callout).fontWeight(Weight.medium).fontColor($r('app.color.ink'))
         }.width(64).height('100%').justifyContent(FlexAlign.Center)
-          .backgroundColor($r('app.color.group'))
+          .backgroundColor($r('app.color.control'))
           .onClick(() => this.onAction(thread, 'unsnooze'))
       } else if (this.caps(thread).settlement) {
         Column() {
           Text(this.isSettled(thread) ? '取消完成' : '完成').fontSize(FontSize.callout).fontWeight(Weight.medium)
             .fontColor(this.isSettled(thread) ? $r('app.color.ink') : $r('app.color.on_prominent'))
         }.width(64).height('100%').justifyContent(FlexAlign.Center)
-          .backgroundColor(this.isSettled(thread) ? $r('app.color.group') : $r('app.color.prominent'))
+          .backgroundColor(this.isSettled(thread) ? $r('app.color.control') : $r('app.color.prominent'))
           .onClick(() => this.onAction(thread, this.isSettled(thread) ? 'unsettle' : 'settle'))
       } else {
         Column() {
           Text('归档').fontSize(FontSize.callout).fontWeight(Weight.medium).fontColor($r('app.color.ink'))
         }.width(64).height('100%').justifyContent(FlexAlign.Center)
-          .backgroundColor($r('app.color.group'))
+          .backgroundColor($r('app.color.control'))
           .onClick(() => this.onAction(thread, 'archive'))
       }
       if (this.caps(thread).snooze && threadCanSnooze(thread, this.nowMs)) {

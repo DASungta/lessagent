@@ -1124,7 +1124,7 @@ export struct FilesPanel {
             TextArea({ placeholder: '针对整个文件的评论', text: this.fileComment })
               .enabled(!this.savingContext)
               .constraintSize({ minHeight: 80 }).width('100%').fontSize(FontSize.body).fontColor($r('app.color.ink'))
-              .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.group')).borderRadius(Radius.tool)
+              .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.control')).borderRadius(Radius.tool)
               .padding(Space.xs).onChange((value: string) => {
                 if (this.savingContext) return;
                 this.fileComment = value;
@@ -1439,7 +1439,7 @@ export struct FilesPanel {
                         .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
                         .border({ width: { right: Sizes.hairline, bottom: Sizes.hairline }, color: $r('app.color.border') })
                     }, (header: string, colIdx: number) => colIdx + ':' + header)
-                  }.backgroundColor($r('app.color.group'))
+                  }.backgroundColor($r('app.color.control'))
                   ForEach(this.delimitedTable.rows, (row: string[], rowIdx: number) => {
                     Row({ space: 0 }) {
                       ForEach(row, (cell: string, colIdx: number) => {
@@ -1449,7 +1449,7 @@ export struct FilesPanel {
                           .maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
                           .border({ width: { right: Sizes.hairline, bottom: Sizes.hairline }, color: $r('app.color.separator') })
                       }, (_cell: string, colIdx: number) => rowIdx + ':' + colIdx)
-                    }.backgroundColor(rowIdx % 2 === 0 ? $r('app.color.card') : $r('app.color.group'))
+                    }.backgroundColor(rowIdx % 2 === 0 ? $r('app.color.card') : $r('app.color.control'))
                   }, (_row: string[], rowIdx: number) => String(rowIdx))
                 }.alignItems(HorizontalAlign.Start)
               }.scrollable(ScrollDirection.Horizontal).align(Alignment.TopStart).edgeEffect(EdgeEffect.Spring)

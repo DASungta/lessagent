@@ -2668,7 +2668,7 @@ export struct IssueTrackerSettingsPanel {
                           .fontSize(FontSize.body)
                           .fontColor($r('app.color.ink'))
                           .placeholderColor($r('app.color.placeholder'))
-                          .backgroundColor($r('app.color.group'))
+                          .backgroundColor($r('app.color.control'))
                           .borderRadius(Radius.tool)
                           .padding({ left: 10, right: 10 })
                           .enabled(this.detailCanWrite() && !this.saving)
@@ -2713,7 +2713,7 @@ export struct IssueTrackerSettingsPanel {
                     .fontSize(FontSize.body)
                     .fontColor($r('app.color.ink'))
                     .placeholderColor($r('app.color.placeholder'))
-                    .backgroundColor($r('app.color.group'))
+                    .backgroundColor($r('app.color.control'))
                     .borderRadius(Radius.tool)
                     .padding({ left: 10, right: 10 })
                     .enabled(this.detailCanWrite() && !this.saving)
@@ -2882,7 +2882,7 @@ export struct IssueTrackerSettingsPanel {
                               .alignItems(VerticalAlign.Center)
                             }
                             .width('100%')
-                            .backgroundColor($r('app.color.group'))
+                            .backgroundColor($r('app.color.control'))
                             .fontColor($r('app.color.ink'))
                             .enabled(
                               this.detailCanWrite() &&
@@ -2945,7 +2945,7 @@ export struct IssueTrackerSettingsPanel {
                                   .alignItems(VerticalAlign.Center)
                                 }
                                 .width('100%')
-                                .backgroundColor($r('app.color.group'))
+                                .backgroundColor($r('app.color.control'))
                                 .fontColor($r('app.color.ink'))
                                 .enabled(
                                   this.detailCanWrite() &&

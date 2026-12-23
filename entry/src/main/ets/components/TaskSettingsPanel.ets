@@ -355,7 +355,7 @@ export struct TaskSettingsPanel {
                   Select(control.choices.map((choice: ModelOptionValue): SelectOption => { return { value: choice.label }; }))
                     .value(control.choices.find((choice: ModelOptionValue) => choice.id === this.optionValue(control.id))?.label || '默认')
                     .width('100%').constraintSize({ minHeight: 38 }).enabled(!this.busy)
-                    .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink'))
+                    .backgroundColor($r('app.color.control')).fontColor($r('app.color.ink'))
                     .onSelect((idx: number) => this.chooseOption(control.id, control.choices[idx].id))
                 }
                 .width('100%')

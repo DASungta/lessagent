@@ -101,7 +101,7 @@ function workflowChipBackground(tone: number): Resource {
   if (index === 1) return $r('app.color.warning_bg');
   if (index === 2) return $r('app.color.danger_bg');
   if (index === 3) return $r('app.color.success_bg');
-  return $r('app.color.group');
+  return $r('app.color.control');
 }
 
 function workflowChipForeground(tone: number): Resource {
@@ -162,7 +162,7 @@ struct WorkflowEmptyCard {
       .width(48)
       .height(48)
       .borderRadius(Radius.card)
-      .backgroundColor($r('app.color.group'))
+      .backgroundColor($r('app.color.control'))
       .justifyContent(FlexAlign.Center)
       .alignItems(VerticalAlign.Center)
 

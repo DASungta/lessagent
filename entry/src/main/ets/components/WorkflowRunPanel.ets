@@ -1966,7 +1966,7 @@ export struct WorkflowRunPanel {
             .padding({ left: 8, right: 8, top: 3, bottom: 3 })
             .margin({ right: 6, bottom: 6 })
             .borderRadius(Radius.badge)
-            .backgroundColor($r('app.color.group'))
+            .backgroundColor($r('app.color.control'))
             .alignItems(VerticalAlign.Center)
           },
           (fact: WorkflowAgentFact, index: number) => fact.label + ':' + fact.value + ':' + String(index)
@@ -3148,7 +3148,7 @@ export struct WorkflowRunPanel {
           .width(48)
           .height(48)
           .borderRadius(Radius.card)
-          .backgroundColor($r('app.color.group'))
+          .backgroundColor($r('app.color.control'))
           .justifyContent(FlexAlign.Center)
           .alignItems(VerticalAlign.Center)
 

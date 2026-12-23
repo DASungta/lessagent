@@ -314,7 +314,7 @@ export struct QueuePanel {
                     .height(110)
                     .fontSize(FontSize.body)
                     .fontColor($r('app.color.ink'))
-                    .backgroundColor($r('app.color.group'))
+                    .backgroundColor($r('app.color.control'))
                     .borderRadius(Radius.button)
                     .padding(Space.sm)
                     .enabled(!this.isPanelLocked())
@@ -348,7 +348,7 @@ export struct QueuePanel {
                         .width('100%')
                         .constraintSize({ minHeight: 38 })
                         .enabled(!this.isPanelLocked())
-                        .backgroundColor($r('app.color.group'))
+                        .backgroundColor($r('app.color.control'))
                         .fontColor($r('app.color.ink'))
                         .onSelect((idx: number) => {
                           if (this.isPanelLocked()) return;
@@ -396,7 +396,7 @@ export struct QueuePanel {
                               .width('100%')
                               .constraintSize({ minHeight: 36 })
                               .enabled(!this.isPanelLocked())
-                              .backgroundColor($r('app.color.group'))
+                              .backgroundColor($r('app.color.control'))
                               .fontColor($r('app.color.ink'))
                               .onSelect((idx: number) => {
                                 if (this.isPanelLocked()) return;
@@ -412,7 +412,7 @@ export struct QueuePanel {
                     }
                     .width('100%')
                     .padding(Space.xs)
-                    .backgroundColor($r('app.color.group'))
+                    .backgroundColor($r('app.color.control'))
                     .borderRadius(Radius.button)
                   }
 

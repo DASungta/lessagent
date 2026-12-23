@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isEffectiveDarkMode, systemBarThemeForDark } from '../entry/src/main/ets/protocol/Settings.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const LIGHT_COLOR_PATH = path.join(ROOT, 'entry/src/main/resources/base/element/color.json');
@@ -78,9 +79,16 @@ test('base and dark color tables match symmetrically and drop all removed legacy
   const dark = loadTokens(DARK_COLOR_PATH);
 
   assert.deepEqual([...light.keys()].sort(), [...dark.keys()].sort());
-  assert.equal(light.size, 112);
+  assert.equal(light.size, 114);
   assert.equal(light.get('bubble_transparent'), '#00' + light.get('bubble').slice(1));
   assert.equal(dark.get('bubble_transparent'), '#00' + dark.get('bubble').slice(1));
+  assert.equal(light.get('group'), '#f1f3f5');
+  assert.equal(light.get('shell'), '#f1f3f5');
+  assert.equal(light.get('screen'), '#ffffff');
+  assert.equal(dark.get('group'), '#000000');
+  assert.equal(dark.get('screen'), '#000000');
+  assert.equal(dark.get('shell'), '#191a1c');
+  assert.equal(dark.get('card'), '#1f1f1f');
 
   const legacyTokens = ['canvas', 'surface', 'selected', 'composer', 'on_primary'];
   for (const name of legacyTokens) {
@@ -127,9 +135,14 @@ test('all critical text/fill pairs meet WCAG AA contrast (>= 4.5:1) in both ligh
     ['ink', 'screen'],
     ['ink', 'card'],
     ['ink', 'group'],
+    ['ink', 'shell'],
+    ['ink', 'control'],
     ['muted', 'screen'],
     ['muted', 'card'],
     ['muted', 'group'],
+    ['muted', 'shell'],
+    ['muted', 'control'],
+    ['muted_tertiary', 'control'],
     ['placeholder', 'screen'],
     ['placeholder', 'card'],
     ['placeholder', 'group'],
@@ -138,6 +151,7 @@ test('all critical text/fill pairs meet WCAG AA contrast (>= 4.5:1) in both ligh
     ['primary_text', 'screen'],
     ['primary_text', 'card'],
     ['primary_text', 'group'],
+    ['primary_text', 'shell'],
     ['primary_text', 'info_bg'],
     ['danger', 'card'],
     ['danger', 'danger_bg'],
@@ -161,4 +175,22 @@ test('all critical text/fill pairs meet WCAG AA contrast (>= 4.5:1) in both ligh
       );
     }
   }
+});
+
+test('system bar theme resolves dark/light overrides and matches HarmonyOS surface tokens', () => {
+  assert.equal(isEffectiveDarkMode('dark', 1), true);
+  assert.equal(isEffectiveDarkMode('light', 0), false);
+  assert.equal(isEffectiveDarkMode('system', 0), true);
+  assert.equal(isEffectiveDarkMode('system', 1), false);
+  assert.equal(isEffectiveDarkMode('system', -1), false);
+
+  const lightBar = systemBarThemeForDark(false);
+  assert.equal(lightBar.windowBackgroundColor, '#f1f3f5');
+  assert.equal(lightBar.statusBarContentColor, '#181818');
+  assert.equal(lightBar.navigationBarContentColor, '#181818');
+
+  const darkBar = systemBarThemeForDark(true);
+  assert.equal(darkBar.windowBackgroundColor, '#000000');
+  assert.equal(darkBar.statusBarContentColor, '#E6FFFFFF');
+  assert.equal(darkBar.navigationBarContentColor, '#E6FFFFFF');
 });

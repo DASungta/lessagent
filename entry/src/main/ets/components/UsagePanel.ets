@@ -221,7 +221,7 @@ struct UsageSegmentedControl {
     .height(this.compact ? 34 : 40)
     .padding(3)
     .borderRadius(Radius.full)
-    .backgroundColor($r('app.color.group'))
+    .backgroundColor($r('app.color.tab_bar_bg'))
   }
 }
 
@@ -1535,7 +1535,7 @@ export struct UsagePanel {
     }
     .width('100%')
     .padding(Space.md)
-    .backgroundColor($r('app.color.group'))
+    .backgroundColor($r('app.color.bubble'))
     .borderRadius(24)
     .clip(true)
     .alignItems(HorizontalAlign.Start)
@@ -1617,7 +1617,7 @@ export struct UsagePanel {
         )
       }
       .width('100%')
-      .backgroundColor($r('app.color.group'))
+      .backgroundColor($r('app.color.bubble'))
       .borderRadius(24)
       .clip(true)
     }.width('100%').alignItems(HorizontalAlign.Start)
@@ -1661,7 +1661,7 @@ export struct UsagePanel {
       }
       .width('100%')
       .padding(Space.md)
-      .backgroundColor($r('app.color.group'))
+      .backgroundColor($r('app.color.bubble'))
       .borderRadius(24)
       .clip(true)
     }.width('100%').alignItems(HorizontalAlign.Start)
@@ -1791,7 +1791,7 @@ export struct UsagePanel {
           }
         }
         .width('100%')
-        .backgroundColor($r('app.color.group'))
+        .backgroundColor($r('app.color.bubble'))
         .borderRadius(24)
         .clip(true)
       }.width('100%').alignItems(HorizontalAlign.Start)
@@ -1860,7 +1860,7 @@ export struct UsagePanel {
           )
         }
         .width('100%')
-        .backgroundColor($r('app.color.group'))
+        .backgroundColor($r('app.color.bubble'))
         .borderRadius(24)
         .clip(true)
       }.width('100%').alignItems(HorizontalAlign.Start)
@@ -2362,7 +2362,7 @@ export struct UsagePanel {
     }
     .width('100%')
     .padding(Space.md)
-    .backgroundColor($r('app.color.group'))
+    .backgroundColor($r('app.color.bubble'))
     .borderRadius(24)
     .clip(true)
     .alignItems(HorizontalAlign.Start)
@@ -2582,7 +2582,7 @@ export struct UsagePanel {
           }
           .width('100%')
           .padding(Space.md)
-          .backgroundColor($r('app.color.group'))
+          .backgroundColor($r('app.color.bubble'))
           .borderRadius(24)
           .alignItems(HorizontalAlign.Start)
 
@@ -2609,7 +2609,7 @@ export struct UsagePanel {
           }
           .width('100%')
           .padding(Space.md)
-          .backgroundColor($r('app.color.group'))
+          .backgroundColor($r('app.color.bubble'))
           .borderRadius(24)
           .alignItems(HorizontalAlign.Start)
 
@@ -2667,7 +2667,7 @@ export struct UsagePanel {
             }
             .width('100%')
             .padding(Space.md)
-            .backgroundColor($r('app.color.group'))
+            .backgroundColor($r('app.color.bubble'))
             .borderRadius(24)
             .alignItems(HorizontalAlign.Start)
           }
@@ -2857,10 +2857,12 @@ export struct UsagePanel {
       .backgroundColor($r('app.color.screen'))
       .borderRadius({ topLeft: 26, topRight: 26 })
       .clip(true)
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
     }
     .width('100%')
     .height('100%')
-    .backgroundColor($r('app.color.group'))
+    .backgroundColor($r('app.color.shell'))
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
     .foregroundColor($r('app.color.ink'))
     .bindSheet($$this.filterSheetOpen, this.environmentFilterSheet(), {
       height: '58%',

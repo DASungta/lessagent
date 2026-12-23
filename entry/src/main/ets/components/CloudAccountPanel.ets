@@ -208,19 +208,19 @@ export struct CloudAccountPanel {
           Text('Relay URL（HTTPS 根地址）').fontSize(FontSize.caption).fontColor($r('app.color.muted')).width('100%').padding({ top: Space.xxs })
           TextInput({ placeholder: 'https://relay.t3.codes', text: this.customRelayUrl })
             .height(40).fontSize(FontSize.body).fontColor($r('app.color.ink'))
-            .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.group'))
+            .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.control'))
             .borderRadius(Radius.tool).padding({ left: 10, right: 10 })
             .enabled(!this.busy).onChange((v: string) => this.customRelayUrl = v)
           Text('Clerk Publishable Key').fontSize(FontSize.caption).fontColor($r('app.color.muted')).width('100%')
           TextInput({ placeholder: 'pk_live_...', text: this.customPublishableKey })
             .height(40).fontSize(FontSize.body).fontColor($r('app.color.ink'))
-            .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.group'))
+            .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.control'))
             .borderRadius(Radius.tool).padding({ left: 10, right: 10 })
             .enabled(!this.busy).onChange((v: string) => this.customPublishableKey = v)
           Text('Clerk JWT Template').fontSize(FontSize.caption).fontColor($r('app.color.muted')).width('100%')
           TextInput({ placeholder: 't3-relay', text: this.customJwtTemplate })
             .height(40).fontSize(FontSize.body).fontColor($r('app.color.ink'))
-            .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.group'))
+            .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.control'))
             .borderRadius(Radius.tool).padding({ left: 10, right: 10 })
             .enabled(!this.busy).onChange((v: string) => this.customJwtTemplate = v)
           Row({ space: Space.xs }) {
@@ -362,7 +362,7 @@ export struct CloudAccountPanel {
                     text: this.secondFactorCode
                   })
                     .height(42).fontSize(FontSize.body).fontColor($r('app.color.ink'))
-                    .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.group'))
+                    .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.control'))
                     .borderRadius(Radius.tool).padding({ left: 12, right: 12 })
                     .enabled(!this.busy).onChange((v: string) => this.secondFactorCode = v)
                     .onSubmit(() => {
@@ -464,7 +464,7 @@ export struct CloudAccountPanel {
                     }.width('100%')
                     TextInput({ placeholder: '输入邮箱收到的验证码', text: this.codeInput })
                       .height(42).fontSize(FontSize.body).fontColor($r('app.color.ink'))
-                      .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.group'))
+                      .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.control'))
                       .borderRadius(Radius.tool).padding({ left: 12, right: 12 })
                       .enabled(!this.busy).onChange((v: string) => this.codeInput = v)
                       .onSubmit(() => {
@@ -494,7 +494,7 @@ export struct CloudAccountPanel {
                     TextInput({ placeholder: '输入账号密码', text: this.passwordInput })
                       .type(InputType.Password).enableAutoFill(false)
                       .height(42).fontSize(FontSize.body).fontColor($r('app.color.ink'))
-                      .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.group'))
+                      .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.control'))
                       .borderRadius(Radius.tool).padding({ left: 12, right: 12 })
                       .enabled(!this.busy).onChange((v: string) => this.passwordInput = v)
                       .onSubmit(() => {
@@ -555,7 +555,7 @@ export struct CloudAccountPanel {
                     TextInput({ placeholder: 'name@example.com', text: this.emailInput })
                       .type(InputType.Email)
                       .height(42).fontSize(FontSize.body).fontColor($r('app.color.ink'))
-                      .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.group'))
+                      .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.control'))
                       .borderRadius(Radius.tool).padding({ left: 12, right: 12 })
                       .accessibilityText('T3 Connect 邮箱地址')
                       .enabled(!this.busy && this.signInReady).onChange((v: string) => this.emailInput = v)
@@ -713,7 +713,7 @@ export struct CloudAccountPanel {
                           compact: true,
                           onTap: () => this.onCopy(this.approvalCodes[this.localCloudFor(environment.environmentId)!.localId])
                         })
-                      }.width('100%').padding(Space.xs).backgroundColor($r('app.color.group')).borderRadius(Radius.tool)
+                      }.width('100%').padding(Space.xs).backgroundColor($r('app.color.control')).borderRadius(Radius.tool)
                         .alignItems(VerticalAlign.Center)
                     }
                     Row({ space: Space.xs }) {

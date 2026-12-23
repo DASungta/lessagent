@@ -28,7 +28,7 @@ export struct AppButton {
 
   private fillColorOf(): ResourceColor {
     if (this.kind === 'primary') return $r('app.color.prominent');
-    if (this.kind === 'secondary') return $r('app.color.group');
+    if (this.kind === 'secondary') return $r('app.color.control');
     if (this.kind === 'danger') return $r('app.color.danger_bg');
     if (this.kind === 'confirm') return $r('app.color.primary');
     return Color.Transparent;

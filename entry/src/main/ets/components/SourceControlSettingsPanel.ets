@@ -184,7 +184,7 @@ export struct SourceControlSettingsPanel {
                     if (this.editing) {
                       TextInput({ text: this.directoryDraft, placeholder: '留空恢复默认' }).constraintSize({ minHeight: 40 })
                         .fontSize(FontSize.body).fontColor($r('app.color.ink')).placeholderColor($r('app.color.placeholder'))
-                        .backgroundColor($r('app.color.group')).borderRadius(Radius.tool).padding({ left: 10, right: 10 })
+                        .backgroundColor($r('app.color.control')).borderRadius(Radius.tool).padding({ left: 10, right: 10 })
                         .accessibilityText('默认添加项目目录').onChange((value: string) => { this.directoryDraft = value; })
                       Row({ space: Space.xs }) {
                         AppButton({

@@ -59,12 +59,14 @@ globalThis.__abilityKit = {
   prepareDrafts() {},
   prepareVoicePrefs() { return { subscribe() { return () => {}; } }; },
   prepareCloud: async () => {},
+  currentAppearance: 'system',
   prepareAppearance: async () => {},
   prepareWorkspacePreferences: async () => {},
   workspacePrefs: { displayOrientation: 'auto' },
   attachMainWindow() {},
   detachMainWindow() {},
   initializeWindowLayoutStorage() {},
+  syncWindowAppearance() {},
   syncWindowLayoutMetrics() {},
   parseDisplayOrientation(v) { return v || 'auto'; },
   sweepPdfPreviewCache() {},
@@ -90,7 +92,7 @@ globalThis.__abilityKit = {
 
 const source = original.replace(/^import .*;\n/gm, '');
 const compiled = ts.transpileModule(
-  'const {UIAbility,hilog,acceptShortcutWant,acceptPairingLink,acceptCloudCallback,acceptIncomingShare,acceptNotificationWant,peekNotificationTarget,prepareLocalNotifications,preparePushRegistration,disposePushRegistration,client,prepareEnvironments,startNetworkMonitor,stopNetworkMonitor,preparePrivacyConsent,isPrivacyConsentAccepted,prepareDrafts,prepareVoicePrefs,prepareCloud,prepareAppearance,prepareWorkspacePreferences,workspacePrefs,attachMainWindow,detachMainWindow,initializeWindowLayoutStorage,syncWindowLayoutMetrics,parseDisplayOrientation,sweepPdfPreviewCache,voiceSession,cloud,environments,KeyboardAvoidMode}=globalThis.__abilityKit;\n' + source,
+  'const {UIAbility,hilog,acceptShortcutWant,acceptPairingLink,acceptCloudCallback,acceptIncomingShare,acceptNotificationWant,peekNotificationTarget,prepareLocalNotifications,preparePushRegistration,disposePushRegistration,client,prepareEnvironments,startNetworkMonitor,stopNetworkMonitor,preparePrivacyConsent,isPrivacyConsentAccepted,prepareDrafts,prepareVoicePrefs,prepareCloud,currentAppearance,prepareAppearance,prepareWorkspacePreferences,workspacePrefs,attachMainWindow,detachMainWindow,initializeWindowLayoutStorage,syncWindowAppearance,syncWindowLayoutMetrics,parseDisplayOrientation,sweepPdfPreviewCache,voiceSession,cloud,environments,KeyboardAvoidMode}=globalThis.__abilityKit;\n' + source,
   { compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 } }
 ).outputText;
 const {

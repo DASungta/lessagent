@@ -1157,7 +1157,7 @@ export struct ScheduledTasksPanel {
                           .fontWeight(this.weekdays.split(',').includes(String(day)) ? Weight.semibold : Weight.regular)
                           .padding({ left: 10, right: 10, top: 6, bottom: 6 })
                           .constraintSize({ minWidth: 42, minHeight: 36 }).margin({ right: 6, bottom: 6 })
-                          .backgroundColor(this.weekdays.split(',').includes(String(day)) ? $r('app.color.info_bg') : $r('app.color.group'))
+                          .backgroundColor(this.weekdays.split(',').includes(String(day)) ? $r('app.color.info_bg') : $r('app.color.control'))
                           .fontColor(this.weekdays.split(',').includes(String(day)) ? $r('app.color.primary_text') : $r('app.color.ink'))
                           .border({ width: Sizes.hairline, color: this.weekdays.split(',').includes(String(day)) ? $r('app.color.primary') : Color.Transparent, radius: Radius.tool })
                           .borderRadius(Radius.tool)

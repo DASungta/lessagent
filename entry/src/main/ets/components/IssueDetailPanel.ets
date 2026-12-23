@@ -3366,7 +3366,7 @@ export struct IssueDetailPanel {
               .margin({ right: 6, bottom: 6 })
               .constraintSize({ maxWidth: '100%' })
               .clip(true)
-              .backgroundColor($r('app.color.group'))
+              .backgroundColor($r('app.color.control'))
               .border({ width: Sizes.hairline, color: $r('app.color.border'), radius: Radius.full })
               .borderRadius(Radius.full)
               .enabled(!this.stateSubmitting)
@@ -3456,7 +3456,7 @@ export struct IssueDetailPanel {
               .margin({ right: 6, bottom: 6 })
               .constraintSize({ maxWidth: '100%' })
               .clip(true)
-              .backgroundColor($r('app.color.group'))
+              .backgroundColor($r('app.color.control'))
               .border({ width: Sizes.hairline, color: $r('app.color.border'), radius: Radius.full })
               .borderRadius(Radius.full)
               .alignItems(VerticalAlign.Center)
@@ -3527,7 +3527,7 @@ export struct IssueDetailPanel {
             .margin({ right: 6, bottom: 6 })
             .constraintSize({ maxWidth: '100%' })
             .clip(true)
-            .backgroundColor($r('app.color.group'))
+            .backgroundColor($r('app.color.control'))
             .border({ width: Sizes.hairline, color: $r('app.color.border'), radius: Radius.full })
             .borderRadius(Radius.full)
             .alignItems(VerticalAlign.Center)
@@ -3726,7 +3726,7 @@ export struct IssueDetailPanel {
           }
           .width('100%')
           .padding({ left: Space.sm, right: 6 })
-          .backgroundColor($r('app.color.group'))
+          .backgroundColor($r('app.color.control'))
           .borderRadius(Radius.tool)
           .alignItems(VerticalAlign.Center)
 
@@ -3990,7 +3990,7 @@ export struct IssueDetailPanel {
                   .height(28)
                   .padding({ left: 10, right: 10 })
                   .margin({ right: 6, bottom: 6 })
-                  .backgroundColor(item.viewerHasReacted ? $r('app.color.info_bg') : $r('app.color.group'))
+                  .backgroundColor(item.viewerHasReacted ? $r('app.color.info_bg') : $r('app.color.control'))
                   .border({
                     width: Sizes.hairline,
                     color: item.viewerHasReacted ? $r('app.color.primary') : $r('app.color.border'),
@@ -4049,7 +4049,7 @@ export struct IssueDetailPanel {
                   .height(30)
                   .padding({ left: 10, right: 10 })
                   .margin({ right: 6, bottom: 6 })
-                  .backgroundColor(choice.reacted ? $r('app.color.info_bg') : $r('app.color.group'))
+                  .backgroundColor(choice.reacted ? $r('app.color.info_bg') : $r('app.color.control'))
                   .border({
                     width: Sizes.hairline,
                     color: choice.reacted ? $r('app.color.primary') : $r('app.color.border'),
@@ -4504,7 +4504,7 @@ export struct IssueDetailPanel {
                             .height(26)
                             .padding({ left: 9, right: 9 })
                             .margin({ right: 6, bottom: 4 })
-                            .backgroundColor(badge.viewerHasReacted ? $r('app.color.info_bg') : $r('app.color.group'))
+                            .backgroundColor(badge.viewerHasReacted ? $r('app.color.info_bg') : $r('app.color.control'))
                             .border({
                               width: Sizes.hairline,
                               color: badge.viewerHasReacted ? $r('app.color.primary') : $r('app.color.border'),
@@ -4569,7 +4569,7 @@ export struct IssueDetailPanel {
                             .height(28)
                             .padding({ left: 9, right: 9 })
                             .margin({ right: 6, bottom: 4 })
-                            .backgroundColor(choice.reacted ? $r('app.color.info_bg') : $r('app.color.group'))
+                            .backgroundColor(choice.reacted ? $r('app.color.info_bg') : $r('app.color.control'))
                             .border({
                               width: Sizes.hairline,
                               color: choice.reacted ? $r('app.color.primary') : $r('app.color.border'),
@@ -4740,7 +4740,7 @@ export struct IssueDetailPanel {
               }
               .height(28)
               .padding({ left: 10, right: 10 })
-              .backgroundColor(this.commentAudience === 'internal' ? $r('app.color.warning_bg') : $r('app.color.group'))
+              .backgroundColor(this.commentAudience === 'internal' ? $r('app.color.warning_bg') : $r('app.color.control'))
               .border({
                 width: Sizes.hairline,
                 color: this.commentAudience === 'internal' ? $r('app.color.warning_border') : $r('app.color.border'),
@@ -4762,7 +4762,7 @@ export struct IssueDetailPanel {
               }
               .height(28)
               .padding({ left: 10, right: 10 })
-              .backgroundColor(this.commentAudience === 'public' ? $r('app.color.info_bg') : $r('app.color.group'))
+              .backgroundColor(this.commentAudience === 'public' ? $r('app.color.info_bg') : $r('app.color.control'))
               .border({
                 width: Sizes.hairline,
                 color: this.commentAudience === 'public' ? $r('app.color.primary') : $r('app.color.border'),

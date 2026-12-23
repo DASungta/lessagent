@@ -4,46 +4,48 @@
 
 ## 1. 颜色令牌
 
-定义在 `entry/src/main/resources/base/element/color.json`（浅色）和 `dark/element/color.json`（深色），两份同名共 58 个令牌。组件里只能写 `$r('app.color.xxx')`，不要写十六进制色值。ArkUI 颜色带透明度时写成 `#AARRGGBB`。
+定义在 `entry/src/main/resources/base/element/color.json`（浅色）和 `dark/element/color.json`（深色），两份同名对称维护（共 114 个令牌）。组件里只能写 `$r('app.color.xxx')`，不要写十六进制色值。ArkUI 颜色带透明度时写成 `#AARRGGBB`。整体色彩对齐 HarmonyOS 原生分层规范（浅色冷灰 `#f1f3f5` + 纯白 `#ffffff`，深色 OLED 纯黑 `#000000` + 抬升卡片 `#1f1f1f` + 次级顶壳 `#191a1c`），并配合安全区沉浸式扩展消除状态栏与底部导航条断层。
 
-| 令牌 | 浅色 | 深色 | 原版变量 / 取值说明 | 用途 |
+| 令牌 | 浅色 | 深色 | 对应规范 / 取值说明 | 用途 |
 |---|---|---|---|---|
-| `screen` | `#fcfcfc` | `#0a0a0a` | `--color-screen` | 页面底色 |
-| `group` | `#f4f4f5` | `#1a1b1b` | `--color-grouped-card` | 分组页底色、输入区、次要按钮、搜索框 |
-| `card` | `#ffffff` | `#111111` | `--color-card` | 分组卡片、列表组 |
-| `ink` | `#27272a` | `#f5f5f5` | `--color-foreground` | 正文 |
-| `muted` | `#6f6f79` | `#838383` | `--color-foreground-muted` | 次要文字 |
-| `muted_tertiary` | `#71717b` | `#818181` | `--color-foreground-tertiary` | 中性角标文字、更弱的说明 |
-| `placeholder` | `#6f6f79` | `#838383` | `--color-placeholder` | 占位文字 |
-| `icon` / `icon_muted` | `#27272a` / `#71717b` | `#f5f5f5` / `#818181` | `--color-icon(-muted)` | 图标（SVG 目前直接写色值，见下文） |
-| `border` | `#e4e4e7` | `#262626` | 浅色 `--color-border`；深色依 `style-guide.html` 取 `#262626`（原版 `#191919` 在 `#1a1b1b` 分组底不可见） | 描边 |
-| `border_subtle` | `#B3E4E4E7` | `#B3262626` | 70% `border` 透明度（对应 `--color-border-subtle` 比例） | 弱描边 |
-| `separator` | `#B3E4E4E7` | `#B3262626` | 70% `border` 透明度（与设计稿一致；原版 `--color-separator` 为 0.55） | 列表 / 分组行之间的分隔线 |
-| `chevron` | `#6B71717B` | `#6B818181` | `--color-chevron` | › 箭头 |
-| `dot_separator` | `#5971717B` | `#59818181` | `--color-dot-separator` | 副标题里的 · 分隔点 |
-| `primary` | `#1b4ed8` | `#346bf1` | `--color-primary`（与 `#ffffff` 文字对比度 4.65:1） | 开关、选中态边框、审批「允许」底色 |
-| `primary_text` | `#1b4ed8` | `#5585f5` | 浅色 `--color-primary-text`；深色由 `#4b7cf3` 微亮至 `#5585f5` 以满足 `info_bg` 对比度 ≥ 4.5:1（4.92:1） | 链接、状态提示、选中蓝字 |
+| `screen` | `#ffffff` | `#000000` | `sys.color.background_primary` | 会话/聊天/用量大圆角内页、HTML 全屏视图 |
+| `group` | `#f1f3f5` | `#000000` | 浅 `background_secondary` / 深 OLED `background_primary` | 分组页与半模态底色（托起 `card` 卡片） |
+| `shell` | `#f1f3f5` | `#191a1c` | `sys.color.background_secondary` | 会话/聊天/用量顶栏外壳、横屏左侧导航栏与会话侧栏 |
+| `card` | `#ffffff` | `#1f1f1f` | `sys.color.comp_background_list_card` | 分组卡片、列表组、搜索框、弹窗卡片 |
+| `control` | `#e9ecf0` | `#27292d` | 控件次级填充（浅/深在 `screen`/`group`/`card` 上均清晰） | 次要按钮、中性角标、筛选芯片、搜索条、终端键位、内联代码 |
+| `ink` | `#181818` | `#f2f2f2` | `sys.color.font_primary` | 正文、主标题 |
+| `muted` | `#666666` | `#999999` | `sys.color.font_secondary` | 次要文字、分组标题 |
+| `muted_tertiary` | `#666666` | `#999999` | 满足 `control` 对比度 ≥ 4.85:1 | 中性角标文字、更弱说明 |
+| `placeholder` | `#666666` | `#999999` | 同 `muted` | 占位文字 |
+| `icon` / `icon_muted` | `#181818` / `#666666` | `#f2f2f2` / `#999999` | 同文字层级 | 图标（SVG 目前直接写色值，见下文） |
+| `border` | `#e2e5ea` | `#2e3034` | 浅冷灰描边 / 深抬升卡片描边 | 描边 |
+| `border_subtle` | `#B3E2E5EA` | `#B32E3034` | 70% `border` 透明度 | 弱描边 |
+| `separator` | `#B3E2E5EA` | `#B32E3034` | 70% `border` 透明度 | 列表 / 分组行之间的分隔线 |
+| `chevron` | `#6B666666` | `#6B999999` | 42% `muted` | › 箭头 |
+| `dot_separator` | `#59666666` | `#59999999` | 35% `muted` | 副标题里的 · 分隔点 |
+| `primary` | `#0a59f7` | `#2d68f0` | 鸿蒙品牌蓝（与 `#ffffff` 文字对比度 5.55:1 / 4.83:1） | 开关、选中态边框、审批「允许」底色 |
+| `primary_text` | `#0a59f7` | `#5291ff` | 满足 `info_bg` 与 `card` 对比度 ≥ 4.63:1 | 链接、状态提示、选中蓝字 |
 | `on_primary_fill` | `#ffffff` | `#ffffff` | `--color-primary-foreground` | 蓝色实心按钮上的文字 |
-| `prominent` | `#27272a` | `#f5f5f5` | `--color-prominent-action` | 主按钮底色（ink 近黑 / 深色近白） |
-| `on_prominent` | `#fcfcfc` | `#0a0a0a` | `--color-prominent-action-foreground` | 主按钮文字 |
-| `bubble` / `bubble_ink` | `#efeff1` / `#27272a` | `#161616` / `#f5f5f5` | `--color-user-bubble(-foreground)` | 用户消息气泡 |
+| `prominent` | `#181818` | `#f2f2f2` | 主动作强调色 | 主按钮底色、新建任务 FAB |
+| `on_prominent` | `#ffffff` | `#000000` | 反色主按钮字 | 主按钮文字 |
+| `bubble` / `bubble_ink` | `#f1f3f5` / `#181818` | `#1f1f1f` / `#f2f2f2` | 内页软卡片 / 气泡（浅冷灰、深抬升灰） | 用户消息气泡、聊天输入区、代码块、用量卡片 |
 | `danger` | `#c10007` | `#ff6467` | `--color-danger-foreground` | 危险文字 |
 | `danger_bg` | `#fcebec` | `#301214` | `--color-danger` | 危险按钮 / 角标底 |
 | `danger_border` | `#52FB2C36` | `#52FB414A` | `--color-danger-border` | 危险卡片描边 |
 | `warning` | `#bb4d00` | `#ffb900` | `--color-warning-foreground` | 警告文字 |
 | `warning_bg` | `#fcf4e8` | `#312108` | `--color-warning` | 审批卡片、警告角标底 |
 | `warning_border` | `#52FE9A00` | `#52FE9A00` | `--color-warning-border` | 审批卡片描边 |
-| `success` | `#146c2e` | `#4ade80` | 原版无，取设计稿（浅色 = 现有 `diff_add_ink`，深色 = 设计稿 `#4ade80`） | 成功文字 |
-| `success_bg` | `#e7f6ec` | `#12351f` | 原版无，取现有 `diff_add` | 成功角标底 |
-| `info` | `#1b4ed8` | `#51a2ff` | `--color-update-foreground` | 信息文字 |
-| `info_bg` | `#e0e6f7` | `#121b34` | `--color-update` | 信息角标底 |
-| `input_bg` | `#ffffff` | `#111111` | `--color-input` | 输入框底 |
-| `input_border` | `#d4d4d8` | `#1e1e1e` | `--color-input-border` | 输入框描边 |
-| `switch_track_off` | `#e4e4e7` | `#262626` | 取设计稿（原版深色 `#111111` 与 card 同色，看不见） | 自绘开关关闭态轨道（系统 Toggle 暂未用） |
+| `success` | `#146c2e` | `#4ade80` | 成功文字 | 成功文字 |
+| `success_bg` | `#e7f6ec` | `#12351f` | 成功角标底 | 成功角标底 |
+| `info` | `#0a59f7` | `#5291ff` | 品牌信息色 | 信息文字 |
+| `info_bg` | `#e2ebfd` | `#121d38` | 品牌信息浅底 | 信息角标底 |
+| `input_bg` | `#ffffff` | `#1f1f1f` | 卡片输入框底 | 输入框底 |
+| `input_border` | `#d5d9e0` | `#34363b` | 输入框描边 | 输入框描边 |
+| `switch_track_off` | `#e2e5ea` | `#2e3034` | 开关关闭态轨道 | 自绘开关关闭态轨道 |
 | `backdrop` | `#38000000` | `#7A000000` | `--color-backdrop` | 弹层遮罩 |
-| `monogram_1..8_fg/_bg` | 见 color.json | 见 color.json | 原版无，取设计稿首页色块 | ProjectMonogram 的 8 组配色 |
-| `tab_bar_bg` | `#f4f4f5` | `#1a1b1b` | 原版悬浮底栏 | 首页底部四栏胶囊底色 |
-| `tab_bar_active` | `#e0e0e5` | `#2e2e33` | 原版悬浮底栏激活态 | 首页底部四栏选中态胶囊 |
+| `monogram_1..8_fg/_bg` | 见 color.json | 见 color.json | ProjectMonogram 8 组配色 | ProjectMonogram 的 8 组配色 |
+| `tab_bar_bg` | `#f1f3f5` | `#1f1f1f` | 悬浮底栏胶囊底色（深色抬升） | 首页底部五栏胶囊底色、用量分段器底槽 |
+| `tab_bar_active` | `#e2e6ec` | `#323438` | 悬浮底栏激活态 | 首页底部五栏与侧栏选中态胶囊 |
 
 ProjectMonogram 配色：浅色是 Tailwind 600/700 字 + 100 底（设计稿首页的 blue / fuchsia / lime / cyan / teal 五组，另补 orange / violet / rose）。为保证可读，lime、cyan、teal、orange 的字色从 600 加深到 700（对比度 ≥ 4.5:1）。深色是 300 字 + 950 底。
 

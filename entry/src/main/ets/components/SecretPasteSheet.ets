@@ -293,7 +293,7 @@ export struct SecretPasteSheet {
                         .fontSize(FontSize.callout)
                         .fontWeight(this.effectiveProvider() === name ? Weight.semibold : Weight.medium)
                         .margin({ right: Space.xs, bottom: Space.xs })
-                        .backgroundColor(this.effectiveProvider() === name ? $r('app.color.info_bg') : $r('app.color.group'))
+                        .backgroundColor(this.effectiveProvider() === name ? $r('app.color.info_bg') : $r('app.color.control'))
                         .fontColor(this.effectiveProvider() === name ? $r('app.color.primary_text') : $r('app.color.ink'))
                         .border({
                           width: Sizes.hairline,

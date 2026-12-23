@@ -1200,7 +1200,7 @@ export struct ReviewPanel {
             ListItem() {
               Column({ space: 0 }) {
                 Text(hunk.header).fontSize(Math.max(8, this.codeFontSize - 2)).fontFamily('monospace').fontColor($r('app.color.muted'))
-                  .width('100%').padding({ left: 10, right: 10, top: 6, bottom: 6 }).backgroundColor($r('app.color.group'))
+                  .width('100%').padding({ left: 10, right: 10, top: 6, bottom: 6 }).backgroundColor($r('app.color.control'))
                 ForEach(hunk.rows, (row: DiffRow, index: number) => {
                   this.diffRow(hunk, row, index)
                 }, (row: DiffRow, index: number) => hunk.header + ':' + index)
@@ -1214,7 +1214,7 @@ export struct ReviewPanel {
               TextArea({ placeholder: '说明这段改动的问题或意图', text: this.comment })
                 .enabled(!this.savingComment)
                 .constraintSize({ minHeight: 88 }).width('100%').fontSize(FontSize.body).fontColor($r('app.color.ink'))
-                .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.group')).borderRadius(Radius.tool)
+                .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.control')).borderRadius(Radius.tool)
                 .padding(Space.xs).onChange((value: string) => {
                   if (this.savingComment) return;
                   this.comment = value;

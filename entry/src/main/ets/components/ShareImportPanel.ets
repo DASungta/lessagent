@@ -147,7 +147,7 @@ export struct ShareImportPanel {
                 TextArea({ text: part.text, placeholder: '分享内容' }).width('100%').fontSize(FontSize.body)
                   .enterKeyType(EnterKeyType.NEW_LINE)
                   .constraintSize({ minHeight: 72, maxHeight: 164 }).barState(BarState.Auto)
-                  .fontColor($r('app.color.ink')).backgroundColor($r('app.color.group')).borderRadius(Radius.button).padding(Space.sm)
+                  .fontColor($r('app.color.ink')).backgroundColor($r('app.color.control')).borderRadius(Radius.button).padding(Space.sm)
                   .maxLength(this.partLimit(part.id)).enabled(!this.busy)
                   .onChange((value: string) => { this.onEdit(part.id, value); })
                   .accessibilityText('编辑第 ' + (index + 1) + ' 项')
@@ -173,7 +173,7 @@ export struct ShareImportPanel {
                   Button(this.previewId === item.id ? '收起图片预览' : '查看图片', { type: ButtonType.Normal })
                     .constraintSize({ minWidth: Sizes.iconHit, minHeight: Sizes.buttonHeightCompact })
                     .fontSize(FontSize.callout).fontColor($r('app.color.ink'))
-                    .backgroundColor($r('app.color.group')).borderRadius(Radius.tool).enabled(!this.busy)
+                    .backgroundColor($r('app.color.control')).borderRadius(Radius.tool).enabled(!this.busy)
                     .accessibilityText((this.previewId === item.id ? '收起图片预览 ' : '查看图片 ') + item.name)
                     .onClick(() => { void this.showPreview(item.id); })
                   if (this.previewId === item.id) {

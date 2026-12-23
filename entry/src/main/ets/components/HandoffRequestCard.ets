@@ -347,7 +347,7 @@ export struct HandoffRequestCard {
         .width('100%')
         .padding(Space.sm)
         .alignItems(HorizontalAlign.Start)
-        .backgroundColor($r('app.color.group'))
+        .backgroundColor($r('app.color.control'))
         .borderRadius(Radius.tool)
       }
 
@@ -443,7 +443,7 @@ export struct HandoffRequestCard {
                 .backgroundColor(
                   this.targetEnvironmentId() === opt.environmentId
                     ? $r('app.color.info_bg')
-                    : $r('app.color.group')
+                    : $r('app.color.control')
                 )
                 .borderRadius(Radius.tool)
                 .enabled(!this.busy && this.canOperate && isSelectableHandoffOption(opt))
@@ -523,7 +523,7 @@ export struct HandoffRequestCard {
                 .backgroundColor(
                   this.effectiveProjectId() === choice.projectId
                     ? $r('app.color.info_bg')
-                    : $r('app.color.group')
+                    : $r('app.color.control')
                 )
                 .borderRadius(Radius.tool)
                 .enabled(!this.busy && this.canOperate)
@@ -743,7 +743,7 @@ export struct WorkspaceRecoveryBanner {
               .fontColor($r('app.color.ink'))
               .width('100%')
               .padding(Space.xs)
-              .backgroundColor($r('app.color.group'))
+              .backgroundColor($r('app.color.control'))
               .borderRadius(Radius.tool)
               .maxLines(3)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -804,7 +804,7 @@ export struct WorkspaceRecoveryBanner {
                     .backgroundColor(
                       this.selectedProjectId === choice.projectId
                         ? $r('app.color.info_bg')
-                        : $r('app.color.group')
+                        : $r('app.color.control')
                     )
                     .borderRadius(Radius.tool)
                     .enabled(!this.busy && this.canOperate)

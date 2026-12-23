@@ -135,7 +135,7 @@ export struct WorktreeStoragePanel {
       this.caption(title, detail, key)
       if (this.editingKey === key) {
         TextInput({ text: this.draft, placeholder }).constraintSize({ minHeight: 40 })
-          .backgroundColor($r('app.color.group')).borderRadius(10).padding({ left: 10, right: 10 })
+          .backgroundColor($r('app.color.control')).borderRadius(10).padding({ left: 10, right: 10 })
           .fontSize(FontSize.body).fontColor($r('app.color.ink'))
           .accessibilityText(title).enabled(this.canEdit(key))
           .onChange((value: string) => { this.draft = value; })

@@ -89,11 +89,11 @@ export struct SnoozePanel {
                 Row({ space: Space.xs }) {
                   TextInput({ placeholder: 'YYYY-MM-DD', text: this.date }).layoutWeight(3).height(40)
                     .fontSize(FontSize.body).fontColor($r('app.color.ink'))
-                    .backgroundColor($r('app.color.group')).borderRadius(Radius.tool).padding({ left: 10, right: 10 })
+                    .backgroundColor($r('app.color.control')).borderRadius(Radius.tool).padding({ left: 10, right: 10 })
                     .onChange((value: string) => this.date = value).accessibilityText('暂缓日期')
                   TextInput({ placeholder: 'HH:mm', text: this.time }).layoutWeight(2).height(40)
                     .fontSize(FontSize.body).fontColor($r('app.color.ink'))
-                    .backgroundColor($r('app.color.group')).borderRadius(Radius.tool).padding({ left: 10, right: 10 })
+                    .backgroundColor($r('app.color.control')).borderRadius(Radius.tool).padding({ left: 10, right: 10 })
                     .onChange((value: string) => this.time = value).accessibilityText('暂缓时间')
                 }.width('100%')
                 AppButton({
@@ -111,11 +111,11 @@ export struct SnoozePanel {
                 Row({ space: Space.xs }) {
                   TextInput({ placeholder: '2', text: this.amount }).layoutWeight(1).height(40)
                     .fontSize(FontSize.body).fontColor($r('app.color.ink'))
-                    .backgroundColor($r('app.color.group')).borderRadius(Radius.tool).padding({ left: 10, right: 10 })
+                    .backgroundColor($r('app.color.control')).borderRadius(Radius.tool).padding({ left: 10, right: 10 })
                     .type(InputType.Number).onChange((value: string) => this.amount = value).accessibilityText('暂缓时长')
                   Select([{ value: '分钟' }, { value: '小时' }, { value: '天' }])
                     .value(this.unit === 'minutes' ? '分钟' : this.unit === 'days' ? '天' : '小时')
-                    .backgroundColor($r('app.color.group')).fontColor($r('app.color.ink'))
+                    .backgroundColor($r('app.color.control')).fontColor($r('app.color.ink'))
                     .onSelect((index: number) => this.unit = index === 0 ? 'minutes' : index === 2 ? 'days' : 'hours')
                     .height(40).layoutWeight(1)
                 }.width('100%')

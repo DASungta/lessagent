@@ -267,14 +267,14 @@ struct ProjectRepositoriesSection {
               TextInput({ text: this.draftPath, placeholder: '仓库目录绝对路径（如 /path/to/repo）' })
                 .width('100%').height(40).fontSize(FontSize.body).fontColor($r('app.color.ink'))
                 .placeholderColor($r('app.color.placeholder'))
-                .backgroundColor($r('app.color.group')).borderRadius(Radius.tool).padding({ left: 10, right: 10 })
+                .backgroundColor($r('app.color.control')).borderRadius(Radius.tool).padding({ left: 10, right: 10 })
                 .enabled(!this.saving && !this.busy)
                 .accessibilityText('关联仓库路径')
                 .onChange((value: string) => { this.draftPath = value; })
               TextInput({ text: this.draftName, placeholder: '显示名称（可选，默认取目录名）' })
                 .width('100%').height(40).fontSize(FontSize.body).fontColor($r('app.color.ink'))
                 .placeholderColor($r('app.color.placeholder'))
-                .backgroundColor($r('app.color.group')).borderRadius(Radius.tool).padding({ left: 10, right: 10 })
+                .backgroundColor($r('app.color.control')).borderRadius(Radius.tool).padding({ left: 10, right: 10 })
                 .enabled(!this.saving && !this.busy)
                 .accessibilityText('关联仓库名称')
                 .onChange((value: string) => { this.draftName = value; })
@@ -423,7 +423,7 @@ export struct ProjectOverviewPanel {
               Row({ space: Space.xs }) {
                 TextInput({ text: this.draftName })
                   .layoutWeight(1).height(40).fontSize(FontSize.body).fontColor($r('app.color.ink'))
-                  .backgroundColor($r('app.color.group')).borderRadius(Radius.tool).padding({ left: 10, right: 10 })
+                  .backgroundColor($r('app.color.control')).borderRadius(Radius.tool).padding({ left: 10, right: 10 })
                   .onChange((value: string) => this.draftName = value).accessibilityText('项目名称')
                 if (this.canSave()) {
                   AppButton({

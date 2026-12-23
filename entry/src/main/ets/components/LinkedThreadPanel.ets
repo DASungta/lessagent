@@ -404,7 +404,7 @@ export struct LinkedThreadPanel {
               }
             }
             .width('100%')
-            .backgroundColor($r('app.color.group'))
+            .backgroundColor($r('app.color.control'))
             .borderRadius(Radius.tool)
           }, (line: ActivityLine, idx: number) => (line.itemId || String(idx)) + ':' + line.text.length + ':' +
             String(this.expandedItems[line.itemId || line.label + ':' + line.text.slice(0, 24)] === true) + ':' +
