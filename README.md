@@ -17,6 +17,7 @@
   <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.23"><img src="https://img.shields.io/badge/Release-v0.1.23-22C9A8?style=flat-square" alt="Release v0.1.23" /></a>
   <img src="https://img.shields.io/badge/Tests-1584_passing-16A34A?style=flat-square" alt="1584 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
+  <a href="https://github.com/DASungta/lessagent/issues/1"><img src="https://img.shields.io/badge/微信交流群-点击加入-07C160?style=flat-square&logo=wechat&logoColor=white" alt="加入微信交流群" /></a>
 </p>
 
 <p>
@@ -31,7 +32,8 @@
   <a href="#版本更新说明">版本说明</a> ·
   <a href="#本地开发与构建">本地开发与构建</a> ·
   <a href="#项目结构">项目结构</a> ·
-  <a href="#工程文档">工程文档</a>
+  <a href="#工程文档">工程文档</a> ·
+  <a href="#社区交流">社区交流</a>
 </p>
 
 </div>
@@ -44,6 +46,12 @@
 > - 应用支持兼容接入上游托管中继服务 **T3 Connect**，但上游不承诺第三方客户端的长期接口稳定性；您可随时切换**自建中继**或使用**局域网 / Tailnet / 公网直连**模式。
 
 **码度（LessAgent）** 是一款独立维护的非官方第三方 [T3 Code](https://github.com/pingdotgg/t3code) 鸿蒙原生客户端，用于远程操控研发工作区与 Coding Agent。架构上作为瘦客户端运行，所有 Coding Agent 执行与仓库操作均在您的电脑或远端服务端完成；全套页面、会话流、Markdown、代码高亮、Mermaid 图表、HTML / 富文件预览与 Diff 审阅均以原生 ArkUI 实现，并在真机上完成端到端联调与视觉打磨。
+
+> [!TIP]
+> **获取与体验方式**：
+> - **华为应用市场海外版**：现已上架海外版本，海外地区用户可在华为应用市场（AppGallery）直接搜索 **LessAgent** 下载安装。
+> - **华为 AGC 邀请测试**：欢迎进入[微信交流群](https://github.com/DASungta/lessagent/issues/1)申请加入华为 AppGallery Connect 邀请测试，直接安装正式签名版本。
+> - **自签名侧载 / 源码构建**：亦可前往 [GitHub Releases](https://github.com/DASungta/lessagent/releases/tag/v0.1.23) 下载未签名 HAP，或按[本地开发与构建](#本地开发与构建)自行编译安装。
 
 ## 界面预览
 
@@ -117,73 +125,15 @@
 
 ## 版本更新说明
 
-### `v0.1.23`（`versionCode: 24` · 2026-12-23 · GitHub Release / AGC 邀请测试）— 平板宽屏输入框与挖孔安全区修复、环境加载切会话竞态治理
-- **平板宽屏输入框裁剪与阅读列对齐修复（`Index.ets`）**：为底部输入框补齐外层全宽居中包装与显式 `.width('100%')`，彻底解决平板横屏收起侧栏后内容区宽度超过 `840vp` 时内部 `Stack`/`Row` 按父容器撑开并被 `.clip(true)` 裁掉左侧 `+` 按钮、输入占位符与右侧语音/发送按钮的排版缺陷；同步将 `@` 提及弹层、新建草稿顶栏及状态提示条对齐至 `840vp` 阅读列，并在宽屏切换侧栏时重置旧槽位宽度缓存。
-- **平板状态栏内角落挖孔去冗余留白（`Layout.ts` / `WindowLayout.ets`）**：结合非全屏下的 `TYPE_SYSTEM`、`drawableRect` 与 `TYPE_NAVIGATION_INDICATOR` 避让边界校验水平挖孔纵向重叠，自动过滤完全落入系统状态栏区域的平板左上角挖孔，消除左侧 `WorkspaceNavRail` 外的多余空白灰边，同时完整保留手机横屏居中挖孔与反向横屏底部角落挖孔的安全避让。
-- **环境加载 / 重连期间切会话竞态与状态隔离修复（`T3Client.ets` / `CloudManager.ets` / `ThreadListPerf.ts` / `Index.ets`）**：新增 `selectPendingThread` 记忆加载中点击的目标会话并在无未核对提交时优先恢复；为 `watch()` 引入 `watchSeq` / `watchingThreadId` 防乱序回包覆盖，按当前 `threadId` 严格隔离线程级 UI 状态并引入 `threadOpenEpoch` / `watchEpoch` 导航代际保护，避免跨环境切换闪现目标环境旧会话；`CloudManager.activate()` 与 `restoreAddress()` 跳过已就绪或连接中的环境避免重复打断重连；扩展 `stableThreadRowKey` 确保缓存行元数据同步刷新。
-- **验证与打包**：全量 `1584/1584` 宿主单元测试通过，并在华为 MatePad Pro 真机完成横竖屏双栏、收起侧栏宽屏单行/多行输入、`@` 提及与草稿对齐、重连中切会话、倒序延迟快切与双环境直达全链路验收；构建 `API 20+` 正式签名 `.app` 提交 AGC 邀请测试。
-
-### `v0.1.22`（`versionCode: 23` · 2026-12-22 · GitHub Release / AGC 邀请测试）— 全面对齐上游 `73cfeaa`（5 阶段能力同步）、朗读回复与跨应用剪贴板修复
-- **同步引擎与连接基线（Phase 1–2）**：完整对齐上游 `73cfeaa` 协议契约（紧凑 Shell 编码、流式 `text-delta` 增量渲染、`hostPressure` 状态与多路由健康探测），加固大附件安全落盘恢复、Diff 缓存与行评论防错配及 PR 自动刷新草稿保护。
-- **跨机协作、T3 Connect 与安全治理（Phase 3）**：接入跨机器会话交接（Thread Handoff）、直连配对与多账号凭据隔离、中继主机请求、粘贴密钥拦截及「工具与 MCP」会话级工具开关与权威状态同步。
-- **语音升级、朗读回复与富媒体（Phase 4）**：新增消息长按「朗读消息（Read Aloud）」与底部朗读控制条（支持系统 CoreSpeech 与本地/OpenAI/OpenRouter/xAI 合成、倍速、跳过代码块与后台播放控制），支持 PCM16 语音与原生 CSV/RTF/EPUB 富媒体预览及预览截图引用计数保护。
-- **移动端日常研发工作台（Phase 5）**：新增会话分组（Thread Groups）、长按批量处理（Batch Triage 实时资格复核）、输入框 `@skill:` / `@pr:` 与当前项目优先提及、历史消息搜索分页定位与高亮、子智能体层级树、PR 合并队列与评审建议、多仓库/空仓库 Git 守卫、议题批量摘要及定时任务三态 `Gate Script` / `sendMode`。
-- **真机实测与体验修复**：修复 0 消息空会话同步完成后 ArkUI 仍停留在「正在同步会话…」的响应式缺陷；将对话回复、用户气泡、工具输出、侧聊与文件预览等 12 个组件统一升级为 `CopyOptions.LocalDevice`，彻底解决对话页划词复制无法在其他应用粘贴的问题（同时保留受保护议题页 `CopyOptions.None` 限制）。
-- **验证与打包**：全量 `1580/1580` 宿主单元测试与 `416` 条跨仓严格 Golden 向量全部通过，5 阶段均获独立只读终审放行，并在华为 Mate 60 Pro 真机完成 LAN DPoP 配对、流式对话、ArkWeb 交互、CoreSpeech 朗读、Push Kit、历史搜索与跨应用剪贴板实测；构建 `API 20+` 未签名侧载 HAP 与正式签名 `.app`。
-
-### `v0.1.21`（`versionCode: 22` · 2026-12-18 · GitHub Release / AGC 邀请测试）— T3 Connect 多云环境中继令牌分片缺失修复与自愈
-- **安全存储分片串行化（`CloudStores.ets`）**：为 `ChunkedAssetStore` 新增按 `manifestAlias` 维度的模块级串行队列，串行化跨实例的 `load / save / clear` 操作，根治同时开启多个 T3 Connect 云环境并发刷新/重连时同一 `generation` 分片互相覆盖、回读校验失败并触发回滚删除导致「T3 Connect 中继令牌存储分片缺失」的竞态缺陷。
-- **可重建令牌缓存自动自愈**：区分存储数据损坏（`CloudAssetCorruptError`：分片缺失、清单无效、长度不一致）与设备锁屏访问受限，对 `RelayTokenStore`、`CloudEnvironmentTokenStore` 与 `PendingSsoStore` 在读取到已损坏分片/清单时自动清理并回退重新换取令牌（旧版本已损坏的本机缓存升级后可免退出自动恢复），同时保持锁屏与瞬态错误不误删凭据。
-- **中继令牌交换并发去重（`CloudRelay.ets` / `CloudConnection.ets`）**：增加内存缓存与 `inFlight` 并发去重（支持同范围与超集范围复用、合并并发 `401 invalid_bearer` 刷新，并防止窄权限写回覆盖已有宽权限缓存），大幅降低多云环境同时唤醒时的重复交换与存储竞争。
-- **验证与打包**：全量已跟踪 `1230/1230` 宿主单元测试通过（新增并发读写删、损坏缓存自愈、并发令牌去重与 `401` 刷新合并测试），在华为 Mate 70 Pro 真机双云环境下完成高频并发刷新、同时重连、前后台恢复与多次冷重启回归验证，构建 `API 20+` 未签名侧载 HAP 与正式签名 `.app`。
-
-### `v0.1.20`（`versionCode: 21` · 2026-12-16 · GitHub Release / AGC 邀请测试）— 横屏沉浸底部栏、对话框消息滚动快捷键与竖屏列表高亮收敛
-- **横屏自动隐藏底部系统导航条**：新增 `shouldHideNavigationIndicator`，横屏时自动调用 `setSpecificSystemBarEnabled('navigationIndicator', false, true)` 隐藏底部白条与手势小白条、释放紧凑横屏垂直阅读空间，切回竖屏与回到前台时自动恢复并同步避让区。
-- **对话框焦点内消息滚动快捷键**：支持焦点停留在闪烁输入框时通过 `Ctrl / Option + ↑ / ↓` 平滑滚动消息（支持长按连发并适配 HarmonyOS 拦截 `Cmd + ↑` 的系统特性）、`PageUp / PageDown`（紧凑蓝牙键盘 `Fn + ↑ / ↓`）翻页，以及 `Cmd / Ctrl / Option + Shift + ↑ / ↓`、`Cmd / Ctrl + Home / End` 一键置顶或回到最新消息；同时避让输入法组合、`@` 提及弹窗、模态面板与普通文本光标移动，并同步更新「设置 → 外接键盘」说明。
-- **会话列表高亮框仅对横屏模式生效**：新增 `shouldShowListSelectionHighlight` 并在旋转回竖屏、竖屏返回列表或打开搜索时自动清空高亮态，避免竖屏返回列表出现残留选择框，同时保持横屏分栏侧栏焦点导航体验。
-- **验证与打包**：全量已跟踪 `1224/1224` 宿主单元测试通过，在华为 Mate 70 Pro 与 Mate 60 Pro 真机完成横竖屏导航条切换、蓝牙/外接键盘消息滚动与竖屏无高亮回归验证，构建 `API 20+` 未签名侧载 HAP 与正式签名 `.app`。
-
-### `v0.1.19`（`versionCode: 20` · 2026-12-14 · GitHub Release / AGC 邀请测试）— 横屏双栏自适应视图与蓝牙 / 外接键盘快捷键导航
-- **横屏双栏自适应视图与旋转控制**：新增纯 TS 布局派生模块（`Layout.ts`）、窗口布局服务（`WindowLayout.ets`）与左侧精简导航栏（`WorkspaceNavRail`），手机横屏与平板宽屏下自动进入「左侧导航栏 + 可折叠会话侧栏 + 右侧主内容」双栏工作台，支持挖孔安全区避让、一键折叠侧栏与「跟随系统旋转 / 锁定横屏 / 锁定竖屏」切换，并全面适配文件、Diff、Git、PR、工作流、终端、预览与设置等全站面板。
-- **蓝牙 / USB 外接键盘上下文快捷键与焦点导航**：
-  - 支持上下文感知 `Cmd/Ctrl + F`（列表态搜索会话；会话态打开会话内消息搜索栏，实时统计匹配数、高亮匹配消息并自动滚动定位，支持 `Cmd/Ctrl + G` / `Shift+G` 与 `↑/↓` / `Enter` 切换）。
-  - 支持 `Cmd/Ctrl + 1~9` 按可见列表顺序直达前 9 个会话并自动聚焦输入框；支持 `Cmd/Ctrl + K`（全局搜索会话）、`Cmd/Ctrl + B`（折叠/展开横屏侧栏）、`Cmd/Ctrl + N`（新建任务）与 `Cmd/Ctrl + Enter`（发送消息）。
-  - 支持 `Esc`（以及兼容部分蓝牙键盘将物理 `Esc` 映射为系统 Home 键时的 `Cmd/Ctrl + [` 与 `Cmd/Ctrl + 0` 备选组合键）分层关闭搜索栏/提及/弹窗并从光标闪烁输入框回到会话列表；横屏分栏下自动展开已折叠侧栏并以主色焦点环高亮当前会话，支持 `↑/↓` 切换会话与 `Enter` 进入并聚焦输入框。
-  - 兼容真机蓝牙键盘 `KeySource.Unknown` 事件上报与中文拼音输入法 Pre-IME 拦截，同步更新「设置 → 键盘快捷键」说明面板。
-- **验证与打包**：全量已跟踪 `1222/1222` 宿主单元测试通过，在华为 Mate 60 Pro 真机完成竖屏/横屏双栏、深浅色、侧栏折叠与实体蓝牙键盘全链路验收，构建 `API 20+` 未签名侧载 HAP 与正式签名 `.app`。
-
-### `v0.1.18`（`versionCode: 19` · 2026-12-14 · GitHub Release / AGC 邀请测试）— 品牌更名「码度」、生图/视频富媒体展示与 MCP 登录态收敛
-- **中文品牌正式更名为「码度」（LessAgent）**：全量更新应用名称资源、桌面快捷入口、隐私政策与推送桥接器中的中文品牌名（英文保持 `LessAgent`）。
-- **生图、看图与工具输出图内联展示**：支持在时间线内联直接渲染 `image_gen.imagegen` 生成图片（`savedPath`，含工作区外路径）、展开步骤后的 `view_image` 双列缩略图，以及通过 `t3-tool-image://` + `assets.createUrl` 加载 `tool-output-image` 工具输出图并格式化结构化工具输出（自动剥离冗长 base64）；放宽长路径资源与签名 URL 校验上限并支持相邻消息去重。
-- **过期 MCP 登录提示自动收敛**：扫描时间线中后续已成功的同服务 MCP 工具调用、按需查询 `mcpGateway.servers` 登录状态并结合本机登录时间戳，自动隐藏已过期残留的「MCP 服务需要登录」卡片，同时保留真正未登录时的引导卡片。
-- **Markdown 嵌套视频链接与 `<video>` 渲染修复**：支持在 `**` / `*` / `_` / `~~` 与 `[...](...)` 内递归解析嵌套链接、图片/视频与组合样式（修复 `**[▶ 播放最新版](...mp4)**` 被当成原始文本展示的问题），支持行内及多行 `<video><source ...></video>` 原生视频播放卡片，并补充中英文文件名下划线边界保护。
-- **验证与打包**：全量 `1208/1208` 宿主单元测试通过，在华为 Mate 60 Pro 真机完成端到端联调（生图/双列看图/工具输出图、加粗视频链接点击硬解播放、过期与未登录 MCP 对照），构建 `API 20+` 未签名侧载 HAP 与正式签名 `.app`。
-
-### `v0.1.17`（`versionCode: 18` · 2026-12-05 · GitHub Release / AGC 邀请测试）— 浏览器实时预览兼容性修复
-- **兼容服务端 0 字节二进制延迟探针**：适配新版 T3 Code 服务端（上游 `#47794`）在空闲链路帧前发送的 0 字节二进制 Latency Probe，客户端收到后立即回复 `ack` 而不再误送入 JPEG 解码校验，彻底修复打开浏览器预览时误报「预览 JPEG 帧无效或超过 2 MiB」并提示「画面已停止」的问题。
-- **适配鸿蒙 NetworkKit 原生回调特性**：兼容 HarmonyOS `@kit.NetworkKit` WebSocket 在接收 0 字节二进制消息时向 JS 回调 `undefined` 的底层行为，避免合法探针被误判为损坏帧。
-- **验证与打包**：新增协议层与预览面板回归测试（`1205/1205` 宿主单测通过），在华为 Mate 60 Pro 真机直连新版 T3 Code 服务端完成端到端画面渲染与交互验证，并构建 `API 20+` 正式签名包提交 AGC 邀请测试审核。
-
-### `v0.1.16`（`versionCode: 17` · 2026-12-05 · AGC 邀请测试）— 会话列表与搜索完整性修复
-- **放宽超长复合标识长度校验**：将协议与本地缓存、条目详情拉取、环境链接卡片、恢复记录、草稿引用及通知跳转目标中的实体 ID 校验上限由 256 字符放宽至 2048 字符，修复包含超长复合标识（如待回答提问、审批请求、委派子任务）的会话在手机端列表不可见且搜索不到的问题。
-- **搜索结果解析容错加固**：为服务端搜索结果逐条解析增加独立异常隔离，单条异常记录不再中断同批其余搜索结果的展示。
-
-### `v0.1.15`（`versionCode: 16` · 2026-12-03 · AGC 邀请测试）— 鸿蒙原生 Push Kit 与多环境推送桥接器
-- **客户端原生后台推送闭环**：接入华为 Push Kit（隐私同意二次门控、独立系统通知授权、一键复制 Push Token、前台去重降级与杀进程冷启动跨环境点击直达目标会话），并修复冷启动通知跳转期重连竞争风暴。
-- **多环境推送桥接器**：新增零依赖 Node 22+ 桥接工具 [`tools/harmony-push-bridge`](tools/harmony-push-bridge/README.md)（只读 `orchestration:read`、支持 `structured` / `rich` / `minimal` 三档模式），可同时监听多个原版 T3 Code 环境并向多台鸿蒙真机下发待审批、待回复、任务完成与失败提醒。
-
-### `v0.1.14-preview`（`versionCode: 15` · 2026-12-02 · GitHub Release 预览版）— 语音输入全链路改造
-- **原地内联录音与跨页悬浮胶囊**：下线旧版全屏语音页，直接在会话输入区一键启动内联录音条（独立订阅波形、计时与实时字幕，不遮挡上下文、不锁输入框、精准落位光标），切页自动切换为底部悬浮胶囊，全入口拦截录音期间误发，并自动管理录音与长转写期屏幕常亮。
-- **宿主机批量与 `/ws/voice` 实时流式转写**：完整接入上游 T3 Code 宿主机本地语音模型协议（单次分配 `DataView` 二进制帧、分端点超时、可中止取消、5 条件多环境授权隔离与离线不静默降级）；支持 `/ws/voice` 2-in-flight 实时流式字幕，录中或收尾断连自动以 S16 影子缓冲回退批量上传，切后台或失败保留 10 分钟 TTL 内存缓冲支持免重录重试。
-- **云端转写、文本润色与语音设置中心**：在「设置 → 语音输入」新增本机/宿主机/云端（OpenAI、xAI、OpenRouter）切换、宿主机模型下载与切换（`settings:write` 门控）、逐服务商隐私披露与 API Key/模型配置，以及仅发往草稿所属环境的定向文本润色（支持随时跳过或失败自动回退原文）。
-- **隐私合规升级（v2）与真机闭环验证**：隐私声明升级至 v2 并同步中英文麦克风用途说明，完成两轮跨模型代码严审、宿主单测以及华为 Mate 60 Pro 全链路真机实测。
+各版本完整更新日志与构建产物请查看 [GitHub Releases](https://github.com/DASungta/lessagent/releases)。
 
 ## 本地开发与构建
 
-### 下载侧载安装包
+### 获取与安装
 
-- **GitHub 正式版侧载包（推荐自签名安装）**：前往 [GitHub Releases (`v0.1.23`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.23) 下载预编译的 **未签名调试模式 HAP**（`lessagent-v0.1.23-unsigned.hap`，附 `.sha256` 校验文件，包名 `com.dasungta.lessagent`，兼容 `HarmonyOS API 20+`）。
-- **华为 AGC 邀请测试版本**：同步已构建 `v0.1.23`（`versionCode: 24`）`API 20+` 正式签名 `.app` 用于华为 AppGallery Connect 邀请测试分发。
+- **华为应用市场海外版（AppGallery）**：现已上架海外版本，海外地区用户可直接在华为应用市场搜索 **LessAgent** 下载安装。
+- **华为 AGC 邀请测试版本**：同步已构建 `v0.1.23`（`versionCode: 24`）`API 20+` 正式签名 `.app` 用于华为 AppGallery Connect 邀请测试分发；如需加入，请进入[微信交流群](https://github.com/DASungta/lessagent/issues/1)申请添加华为账号。
+- **GitHub 正式版侧载包（自签名安装）**：前往 [GitHub Releases (`v0.1.23`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.23) 下载预编译的 **未签名调试模式 HAP**（`lessagent-v0.1.23-unsigned.hap`，附 `.sha256` 校验文件，包名 `com.dasungta.lessagent`，兼容 `HarmonyOS API 20+`）。
 
 > **侧载说明**：出于系统安全机制，真机拒绝直接安装未签名包，而调试签名强绑定单台设备 UDID 与个人证书。下载未签名包后，请使用您自己的开发者账号注入调试签名后安装，或直接克隆源码在 DevEco Studio 中为 `com.dasungta.lessagent` 开启自动签名编译安装。
 
@@ -248,6 +198,13 @@ lessagent/
 ## 当前边界
 
 当前主链路能力、全站视觉重构、横屏双栏自适应视图与蓝牙 / USB 外接键盘导航均已完成真机联调，但部分依赖外部运行环境的边缘场景（例如外接 iOS Simulator 宿主机、独立生产级云中继服务部署以及折叠屏悬停态等细分形态矩阵）仍在文档中持续跟踪；宿主单元测试通过亦不能替代完整真机与端到端联调验收。
+
+## 社区交流
+
+<a href="https://github.com/DASungta/lessagent/issues/1"><img src="https://img.shields.io/badge/微信交流群-点击加入-07C160?style=flat-square&logo=wechat&logoColor=white" alt="加入微信交流群" /></a>
+<a href="https://github.com/DASungta/lessagent/issues"><img src="https://img.shields.io/badge/GitHub-Issues-181717?style=flat-square&logo=github&logoColor=white" alt="GitHub Issues" /></a>
+
+点击上方 **微信交流群** 徽章前往 [Issue #1](https://github.com/DASungta/lessagent/issues/1) 查看最新群二维码，欢迎进群交流使用体验、反馈问题或申请 **华为 AGC 邀请测试**。
 
 ## 兼容协议来源与开源协议
 
