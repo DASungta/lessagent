@@ -14,8 +14,8 @@
 <p>
   <img src="https://img.shields.io/badge/HarmonyOS_API-20%2B-0C4146?style=flat-square" alt="HarmonyOS API 20+" />
   <img src="https://img.shields.io/badge/ArkTS_%2B_ArkUI-Native-166B64?style=flat-square" alt="ArkTS + ArkUI Native" />
-  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.23"><img src="https://img.shields.io/badge/Release-v0.1.23-22C9A8?style=flat-square" alt="Release v0.1.23" /></a>
-  <img src="https://img.shields.io/badge/Tests-1584_passing-16A34A?style=flat-square" alt="1584 Tests Passing" />
+  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.24"><img src="https://img.shields.io/badge/Release-v0.1.24-22C9A8?style=flat-square" alt="Release v0.1.24" /></a>
+  <img src="https://img.shields.io/badge/Tests-1585_passing-16A34A?style=flat-square" alt="1585 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
   <a href="https://github.com/DASungta/lessagent/issues/1"><img src="https://img.shields.io/badge/WeChat_Group-Join-07C160?style=flat-square&logo=wechat&logoColor=white" alt="Join WeChat Group" /></a>
 </p>
@@ -51,7 +51,7 @@
 > **How to Install**:
 > - **Huawei AppGallery (Overseas)**: Now available on Huawei AppGallery outside Mainland China — search for **LessAgent** to install directly.
 > - **Huawei AGC Invite Testing**: Join the [WeChat Group](https://github.com/DASungta/lessagent/issues/1) to request Huawei AppGallery Connect Invite Testing access and install the officially signed build.
-> - **Sideload / Build from Source**: You can also download the unsigned HAP from [GitHub Releases](https://github.com/DASungta/lessagent/releases/tag/v0.1.23) or follow [Development & Build](#development--build).
+> - **Sideload / Build from Source**: You can also download the unsigned HAP from [GitHub Releases](https://github.com/DASungta/lessagent/releases/tag/v0.1.24) or follow [Development & Build](#development--build).
 
 ## Screenshots
 
@@ -102,7 +102,7 @@
   - Line-selectable Diff viewer with word-level highlights and inline review comments, plus full Git workflows (status, stage, commit, branches, push/pull).
   - GitHub Pull Requests reader / review / guide tour (`Viewed` tracking, Saved Views, `headSha`-pinned guards, auto-merge & stack auto-merge, linked workflow runs & PR Agent actions), one-tap remote ANSI terminal in the chat top bar (with scrollback & copy), MCP OAuth sign-in, remote browser preview (with HTTP Auth & native `<select>` picker), and iOS Simulator / Android Emulator device preview.
 - **Design System & Native System Integration**
-  - 112 symmetric Light/Dark semantic color tokens (`base/element/color.json` & `dark/element/color.json`) guarded by automated WCAG AA (`>= 4.5:1`) contrast tests.
+  - 114 symmetric Light/Dark semantic color tokens (`base/element/color.json` & `dark/element/color.json`) aligned with HarmonyOS native layered surfaces and immersive safe-area status/navigation bars, guarded by automated WCAG AA (`>= 4.5:1`) contrast tests.
   - Localized app identity (`码度` in Simplified Chinese, `LessAgent` in English), system share sheet integration to import images and files into task drafts, plus a `2×2` home-screen shortcut widget and launcher quick actions.
   - **Native HarmonyOS Push Kit & Multi-Environment Push Bridge**: Privacy-gated Push Token registration with one-tap copy, standalone system notification permission toggle, foreground deduplication/fallback, and killed-process cold-start deep navigation across environments. Includes the zero-dependency Node 22+ bridge [`tools/harmony-push-bridge`](tools/harmony-push-bridge/README.md) (`orchestration:read` read-only scope, `structured` multi-line inbox cards / `rich` redacted snippets / `minimal` modes) to watch multiple T3 Code servers and deliver approval, input, completion, and failure notifications to your HarmonyOS devices.
 
@@ -132,8 +132,8 @@ For full changelogs and release artifacts across versions, see [GitHub Releases]
 ### Download & Install
 
 - **Huawei AppGallery (Overseas)**: Now available on Huawei AppGallery outside Mainland China — search for **LessAgent** directly in AppGallery to install.
-- **Huawei AGC Invite Testing**: The corresponding signed `API 20+` release `.app` for `v0.1.23` (`versionCode: 24`) is built for Huawei AppGallery Connect Invite Testing distribution; join the [WeChat Group](https://github.com/DASungta/lessagent/issues/1) to request access with your Huawei ID.
-- **GitHub Release Sideload HAP (self-signed install)**: Download the prebuilt **unsigned debug-mode HAP** (`lessagent-v0.1.23-unsigned.hap`, with `.sha256` checksum, bundle `com.dasungta.lessagent`, compatible with `HarmonyOS API 20+`) from [GitHub Releases (`v0.1.23`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.23).
+- **Huawei AGC Invite Testing**: The corresponding signed `API 20+` release `.app` for `v0.1.24` (`versionCode: 25`) is built for Huawei AppGallery Connect Invite Testing distribution; join the [WeChat Group](https://github.com/DASungta/lessagent/issues/1) to request access with your Huawei ID.
+- **GitHub Release Sideload HAP (self-signed install)**: Download the prebuilt **unsigned debug-mode HAP** (`lessagent-v0.1.24-unsigned.hap`, with `.sha256` checksum, bundle `com.dasungta.lessagent`, compatible with `HarmonyOS API 20+`) from [GitHub Releases (`v0.1.24`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.24).
 
 > **Sideloading Note**: Devices reject unsigned HAPs as well as debug packages signed for another device's UDID. Sign unsigned packages with your own developer certificate/profile, or clone the repo and build with automatic signing for `com.dasungta.lessagent` in DevEco Studio.
 
@@ -149,7 +149,7 @@ For full changelogs and release artifacts across versions, see [GitHub Releases]
 git clone https://github.com/DASungta/lessagent.git
 cd lessagent
 
-# Run all host unit tests and theme contrast checks (1584/1584)
+# Run all host unit tests and theme contrast checks (1585/1585)
 node --experimental-strip-types --test tests/*.test.mjs
 
 # Build the Debug HAP (override DevEco Studio path via DEVECO_HOME if needed)
