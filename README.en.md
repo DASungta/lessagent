@@ -14,8 +14,8 @@
 <p>
   <img src="https://img.shields.io/badge/HarmonyOS_API-20%2B-0C4146?style=flat-square" alt="HarmonyOS API 20+" />
   <img src="https://img.shields.io/badge/ArkTS_%2B_ArkUI-Native-166B64?style=flat-square" alt="ArkTS + ArkUI Native" />
-  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.22"><img src="https://img.shields.io/badge/Release-v0.1.22-22C9A8?style=flat-square" alt="Release v0.1.22" /></a>
-  <img src="https://img.shields.io/badge/Tests-1580_passing-16A34A?style=flat-square" alt="1580 Tests Passing" />
+  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.23"><img src="https://img.shields.io/badge/Release-v0.1.23-22C9A8?style=flat-square" alt="Release v0.1.23" /></a>
+  <img src="https://img.shields.io/badge/Tests-1584_passing-16A34A?style=flat-square" alt="1584 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -117,6 +117,12 @@
 
 ## Release Notes
 
+### `v0.1.23` (`versionCode: 24` · 2026-12-23 · GitHub Release / AGC Invite Testing) — Tablet Wide-Screen Composer & Cutout Inset Fixes, Loading/Reconnect Thread-Switch Race Hardening
+- **Tablet Wide-Screen Composer & Reading-Column Alignment (`Index.ets`)**: Wrapped the chat composer in a full-width centering container with explicit `.width('100%')` before `.constraintSize({ maxWidth: 840 })`, fixing ArkUI sizing inner `Stack`/`Row` controls to the full >840vp detail pane and clipping the left `+` button, placeholder text, and right voice/send actions when the tablet sidebar is collapsed; also aligned `@` mention popovers, draft workspace headers, and status banners to the `840vp` reading column and cleared stale slot measurements on width changes.
+- **Tablet Status-Bar Corner Cutout Filtering (`Layout.ts` / `WindowLayout.ets`)**: Checked horizontal `TYPE_CUTOUT` rects for vertical overlap against non-fullscreen `TYPE_SYSTEM`, `drawableRect`, and `TYPE_NAVIGATION_INDICATOR` bounds so corner punch-holes enclosed within the visible tablet status bar no longer add an awkward ~45vp dead strip beside `WorkspaceNavRail`, while preserving full cutout avoidance on landscape phones and reverse-landscape bottom corners.
+- **Loading/Reconnect Thread-Switching Race & State Isolation (`T3Client.ets` / `CloudManager.ets` / `ThreadListPerf.ts` / `Index.ets`)**: Added `selectPendingThread` so taps during reconnect/loading win over stale `recovery.threadId` (unless an unacknowledged `pendingId` exists); guarded `watch()` with monotonic `watchSeq` / `watchingThreadId` against out-of-order responses; strictly scoped thread-level UI state in `Index.update()` to `this.threadId` with `threadOpenEpoch` / `watchEpoch` guards so cross-environment switches never flash prior threads; skipped redundant reconnects in `CloudManager.activate()` and `restoreAddress()`; and included project/environment/provider/model fields in `stableThreadRowKey`.
+- **Verification & Release**: All `1584/1584` host unit tests passing; verified end-to-end on a physical Huawei MatePad Pro across portrait/landscape split-pane, wide-screen single-line/multiline composer, `@` mention & draft alignment, reconnect-window thread taps, out-of-order rapid switching, and dual-environment jumps; built signed `API 20+` release `.app` for AGC Invite Testing.
+
 ### `v0.1.22` (`versionCode: 23` · 2026-12-22 · GitHub Release / AGC Invite Testing) — Full Upstream `73cfeaa` Sync (Phases 1–5), Read Aloud & Cross-App Clipboard Fix
 - **Sync Engine & Protocol Baseline (Phases 1–2)**: Full alignment with upstream `73cfeaa` wire contracts (compact shell encoding, `text-delta` streaming updates, `hostPressure` telemetry, and multi-route health probing), hardened atomic attachment downloads, Diff cache & line-comment safety, and PR auto-refresh draft preservation.
 - **Cross-Machine Collaboration, T3 Connect & Security (Phase 3)**: Added cross-machine thread handoff, direct pairing & multi-account credential isolation, relay host requests, pasted-secret guardrails, and authoritative **Tools & MCP** per-thread overrides.
@@ -176,8 +182,8 @@
 
 ### Download Sideload Package
 
-- **GitHub Release Sideload HAP (recommended for self-signed install)**: Download the prebuilt **unsigned debug-mode HAP** (`lessagent-v0.1.22-unsigned.hap`, with `.sha256` checksum, bundle `com.dasungta.lessagent`, compatible with `HarmonyOS API 20+`) from [GitHub Releases (`v0.1.22`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.22).
-- **Huawei AGC Invite Testing**: The corresponding signed `API 20+` release `.app` for `v0.1.22` (`versionCode: 23`) is also built for Huawei AppGallery Connect Invite Testing distribution.
+- **GitHub Release Sideload HAP (recommended for self-signed install)**: Download the prebuilt **unsigned debug-mode HAP** (`lessagent-v0.1.23-unsigned.hap`, with `.sha256` checksum, bundle `com.dasungta.lessagent`, compatible with `HarmonyOS API 20+`) from [GitHub Releases (`v0.1.23`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.23).
+- **Huawei AGC Invite Testing**: The corresponding signed `API 20+` release `.app` for `v0.1.23` (`versionCode: 24`) is also built for Huawei AppGallery Connect Invite Testing distribution.
 
 > **Sideloading Note**: Devices reject unsigned HAPs as well as debug packages signed for another device's UDID. Sign unsigned packages with your own developer certificate/profile, or clone the repo and build with automatic signing for `com.dasungta.lessagent` in DevEco Studio.
 
@@ -193,7 +199,7 @@
 git clone https://github.com/DASungta/lessagent.git
 cd lessagent
 
-# Run all host unit tests and theme contrast checks (1580/1580)
+# Run all host unit tests and theme contrast checks (1584/1584)
 node --experimental-strip-types --test tests/*.test.mjs
 
 # Build the Debug HAP (override DevEco Studio path via DEVECO_HOME if needed)

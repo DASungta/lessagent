@@ -14,8 +14,8 @@
 <p>
   <img src="https://img.shields.io/badge/HarmonyOS_API-20%2B-0C4146?style=flat-square" alt="HarmonyOS API 20+" />
   <img src="https://img.shields.io/badge/ArkTS_%2B_ArkUI-Native-166B64?style=flat-square" alt="ArkTS + ArkUI Native" />
-  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.22"><img src="https://img.shields.io/badge/Release-v0.1.22-22C9A8?style=flat-square" alt="Release v0.1.22" /></a>
-  <img src="https://img.shields.io/badge/Tests-1580_passing-16A34A?style=flat-square" alt="1580 Tests Passing" />
+  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.23"><img src="https://img.shields.io/badge/Release-v0.1.23-22C9A8?style=flat-square" alt="Release v0.1.23" /></a>
+  <img src="https://img.shields.io/badge/Tests-1584_passing-16A34A?style=flat-square" alt="1584 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -117,6 +117,12 @@
 
 ## 版本更新说明
 
+### `v0.1.23`（`versionCode: 24` · 2026-12-23 · GitHub Release / AGC 邀请测试）— 平板宽屏输入框与挖孔安全区修复、环境加载切会话竞态治理
+- **平板宽屏输入框裁剪与阅读列对齐修复（`Index.ets`）**：为底部输入框补齐外层全宽居中包装与显式 `.width('100%')`，彻底解决平板横屏收起侧栏后内容区宽度超过 `840vp` 时内部 `Stack`/`Row` 按父容器撑开并被 `.clip(true)` 裁掉左侧 `+` 按钮、输入占位符与右侧语音/发送按钮的排版缺陷；同步将 `@` 提及弹层、新建草稿顶栏及状态提示条对齐至 `840vp` 阅读列，并在宽屏切换侧栏时重置旧槽位宽度缓存。
+- **平板状态栏内角落挖孔去冗余留白（`Layout.ts` / `WindowLayout.ets`）**：结合非全屏下的 `TYPE_SYSTEM`、`drawableRect` 与 `TYPE_NAVIGATION_INDICATOR` 避让边界校验水平挖孔纵向重叠，自动过滤完全落入系统状态栏区域的平板左上角挖孔，消除左侧 `WorkspaceNavRail` 外的多余空白灰边，同时完整保留手机横屏居中挖孔与反向横屏底部角落挖孔的安全避让。
+- **环境加载 / 重连期间切会话竞态与状态隔离修复（`T3Client.ets` / `CloudManager.ets` / `ThreadListPerf.ts` / `Index.ets`）**：新增 `selectPendingThread` 记忆加载中点击的目标会话并在无未核对提交时优先恢复；为 `watch()` 引入 `watchSeq` / `watchingThreadId` 防乱序回包覆盖，按当前 `threadId` 严格隔离线程级 UI 状态并引入 `threadOpenEpoch` / `watchEpoch` 导航代际保护，避免跨环境切换闪现目标环境旧会话；`CloudManager.activate()` 与 `restoreAddress()` 跳过已就绪或连接中的环境避免重复打断重连；扩展 `stableThreadRowKey` 确保缓存行元数据同步刷新。
+- **验证与打包**：全量 `1584/1584` 宿主单元测试通过，并在华为 MatePad Pro 真机完成横竖屏双栏、收起侧栏宽屏单行/多行输入、`@` 提及与草稿对齐、重连中切会话、倒序延迟快切与双环境直达全链路验收；构建 `API 20+` 正式签名 `.app` 提交 AGC 邀请测试。
+
 ### `v0.1.22`（`versionCode: 23` · 2026-12-22 · GitHub Release / AGC 邀请测试）— 全面对齐上游 `73cfeaa`（5 阶段能力同步）、朗读回复与跨应用剪贴板修复
 - **同步引擎与连接基线（Phase 1–2）**：完整对齐上游 `73cfeaa` 协议契约（紧凑 Shell 编码、流式 `text-delta` 增量渲染、`hostPressure` 状态与多路由健康探测），加固大附件安全落盘恢复、Diff 缓存与行评论防错配及 PR 自动刷新草稿保护。
 - **跨机协作、T3 Connect 与安全治理（Phase 3）**：接入跨机器会话交接（Thread Handoff）、直连配对与多账号凭据隔离、中继主机请求、粘贴密钥拦截及「工具与 MCP」会话级工具开关与权威状态同步。
@@ -176,8 +182,8 @@
 
 ### 下载侧载安装包
 
-- **GitHub 正式版侧载包（推荐自签名安装）**：前往 [GitHub Releases (`v0.1.22`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.22) 下载预编译的 **未签名调试模式 HAP**（`lessagent-v0.1.22-unsigned.hap`，附 `.sha256` 校验文件，包名 `com.dasungta.lessagent`，兼容 `HarmonyOS API 20+`）。
-- **华为 AGC 邀请测试版本**：同步已构建 `v0.1.22`（`versionCode: 23`）`API 20+` 正式签名 `.app` 用于华为 AppGallery Connect 邀请测试分发。
+- **GitHub 正式版侧载包（推荐自签名安装）**：前往 [GitHub Releases (`v0.1.23`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.23) 下载预编译的 **未签名调试模式 HAP**（`lessagent-v0.1.23-unsigned.hap`，附 `.sha256` 校验文件，包名 `com.dasungta.lessagent`，兼容 `HarmonyOS API 20+`）。
+- **华为 AGC 邀请测试版本**：同步已构建 `v0.1.23`（`versionCode: 24`）`API 20+` 正式签名 `.app` 用于华为 AppGallery Connect 邀请测试分发。
 
 > **侧载说明**：出于系统安全机制，真机拒绝直接安装未签名包，而调试签名强绑定单台设备 UDID 与个人证书。下载未签名包后，请使用您自己的开发者账号注入调试签名后安装，或直接克隆源码在 DevEco Studio 中为 `com.dasungta.lessagent` 开启自动签名编译安装。
 
@@ -193,7 +199,7 @@
 git clone https://github.com/DASungta/lessagent.git
 cd lessagent
 
-# 运行全部宿主单元测试与主题对比度校验（1580/1580）
+# 运行全部宿主单元测试与主题对比度校验（1584/1584）
 node --experimental-strip-types --test tests/*.test.mjs
 
 # 构建 Debug HAP（可通过 DEVECO_HOME 指定 DevEco Studio 安装路径）
