@@ -6,7 +6,10 @@ import { AppButton } from './ui/AppButton';
 import { ProjectMonogram } from './ui/ProjectMonogram';
 import { FontSize, LineHeight, Radius, Sizes, Space, Weight } from '../common/Theme';
 import { AddProjectEnvironment } from '../services/Workspace';
-import { ProjectGroup, ProjectIconView, ScopedProject, groupProjectIcon, projectMatchesQuery } from '../protocol/Projects';
+import {
+  ProjectGroup, ProjectIconView, ScopedProject, groupProjectIcon, projectMatchesQuery,
+  resolveScratchEnvironmentId
+} from '../protocol/Projects';
 import { projectIconSignature } from '../protocol/Monogram';
 import { ComposerDraft, composerDraftLabel } from '../protocol/R4';
 
@@ -23,6 +26,7 @@ export struct ProjectPicker {
   @Prop groups: ProjectGroup[] = [];
   @Prop environments: AddProjectEnvironment[] = [];
   @Prop environmentId: string = '';
+  @Prop preferredEnvironmentId: string = '';
   @Prop query: string = '';
   @Prop scratchAvailable: boolean = false;
   @Prop busy: boolean = false;
@@ -55,9 +59,21 @@ export struct ProjectPicker {
     return [group.key, group.label, group.pinned ? '1' : '0', projectIconSignature(this.groupIcon(group))].join('|');
   }
   private scratchEnvironment(): AddProjectEnvironment | undefined {
+    const targetId = resolveScratchEnvironmentId(
+      this.environments,
+      this.environmentId,
+      this.preferredEnvironmentId
+    );
+    if (!targetId) return undefined;
     return this.environments.find((environment: AddProjectEnvironment) =>
-      environment.environmentId === this.environmentId && environment.scratchWorkspaceRoot && environment.ready) ||
-      this.environments.find((environment: AddProjectEnvironment) => environment.scratchWorkspaceRoot && environment.ready);
+      environment.environmentId === targetId && !!environment.scratchWorkspaceRoot && environment.ready);
+  }
+  private scratchSubtitle(): string {
+    const target = this.scratchEnvironment();
+    if (target && this.environments.length > 1) {
+      return '不选择项目，在 ' + target.label + ' 开始任务';
+    }
+    return '不选择项目，直接开始任务';
   }
 
   @Builder
@@ -142,7 +158,7 @@ export struct ProjectPicker {
                   Column({ space: 2 }) {
                     Text('临时任务').fontSize(FontSize.body).lineHeight(LineHeight.body).fontWeight(Weight.medium)
                       .fontColor($r('app.color.ink')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
-                    Text('不选择项目，直接开始任务')
+                    Text(this.scratchSubtitle())
                       .fontSize(FontSize.caption).lineHeight(LineHeight.caption).fontColor($r('app.color.muted'))
                       .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
                   }.layoutWeight(1).alignItems(HorizontalAlign.Start)

@@ -50,7 +50,8 @@ const FENCE = /^ {0,3}(`{3,}|~{3,})\s*([^`]*)$/;
 const HEADING = /^ {0,3}(#{1,6})(?:\s+(.*))?$/;
 const HR = /^ {0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$/;
 const LIST = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
-const TABLE_SEPARATOR = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/;
+// GFM §4.10 allows one or more hyphens per delimiter cell (e.g. :-:, :-, -:, -) and single-column piped tables.
+const TABLE_SEPARATOR = /^\s*(?:\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?|\|\s*:?-+:?\s*\|)\s*$/;
 const DETAILS = /^\s*<details\b/i;
 const SUMMARY = /<summary\b[^>]*>([\s\S]*?)<\/summary\s*>/i;
 
@@ -87,7 +88,10 @@ function splitTableRow(line: string): string[] {
 }
 
 function isTableHeader(line: string, next: string | undefined): boolean {
-  return next !== undefined && line.includes('|') && TABLE_SEPARATOR.test(next);
+  if (next === undefined || !line.includes('|') || !TABLE_SEPARATOR.test(next)) return false;
+  const headerCount = splitTableRow(line).length;
+  const separatorCount = splitTableRow(next).length;
+  return headerCount > 0 && headerCount === separatorCount;
 }
 
 function tableAlign(value: string): string {
@@ -95,6 +99,53 @@ function tableAlign(value: string): string {
   const left = cell.startsWith(':');
   const right = cell.endsWith(':');
   return left && right ? 'center' : right ? 'right' : left ? 'left' : '';
+}
+
+function displayWidthUnits(text: string): number {
+  let units = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    // Treat CJK, full-width punctuation, and surrogate-pair emoji as double-width.
+    if (code >= 0xd800 && code <= 0xdbff) {
+      units += 2;
+      i += 1;
+    } else if (code >= 0x2e80) {
+      units += 2;
+    } else {
+      units += 1;
+    }
+  }
+  return units;
+}
+
+export function computeTableColumnWidth(header: string[], rows: string[][], colIndex: number): number {
+  let maxUnits = 0;
+  const inspect = (rawCell: string): void => {
+    const plain = plainInline(rawCell);
+    const lines = plain.split('\n');
+    for (let i = 0; i < lines.length; i += 1) {
+      const units = displayWidthUnits(lines[i].trim());
+      if (units > maxUnits) maxUnits = units;
+    }
+  };
+  if (colIndex >= 0 && colIndex < header.length) {
+    inspect(header[colIndex]);
+  }
+  for (let r = 0; r < rows.length; r += 1) {
+    const row = rows[r];
+    if (colIndex >= 0 && colIndex < row.length) {
+      inspect(row[colIndex]);
+    }
+  }
+  return Math.max(96, Math.min(300, Math.round(maxUnits * 8.5 + 24)));
+}
+
+export function computeTableColumnWidths(header: string[], rows: string[][]): number[] {
+  const widths: number[] = [];
+  for (let i = 0; i < header.length; i += 1) {
+    widths.push(computeTableColumnWidth(header, rows, i));
+  }
+  return widths;
 }
 
 function decodeEntity(value: string): string {
@@ -116,7 +167,9 @@ function decodeEntity(value: string): string {
 
 /** Safe inverse of the small HTML set mdast accepts; raw tags never reach the UI. */
 function plainInline(value: string): string {
-  return decodeEntity(value.replace(/<\/?[a-z][^>]*>/gi, '')).replace(/\\([\\`*_{}\[\]()#+\-.!>~|])/g, '$1');
+  return decodeEntity(
+    value.replace(/<br\s*\/?>/gi, '\n').replace(/<\/?[a-z][^>]*>/gi, '')
+  ).replace(/\\([\\`*_{}\[\]()#+\-.!>~|])/g, '$1');
 }
 
 function isWordChar(ch: string | undefined): boolean {
@@ -470,6 +523,11 @@ export function inlineSpans(source: string, defs?: Record<string, string>, depth
       const close = source.indexOf('>', index + 1);
       if (close > index) {
         const rawTag = source.slice(index, close + 1);
+        if (/^<br\s*\/?>$/i.test(rawTag)) {
+          buffer += '\n';
+          index = close + 1;
+          continue;
+        }
         if (/^<img\b/i.test(rawTag)) {
           const src = htmlAttribute(rawTag, 'src');
           if (src) {
@@ -776,8 +834,20 @@ export function markdownDocument(source: string): MarkdownBlock[] {
       const align = splitTableRow(lines[index + 1]).map(tableAlign);
       index += 2;
       const rows: string[][] = [];
-      while (index < lines.length && lines[index].includes('|') && !isBlank(lines[index])) {
-        rows.push(splitTableRow(lines[index]));
+      while (
+        index < lines.length &&
+        lines[index].includes('|') &&
+        !isBlank(lines[index]) &&
+        !FENCE.test(lines[index]) &&
+        !HEADING.test(lines[index]) &&
+        !HR.test(lines[index]) &&
+        !/^ {0,3}>/.test(lines[index]) &&
+        !LIST.test(lines[index])
+      ) {
+        const parsedRow = splitTableRow(lines[index]);
+        while (parsedRow.length < header.length) parsedRow.push('');
+        if (parsedRow.length > header.length) parsedRow.length = header.length;
+        rows.push(parsedRow);
         index += 1;
       }
       const table = block('table');

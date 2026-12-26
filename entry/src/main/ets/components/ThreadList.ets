@@ -73,9 +73,11 @@ export struct ThreadList {
   @State private selectedKeys: string[] = [];
   /** 本地批量派发防重入锁。 */
   @State private batchBusy: boolean = false;
+  private lastScrollIndex: number = 0;
   listScroller: Scroller = new Scroller();
   searchController: TextInputController = new TextInputController();
   onSelect: (thread: ScopedThread) => void = () => {};
+  onScrollPosition: (yOffset: number, firstIndex: number) => void = () => {};
   onAction: (thread: ScopedThread, action: string) => void = () => {};
   onSnooze: (thread: ScopedThread) => void = () => {};
   onMove: (thread: ScopedThread, ordered: ScopedThread[], up: boolean) => void = () => {};
@@ -145,11 +147,13 @@ export struct ThreadList {
     }
     append(this.shelves.pinned);
     if (this.threadGroupsEnabled) {
-      const partition = groupThreadsByThreadGroup<ScopedThread>(this.shelves.active, this.collapsedGroups, this.threadGroups);
-      for (let i = 0; i < partition.groups.length; i += 1) {
-        append(partition.groups[i].visibleItems);
+      const entries = this.groupedActiveEntries();
+      for (let i = 0; i < entries.length; i += 1) {
+        const entry = entries[i];
+        if (entry.kind === 'thread' && entry.thread !== undefined) {
+          append([entry.thread]);
+        }
       }
-      append(partition.ungrouped);
     } else {
       append(this.shelves.active);
     }
@@ -1128,6 +1132,29 @@ export struct ThreadList {
         .focusable(true)
         .focusBox({ strokeWidth: LengthMetrics.vp(0) })
         .onKeyEvent((event: KeyEvent): boolean => this.onListKeyEvent(event))
+        .onScrollIndex((start: number) => {
+          if (this.loading || this.query.trim().length > 0) return;
+          this.lastScrollIndex = start;
+          let yOffset = 0;
+          try {
+            const offset = this.listScroller.currentOffset();
+            if (offset && typeof offset.yOffset === 'number' && Number.isFinite(offset.yOffset) && offset.yOffset > 0) {
+              yOffset = offset.yOffset;
+            }
+          } catch (_) {}
+          this.onScrollPosition(yOffset, start);
+        })
+        .onScrollStop(() => {
+          if (this.loading || this.query.trim().length > 0) return;
+          let yOffset = 0;
+          try {
+            const offset = this.listScroller.currentOffset();
+            if (offset && typeof offset.yOffset === 'number' && Number.isFinite(offset.yOffset) && offset.yOffset > 0) {
+              yOffset = offset.yOffset;
+            }
+          } catch (_) {}
+          this.onScrollPosition(yOffset, this.lastScrollIndex);
+        })
         .contentStartOffset(Space.xs).contentEndOffset(this.bottomInset)
         .scrollBar(BarState.Off)
         .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })

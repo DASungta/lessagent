@@ -333,6 +333,86 @@ test('PromptSuggestionBar: lifecycle subscribes/unsubscribes cleanly, rejects st
   assert.equal(bar.visibleSuggestion(), null);
 });
 
+test('PromptSuggestionBar: accepted/dismissed suggestion stays hidden across reconnect, remount, and running turns', async () => {
+  PromptSuggestion.clearDismissedPromptSuggestions();
+  const { PromptSuggestionBar } = await loadPromptSuggestionBarClass();
+
+  const subs = [];
+  const makeBar = () => {
+    const bar = new PromptSuggestionBar();
+    bar.foreground = true;
+    bar.ready = true;
+    bar.suggestionsEnabled = true;
+    bar.threadId = 'thr-10';
+    bar.threadScopeKey = 'loc-1:thr-10:loc-1:1:true:true:true';
+    bar.subscribe = (threadId, onUpdate) => {
+      const entry = { threadId, onUpdate, unsubscribed: false };
+      subs.push(entry);
+      return () => { entry.unsubscribed = true; };
+    };
+    return bar;
+  };
+
+  const bar = makeBar();
+  bar.aboutToAppear();
+  subs[0].onUpdate({ runId: 'run-1', text: '加上创建人、修改人、删除标记这三个字段' });
+  assert.deepEqual(bar.visibleSuggestion(), { runId: 'run-1', text: '加上创建人、修改人、删除标记这三个字段' });
+
+  // User selects/accepts the suggestion
+  bar.acceptSuggestion();
+  assert.equal(bar.visibleSuggestion(), null);
+
+  // Reconnect bumps scheduledConnectionKey suffix on same thread -> must NOT resurrect run-1
+  bar.threadScopeKey = 'loc-1:thr-10:loc-1:2:true:true:true';
+  bar.onSubscriptionDepsChanged();
+  assert.equal(subs.length, 2);
+  subs[1].onUpdate({ runId: 'run-1', text: '加上创建人、修改人、删除标记这三个字段' });
+  assert.equal(bar.visibleSuggestion(), null);
+
+  // Remounting the bar on the same thread must STILL keep run-1 hidden
+  bar.aboutToDisappear();
+  const remounted = makeBar();
+  remounted.aboutToAppear();
+  subs[2].onUpdate({ runId: 'run-1', text: '加上创建人、修改人、删除标记这三个字段' });
+  assert.equal(remounted.visibleSuggestion(), null);
+
+  // A new completed run's suggestion shows up once the thread is idle and eligibleRunId matches
+  const runningEligibility = PromptSuggestion.resolvePromptSuggestionRunEligibility(
+    [{ id: 'run-1', status: 'completed' }, { id: 'run-2', status: 'running' }],
+    'run-2',
+    'running',
+    true
+  );
+  assert.equal(runningEligibility.hasRunState, true);
+  assert.equal(runningEligibility.completed, false);
+  remounted.hasRunState = runningEligibility.hasRunState;
+  remounted.latestRunCompleted = runningEligibility.completed;
+  remounted.eligibleRunId = runningEligibility.eligibleRunId;
+  subs[2].onUpdate({ runId: 'run-2', text: '下一步检查单测' });
+  assert.equal(remounted.visibleSuggestion(), null);
+
+  // Suppressed while draft has text or busy, even after run-2 completes
+  const completedEligibility = PromptSuggestion.resolvePromptSuggestionRunEligibility(
+    [{ id: 'run-1', status: 'completed' }, { id: 'run-2', status: 'completed' }],
+    'run-2',
+    'idle',
+    true
+  );
+  assert.deepEqual(completedEligibility, { hasRunState: true, completed: true, eligibleRunId: 'run-2' });
+  remounted.latestRunCompleted = completedEligibility.completed;
+  remounted.eligibleRunId = completedEligibility.eligibleRunId;
+  remounted.suppressed = true;
+  assert.equal(remounted.visibleSuggestion(), null);
+
+  // Once composer is empty & idle, run-2 suggestion appears, while stale run-1 would still be rejected
+  remounted.suppressed = false;
+  assert.deepEqual(remounted.visibleSuggestion(), { runId: 'run-2', text: '下一步检查单测' });
+  subs[2].onUpdate({ runId: 'run-0', text: 'Stale earlier run' });
+  assert.equal(remounted.visibleSuggestion(), null);
+  remounted.aboutToDisappear();
+  PromptSuggestion.clearDismissedPromptSuggestions();
+});
+
 // ---------------------------------------------------------------------------
 // 2. Composer Mentions: CJK punctuation boundaries, project priority, @skill:/@pr:
 // ---------------------------------------------------------------------------

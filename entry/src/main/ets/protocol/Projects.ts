@@ -162,6 +162,76 @@ export interface ProjectRef { localId: string; environmentId: string; projectId:
 
 export interface ThreadProjectRef { environmentId: string; projectId: string; }
 
+export interface ScratchEnvironmentCandidate {
+  environmentId: string;
+  scratchWorkspaceRoot: string;
+  ready: boolean;
+}
+
+export interface DraftEnvironmentSwitchTarget {
+  kind: 'project' | 'scratch' | 'none';
+  project?: ScopedProject;
+}
+
+/**
+ * Resolves which environment "临时任务 / No project" targets:
+ * - When an explicit environment filter chip is active, strictly match that environment.
+ * - Otherwise prefer the active/current draft environment before falling back to the first ready scratch host.
+ */
+export function resolveScratchEnvironmentId(
+  environments: ScratchEnvironmentCandidate[],
+  selectedFilterEnvironmentId: string,
+  preferredEnvironmentId: string
+): string {
+  const filterId = selectedFilterEnvironmentId.trim();
+  if (filterId) {
+    const exact = environments.find((env: ScratchEnvironmentCandidate) =>
+      env.environmentId === filterId && !!env.scratchWorkspaceRoot && env.ready);
+    return exact ? exact.environmentId : '';
+  }
+  const preferredId = preferredEnvironmentId.trim();
+  if (preferredId) {
+    const preferred = environments.find((env: ScratchEnvironmentCandidate) =>
+      env.environmentId === preferredId && !!env.scratchWorkspaceRoot && env.ready);
+    if (preferred) return preferred.environmentId;
+  }
+  const fallback = environments.find((env: ScratchEnvironmentCandidate) =>
+    !!env.scratchWorkspaceRoot && env.ready);
+  return fallback ? fallback.environmentId : '';
+}
+
+/**
+ * Resolves which project a new-task draft targets when switching environments:
+ * - A scratch ("No project") draft stays in scratch mode on the target environment whenever supported.
+ * - Regular drafts match by repository grouping key, then same project id, then non-scratch project, then scratch.
+ */
+export function resolveDraftEnvironmentSwitchTarget(
+  scopedProjects: ScopedProject[],
+  targetLocalId: string,
+  currentProject: ScopedProject | undefined,
+  currentProjectId: string,
+  targetScratchReady: boolean
+): DraftEnvironmentSwitchTarget {
+  if (currentProject?.isScratch) {
+    const existingScratch = scopedProjects.find((item: ScopedProject) =>
+      item.localId === targetLocalId && !item.archivedAt && item.isScratch);
+    if (existingScratch) return { kind: 'project', project: existingScratch };
+    if (targetScratchReady) return { kind: 'scratch' };
+  }
+  const repoKey = currentProject?.repository?.groupingKey || '';
+  const matched = (repoKey ? scopedProjects.find((item: ScopedProject) =>
+    item.localId === targetLocalId && !item.archivedAt && item.repository?.groupingKey === repoKey) : undefined) ||
+    scopedProjects.find((item: ScopedProject) =>
+      item.localId === targetLocalId && item.id === currentProjectId && !item.archivedAt) ||
+    scopedProjects.find((item: ScopedProject) =>
+      item.localId === targetLocalId && !item.archivedAt && !item.isScratch) ||
+    scopedProjects.find((item: ScopedProject) =>
+      item.localId === targetLocalId && !item.archivedAt);
+  if (matched) return { kind: 'project', project: matched };
+  if (targetScratchReady) return { kind: 'scratch' };
+  return { kind: 'none' };
+}
+
 export function newTaskDestination(projects: ScopedProject[], readyLocalIds: string[], useLastProject: boolean,
   current: ThreadProjectRef | undefined, filtered: ProjectGroup | undefined, preferredLocalId: string,
   last: ThreadProjectRef | undefined): ScopedProject | undefined {

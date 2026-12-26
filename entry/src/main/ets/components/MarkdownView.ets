@@ -2,6 +2,7 @@ import {
   classifyMarkdownMediaSource,
   CodeToken,
   codeTokens,
+  computeTableColumnWidth,
   InlineSpan,
   inlineSpans,
   MarkdownBlock,
@@ -457,7 +458,21 @@ export struct MarkdownView {
   }
 
   private cellAlign(block: MarkdownBlock, index: number): TextAlign {
-    return index < block.align.length && block.align[index] === 'right' ? TextAlign.End : TextAlign.Start;
+    if (index >= block.align.length) return TextAlign.Start;
+    if (block.align[index] === 'right') return TextAlign.End;
+    if (block.align[index] === 'center') return TextAlign.Center;
+    return TextAlign.Start;
+  }
+
+  private cellHorizontalAlign(block: MarkdownBlock, index: number): HorizontalAlign {
+    if (index >= block.align.length) return HorizontalAlign.Start;
+    if (block.align[index] === 'right') return HorizontalAlign.End;
+    if (block.align[index] === 'center') return HorizontalAlign.Center;
+    return HorizontalAlign.Start;
+  }
+
+  private tableColumnWidth(block: MarkdownBlock, index: number): number {
+    return computeTableColumnWidth(block.header, block.rows, index);
   }
 
   private tokenColor(kind: string): ResourceColor {
@@ -478,7 +493,7 @@ export struct MarkdownView {
 
   @Builder
   inline(spans: InlineSpan[], size: number, lineHeight: number, color: ResourceColor,
-    weight: FontWeight) {
+    weight: FontWeight, textAlign: TextAlign = TextAlign.Start) {
     if (this.hasNonImageText(spans) || this.imageSpans(spans).length === 0) {
       Text() {
         ForEach(spans, (span: InlineSpan) => {
@@ -558,6 +573,7 @@ export struct MarkdownView {
           }
         }, (span: InlineSpan, index: number) => index + ':' + span.kind + ':' + (span.bold ? 'b' : '') + (span.italic ? 'i' : '') + (span.strike ? 's' : '') + ':' + span.text + ':' + (span.href || ''))
       }.width('100%').fontSize(size).lineHeight(lineHeight + 'fp').fontColor(color).fontWeight(weight)
+        .textAlign(textAlign)
         .copyOption(this.selectable ? CopyOptions.LocalDevice : CopyOptions.None)
     }
     if (this.imageSpans(spans).length > 0) {
@@ -612,19 +628,21 @@ export struct MarkdownView {
         Row() {
           ForEach(block.header, (cell: string, index: number) => {
             Column() {
-              this.inline(inlineSpans(cell), 13, 19, $r('app.color.ink'), FontWeight.Medium)
-            }.width(136).padding(8).alignItems(this.cellAlign(block, index) === TextAlign.End ? HorizontalAlign.End : HorizontalAlign.Start)
-          }, (cell: string, index: number) => 'h' + index)
-        }.backgroundColor($r('app.color.bubble'))
+              this.inline(inlineSpans(cell), 13, 19, $r('app.color.ink'), FontWeight.Medium, this.cellAlign(block, index))
+            }.width(this.tableColumnWidth(block, index)).padding(8)
+              .alignItems(this.cellHorizontalAlign(block, index))
+          }, (cell: string, index: number) => 'h' + index + ':' + cell)
+        }.alignItems(VerticalAlign.Top).backgroundColor($r('app.color.bubble'))
         ForEach(block.rows, (row: string[], rowIndex: number) => {
           Row() {
             ForEach(row, (cell: string, index: number) => {
               Column() {
-                this.inline(inlineSpans(cell), 13, 19, $r('app.color.ink'), FontWeight.Normal)
-              }.width(136).padding(8).alignItems(this.cellAlign(block, index) === TextAlign.End ? HorizontalAlign.End : HorizontalAlign.Start)
-            }, (cell: string, index: number) => 'c' + rowIndex + '-' + index)
-          }.border({ width: { top: 1 }, color: $r('app.color.border') })
-        }, (row: string[], rowIndex: number) => 'r' + rowIndex)
+                this.inline(inlineSpans(cell), 13, 19, $r('app.color.ink'), FontWeight.Normal, this.cellAlign(block, index))
+              }.width(this.tableColumnWidth(block, index)).padding(8)
+                .alignItems(this.cellHorizontalAlign(block, index))
+            }, (cell: string, index: number) => 'c' + rowIndex + '-' + index + ':' + cell)
+          }.alignItems(VerticalAlign.Top).border({ width: { top: 1 }, color: $r('app.color.border') })
+        }, (row: string[], rowIndex: number) => 'r' + rowIndex + ':' + row.join('|'))
       }.alignItems(HorizontalAlign.Start).border({ width: 1, color: $r('app.color.border') }).borderRadius(10)
     }.scrollable(ScrollDirection.Horizontal).align(Alignment.Start).width('100%')
   }

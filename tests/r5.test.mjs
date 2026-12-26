@@ -143,6 +143,67 @@ test('Markdown parses GFM blocks without leaking raw tags', () => {
   assert.equal(md.mathText(blocks[7].text), 'x² + y₁');
 });
 
+test('Markdown parses GFM single-hyphen table delimiters (:-:, :-, -:, -), single-column tables, and <br> line breaks', () => {
+  const source = [
+    '### 三、不支持原生 VoWiFi',
+    '',
+    '| 国家/地区 | 产品/运营商 | 原生 VoWiFi | 说明 |',
+    '| --- | --- | :-: | --- |',
+    '| 🇺🇸 美国 | **Saily (+1 号码)** | ❌ 非原生<br>（App 走网） | **不是系统原生 VoWiFi**，但它的短信/电话本身就是通过 **Saily App 走 Wi-Fi/流量通道**，只要联网就能在全球收发。 |',
+    '| 🇪🇪 爱沙尼亚 | **eSIM.GG** | ❌ 不支持 | 多国漫游 eSIM 架构，无原生 VoWiFi。 |',
+    '| 🇯🇵 日本 | **CALENDAR / Rakuten-au** | ❌ 不支持<br/>说明 | 这款直购版是**纯数据 + 仅收短信**预付费卡。 |',
+    '',
+    '### 一句话结论'
+  ].join('\n');
+  const blocks = md.markdownDocument(source);
+  assert.equal(blocks.length, 3);
+  assert.equal(blocks[0].kind, 'heading');
+  assert.equal(blocks[1].kind, 'table');
+  assert.deepEqual(blocks[1].header, ['国家/地区', '产品/运营商', '原生 VoWiFi', '说明']);
+  assert.deepEqual(blocks[1].align, ['', '', 'center', '']);
+  assert.equal(blocks[1].rows.length, 3);
+  assert.equal(blocks[2].kind, 'heading');
+
+  // <br> / <br/> become real newlines in inlineSpans, while inline code `<br>` stays literal.
+  const brSpans = md.inlineSpans('❌ 非原生<br>（App 走网）');
+  assert.deepEqual(brSpans, [{ kind: 'text', text: '❌ 非原生\n（App 走网）' }]);
+  const selfClosingBr = md.inlineSpans('第一行<br />**第二行**');
+  assert.deepEqual(selfClosingBr, [
+    { kind: 'text', text: '第一行\n' },
+    { kind: 'strong', text: '第二行' }
+  ]);
+  const codeBr = md.inlineSpans('使用 `<br>` 换行');
+  assert.deepEqual(codeBr, [
+    { kind: 'text', text: '使用 ' },
+    { kind: 'code', text: '<br>' },
+    { kind: 'text', text: ' 换行' }
+  ]);
+
+  // Single-hyphen left/right/plain delimiters & single-column piped table.
+  const compact = md.markdownDocument('| A | B | C | D |\n| :- | -: | :-: | - |\n| 1 | 2 | 3 | 4 |');
+  assert.equal(compact.length, 1);
+  assert.equal(compact[0].kind, 'table');
+  assert.deepEqual(compact[0].align, ['left', 'right', 'center', '']);
+
+  const oneCol = md.markdownDocument('| Solo |\n| :-: |\n| ok |');
+  assert.equal(oneCol.length, 1);
+  assert.equal(oneCol[0].kind, 'table');
+  assert.deepEqual(oneCol[0].align, ['center']);
+  assert.deepEqual(oneCol[0].rows, [['ok']]);
+
+  // Column count mismatch and non-table rules must not falsely match as tables.
+  const mismatch = md.markdownDocument('| A | B |\n| --- |\n| 1 | 2 |');
+  assert.notEqual(mismatch[0].kind, 'table');
+  const setext = md.markdownDocument('Heading\n---');
+  assert.equal(setext[0].kind, 'heading');
+
+  // Dynamic column widths size prose columns wider than short tag columns.
+  const widths = md.computeTableColumnWidths(blocks[1].header, blocks[1].rows);
+  assert.equal(widths.length, 4);
+  assert.ok(widths[3] > widths[0], `expected description column (${widths[3]}) > country column (${widths[0]})`);
+  assert.ok(widths[0] >= 96 && widths[3] <= 300);
+});
+
 test('Markdown keeps streaming code and folds unclosed details', () => {
   const blocks = md.markdownDocument('```\npartial');
   assert.equal(blocks[0].kind, 'code');

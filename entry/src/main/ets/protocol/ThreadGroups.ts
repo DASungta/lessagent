@@ -68,9 +68,16 @@ export interface ThreadGroupSection<T extends ThreadGroupableItem = ThreadGroupa
   accentColor: string;
 }
 
+export interface ThreadGroupOrderSlot<T extends ThreadGroupableItem = ThreadGroupableItem> {
+  kind: 'group' | 'thread';
+  groupId?: string;
+  thread?: T;
+}
+
 export interface ThreadGroupPartition<T extends ThreadGroupableItem = ThreadGroupableItem> {
   groups: ThreadGroupSection<T>[];
   ungrouped: T[];
+  order?: ThreadGroupOrderSlot<T>[];
   totalCount: number;
   groupedCount: number;
   ungroupedCount: number;
@@ -339,6 +346,7 @@ export function groupThreadsByThreadGroup<T extends ThreadGroupableItem>(
   const sections: ThreadGroupSection<T>[] = [];
   const sectionById = new Map<string, ThreadGroupSection<T>>();
   const ungrouped: T[] = [];
+  const order: ThreadGroupOrderSlot<T>[] = [];
   let groupedCount = 0;
 
   for (let i = 0; i < items.length; i += 1) {
@@ -347,6 +355,7 @@ export function groupThreadsByThreadGroup<T extends ThreadGroupableItem>(
     const resolved = resolveThreadGroupForKey(scopedKey, item.id, groupOverrides, item.group);
     if (resolved === null) {
       ungrouped.push(item);
+      order.push({ kind: 'thread', thread: item });
       continue;
     }
 
@@ -375,6 +384,7 @@ export function groupThreadsByThreadGroup<T extends ThreadGroupableItem>(
       };
       sectionById.set(resolved.id, section);
       sections.push(section);
+      order.push({ kind: 'group', groupId: resolved.id });
     } else {
       // Enrich group icon/color if a later thread in the same group carries metadata missing on the first.
       if (section.group.icon === undefined && resolved.icon !== undefined) {
@@ -404,30 +414,60 @@ export function groupThreadsByThreadGroup<T extends ThreadGroupableItem>(
   return {
     groups: sections,
     ungrouped,
+    order,
     totalCount: items.length,
     groupedCount,
     ungroupedCount: ungrouped.length
   };
 }
 
+function appendSectionEntries<T extends ThreadGroupableItem>(
+  entries: ThreadGroupListEntry<T>[],
+  section: ThreadGroupSection<T>
+): void {
+  const headerKey = 'grp:' + section.group.id + '\u001f' +
+    section.group.name + '\u001f' +
+    section.totalCount + '\u001f' +
+    (section.collapsed ? '1' : '0') + '\u001f' +
+    section.accentColor + '\u001f' +
+    threadGroupIconKey(section.group.icon);
+  entries.push({ kind: 'group-header', key: headerKey, section });
+  for (let j = 0; j < section.visibleItems.length; j += 1) {
+    const thread = section.visibleItems[j];
+    const threadKey = (thread.localId ? thread.localId + ':' : '') + thread.id;
+    entries.push({ kind: 'thread', key: 'thr:' + threadKey, thread });
+  }
+}
+
 export function flattenThreadGroupPartition<T extends ThreadGroupableItem>(
   partition: ThreadGroupPartition<T>
 ): ThreadGroupListEntry<T>[] {
   const entries: ThreadGroupListEntry<T>[] = [];
-  for (let i = 0; i < partition.groups.length; i += 1) {
-    const section = partition.groups[i];
-    const headerKey = 'grp:' + section.group.id + '\u001f' +
-      section.group.name + '\u001f' +
-      section.totalCount + '\u001f' +
-      (section.collapsed ? '1' : '0') + '\u001f' +
-      section.accentColor + '\u001f' +
-      threadGroupIconKey(section.group.icon);
-    entries.push({ kind: 'group-header', key: headerKey, section });
-    for (let j = 0; j < section.visibleItems.length; j += 1) {
-      const thread = section.visibleItems[j];
-      const threadKey = (thread.localId ? thread.localId + ':' : '') + thread.id;
-      entries.push({ kind: 'thread', key: 'thr:' + threadKey, thread });
+  if (partition.order !== undefined) {
+    const sectionById = new Map<string, ThreadGroupSection<T>>();
+    for (let i = 0; i < partition.groups.length; i += 1) {
+      sectionById.set(partition.groups[i].group.id, partition.groups[i]);
     }
+    const emittedGroups = new Set<string>();
+    for (let i = 0; i < partition.order.length; i += 1) {
+      const slot = partition.order[i];
+      if (slot.kind === 'group' && slot.groupId) {
+        if (emittedGroups.has(slot.groupId)) continue;
+        const section = sectionById.get(slot.groupId);
+        if (section !== undefined) {
+          emittedGroups.add(slot.groupId);
+          appendSectionEntries(entries, section);
+        }
+      } else if (slot.kind === 'thread' && slot.thread !== undefined) {
+        const thread = slot.thread;
+        const threadKey = (thread.localId ? thread.localId + ':' : '') + thread.id;
+        entries.push({ kind: 'thread', key: 'thr:' + threadKey, thread });
+      }
+    }
+    return entries;
+  }
+  for (let i = 0; i < partition.groups.length; i += 1) {
+    appendSectionEntries(entries, partition.groups[i]);
   }
   for (let i = 0; i < partition.ungrouped.length; i += 1) {
     const thread = partition.ungrouped[i];

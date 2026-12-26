@@ -1,6 +1,9 @@
 import { FontSize, LineHeight, Radius, Sizes, Space, Weight } from '../common/Theme';
 import {
+  canonicalPromptSuggestionScopeKey,
   extractThreadIdFromScopeKey,
+  isPromptSuggestionDismissed,
+  markPromptSuggestionDismissed,
   parsePromptSuggestionEvent,
   PromptSuggestion,
   shouldSubscribePromptSuggestion
@@ -18,6 +21,10 @@ export struct PromptSuggestionBar {
   @Prop @Watch('onSubscriptionDepsChanged') threadId: string = '';
   @Prop @Watch('onSubscriptionDepsChanged') suggestionsEnabled: boolean = true;
   @Prop @Watch('onSubscriptionDepsChanged') ready: boolean = true;
+  @Prop suppressed: boolean = false;
+  @Prop hasRunState: boolean = false;
+  @Prop latestRunCompleted: boolean = true;
+  @Prop eligibleRunId: string = '';
   subscribe: (threadId: string, onUpdate: (raw: Object | null) => void) => (() => void) = () => (): void => {};
   onAccept: (text: string) => void = () => {};
   onDismiss: (() => void) | undefined = undefined;
@@ -30,11 +37,12 @@ export struct PromptSuggestionBar {
   private subscribedScopeKey: string = '';
   private subscribedThreadId: string = '';
   private lastScopeKey: string = '';
+  private lastCanonicalScopeKey: string = '';
   private alive: boolean = false;
 
   aboutToAppear(): void {
     this.alive = true;
-    this.syncSubscription(false);
+    this.syncSubscription(false, false);
   }
 
   aboutToDisappear(): void {
@@ -57,8 +65,10 @@ export struct PromptSuggestionBar {
     if (!this.alive) return;
     const nextThreadId = this.resolvedThreadId();
     const nextScopeKey = this.effectiveScopeKey(nextThreadId);
+    const nextCanonicalScopeKey = canonicalPromptSuggestionScopeKey(nextScopeKey, nextThreadId);
+    const threadChanged = nextCanonicalScopeKey !== this.lastCanonicalScopeKey;
     const scopeChanged = nextScopeKey !== this.lastScopeKey;
-    this.syncSubscription(scopeChanged);
+    this.syncSubscription(scopeChanged, threadChanged);
   }
 
   private teardownSubscription(resetDismissed: boolean): void {
@@ -78,18 +88,20 @@ export struct PromptSuggestionBar {
     }
   }
 
-  private syncSubscription(scopeChanged: boolean): void {
+  private syncSubscription(scopeChanged: boolean, threadChanged: boolean): void {
     const nextThreadId = this.resolvedThreadId();
     const nextScopeKey = this.effectiveScopeKey(nextThreadId);
+    const nextCanonicalScopeKey = canonicalPromptSuggestionScopeKey(nextScopeKey, nextThreadId);
 
-    if (scopeChanged) {
+    if (scopeChanged || threadChanged) {
       this.lastScopeKey = nextScopeKey;
-      this.teardownSubscription(true);
+      this.lastCanonicalScopeKey = nextCanonicalScopeKey;
+      this.teardownSubscription(threadChanged);
     }
 
     if (!this.alive || !shouldSubscribePromptSuggestion(this.suggestionsEnabled, this.foreground, this.ready, nextThreadId)) {
       if (this.activeUnsubscribe !== undefined || this.suggestion !== null) {
-        this.teardownSubscription(scopeChanged);
+        this.teardownSubscription(threadChanged);
       }
       return;
     }
@@ -104,6 +116,7 @@ export struct PromptSuggestionBar {
 
     this.teardownSubscription(false);
     this.lastScopeKey = nextScopeKey;
+    this.lastCanonicalScopeKey = nextCanonicalScopeKey;
     const seq = this.subscriptionSeq;
     const expectedThreadId = nextThreadId;
     const expectedScopeKey = nextScopeKey;
@@ -144,10 +157,18 @@ export struct PromptSuggestionBar {
   }
 
   private visibleSuggestion(): PromptSuggestion | null {
-    if (!this.suggestionsEnabled || !this.foreground || !this.ready) return null;
+    if (!this.suggestionsEnabled || !this.foreground || !this.ready || this.suppressed) return null;
     const current = this.suggestion;
     if (current === null) return null;
     if (this.dismissedRunId.length > 0 && current.runId === this.dismissedRunId) return null;
+    const resolvedId = this.resolvedThreadId();
+    const scopeKey = this.effectiveScopeKey(resolvedId);
+    if (isPromptSuggestionDismissed(scopeKey, resolvedId, current.runId)) return null;
+    if (this.hasRunState) {
+      if (!this.latestRunCompleted || !this.eligibleRunId || current.runId !== this.eligibleRunId) {
+        return null;
+      }
+    }
     if (current.text.trim().length === 0) return null;
     return current;
   }
@@ -160,6 +181,8 @@ export struct PromptSuggestionBar {
   private acceptSuggestion(): void {
     const active = this.visibleSuggestion();
     if (active === null) return;
+    const resolvedId = this.resolvedThreadId();
+    markPromptSuggestionDismissed(this.effectiveScopeKey(resolvedId), resolvedId, active.runId);
     this.dismissedRunId = active.runId;
     this.suggestion = null;
     this.onAccept(active.text);
@@ -168,6 +191,8 @@ export struct PromptSuggestionBar {
   private dismissSuggestion(): void {
     const active = this.visibleSuggestion();
     if (active !== null) {
+      const resolvedId = this.resolvedThreadId();
+      markPromptSuggestionDismissed(this.effectiveScopeKey(resolvedId), resolvedId, active.runId);
       this.dismissedRunId = active.runId;
     }
     this.suggestion = null;

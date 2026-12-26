@@ -33,6 +33,10 @@ import { FloatingVoicePill } from '../components/FloatingVoicePill';
 import { ReadAloudBar } from '../components/ReadAloudBar';
 import { PromptSuggestionBar } from '../components/PromptSuggestionBar';
 import {
+  PromptSuggestionRunEligibility,
+  resolvePromptSuggestionRunEligibility
+} from '../protocol/PromptSuggestion';
+import {
   BatchTriageOutcome,
   buildThreadGroupSetCommand,
   newestAgentSidebarRowLayout,
@@ -235,7 +239,7 @@ import { ConnectDevicesSeenStore } from '../storage/CloudPrefsStore';
 import {
   ArchiveEnvironmentEntry, ArchiveProjectGroup, HistoricalMessageJumpTarget, isProviderNativeReadOnlySubagent, ProjectGroup, ProjectIconView, ProjectView, ScopedProject, ScopedThread, ThreadCapabilities,
   ThreadHandoffView, ThreadProjectRef, ThreadShelfState, ThreadView, attachPendingSubagentRequests, buildArchiveGroups, buildProjectGroups, buildThreadShelves,
-  isListedThread, newTaskDestination, pickableProjectGroups, projectGroupRefs, projectView, samePath, scopedProjectView, scopedThreadView,
+  isListedThread, newTaskDestination, pickableProjectGroups, projectGroupRefs, projectView, resolveDraftEnvironmentSwitchTarget, samePath, scopedProjectView, scopedThreadView,
   sortProjectGroups, threadCanArchive, threadCanSnooze, threadComposerReadOnlyReason, threadHandoffClosesComposer, threadIsSettled, threadView, topOfPinnedRun
 } from '../protocol/Projects';
 import {
@@ -439,6 +443,8 @@ struct Index {
   private lastHandledKeyStamp: string = '';
   private composerController: TextAreaController = new TextAreaController();
   private threadListScroller: Scroller = new Scroller();
+  private savedThreadListScrollY: number = 0;
+  private savedThreadListFirstIndex: number = 0;
   private threadSearchController: TextInputController = new TextInputController();
   private chatSearchController: TextInputController = new TextInputController();
   @State composerFocused: boolean = false;
@@ -2126,6 +2132,62 @@ struct Index {
     }
   }
 
+  private recordThreadListScrollPosition(yOffset: number, firstIndex: number): void {
+    if (this.page !== 'sessions' && !this.splitSidebarVisible()) return;
+    if (this.threadQuery.trim().length > 0) return;
+    if (typeof yOffset === 'number' && Number.isFinite(yOffset) && yOffset >= 0) {
+      this.savedThreadListScrollY = yOffset;
+    }
+    if (typeof firstIndex === 'number' && Number.isFinite(firstIndex) && firstIndex >= 0) {
+      this.savedThreadListFirstIndex = firstIndex;
+    }
+  }
+
+  private captureThreadListScrollPosition(): void {
+    if (this.page !== 'sessions' && !this.splitSidebarVisible()) return;
+    if (this.threadQuery.trim().length > 0) return;
+    try {
+      const offset = this.threadListScroller.currentOffset();
+      if (offset && typeof offset.yOffset === 'number' && Number.isFinite(offset.yOffset) && offset.yOffset >= 0) {
+        this.savedThreadListScrollY = offset.yOffset;
+        if (offset.yOffset < 1) {
+          this.savedThreadListFirstIndex = 0;
+        }
+      }
+    } catch (_) {}
+  }
+
+  private resetThreadListScrollPosition(): void {
+    this.savedThreadListScrollY = 0;
+    this.savedThreadListFirstIndex = 0;
+  }
+
+  private restoreThreadListScrollIfReset(): void {
+    const targetY = this.savedThreadListScrollY;
+    const targetIndex = this.savedThreadListFirstIndex;
+    if (targetY <= 0 && targetIndex <= 0) return;
+    const apply = (): void => {
+      if (!this.alive || this.page !== 'sessions' || this.searchOpen || this.threadQuery.trim().length > 0) return;
+      let currentY = 0;
+      try {
+        const offset = this.threadListScroller.currentOffset();
+        if (offset && typeof offset.yOffset === 'number' && Number.isFinite(offset.yOffset)) {
+          currentY = offset.yOffset;
+        }
+      } catch (_) {}
+      if (currentY >= 1) return;
+      try {
+        if (targetY > 0) {
+          this.threadListScroller.scrollTo({ xOffset: 0, yOffset: targetY, animation: false });
+        } else if (targetIndex > 0) {
+          this.threadListScroller.scrollToIndex(targetIndex, false, ScrollAlign.START);
+        }
+      } catch (_) {}
+    };
+    setTimeout(apply, 40);
+    setTimeout(apply, 160);
+  }
+
   private focusComposerSoon(): void {
     setTimeout(() => {
       if (!this.alive || this.page !== 'chat' || this.panelOpen || this.chatSearchOpen) return;
@@ -3415,6 +3477,9 @@ struct Index {
   }
   private async startNewTask(): Promise<void> {
     if (this.startingNewTask || this.shareId || this.choosingShare) return;
+    if (this.page === 'sessions' && typeof this.captureThreadListScrollPosition === 'function') {
+      this.captureThreadListScrollPosition();
+    }
     this.threadOpenEpoch = (this.threadOpenEpoch || 0) + 1;
     this.watchEpoch = (this.watchEpoch || 0) + 1;
     if (this.busy || this.unknown) { this.openProjectPicker(); return; }
@@ -3465,6 +3530,7 @@ struct Index {
 
   private openProjectPicker(forShare: boolean = false, fromDraft: boolean = false): void {
     this.keyboard.reset();
+    if (this.page === 'sessions') this.captureThreadListScrollPosition();
     if (this.busy || this.unknown) { this.status = '请先等待提交完成或核对上次结果'; return; }
     if (!forShare && !this.ready && !this.environmentEntries.some((entry: EnvironmentEntry) =>
       entry.enabled && !entry.deleting && !!this.registry().clients.get(entry.localId)?.ready)) {
@@ -3505,12 +3571,24 @@ struct Index {
       !!environment.scratchWorkspaceRoot || this.scopedProjects.some((project: ScopedProject) =>
         project.environmentId === environment.environmentId && !project.isScratch));
   }
+  private pickerPreferredEnvironmentId(): string {
+    if (this.projectPickerReturn === 'chat') {
+      return this.draftEnvironment();
+    }
+    if (this.environmentFilter) {
+      const filtered = this.environmentEntries.find((entry: EnvironmentEntry) =>
+        entry.localId === this.environmentFilter && !entry.deleting);
+      if (filtered?.environmentId) return filtered.environmentId;
+    }
+    return this.draftEnvironment();
+  }
   private closeProjectPicker(): void {
     const next = this.choosingShare ? 'share' : (this.projectPickerReturn === 'chat' && this.draftMode ? 'chat' : 'sessions');
     this.choosingShare = false;
     this.pendingDraftId = '';
     this.projectPickerReturn = 'sessions';
     this.page = next;
+    if (next === 'sessions') this.restoreThreadListScrollIfReset();
   }
   private async chooseProject(project: ScopedProject): Promise<void> {
     if (this.choosingShare) {
@@ -3521,7 +3599,13 @@ struct Index {
     }
     const pending = this.pendingDraftId;
     try {
-      await this.registry().select(project.localId);
+      this.preservePageDuringEnvSelectDepth = (this.preservePageDuringEnvSelectDepth || 0) + 1;
+      try {
+        await this.registry().select(project.localId);
+        this.bindEnvironment();
+      } finally {
+        this.preservePageDuringEnvSelectDepth = Math.max(0, (this.preservePageDuringEnvSelectDepth || 0) - 1);
+      }
       this.pendingDraftId = '';
       if (pending && await this.retargetDraft(project, pending)) {
         this.projectPickerReturn = 'sessions';
@@ -3544,10 +3628,19 @@ struct Index {
     const pending = this.pendingDraftId;
     try {
       const projectId = await this.workspace().ensureScratch(environment);
+      if (!projectId) throw new Error('无法获取该环境的无项目工作区');
       this.registry().clients.get(environment.localId)?.refreshShell();
       const found = await this.workspace().waitForProject(environment, projectId, 3000);
+      this.bindEnvironment();
+      this.rebuildWorkspace(true);
       const project = this.scopedProjects.find((entry: ScopedProject) => entry.localId === environment.localId && entry.id === projectId);
-      await this.registry().select(environment.localId);
+      this.preservePageDuringEnvSelectDepth = (this.preservePageDuringEnvSelectDepth || 0) + 1;
+      try {
+        await this.registry().select(environment.localId);
+        this.bindEnvironment();
+      } finally {
+        this.preservePageDuringEnvSelectDepth = Math.max(0, (this.preservePageDuringEnvSelectDepth || 0) - 1);
+      }
       this.busy = false;
       this.pendingDraftId = '';
       this.projectPickerReturn = 'sessions';
@@ -3584,6 +3677,7 @@ struct Index {
     this.status = '项目已添加：' + project.label;
   }
   private openSettings(): void {
+    if (this.page === 'sessions') this.captureThreadListScrollPosition();
     void this.refreshSessions();
     this.page = 'settings';
   }
@@ -3735,6 +3829,33 @@ struct Index {
   private promptSuggestionsEnabled(): boolean {
     const settings = optionalRecord(client.config.settings);
     return settings === undefined || settings.promptSuggestionsEnabled !== false;
+  }
+
+  private promptSuggestionRunEligibility(): PromptSuggestionRunEligibility {
+    const activeThread = !this.draftMode && client.thread && !!this.threadId &&
+      client.thread.threadId === this.threadId ? client.thread : undefined;
+    const shellThread = this.threads.find((t: ThreadView) => t.id === this.threadId);
+    const shellLatestRunId = shellThread ? shellThread.latestRunId : '';
+    const shellStatus = shellThread ? (shellThread.activityRunStatus || shellThread.status) : '';
+    const hasLoadedRuns = activeThread !== undefined && activeThread.cursor >= 0;
+    return resolvePromptSuggestionRunEligibility(
+      activeThread ? activeThread.runs : undefined,
+      shellLatestRunId,
+      shellStatus,
+      hasLoadedRuns
+    );
+  }
+
+  private isPromptSuggestionSuppressed(): boolean {
+    return this.prompt.trim().length > 0 ||
+      this.threadRunning ||
+      this.busy ||
+      this.unknown ||
+      this.queued.length > 0 ||
+      this.actions.length > 0 ||
+      this.attachments.length > 0 ||
+      this.draftContext.length > 0 ||
+      this.isVoiceActiveForCurrentDraft();
   }
 
   private threadGroupsEnabled(): boolean {
@@ -4229,6 +4350,7 @@ struct Index {
       projectFilterGroupingMode: filterGroupingMode,
       hasProjectFilterGroupingMode: true
     });
+    if (typeof this.resetThreadListScrollPosition === 'function') this.resetThreadListScrollPosition();
     this.rebuildWorkspace();
   }
   private acceptPrivacy(): void {
@@ -4891,7 +5013,8 @@ struct Index {
       found.updatedAt = Date.now();
       if (draftStore) await draftStore.save(this.draftRecords);
       await this.beginDraft(project.id, draftId);
-      this.status = droppedAttachments ? '已切换项目与环境；原环境附件未带入' : '已切换项目：' + project.label;
+      const projectLabel = project.isScratch ? 'No project' : project.label;
+      this.status = droppedAttachments ? '已切换项目与环境；原环境附件未带入' : '已切换项目：' + projectLabel;
       return true;
     }
     await this.beginDraft(project.id, draftId);
@@ -4899,22 +5022,55 @@ struct Index {
   }
 
   private async switchDraftEnvironment(environmentId: string): Promise<void> {
+    if (this.busy) return;
     const target = this.environmentEntries.find((entry: EnvironmentEntry) =>
       entry.environmentId === environmentId && !entry.deleting);
     if (!target) throw new Error('环境不可用');
+    if (target.localId === this.selectedLocalId) {
+      this.panelOpen = false;
+      return;
+    }
     const currentProject = this.scopedProjects.find((item: ScopedProject) =>
       item.localId === this.selectedLocalId && item.id === this.projectId);
-    const repoKey = currentProject?.repository?.groupingKey || '';
-    const project = (repoKey ? this.scopedProjects.find((item: ScopedProject) =>
-      item.localId === target.localId && !item.archivedAt && item.repository?.groupingKey === repoKey) : undefined) ||
-      this.scopedProjects.find((item: ScopedProject) =>
-        item.localId === target.localId && item.id === this.projectId && !item.archivedAt) ||
-      this.scopedProjects.find((item: ScopedProject) =>
-        item.localId === target.localId && !item.archivedAt && !item.isScratch) ||
-      this.scopedProjects.find((item: ScopedProject) => item.localId === target.localId && !item.archivedAt);
+    const targetAddEnv = this.workspace().addEnvironments().find((entry) =>
+      entry.localId === target.localId);
+    const targetScratchReady = !!targetAddEnv && !!targetAddEnv.scratchWorkspaceRoot && targetAddEnv.ready;
+    const decision = resolveDraftEnvironmentSwitchTarget(
+      this.scopedProjects,
+      target.localId,
+      currentProject,
+      this.projectId,
+      targetScratchReady
+    );
+    let project: ScopedProject | undefined = decision.project;
+    if (decision.kind === 'scratch' && targetAddEnv) {
+      this.busy = true;
+      try {
+        const scratchId = await this.workspace().ensureScratch(targetAddEnv);
+        if (!scratchId) throw new Error('无法获取该环境的无项目工作区');
+        this.registry().clients.get(targetAddEnv.localId)?.refreshShell();
+        await this.workspace().waitForProject(targetAddEnv, scratchId, 3000);
+        this.bindEnvironment();
+        this.rebuildWorkspace(true);
+        project = this.scopedProjects.find((item: ScopedProject) =>
+          item.localId === target.localId && item.id === scratchId);
+      } finally {
+        this.busy = false;
+      }
+      if (!project) throw new Error('该环境尚未同步无项目工作区，请稍后重试');
+    }
     if (!project) throw new Error('该环境没有可用项目');
     await this.persistDraft();
-    await this.registry().select(target.localId);
+    this.preservePageDuringEnvSelectDepth = (this.preservePageDuringEnvSelectDepth || 0) + 1;
+    try {
+      await this.registry().select(target.localId);
+      this.bindEnvironment();
+      this.draftMode = true;
+      this.threadId = '';
+      this.projectId = project.id;
+    } finally {
+      this.preservePageDuringEnvSelectDepth = Math.max(0, (this.preservePageDuringEnvSelectDepth || 0) - 1);
+    }
     this.panelOpen = false;
     if (this.activeDraftId && await this.retargetDraft(project, this.activeDraftId)) return;
     await this.beginDraft(project.id);
@@ -7207,6 +7363,7 @@ struct Index {
     this.workflowReturnPage = 'workflows';
     this.keyboardNavHighlight = false;
     this.page = 'sessions';
+    this.restoreThreadListScrollIfReset();
   }
   private async leaveLinkedThreadPage(): Promise<void> {
     this.linkedThreadTarget = undefined;
@@ -8631,6 +8788,7 @@ struct Index {
       this.issueNavEpoch = (this.issueNavEpoch || 0) + 1;
       this.workflowReturnPage = 'workflows';
       this.page = 'sessions';
+      if (typeof this.restoreThreadListScrollIfReset === 'function') this.restoreThreadListScrollIfReset();
       return true;
     }
     if (this.page === 'home-pulls' || this.page === 'home-issues' || this.page === 'usage') {
@@ -8647,6 +8805,7 @@ struct Index {
       this.issueThreadReturnTarget = undefined;
       this.workflowReturnPage = 'workflows';
       this.page = 'sessions';
+      if (typeof this.restoreThreadListScrollIfReset === 'function') this.restoreThreadListScrollIfReset();
       return true;
     }
     if (this.page === 'linked-thread') {
@@ -8713,6 +8872,9 @@ struct Index {
       if (this.isLandscapeWindow !== true) {
         this.keyboardNavHighlight = false;
       }
+      if (typeof this.restoreThreadListScrollIfReset === 'function') {
+        this.restoreThreadListScrollIfReset();
+      }
       if (typeof this.focusThreadListFromChat === 'function' && (!this.usesSplitView || !this.usesSplitView())) {
         try { this.composerController.stopEditing(); } catch (_) {}
         this.composerFocused = false;
@@ -8730,11 +8892,18 @@ struct Index {
       }
       return true;
     }
-    if (this.page === 'settings') { this.page = 'sessions'; return true; }
+    if (this.page === 'settings') {
+      this.page = 'sessions';
+      if (typeof this.restoreThreadListScrollIfReset === 'function') this.restoreThreadListScrollIfReset();
+      return true;
+    }
     if (this.page === 'choose-project') {
       const next = this.choosingShare ? 'share' : (this.projectPickerReturn === 'chat' && this.draftMode ? 'chat' : 'sessions');
       this.choosingShare = false; this.pendingDraftId = ''; this.projectPickerReturn = 'sessions';
       this.page = next;
+      if (next === 'sessions' && typeof this.restoreThreadListScrollIfReset === 'function') {
+        this.restoreThreadListScrollIfReset();
+      }
       return true;
     }
     if (this.page === 'add-project') { this.page = this.addProjectReturn; return true; }
@@ -8823,6 +8992,7 @@ struct Index {
       projectFilterGroupingMode: undefined,
       hasProjectFilterGroupingMode: true
     });
+    if (typeof this.resetThreadListScrollPosition === 'function') this.resetThreadListScrollPosition();
     this.rebuildWorkspace();
   }
   private async openScopedThread(
@@ -12225,7 +12395,11 @@ struct Index {
         ),
         listScroller: this.threadListScroller,
         searchController: this.threadSearchController,
+        onScrollPosition: (yOffset: number, firstIndex: number) => {
+          this.recordThreadListScrollPosition(yOffset, firstIndex);
+        },
         onSelect: (thread: ScopedThread) => {
+          this.captureThreadListScrollPosition();
           const jumpQuery = this.threadQuery.trim();
           const jumpTarget = jumpQuery.length >= 2
             ? this.threadSearchTargets[thread.localId + ':' + thread.id]
@@ -13453,6 +13627,10 @@ struct Index {
           threadId: this.threadId,
           suggestionsEnabled: this.promptSuggestionsEnabled(),
           ready: this.ready,
+          suppressed: this.isPromptSuggestionSuppressed(),
+          hasRunState: this.promptSuggestionRunEligibility().hasRunState,
+          latestRunCompleted: this.promptSuggestionRunEligibility().completed,
+          eligibleRunId: this.promptSuggestionRunEligibility().eligibleRunId,
           subscribe: (tid: string, onUpdate: (raw: Object | null) => void): (() => void) =>
             client.subscribePromptSuggestion(tid, onUpdate),
           onAccept: (value: string) => { this.applyPromptSuggestion(value); }
@@ -14115,6 +14293,9 @@ struct Index {
   }
 
   private selectHomeTab(tab: HomeTab): void {
+    if (this.page === 'sessions' && tab !== 'sessions' && typeof this.captureThreadListScrollPosition === 'function') {
+      this.captureThreadListScrollPosition();
+    }
     this.homeTabDetailOpen = false;
     this.prOpenTarget = undefined;
     this.issueOpenTarget = undefined;
@@ -14134,6 +14315,9 @@ struct Index {
       return;
     }
     this.page = tab;
+    if (tab === 'sessions' && typeof this.restoreThreadListScrollIfReset === 'function') {
+      this.restoreThreadListScrollIfReset();
+    }
   }
 
   private switchHomeReviewSubTab(subTab: 'pulls' | 'issues'): void {
@@ -14602,6 +14786,20 @@ struct Index {
           }.width('100%').padding({ left: Space.page, right: Space.page, top: Space.xs, bottom: Space.xxs })
         }
         Stack() {
+          if (!this.usesSplitView()) {
+            Column() {
+              this.sessionsPaneView()
+            }
+            .width('100%')
+            .height('100%')
+            .backgroundColor($r('app.color.shell'))
+            .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+            .visibility(this.page === 'sessions' ? Visibility.Visible : Visibility.Hidden)
+            .enabled(this.page === 'sessions')
+            .hitTestBehavior(this.page === 'sessions' ? HitTestMode.Default : HitTestMode.None)
+            .accessibilityLevel(this.page === 'sessions' ? 'auto' : 'no-hide-descendants')
+          }
+
           if (this.keepHomePullsMounted()) {
             Column() {
               PullRequestsPanel({ connection: client,
@@ -14813,6 +15011,7 @@ struct Index {
           }
 
           if (this.page !== 'home-pulls' && this.page !== 'home-issues' && this.page !== 'project-issues') {
+            if (this.page !== 'sessions' || this.usesSplitView()) {
             Column() {
               if (this.page === 'share') {
                 ShareImportPanel({ shareId: this.shareId, parts: this.shareParts, destination: this.shareDestination, busy: this.savingShare,
@@ -14888,7 +15087,9 @@ struct Index {
             draft.draftId !== this.pendingDraftId &&
             !draft.worktreeRecoveryThreadId &&
             (!draft.localId || this.environmentEntries.some((entry: EnvironmentEntry) => entry.localId === draft.localId))),
-          environmentId: this.pickerEnvironmentId, query: this.pickerQuery,
+          environmentId: this.pickerEnvironmentId,
+          preferredEnvironmentId: this.pickerPreferredEnvironmentId(),
+          query: this.pickerQuery,
           scratchAvailable: !this.choosingShare && this.pickerEnvironments().some((environment) => !!environment.scratchWorkspaceRoot && environment.ready),
           busy: this.busy, onBack: () => this.closeProjectPicker(),
           onAddProject: () => { if (this.choosingShare) this.openPanel('server'); else this.openAddProject('choose-project'); },
@@ -15424,17 +15625,14 @@ struct Index {
         }
         .width('100%')
         .layoutWeight(1)
-      } else {
-          if (this.usesSplitView()) {
-            this.splitEmptyDetailView()
-          } else {
-            this.sessionsPaneView()
-          }
+      } else if (this.usesSplitView()) {
+          this.splitEmptyDetailView()
         }
             }
             .width('100%')
             .height('100%')
             .backgroundColor(Color.Transparent)
+          }
           }
         }
         .width('100%')

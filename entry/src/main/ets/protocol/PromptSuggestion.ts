@@ -211,3 +211,159 @@ export function extractThreadIdFromScopeKey(scopeKey: string): string {
   }
   return trimmed;
 }
+
+/**
+ * Normalizes a composite scope key (which may carry trailing connection generation /
+ * `scheduledConnectionKey` segments) into a stable per-thread scope identity so
+ * reconnects and remounts do not lose dismissed/accepted prompt suggestions.
+ */
+export function canonicalPromptSuggestionScopeKey(scopeKey: string, threadId: string): string {
+  const explicitTid = typeof threadId === 'string' ? threadId.trim() : '';
+  const raw = typeof scopeKey === 'string' ? scopeKey.trim() : '';
+  const resolvedTid = explicitTid || extractThreadIdFromScopeKey(raw);
+  if (!resolvedTid) return raw;
+  if (!raw || raw === resolvedTid) return resolvedTid;
+  if (raw.includes('\u0000')) {
+    const prefix = (raw.split('\u0000')[0] || '').trim();
+    return prefix ? prefix + ':' + resolvedTid : resolvedTid;
+  }
+  if (raw.includes('|')) {
+    const prefix = (raw.split('|')[0] || '').trim();
+    return prefix ? prefix + ':' + resolvedTid : resolvedTid;
+  }
+  const marker = ':' + resolvedTid;
+  const markerIdx = raw.indexOf(marker);
+  if (markerIdx > 0) {
+    const afterIdx = markerIdx + marker.length;
+    if (afterIdx === raw.length || raw.charAt(afterIdx) === ':') {
+      const prefix = raw.slice(0, markerIdx).trim();
+      return prefix ? prefix + ':' + resolvedTid : resolvedTid;
+    }
+  }
+  if (raw.includes(':')) {
+    const prefix = (raw.split(':')[0] || '').trim();
+    return prefix ? prefix + ':' + resolvedTid : resolvedTid;
+  }
+  return resolvedTid;
+}
+
+const DISMISSED_PROMPT_SUGGESTIONS_MAX: number = 256;
+const dismissedPromptSuggestionKeys: string[] = [];
+
+export function promptSuggestionDismissKey(scopeKey: string, threadId: string, runId: string): string {
+  const cleanRunId = typeof runId === 'string' ? runId.trim() : '';
+  if (!cleanRunId) return '';
+  const canonical = canonicalPromptSuggestionScopeKey(scopeKey, threadId);
+  return canonical ? canonical + '\u0000' + cleanRunId : cleanRunId;
+}
+
+export function markPromptSuggestionDismissed(scopeKey: string, threadId: string, runId: string): void {
+  const key = promptSuggestionDismissKey(scopeKey, threadId, runId);
+  if (!key) return;
+  const existingIdx = dismissedPromptSuggestionKeys.indexOf(key);
+  if (existingIdx >= 0) {
+    dismissedPromptSuggestionKeys.splice(existingIdx, 1);
+  }
+  dismissedPromptSuggestionKeys.push(key);
+  while (dismissedPromptSuggestionKeys.length > DISMISSED_PROMPT_SUGGESTIONS_MAX) {
+    dismissedPromptSuggestionKeys.shift();
+  }
+}
+
+export function isPromptSuggestionDismissed(scopeKey: string, threadId: string, runId: string): boolean {
+  const key = promptSuggestionDismissKey(scopeKey, threadId, runId);
+  return key.length > 0 && dismissedPromptSuggestionKeys.includes(key);
+}
+
+export function clearDismissedPromptSuggestions(): void {
+  dismissedPromptSuggestionKeys.length = 0;
+}
+
+export interface PromptSuggestionRunEligibility {
+  hasRunState: boolean;
+  completed: boolean;
+  eligibleRunId: string;
+}
+
+const ACTIVE_RUN_STATUSES: string[] = ['preparing', 'queued', 'starting', 'running', 'waiting'];
+
+function runStringField(run: Record<string, Object>, key: string): string {
+  const value = run[key];
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function isSkippedNonExecutedRun(run: Record<string, Object>): boolean {
+  const status = runStringField(run, 'status');
+  if (status === 'rolled_back') return true;
+  if (status === 'cancelled' && runStringField(run, 'startedAt').length === 0) return true;
+  return false;
+}
+
+/**
+ * Mirrors upstream `offeredPromptSuggestion`: a suggestion is only eligible while its `runId`
+ * matches the thread's latest kept executed run and that run is `completed` (with no active run).
+ */
+export function resolvePromptSuggestionRunEligibility(
+  runs: Record<string, Object>[] | undefined,
+  shellLatestRunId: string,
+  shellStatus: string,
+  hasLoadedRuns: boolean
+): PromptSuggestionRunEligibility {
+  const cleanShellRunId = typeof shellLatestRunId === 'string' ? shellLatestRunId.trim() : '';
+  const cleanShellStatus = typeof shellStatus === 'string' ? shellStatus.trim() : '';
+  const runList = Array.isArray(runs) ? runs : [];
+
+  if (runList.length > 0) {
+    for (let i = 0; i < runList.length; i += 1) {
+      const status = runStringField(runList[i], 'status');
+      if (ACTIVE_RUN_STATUSES.includes(status)) {
+        return { hasRunState: true, completed: false, eligibleRunId: '' };
+      }
+    }
+    let latestKept: Record<string, Object> | undefined = undefined;
+    for (let i = runList.length - 1; i >= 0; i -= 1) {
+      if (!isSkippedNonExecutedRun(runList[i])) {
+        latestKept = runList[i];
+        break;
+      }
+    }
+    if (latestKept === undefined) {
+      return { hasRunState: true, completed: false, eligibleRunId: '' };
+    }
+    const keptId = runStringField(latestKept, 'id');
+    const keptStatus = runStringField(latestKept, 'status');
+    if (cleanShellRunId.length > 0 && cleanShellRunId !== keptId) {
+      let shellRunIsSkipped = false;
+      for (let i = 0; i < runList.length; i += 1) {
+        if (runStringField(runList[i], 'id') === cleanShellRunId && isSkippedNonExecutedRun(runList[i])) {
+          shellRunIsSkipped = true;
+          break;
+        }
+      }
+      if (!shellRunIsSkipped) {
+        return { hasRunState: true, completed: false, eligibleRunId: '' };
+      }
+    }
+    if (keptStatus === 'completed' && keptId.length > 0) {
+      return { hasRunState: true, completed: true, eligibleRunId: keptId };
+    }
+    return { hasRunState: true, completed: false, eligibleRunId: '' };
+  }
+
+  if (cleanShellRunId.length > 0) {
+    if (
+      ACTIVE_RUN_STATUSES.includes(cleanShellStatus) ||
+      cleanShellStatus === 'failed' ||
+      cleanShellStatus === 'cancelled' ||
+      cleanShellStatus === 'interrupted'
+    ) {
+      return { hasRunState: true, completed: false, eligibleRunId: '' };
+    }
+    return { hasRunState: true, completed: true, eligibleRunId: cleanShellRunId };
+  }
+
+  if (hasLoadedRuns) {
+    return { hasRunState: true, completed: false, eligibleRunId: '' };
+  }
+  return { hasRunState: false, completed: true, eligibleRunId: '' };
+}

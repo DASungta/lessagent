@@ -810,3 +810,45 @@ test('workflowStep threads and delegated tasks with an unarchived connected pare
     'child-archived-parent', 'child-unconnected-env', 'normal-imac'
   ]);
 });
+
+test('resolveScratchEnvironmentId prefers active draft environment and respects explicit filter chips', () => {
+  const envs = [
+    { environmentId: 'env-rx570', scratchWorkspaceRoot: '/rx570/scratch', ready: true },
+    { environmentId: 'env-ca02', scratchWorkspaceRoot: '', ready: true },
+    { environmentId: 'env-imac', scratchWorkspaceRoot: '/imac/scratch', ready: true }
+  ];
+  // "All environments" filter prefers the active/draft environment instead of jumping back to envs[0]
+  assert.equal(P.resolveScratchEnvironmentId(envs, '', 'env-imac'), 'env-imac');
+  // Falls back to first ready scratch host if preferred environment has no scratch support
+  assert.equal(P.resolveScratchEnvironmentId(envs, '', 'env-ca02'), 'env-rx570');
+  // Explicit chip filter strictly targets that environment (never silently redirects to another machine)
+  assert.equal(P.resolveScratchEnvironmentId(envs, 'env-imac', 'env-rx570'), 'env-imac');
+  assert.equal(P.resolveScratchEnvironmentId(envs, 'env-ca02', 'env-rx570'), '');
+});
+
+test('resolveDraftEnvironmentSwitchTarget keeps No project (scratch) drafts in scratch mode across environments', () => {
+  const rxScratch = { ...scopedProject('rx', project('scratch-rx', 'No project', '/rx/scratch')), isScratch: true };
+  const imacProj = scopedProject('imac', project('p-1221', '1221', '/imac/1221'));
+  const imacScratch = { ...scopedProject('imac', project('scratch-imac', 'No project', '/imac/scratch')), isScratch: true };
+
+  // When target already has a scratch project, reuse it instead of switching to regular project 1221
+  const existing = P.resolveDraftEnvironmentSwitchTarget(
+    [rxScratch, imacProj, imacScratch], 'imac', rxScratch, rxScratch.id, true
+  );
+  assert.equal(existing.kind, 'project');
+  assert.equal(existing.project.id, 'scratch-imac');
+
+  // When target supports scratch but has not materialized its scratch project yet, request ensureScratch
+  const createScratch = P.resolveDraftEnvironmentSwitchTarget(
+    [rxScratch, imacProj], 'imac', rxScratch, rxScratch.id, true
+  );
+  assert.equal(createScratch.kind, 'scratch');
+
+  // Regular project drafts still match regular projects on the target environment
+  const rxRegular = scopedProject('rx', project('p-app', 'App', '/rx/app'));
+  const regularSwitch = P.resolveDraftEnvironmentSwitchTarget(
+    [rxRegular, imacProj, imacScratch], 'imac', rxRegular, rxRegular.id, true
+  );
+  assert.equal(regularSwitch.kind, 'project');
+  assert.equal(regularSwitch.project.id, 'p-1221');
+});

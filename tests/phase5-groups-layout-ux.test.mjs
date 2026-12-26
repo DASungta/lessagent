@@ -358,7 +358,24 @@ test('groupThreadsByThreadGroup joins cross-project/cross-machine by id, isolate
   const flat = ThreadGroups.flattenThreadGroupPartition(collapsed);
   assert.deepEqual(
     flat.map((e) => (e.kind === 'group-header' ? 'H:' + e.section.group.id : 'T:' + e.thread.id)),
-    ['H:grp-release', 'H:grp-other-machine', 'T:t4', 'T:t2', 'T:t5']
+    ['H:grp-release', 'T:t2', 'H:grp-other-machine', 'T:t4', 'T:t5']
+  );
+
+  // Newer ungrouped threads stay ahead of older grouped/forked threads (no hoisting groups to the front)
+  const newestFirst = [
+    makeScopedThread('mac', 'u-newest', { group: null }),
+    makeScopedThread('mac', 'g-mid-1', { group: macGroup }),
+    makeScopedThread('mac', 'u-mid', { group: null }),
+    makeScopedThread('mac', 'g-old-1', { group: otherMachineCollision }),
+    makeScopedThread('linux', 'g-mid-2', { group: linuxSameGroupNoIcon }),
+    makeScopedThread('mac', 'u-oldest', { group: null })
+  ];
+  const interleaved = ThreadGroups.flattenThreadGroupPartition(
+    ThreadGroups.groupThreadsByThreadGroup(newestFirst, [])
+  );
+  assert.deepEqual(
+    interleaved.map((e) => (e.kind === 'group-header' ? 'H:' + e.section.group.id : 'T:' + e.thread.id)),
+    ['T:u-newest', 'H:grp-release', 'T:g-mid-1', 'T:g-mid-2', 'T:u-mid', 'H:grp-other-machine', 'T:g-old-1', 'T:u-oldest']
   );
 
   // Second toggle expands back

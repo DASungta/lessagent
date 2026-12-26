@@ -430,7 +430,7 @@ export class WorkspaceActions {
     const result = await this.run(this.key(environment.localId, 'scratch', 'open'), async () => {
       return record(await this.client(environment.localId).ensureScratch());
     });
-    return optional(result.projectId);
+    return optional(result.projectId) || optional(result.id);
   }
   async startClone(environment: AddProjectEnvironment, remoteUrl: string, destinationPath: string,
     title: string, projectId: string = ''): Promise<string> {

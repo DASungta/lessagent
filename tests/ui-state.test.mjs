@@ -17555,3 +17555,52 @@ test('Index update() never overwrites selected threadId with stale client.thread
  assert.equal(page.messages[0].id, 'm-old');
  assert.equal(page.cachedChatTitle, 'Old Thread');
 });
+
+test('portrait sessions pane stays mounted behind chat and restores list scroll only when reset to top', async () => {
+ assert.ok(
+  source.includes("if (!this.usesSplitView()) {\n            Column() {\n              this.sessionsPaneView()"),
+  'portrait sessionsPaneView must remain mounted in Stack so ThreadList preserves scroll position across navigation'
+ );
+ const scrollHelpers = source.slice(
+  source.indexOf('  private recordThreadListScrollPosition('),
+  source.indexOf('  private focusComposerSoon(')
+ );
+ const compiled = ts.transpileModule('return class { ' + scrollHelpers + ' }', {
+  compilerOptions: { target: ts.ScriptTarget.ES2022 }
+ }).outputText;
+ const ScrollPage = new Function(compiled)();
+ const scrolledTo = [];
+ let currentY = 640;
+ const page = Object.assign(new ScrollPage(), {
+  alive: true,
+  page: 'sessions',
+  searchOpen: false,
+  threadQuery: '',
+  savedThreadListScrollY: 0,
+  savedThreadListFirstIndex: 0,
+  splitSidebarVisible: () => false,
+  threadListScroller: {
+   currentOffset: () => ({ yOffset: currentY }),
+   scrollTo: (opts) => { scrolledTo.push(opts); currentY = opts.yOffset; },
+   scrollToIndex: (idx) => { scrolledTo.push({ index: idx }); }
+  }
+ });
+
+ page.recordThreadListScrollPosition(640, 12);
+ page.captureThreadListScrollPosition();
+ assert.equal(page.savedThreadListScrollY, 640);
+ assert.equal(page.savedThreadListFirstIndex, 12);
+
+ // If ArkUI already preserved the offset when returning to sessions, restore is a no-op
+ page.restoreThreadListScrollIfReset();
+ await new Promise((r) => setTimeout(r, 200));
+ assert.deepEqual(scrolledTo, []);
+
+ // If ArkUI reset the list to yOffset=0 (e.g. after remount), restore snaps back to saved offset
+ currentY = 0;
+ page.restoreThreadListScrollIfReset();
+ await new Promise((r) => setTimeout(r, 200));
+ assert.equal(scrolledTo.length, 1);
+ assert.deepEqual(scrolledTo[0], { xOffset: 0, yOffset: 640, animation: false });
+ assert.equal(currentY, 640);
+});
