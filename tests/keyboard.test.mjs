@@ -382,7 +382,24 @@ test('visibleThreadListEntries mirrors ThreadList shelves, headers, collapsed sh
     [['p1', 1], ['a1', 3], ['a2', 4], ['w2', 6], ['s1', 9], ['s2', 10]]
   );
 
-  // Search open with query: idx 0 is search header, matches at idx 1, 2.
+  // Search/filter header is pinned outside List, so opening search or filters never shifts shelf listIndex.
+  const searchOpenEntries = visibleThreadListEntries(shelves, {
+    query: '',
+    searchOpen: true,
+    hasFilters: true,
+    loading: false,
+    selectedKey: threadFocusKey('env-1', 'w2'),
+    workingShelfExpanded: false,
+    snoozedShelfExpanded: false,
+    settledShelfExpanded: true,
+    settledLimit: 2
+  });
+  assert.deepEqual(
+    searchOpenEntries.map((e) => [e.thread.id, e.listIndex]),
+    [['p1', 1], ['a1', 3], ['a2', 4], ['w2', 6], ['s1', 9], ['s2', 10]]
+  );
+
+  // Search open with query: header is pinned outside List, so matches start at idx 0, 1.
   const searchEntries = visibleThreadListEntries(shelves, {
     query: 'fix',
     searchOpen: true,
@@ -394,7 +411,7 @@ test('visibleThreadListEntries mirrors ThreadList shelves, headers, collapsed sh
     settledShelfExpanded: true,
     settledLimit: 10
   });
-  assert.deepEqual(searchEntries.map((e) => [e.thread.id, e.listIndex]), [['a2', 1], ['s1', 2]]);
+  assert.deepEqual(searchEntries.map((e) => [e.thread.id, e.listIndex]), [['a2', 0], ['s1', 1]]);
 
   // Loading returns empty.
   assert.deepEqual(

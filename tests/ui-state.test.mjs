@@ -17604,3 +17604,107 @@ test('portrait sessions pane stays mounted behind chat and restores list scroll 
  assert.deepEqual(scrolledTo[0], { xOffset: 0, yOffset: 640, animation: false });
  assert.equal(currentY, 640);
 });
+
+test('thread list search header is pinned outside List so search opens while scrolled down, retries focus, and resets query scroll to top', async () => {
+ const listSrc = await readFile(new URL('../entry/src/main/ets/components/ThreadList.ets', import.meta.url), 'utf8');
+ const buildStart = listSrc.indexOf('  build() {');
+ const listStart = listSrc.indexOf('List({ space: 0, scroller: this.listScroller })', buildStart);
+ const headerCallIdx = listSrc.indexOf('this.header()', buildStart);
+ assert.ok(buildStart >= 0 && listStart > buildStart, 'ThreadList build() must render List');
+ assert.ok(
+  headerCallIdx > buildStart && headerCallIdx < listStart,
+  'ThreadList must mount this.header() above List so scrolled lists still display the search bar immediately'
+ );
+ assert.equal(
+  listSrc.includes('ListItem() { this.header() }'),
+  false,
+  'ThreadList must not bury this.header() as a virtualized ListItem at index 0'
+ );
+
+ const focusHelper = source.slice(
+  source.indexOf('  private focusListSearchSoon('),
+  source.indexOf('  private focusChatSearchSoon(')
+ );
+ const toggleHelper = source.slice(
+  source.indexOf('  private toggleHomeSearch('),
+  source.indexOf('  private usesSplitView(')
+ );
+ const scrollHelpers = source.slice(
+  source.indexOf('  private recordThreadListScrollPosition('),
+  source.indexOf('  private focusComposerSoon(')
+ );
+ const queryHelper = source.slice(
+  source.indexOf('  private setThreadQuery('),
+  source.indexOf('  private filterProjectKey(')
+ );
+ const compiled = ts.transpileModule(
+  `return class { ${scrollHelpers}\n${focusHelper}\n${toggleHelper}\n${queryHelper} }`,
+  { compilerOptions: { target: ts.ScriptTarget.ES2022 } }
+ ).outputText;
+ const SearchPage = new Function(compiled)();
+
+ const focusCalls = [];
+ let focusAttempts = 0;
+ const scrolledTo = [];
+ let stopEditingCount = 0;
+ let rebuildCount = 0;
+ let currentY = 1280;
+ const page = Object.assign(new SearchPage(), {
+  alive: true,
+  page: 'sessions',
+  panelOpen: false,
+  searchOpen: false,
+  searchFocused: false,
+  searchComposingText: false,
+  threadQuery: '',
+  threadSearchHits: {},
+  threadSearchTargets: {},
+  searchTimer: 0,
+  searchGeneration: 0,
+  savedThreadListScrollY: 0,
+  savedThreadListFirstIndex: 0,
+  usesSplitView: () => false,
+  splitSidebarVisible: () => false,
+  rebuildWorkspace: () => { rebuildCount += 1; },
+  threadSearchController: { stopEditing: () => { stopEditingCount += 1; } },
+  threadListScroller: {
+   currentOffset: () => ({ yOffset: currentY }),
+   scrollTo: (opts) => { scrolledTo.push(opts); currentY = opts.yOffset; },
+   scrollToIndex: (idx) => { scrolledTo.push({ index: idx }); }
+  },
+  getUIContext: () => ({
+   getFocusController: () => ({
+    requestFocus: (id) => {
+     focusAttempts += 1;
+     if (focusAttempts === 1) throw new Error('150003 not on tree yet');
+     focusCalls.push(id);
+    }
+   })
+  })
+ });
+
+ // Opening search while scrolled down focuses thread-search (retrying once on transient mount error) without shifting list scroll
+ page.toggleHomeSearch();
+ assert.equal(page.searchOpen, true);
+ assert.deepEqual(scrolledTo, []);
+ await new Promise((r) => setTimeout(r, 180));
+ assert.equal(focusAttempts, 2);
+ assert.deepEqual(focusCalls, ['thread-search']);
+
+ // Typing a query captures the pre-search offset and scrolls results to the top
+ page.setThreadQuery('f');
+ assert.equal(page.savedThreadListScrollY, 1280);
+ assert.equal(currentY, 0);
+ assert.deepEqual(scrolledTo, [{ xOffset: 0, yOffset: 0, animation: false }]);
+ assert.equal(rebuildCount, 1);
+
+ // Clearing query and toggling search closed stops editing and clears composing state
+ page.setThreadQuery('');
+ page.searchFocused = true;
+ page.searchComposingText = true;
+ page.toggleHomeSearch();
+ assert.equal(page.searchOpen, false);
+ assert.equal(page.searchFocused, false);
+ assert.equal(page.searchComposingText, false);
+ assert.equal(stopEditingCount, 1);
+});

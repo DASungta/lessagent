@@ -563,7 +563,7 @@ export struct ThreadList {
           .backgroundColor($r('app.color.control')).borderRadius(Radius.button)
           .accessibilityText('筛选：' + this.filterLabel()).onClick(this.onFilterEnvironment)
       }
-    }.width('100%').padding({ left: Space.md, right: Space.md, top: (this.searchOpen || this.query || this.environmentFilter || this.projectFiltered) ? Space.xs : 0 })
+    }.width('100%').padding({ left: Space.md, right: Space.md, top: this.selectionMode ? Space.xxs : Space.sm, bottom: Space.xxs })
   }
 
   @Builder
@@ -1030,10 +1030,10 @@ export struct ThreadList {
       if (this.selectionMode) {
         this.batchBar(this.selectedThreads())
       }
+      if (this.searchOpen || this.query || this.environmentFilter || this.projectFiltered) {
+        this.header()
+      }
       List({ space: 0, scroller: this.listScroller }) {
-        if (this.searchOpen || this.query || this.environmentFilter || this.projectFiltered) {
-          ListItem() { this.header() }
-        }
         if (this.loading) {
           ListItem() {
             Row({ space: 8 }) {

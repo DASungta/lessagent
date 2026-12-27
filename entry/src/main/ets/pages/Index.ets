@@ -2211,13 +2211,18 @@ struct Index {
   }
 
   private focusListSearchSoon(): void {
-    setTimeout(() => {
+    const attempt = (allowRetry: boolean): void => {
       if (!this.alive || this.panelOpen || !this.searchOpen) return;
       if (this.page !== 'sessions' && !(this.usesSplitView() && this.splitSidebarVisible())) return;
       try {
         this.getUIContext().getFocusController().requestFocus('thread-search');
-      } catch (_) {}
-    }, 60);
+      } catch (_) {
+        if (allowRetry) {
+          setTimeout(() => attempt(false), 80);
+        }
+      }
+    };
+    setTimeout(() => attempt(true), 60);
   }
 
   private focusChatSearchSoon(): void {
@@ -4314,12 +4319,19 @@ struct Index {
     this.projectFilterLabel = selected?.label || (this.projectFilterKey ? '已选项目暂不可用' : '所有项目');
   }
   private setThreadQuery(value: string): void {
+    const previousQuery = this.threadQuery.trim();
+    const query = value.trim();
+    if (!previousQuery && query.length > 0 && typeof this.captureThreadListScrollPosition === 'function') {
+      this.captureThreadListScrollPosition();
+    }
     this.threadQuery = value;
     this.threadSearchHits = {};
     this.threadSearchTargets = {};
     if (this.searchTimer) clearTimeout(this.searchTimer);
     const generation = ++this.searchGeneration;
-    const query = value.trim();
+    if (query.length > 0 && this.threadListScroller) {
+      try { this.threadListScroller.scrollTo({ xOffset: 0, yOffset: 0, animation: false }); } catch (_) {}
+    }
     if (query.length < 2) { this.rebuildWorkspace(); return; }
     this.searchTimer = setTimeout(() => {
       if (!this.alive || generation !== this.searchGeneration) return;
@@ -8761,10 +8773,16 @@ struct Index {
       }
       return true;
     }
-    if (this.page === 'sessions' && this.searchOpen) {
+    if (this.page === 'sessions' && (this.searchOpen || this.threadQuery)) {
+      const hadQuery = this.threadQuery.trim().length > 0;
+      try { this.threadSearchController.stopEditing(); } catch (_) {}
       this.searchOpen = false;
       this.searchFocused = false;
+      this.searchComposingText = false;
       if (this.threadQuery) this.setThreadQuery('');
+      if (hadQuery && typeof this.restoreThreadListScrollIfReset === 'function') {
+        this.restoreThreadListScrollIfReset();
+      }
       return true;
     }
     if (this.page === 'workflow-run') {
@@ -12400,6 +12418,11 @@ struct Index {
         },
         onSelect: (thread: ScopedThread) => {
           this.captureThreadListScrollPosition();
+          if (this.searchFocused) {
+            try { this.threadSearchController.stopEditing(); } catch (_) {}
+            this.searchFocused = false;
+            this.searchComposingText = false;
+          }
           const jumpQuery = this.threadQuery.trim();
           const jumpTarget = jumpQuery.length >= 2
             ? this.threadSearchTargets[thread.localId + ':' + thread.id]
@@ -12445,11 +12468,15 @@ struct Index {
         onSearchKeyPreIme: (event: KeyEvent): boolean => this.keyboardEvent(event, true),
         onListKeyEvent: (event: KeyEvent): boolean => this.keyboardEvent(event, false),
         onCloseSearch: () => {
+          const hadQuery = this.threadQuery.trim().length > 0;
           try { this.threadSearchController.stopEditing(); } catch (_) {}
           this.searchOpen = false;
           this.searchFocused = false;
           this.searchComposingText = false;
           if (this.threadQuery) this.setThreadQuery('');
+          if (hadQuery && typeof this.restoreThreadListScrollIfReset === 'function') {
+            this.restoreThreadListScrollIfReset();
+          }
         },
         onNewTask: () => { void this.startNewTask(); },
         onSettings: () => this.openSettings(),
@@ -14397,16 +14424,14 @@ struct Index {
 
   private toggleHomeSearch(): void {
     if (this.searchOpen && !this.threadQuery) {
+      try { this.threadSearchController.stopEditing(); } catch (_) {}
       this.searchOpen = false;
       this.searchFocused = false;
+      this.searchComposingText = false;
       return;
     }
     this.searchOpen = true;
-    setTimeout(() => {
-      if (this.alive && (this.page === 'sessions' || this.splitSidebarVisible()) && this.searchOpen) {
-        try { this.getUIContext().getFocusController().requestFocus('thread-search'); } catch (_) {}
-      }
-    }, 50);
+    this.focusListSearchSoon();
   }
 
   private usesSplitView(): boolean {

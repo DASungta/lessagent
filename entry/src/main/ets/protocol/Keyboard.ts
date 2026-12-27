@@ -131,9 +131,6 @@ export function visibleThreadListEntries(
 ): VisibleThreadListEntry[] {
   const entries: VisibleThreadListEntry[] = [];
   let idx = 0;
-  if (options.searchOpen || options.query || options.hasFilters) {
-    idx += 1;
-  }
   if (options.loading) return entries;
   if (options.query.trim()) {
     if (shelves.matches.length === 0) return entries;
