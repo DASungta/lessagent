@@ -321,3 +321,54 @@ test('Index.ets Phase 5 wiring adds ZERO new root @State declarations and connec
   assert.ok(indexSrc.includes('rawSubagents: this.currentRawSubagents()'));
   assert.ok(indexSrc.includes('fetchIssueSummaries:'));
 });
+
+test('Thread group enablement stays on its connection and is cleared on disconnect or config downgrade', () => {
+  const { client: a } = makeConnectedClient({});
+  const { client: b } = makeConnectedClient({});
+  const config = (environmentId, value) => ({
+    environment: { environmentId, capabilities: { threadGroups: true } },
+    settings: { threadGroupsEnabled: value }
+  });
+  try {
+    a.applyConfig(config('a', true));
+    b.applyConfig(config('b', false));
+    assert.equal(a.threadGroupsEnabled, true);
+    assert.equal(b.threadGroupsEnabled, false);
+    b.applyConfig(config('b', 'true'));
+    assert.equal(b.threadGroupsEnabled, false);
+    b.applyConfig(config('b', true));
+    a.applyConfig({ environment: { environmentId: 'a' }, settings: {} });
+    assert.equal(a.threadGroupsEnabled, false);
+    assert.equal(b.threadGroupsEnabled, true);
+  } finally {
+    a.disconnect('test-done', false, true);
+    b.disconnect('test-done', false, true);
+  }
+  assert.equal(b.threadGroupsEnabled, false);
+});
+
+test('Labs readback does not leave the reconnect snapshot inconsistent with its advertised digest', async () => {
+  const { serverConfigSnapshotDigest } = await import(serverConfigWireUrl);
+  const panel = await readFile(new URL('../entry/src/main/ets/components/LabsSettingsPanel.ets', import.meta.url), 'utf8');
+  const methods = panel.slice(panel.indexOf('  private machines()'), panel.indexOf('  @Builder'));
+  const { client } = makeConnectedClient({});
+  try {
+    client.applyConfig({ environment: { environmentId: 'env', capabilities: { threadGroups: true } },
+      settings: { threadGroupsEnabled: false } });
+    assert.equal(client.lastConfigDigest, serverConfigSnapshotDigest(client.lastConfigSnapshot));
+    const fresh = { environmentId: 'env', threadGroupsEnabled: { value: true }, workflowsEnabled: { value: false } };
+    const Page = new Function('readLabsSettings', compile('return class { ' + methods + ' }'))(async () => fresh);
+    const labs = Object.assign(new Page(), {
+      selectedLocalId: 'a', epoch: 0, environments: [{ localId: 'a', environmentId: 'env', enabled: true }],
+      connectionFor: () => client
+    });
+    await labs.refresh();
+    assert.equal(client.threadGroupsEnabled, true);
+    if (client.lastConfigDigest) {
+      assert.equal(client.lastConfigDigest, serverConfigSnapshotDigest(client.lastConfigSnapshot),
+        'snapshotUnchanged must reuse the same content that produced the known digest');
+    }
+  } finally {
+    client.disconnect('test-done', false, true);
+  }
+});

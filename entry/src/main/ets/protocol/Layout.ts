@@ -44,6 +44,7 @@ export interface WindowMetricsInput {
   heightVp: number;
   safeLeftVp?: number;
   safeRightVp?: number;
+  navigationIndicatorBottomVp?: number;
 }
 
 export interface AdaptiveLayoutMetrics {
@@ -51,6 +52,7 @@ export interface AdaptiveLayoutMetrics {
   heightVp: number;
   safeLeftVp: number;
   safeRightVp: number;
+  navigationIndicatorBottomVp: number;
   usableWidthVp: number;
   isLandscape: boolean;
   isCompactHeight: boolean;
@@ -192,6 +194,12 @@ export function deriveAdaptiveLayout(input: WindowMetricsInput): AdaptiveLayoutM
   const maxEdge = Math.floor(widthVp * 0.2);
   const safeLeftVp = clamp(Math.round(nonNegativeFinite(input.safeLeftVp)), 0, maxEdge);
   const safeRightVp = clamp(Math.round(nonNegativeFinite(input.safeRightVp)), 0, maxEdge);
+  const maxBottomNav = heightVp > 0 ? Math.floor(heightVp * 0.15) : 64;
+  const navigationIndicatorBottomVp = clamp(
+    Math.round(nonNegativeFinite(input.navigationIndicatorBottomVp)),
+    0,
+    maxBottomNav
+  );
   const usableWidthVp = Math.max(0, widthVp - safeLeftVp - safeRightVp);
   const isLandscape = widthVp > heightVp && widthVp >= LANDSCAPE_MIN_WIDTH_VP;
   const isCompactHeight = heightVp > 0 && heightVp < COMPACT_HEIGHT_MAX_VP;
@@ -203,6 +211,7 @@ export function deriveAdaptiveLayout(input: WindowMetricsInput): AdaptiveLayoutM
       heightVp,
       safeLeftVp,
       safeRightVp,
+      navigationIndicatorBottomVp,
       usableWidthVp,
       isLandscape,
       isCompactHeight,
@@ -226,6 +235,7 @@ export function deriveAdaptiveLayout(input: WindowMetricsInput): AdaptiveLayoutM
     heightVp,
     safeLeftVp,
     safeRightVp,
+    navigationIndicatorBottomVp,
     usableWidthVp,
     isLandscape,
     isCompactHeight,
@@ -238,6 +248,43 @@ export function deriveAdaptiveLayout(input: WindowMetricsInput): AdaptiveLayoutM
 
 export function shouldHideNavigationIndicator(metrics: AdaptiveLayoutMetrics): boolean {
   return metrics.isLandscape;
+}
+
+/**
+ * Computes extra bottom padding for the floating HomeBottomBar inside the system safe area.
+ * When the system gesture navigation indicator avoid area (~28vp) is visible, it already leaves
+ * ~16-18vp of visual breathing room above the indicator pill, so adding another 16vp floats the
+ * bar awkwardly high.
+ */
+export function resolveHomeBottomBarPaddingBottom(navigationIndicatorBottomVp: number): number {
+  const navBottom = nonNegativeFinite(navigationIndicatorBottomVp);
+  if (navBottom >= 16) return 0;
+  return clamp(Math.round(16 - navBottom), 0, 16);
+}
+
+/**
+ * Computes scroll content bottom clearance so the last item scrolls cleanly above HomeBottomBar.
+ */
+export function resolveHomeBottomBarContentInset(
+  usesSplitView: boolean,
+  navigationIndicatorBottomVp: number
+): number {
+  if (usesSplitView) return 16;
+  return 72 + resolveHomeBottomBarPaddingBottom(navigationIndicatorBottomVp);
+}
+
+/**
+ * Computes bottom padding for the chat composer inside the system safe area.
+ */
+export function resolveChatComposerPaddingBottom(
+  composerFocused: boolean,
+  isCompactHeight: boolean,
+  navigationIndicatorBottomVp: number
+): number {
+  if (composerFocused || isCompactHeight) return 8;
+  const navBottom = nonNegativeFinite(navigationIndicatorBottomVp);
+  if (navBottom >= 12) return 4;
+  return 12;
 }
 
 export function resolveSheetKind(panel: string, usesSplitView: boolean): AdaptiveSheetKind {
@@ -264,7 +311,7 @@ export function resolveSheetHeight(panel: string, isCompactHeight: boolean): str
   if (panel === 'filter') return '58%';
   if (panel === 'linked-thread' || panel === 'side-thread' || panel === 'link-batch' || panel === 'mcp-app') return '88%';
   if (panel === 'mcp-sign-in') return '72%';
-  if (panel === 'cloud' || panel === 'snooze') return '85%';
+  if (panel === 'cloud' || panel === 'snooze' || panel === 'group-snooze' || panel === 'group-edit' || panel === 'group-assign') return '85%';
   return '70%';
 }
 

@@ -98,6 +98,7 @@ function publishMetrics(metrics: AdaptiveLayoutMetrics): void {
   AppStorage.setOrCreate('t3WindowHeightVp', metrics.heightVp);
   AppStorage.setOrCreate('t3SafeLeftVp', metrics.safeLeftVp);
   AppStorage.setOrCreate('t3SafeRightVp', metrics.safeRightVp);
+  AppStorage.setOrCreate('t3NavIndicatorBottomVp', metrics.navigationIndicatorBottomVp);
   AppStorage.setOrCreate('t3IsLandscape', metrics.isLandscape);
   AppStorage.setOrCreate('t3CompactHeight', metrics.isCompactHeight);
   AppStorage.setOrCreate('t3UsesSplitView', metrics.usesSplitView);
@@ -137,6 +138,13 @@ export function syncWindowLayoutMetrics(explicitSizePx?: window.Size, forceSyste
     const heightPx = explicitSizePx && explicitSizePx.height > 0 ? explicitSizePx.height : props.windowRect.height;
     let leftCutoutPx = 0;
     let rightCutoutPx = 0;
+    let navIndicatorBottomPx = 0;
+    try {
+      const navArea = main.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
+      if (navArea?.visible !== false && navArea?.bottomRect && navArea.bottomRect.height > 0) {
+        navIndicatorBottomPx = navArea.bottomRect.height;
+      }
+    } catch (_) {}
     try {
       const cutout = main.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT);
       let topAvoidEndPx = 0;
@@ -190,18 +198,20 @@ export function syncWindowLayoutMetrics(explicitSizePx?: window.Size, forceSyste
       widthVp: pxToVp(main, widthPx),
       heightVp: pxToVp(main, heightPx),
       safeLeftVp: pxToVp(main, leftCutoutPx),
-      safeRightVp: pxToVp(main, rightCutoutPx)
+      safeRightVp: pxToVp(main, rightCutoutPx),
+      navigationIndicatorBottomVp: pxToVp(main, navIndicatorBottomPx)
     });
     publishMetrics(metrics);
     syncNavigationIndicatorVisibility(metrics, forceSystemBars);
     hilog.info(
       0x0000,
       'WindowLayout',
-      'size=%{public}dx%{public}dvp safe=%{public}d/%{public}d split=%{public}s compactH=%{public}s',
+      'size=%{public}dx%{public}dvp safe=%{public}d/%{public}d navBottom=%{public}d split=%{public}s compactH=%{public}s',
       metrics.widthVp,
       metrics.heightVp,
       metrics.safeLeftVp,
       metrics.safeRightVp,
+      metrics.navigationIndicatorBottomVp,
       String(metrics.usesSplitView),
       String(metrics.isCompactHeight)
     );

@@ -259,3 +259,124 @@ test('writeLabsSetting and writeAgentFeedbackMode fail closed when session scope
   await assert.rejects(api.writeAgentFeedbackMode(midDropConn, 'a', 'auto'), /权限/);
   assert.equal(midCalls.filter(call => call.method === 'server.updateSettings').length, 0);
 });
+
+test('Thread groups require a machine capability, typed flag and fresh policy, independent of local sidebar options', async () => {
+  const key = 'threadGroupsEnabled';
+  const state = config('a', { threadGroups: true });
+  state.settings[key] = false;
+  state.settings.workflowsEnabled = true;
+  const calls = [];
+  const connection = {
+    ready: true, canScope: scope => scope === 'settings:write',
+    rpcRequest: async (method, payload, timeout, fatal) => {
+      assert.equal(fatal, false);
+      calls.push(method);
+      if (method === 'server.updateSettings') {
+        assert.deepEqual(payload, { patch: { threadGroupsEnabled: true } });
+        Object.assign(state.settings, payload.patch);
+      }
+      return state;
+    }
+  };
+  assert.deepEqual(api.labsSettings(state, 'a')[key], { value: false, locked: false });
+  for (const [capability, value] of [[false, true], ['true', true], [true, 'true'], [true, undefined]]) {
+    const other = config('b', { threadGroups: capability });
+    other.settings[key] = value;
+    assert.equal(api.labsSettings(other, 'b')[key].value, undefined);
+  }
+  await assert.rejects(api.writeLabsSetting(connection, 'b', key, true), /身份/);
+  for (const setting of [key, key + '.child']) {
+    state.managedPolicy = { lockedSettings: [setting] };
+    assert.equal(api.labsSettings(state, 'a')[key].locked, true);
+    await assert.rejects(api.writeLabsSetting(connection, 'a', key, true), /组织/);
+  }
+  for (const local of ['boringSidebarEnabled', 'sidebarThreadGroupTint']) {
+    await assert.rejects(api.writeLabsSetting(connection, 'a', local, true), /支持/);
+  }
+  delete state.managedPolicy;
+  assert.ok(calls.every(method => method === 'server.getConfig'));
+  calls.length = 0;
+  const result = await api.writeLabsSetting(connection, 'a', key, true);
+  assert.deepEqual(result[key], { value: true, locked: false });
+  assert.deepEqual(calls, ['server.getConfig', 'server.updateSettings', 'server.getConfig']);
+  calls.length = 0;
+  await api.writeLabsSetting(connection, 'a', key, true);
+  assert.deepEqual(calls, ['server.getConfig']);
+});
+
+test('Labs panel toggles only the selected machine, syncs readback and drops a stale refresh', async () => {
+  const panel = await readFile(new URL('../entry/src/main/ets/components/LabsSettingsPanel.ets', import.meta.url), 'utf8');
+  const methods = panel.slice(panel.indexOf('  private machines()'), panel.indexOf('  @Builder'));
+  const Panel = new Function('readLabsSettings', 'writeLabsSetting', compile('return class { ' + methods + ' }'))(
+    api.readLabsSettings, api.writeLabsSetting);
+  const writes = [];
+  const makeMachine = (id, enabled) => {
+    const state = config(id, { threadGroups: true });
+    state.settings.threadGroupsEnabled = enabled;
+    state.settings.workflowsEnabled = false;
+    return {
+      ready: true, canScope: () => true, workflowsEnabled: false, threadGroupsEnabled: enabled,
+      onUpdate() {},
+      rpcRequest: async (method, payload) => {
+        if (method === 'server.updateSettings') {
+          writes.push([id, payload.patch]);
+          Object.assign(state.settings, payload.patch);
+        }
+        return state;
+      }
+    };
+  };
+  const machines = { a: makeMachine('env-a', true), b: makeMachine('env-b', false) };
+  const labs = Object.assign(new Panel(), {
+    environments: Object.keys(machines).map(localId => ({ localId, environmentId: 'env-' + localId, enabled: true })),
+    connectionFor: id => machines[id], selectedLocalId: 'a', busy: false, needsRefresh: false, epoch: 0
+  });
+  await labs.refresh();
+  assert.equal(labs.field('threadGroupsEnabled').value, true);
+  await labs.toggleSetting('threadGroupsEnabled');
+  assert.deepEqual(writes, [['env-a', { threadGroupsEnabled: false }]]);
+  assert.equal(machines.a.threadGroupsEnabled, false);
+  assert.equal(labs.snapshot.threadGroupsEnabled.value, false);
+  labs.selectedLocalId = 'b';
+  await labs.toggleSetting('threadGroupsEnabled');
+  assert.equal(writes.length, 1, 'old snapshot must not enable writes to the new selection');
+  await labs.refresh();
+  await labs.toggleSetting('threadGroupsEnabled');
+  assert.equal(machines.a.threadGroupsEnabled, false);
+  assert.equal(machines.b.threadGroupsEnabled, true);
+  const previous = labs.snapshot;
+  let finish;
+  machines.b.rpcRequest = () => new Promise(resolve => { finish = resolve; });
+  const pending = labs.refresh();
+  machines.b = makeMachine('env-b', true);
+  finish({ environment: { environmentId: 'env-b', capabilities: { threadGroups: true } },
+    settings: { threadGroupsEnabled: false } });
+  await pending;
+  assert.equal(labs.snapshot, previous);
+  assert.equal(machines.b.threadGroupsEnabled, true);
+});
+
+test('Local sidebar switches work without a machine and recover after a rejected write', async () => {
+  const panel = await readFile(new URL('../entry/src/main/ets/components/LabsSettingsPanel.ets', import.meta.url), 'utf8');
+  const methods = panel.slice(panel.indexOf('  private async toggleBoringSidebar('), panel.indexOf('  private isFirstBetaSetting('));
+  const prefs = { boringSidebarEnabled: false, sidebarThreadGroupTint: false };
+  let fail = true;
+  const Page = new Function('workspacePrefs', 'setBoringSidebarEnabled', 'setSidebarThreadGroupTint',
+    compile('return class { ' + methods + ' }'))(prefs, async value => { prefs.boringSidebarEnabled = value; },
+    async value => {
+      if (fail) throw Error('disk');
+      prefs.sidebarThreadGroupTint = value;
+    });
+  const labs = Object.assign(new Page(), prefs);
+  await labs.toggleBoringSidebar();
+  assert.equal(labs.boringSidebarEnabled, true);
+  await labs.toggleSidebarGroupTint();
+  assert.equal(labs.sidebarThreadGroupTint, false);
+  assert.ok(labs.localMessage);
+  assert.equal(labs.savingLocalPref, false);
+  fail = false;
+  await labs.toggleSidebarGroupTint();
+  assert.equal(labs.sidebarThreadGroupTint, true);
+  assert.deepEqual(prefs, { boringSidebarEnabled: true, sidebarThreadGroupTint: true });
+  assert.equal(labs.localMessage, '');
+});

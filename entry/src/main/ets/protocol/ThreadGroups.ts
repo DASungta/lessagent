@@ -6,11 +6,19 @@
 export const THREAD_GROUP_ID_MAX_LENGTH: number = 64;
 export const THREAD_GROUP_NAME_MAX_LENGTH: number = 80;
 export const THREAD_GROUP_SET_COMMAND: string = 'thread.group.set';
+export const MAX_TOGGLED_THREAD_GROUPS: number = 200;
+
+export type ThreadListSectionKind = 'pinned' | 'active' | 'working' | 'snoozed' | 'settled';
+export type ThreadGroupStatusDot = 'attention' | 'failed' | 'working' | 'unread';
 
 const THREAD_GROUP_ID_PATTERN: RegExp = /^[a-zA-Z0-9_-]+$/;
 // Unicode General Category Cc (Control): U+0000..U+001F and U+007F..U+009F.
 const CONTROL_CHAR_CC_PATTERN: RegExp = /[\u0000-\u001f\u007f-\u009f]/;
 const LUCIDE_NAME_PATTERN: RegExp = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const MONOGRAM_TEXT_PATTERN: RegExp = /^[\p{L}\p{N}][\p{L}\p{N}\p{M}\u200c\u200d]*$/u;
+const SINGLE_EMOJI_PATTERN: RegExp =
+  /^(?:[#*0-9]\uFE0F?\u20E3|\p{Regional_Indicator}{2}|\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier}){0,2}(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier}){0,2})*|🏴[\u{E0061}-\u{E007A}]{2,}\u{E007F})$/u;
+const COMBINING_OR_JOINER_PATTERN: RegExp = /^[\p{M}\u200c\u200d]$/u;
 const MAX_ENTITY_ID_LENGTH: number = 2048;
 
 export const THREAD_GROUP_PALETTE_COLORS: string[] = [
@@ -475,6 +483,741 @@ export function flattenThreadGroupPartition<T extends ThreadGroupableItem>(
     entries.push({ kind: 'thread', key: 'thr:' + threadKey, thread });
   }
   return entries;
+}
+
+// ---------------------------------------------------------------------------
+// Upstream 03fcd6265a3 Thread Groups: multi-section ordering, collapse state,
+// pinned promotion, difference deduplication, PR rollup, and group editor.
+// ---------------------------------------------------------------------------
+
+export const THREAD_GROUP_LUCIDE_ICONS: string[] = [
+  'folder-code', 'layers-3', 'code-2', 'terminal', 'git-branch', 'workflow',
+  'rocket', 'sparkles', 'bot', 'database', 'server', 'globe-2', 'cloud-cog',
+  'package', 'book-open', 'flask-conical', 'shield-check', 'wrench',
+  'smartphone', 'monitor', 'gamepad-2', 'music', 'image', 'shopping-bag',
+  'message-square-dashed'
+];
+
+export interface ThreadGroupDiffMember extends ThreadGroupableItem {
+  providerInstanceId?: string;
+  model?: string;
+  pullRequestKeys?: string[];
+  snoozedUntil?: string | null;
+  archivedAt?: string | null;
+  pinnedAt?: string | null;
+  settledOverride?: string | null;
+}
+
+export interface GroupDifferences {
+  environment: boolean;
+  model: boolean;
+  pullRequest: boolean;
+  project: boolean;
+  /** Two or more of (environment, model, pullRequest) differ, so detail sits on a second line. */
+  multiline: boolean;
+}
+
+export interface ThreadGroupHeading {
+  key: string;
+  group: ThreadGroup;
+  section: ThreadListSectionKind;
+  count: number;
+  partial: boolean;
+  collapsed: boolean;
+  active: boolean;
+  dot: ThreadGroupStatusDot | null;
+  pullRequestCount: number;
+  sharedWakeAt: string | null;
+  environmentIds: string[];
+  localIds: string[];
+  threadKeys: string[];
+  tintColor: string;
+}
+
+export interface ThreadGroupMemberMeta {
+  groupId: string;
+  differences: GroupDifferences;
+  groupEnd: boolean;
+  groupActive: boolean;
+  tintColor: string;
+  suppressWakeLabel: boolean;
+}
+
+export interface ThreadGroupSectionEntry<T extends ThreadGroupDiffMember = ThreadGroupDiffMember> {
+  kind: 'group-header' | 'thread';
+  key: string;
+  heading?: ThreadGroupHeading;
+  thread?: T;
+  memberMeta?: ThreadGroupMemberMeta;
+}
+
+export interface LayoutThreadGroupSectionInput<T extends ThreadGroupDiffMember> {
+  threads: T[];
+  loaded?: T[];
+  section: ThreadListSectionKind;
+  toggledGroupKeys?: string[] | Set<string>;
+  selectedKey: string;
+  groupIcons?: Map<string, ThreadGroupIcon>;
+  resolveDot?: (members: T[]) => ThreadGroupStatusDot | null;
+}
+
+export interface SettledGroupPageResult<T extends ThreadGroupDiffMember> {
+  visible: T[];
+  rendered: T[];
+}
+
+export interface ThreadGroupDraft {
+  id: string;
+  originalName: string;
+  originalIcon?: ThreadGroupIcon;
+  name: string;
+  mode: ThreadGroupIconKind;
+  color: string;
+  iconName: string;
+  emoji: string;
+  letters: string;
+}
+
+export interface ThreadGroupEditChange<T extends ThreadGroupableItem> {
+  thread: T;
+  group: ThreadGroup;
+}
+
+function itemThreadKey(item: ThreadGroupableItem): string {
+  const scope = item.localId || item.environmentId || '';
+  return scope ? (scope + ':' + item.id) : item.id;
+}
+
+function itemEnvId(item: ThreadGroupableItem): string {
+  return item.environmentId || item.localId || '';
+}
+
+function itemProjectKey(item: ThreadGroupableItem): string {
+  return itemEnvId(item) + ':' + (item.projectId || '');
+}
+
+interface ArchivableGroupItem {
+  archivedAt?: string | null;
+}
+
+interface PinnableGroupItem extends ThreadGroupableItem {
+  archivedAt?: string | null;
+  pinnedAt?: string | null;
+}
+
+interface ListableGroupItem extends ThreadGroupableItem {
+  archivedAt?: string | null;
+  settledOverride?: string | null;
+}
+
+interface EditableGroupItem extends ThreadGroupableItem {
+  archivedAt?: string | null;
+}
+
+interface InternalGroupLayoutMeta<T> {
+  differences: GroupDifferences;
+  last: T | undefined;
+  active: boolean;
+  tintColor: string;
+  suppressWakeLabel: boolean;
+}
+
+function isUnarchived(item: ArchivableGroupItem): boolean {
+  return !item.archivedAt;
+}
+
+export function threadGroupIcons<T extends EditableGroupItem>(
+  threads: T[]
+): Map<string, ThreadGroupIcon> {
+  const icons = new Map<string, ThreadGroupIcon>();
+  for (let i = 0; i < threads.length; i += 1) {
+    const t = threads[i];
+    if (isUnarchived(t) && t.group && t.group.icon !== undefined && !icons.has(t.group.id)) {
+      icons.set(t.group.id, t.group.icon);
+    }
+  }
+  return icons;
+}
+
+export function threadGroupsMap<T extends ThreadGroupableItem>(threads: T[]): Map<string, T[]> {
+  const groups = new Map<string, T[]>();
+  for (let i = 0; i < threads.length; i += 1) {
+    const thread = threads[i];
+    if (!thread.group || !thread.group.id) continue;
+    const members = groups.get(thread.group.id);
+    if (members !== undefined) {
+      members.push(thread);
+    } else {
+      groups.set(thread.group.id, [thread]);
+    }
+  }
+  return groups;
+}
+
+/**
+ * Clusters members of each group at its highest-ranked member's position.
+ * With `groupsFirst = true` (Active, Working, Snoozed), all group blocks precede ungrouped threads.
+ */
+export function adjacentGroupMembers<T extends ThreadGroupableItem>(
+  threads: T[],
+  groupsFirst: boolean = false
+): T[] {
+  const groups = threadGroupsMap(threads);
+  if (groups.size === 0) return threads.slice();
+  const result: T[] = [];
+  if (groupsFirst) {
+    groups.forEach((members: T[]) => {
+      for (let i = 0; i < members.length; i += 1) {
+        result.push(members[i]);
+      }
+    });
+    for (let i = 0; i < threads.length; i += 1) {
+      if (!threads[i].group) result.push(threads[i]);
+    }
+    return result;
+  }
+  for (let i = 0; i < threads.length; i += 1) {
+    const thread = threads[i];
+    if (!thread.group || !thread.group.id) {
+      result.push(thread);
+    } else {
+      const members = groups.get(thread.group.id);
+      if (members !== undefined) {
+        for (let j = 0; j < members.length; j += 1) {
+          result.push(members[j]);
+        }
+        groups.delete(thread.group.id);
+      }
+    }
+  }
+  return result;
+}
+
+/**
+ * Promotes active siblings of any pinned group member into `pinned` without mutating `pinnedAt`.
+ * Parked (snoozed/settled) and archived threads are not passed in.
+ */
+export function placePinnedGroups<T extends ThreadGroupableItem>(pinned: T[], active: T[]): void {
+  const pinnedGroups = new Set<string>();
+  for (let i = 0; i < pinned.length; i += 1) {
+    const g = pinned[i].group;
+    if (g && g.id) pinnedGroups.add(g.id);
+  }
+  if (pinnedGroups.size === 0) return;
+  const stay: T[] = [];
+  const moving = active.splice(0, active.length);
+  for (let i = 0; i < moving.length; i += 1) {
+    const thread = moving[i];
+    if (thread.group && pinnedGroups.has(thread.group.id)) {
+      pinned.push(thread);
+    } else {
+      stay.push(thread);
+    }
+  }
+  for (let i = 0; i < stay.length; i += 1) {
+    active.push(stay[i]);
+  }
+}
+
+export function threadGroupStartsCollapsed(section: ThreadListSectionKind): boolean {
+  return section === 'snoozed' || section === 'settled';
+}
+
+export function threadGroupCollapseKey(section: ThreadListSectionKind, groupId: string): string {
+  return threadGroupStartsCollapsed(section) ? (section + ':' + groupId) : groupId;
+}
+
+export function threadGroupCollapsed(
+  section: ThreadListSectionKind,
+  groupId: string,
+  toggled: string[] | Set<string> | undefined
+): boolean {
+  const key = threadGroupCollapseKey(section, groupId);
+  let hasKey = false;
+  if (toggled !== undefined) {
+    if (Array.isArray(toggled)) {
+      hasKey = toggled.includes(key);
+    } else {
+      hasKey = toggled.has(key);
+    }
+  }
+  return hasKey !== threadGroupStartsCollapsed(section);
+}
+
+export function toggleThreadGroupCollapse(
+  toggled: string[],
+  section: ThreadListSectionKind,
+  groupId: string
+): string[] {
+  const trimmed = groupId.trim();
+  if (!trimmed) return toggled.slice();
+  const key = threadGroupCollapseKey(section, trimmed);
+  if (toggled.includes(key)) {
+    return toggled.filter((id: string) => id !== key);
+  }
+  const next = toggled.concat([key]);
+  return next.length > MAX_TOGGLED_THREAD_GROUPS
+    ? next.slice(next.length - MAX_TOGGLED_THREAD_GROUPS)
+    : next;
+}
+
+export function threadGroupPinnable(section: ThreadListSectionKind): boolean {
+  return section !== 'snoozed' && section !== 'settled';
+}
+
+export function pinnedThreadsByGroup<T extends PinnableGroupItem>(
+  threads: T[]
+): Map<string, T[]> {
+  const unarchivedPinned: T[] = [];
+  for (let i = 0; i < threads.length; i += 1) {
+    const t = threads[i];
+    if (isUnarchived(t) && !!t.pinnedAt) {
+      unarchivedPinned.push(t);
+    }
+  }
+  return threadGroupsMap(unarchivedPinned);
+}
+
+export function threadGroupPinTargets<T extends PinnableGroupItem>(
+  section: ThreadListSectionKind,
+  groupId: string,
+  members: T[],
+  allThreads: T[]
+): T[] {
+  if (section === 'pinned') {
+    const byGroup = pinnedThreadsByGroup(allThreads);
+    const found = byGroup.get(groupId);
+    return found !== undefined ? found.slice() : [];
+  }
+  return members.slice();
+}
+
+export function listedThreadGroups<T extends ListableGroupItem>(
+  threads: T[]
+): ThreadGroup[] {
+  const unarchived: T[] = [];
+  for (let i = 0; i < threads.length; i += 1) {
+    if (isUnarchived(threads[i])) unarchived.push(threads[i]);
+  }
+  const byGroup = threadGroupsMap(unarchived);
+  const groups: ThreadGroup[] = [];
+  byGroup.forEach((members: T[]) => {
+    let hasActive = false;
+    let iconGroup: ThreadGroup | undefined = undefined;
+    for (let i = 0; i < members.length; i += 1) {
+      const m = members[i];
+      if (m.settledOverride !== 'settled') hasActive = true;
+      if (iconGroup === undefined && m.group && m.group.icon !== undefined) {
+        iconGroup = m.group;
+      }
+    }
+    if (!hasActive) return;
+    const picked = iconGroup !== undefined ? iconGroup : members[0].group;
+    if (picked !== undefined && picked !== null) {
+      groups.push(picked);
+    }
+  });
+  groups.sort((a: ThreadGroup, b: ThreadGroup) => a.name.localeCompare(b.name));
+  return groups;
+}
+
+export function threadGroupEditTargets<T extends EditableGroupItem>(
+  threads: T[],
+  groupId: string
+): T[] {
+  const out: T[] = [];
+  for (let i = 0; i < threads.length; i += 1) {
+    const t = threads[i];
+    if (isUnarchived(t) && t.group && t.group.id === groupId) {
+      out.push(t);
+    }
+  }
+  return out;
+}
+
+export function threadGroupName(raw: string): string | null {
+  if (typeof raw !== 'string') return null;
+  let name = raw.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trim();
+  if (name.length > THREAD_GROUP_NAME_MAX_LENGTH) {
+    name = name.slice(0, THREAD_GROUP_NAME_MAX_LENGTH);
+    const lastCode = name.charCodeAt(name.length - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      name = name.slice(0, name.length - 1);
+    }
+  }
+  name = name.trim();
+  return name.length > 0 ? name : null;
+}
+
+function defaultMonogramLetters(name: string): string {
+  const words = name.trim().split(/[\s\-_.\/\\:·]+/).filter((w: string) => w.length > 0);
+  if (words.length === 0) return '';
+  const firstChars = Array.from(words[0]);
+  if (words.length >= 2) {
+    const secondChars = Array.from(words[1]);
+    return (firstChars[0] + (secondChars[0] || '')).toUpperCase().slice(0, 2);
+  }
+  return firstChars.slice(0, 2).join('').toUpperCase();
+}
+
+export function createThreadGroupDraft(group: ThreadGroup, existingIcon?: ThreadGroupIcon): ThreadGroupDraft {
+  const icon = group.icon !== undefined ? group.icon : existingIcon;
+  const mode: ThreadGroupIconKind = icon !== undefined ? icon.kind : 'lucide';
+  const color = icon !== undefined && icon.kind !== 'emoji' && icon.color
+    ? normalizePaletteColor(icon.color) || 'blue'
+    : 'blue';
+  return {
+    id: group.id,
+    originalName: group.name,
+    originalIcon: icon,
+    name: group.name,
+    mode,
+    color,
+    iconName: icon !== undefined && icon.kind === 'lucide' ? (icon.name || '') : '',
+    emoji: icon !== undefined && icon.kind === 'emoji' ? (icon.emoji || '') : '',
+    letters: icon !== undefined && icon.kind === 'monogram' ? (icon.text || '') : defaultMonogramLetters(group.name)
+  };
+}
+
+export function isSingleEmoji(raw: string): boolean {
+  const emoji = raw.trim();
+  if (!emoji || emoji.length > 32 || CONTROL_CHAR_CC_PATTERN.test(emoji)) return false;
+  return SINGLE_EMOJI_PATTERN.test(emoji);
+}
+
+function countMonogramGraphemes(text: string): number {
+  const chars = Array.from(text);
+  let count = 0;
+  let prevWasZwj = false;
+  for (let i = 0; i < chars.length; i += 1) {
+    const ch = chars[i];
+    if (ch === '\u200d') {
+      prevWasZwj = true;
+      continue;
+    }
+    if (COMBINING_OR_JOINER_PATTERN.test(ch)) {
+      continue;
+    }
+    if (!prevWasZwj) {
+      count += 1;
+    }
+    prevWasZwj = false;
+  }
+  return count;
+}
+
+export function isValidMonogramText(raw: string): boolean {
+  const normalized = raw.normalize('NFKC').trim().toUpperCase();
+  if (!normalized || normalized.length > 32 || CONTROL_CHAR_CC_PATTERN.test(normalized)) return false;
+  if (!MONOGRAM_TEXT_PATTERN.test(normalized)) return false;
+  const graphemes = countMonogramGraphemes(normalized);
+  return graphemes >= 1 && graphemes <= 2;
+}
+
+export function buildEditedThreadGroup(draft: ThreadGroupDraft): ThreadGroup | null {
+  const name = threadGroupName(draft.name);
+  if (name === null) return null;
+  const color = normalizePaletteColor(draft.color) || 'blue';
+  if (draft.mode === 'lucide') {
+    const iconName = draft.iconName.trim().toLowerCase();
+    if (!iconName) return { id: draft.id, name };
+    if (iconName.length > 64 || !LUCIDE_NAME_PATTERN.test(iconName)) return null;
+    return { id: draft.id, name, icon: { kind: 'lucide', name: iconName, color } };
+  }
+  if (draft.mode === 'emoji') {
+    const emoji = draft.emoji.trim();
+    if (draft.originalIcon !== undefined && draft.originalIcon.kind === 'emoji' && draft.originalIcon.emoji === emoji) {
+      return { id: draft.id, name, icon: draft.originalIcon };
+    }
+    if (!isSingleEmoji(emoji)) return null;
+    return { id: draft.id, name, icon: { kind: 'emoji', emoji } };
+  }
+  if (draft.originalIcon !== undefined && draft.originalIcon.kind === 'monogram' && draft.originalIcon.text === draft.letters) {
+    return { id: draft.id, name, icon: { kind: 'monogram', text: draft.originalIcon.text, color } };
+  }
+  const normalized = draft.letters.normalize('NFKC').trim().toUpperCase();
+  if (!isValidMonogramText(normalized)) return null;
+  return { id: draft.id, name, icon: { kind: 'monogram', text: normalized, color } };
+}
+
+export function planThreadGroupEdits<T extends EditableGroupItem>(
+  draft: ThreadGroupDraft,
+  threads: T[]
+): ThreadGroupEditChange<T>[] {
+  const next = buildEditedThreadGroup(draft);
+  if (next === null) return [];
+  const originalSameIcon = threadGroupIconKey(next.icon) === threadGroupIconKey(draft.originalIcon);
+  const targets = threadGroupEditTargets(threads, draft.id);
+  const changes: ThreadGroupEditChange<T>[] = [];
+  for (let i = 0; i < targets.length; i += 1) {
+    const thread = targets[i];
+    const live = thread.group;
+    if (!live) continue;
+    const resolvedName = next.name === draft.originalName ? live.name : next.name;
+    const updated: ThreadGroup = { id: live.id, name: resolvedName };
+    if (originalSameIcon) {
+      if (live.icon !== undefined) updated.icon = live.icon;
+    } else if (next.icon !== undefined) {
+      updated.icon = next.icon;
+    }
+    if (!sameThreadGroup(live, updated)) {
+      changes.push({ thread, group: updated });
+    }
+  }
+  return changes;
+}
+
+export function searchThreadGroupLucideIcons(query: string): string[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return THREAD_GROUP_LUCIDE_ICONS.slice();
+  return THREAD_GROUP_LUCIDE_ICONS.filter((name: string) => name.includes(needle));
+}
+
+function normalizedPrIdentity(keys: string[] | undefined): string {
+  if (!keys || keys.length === 0) return '';
+  const unique: string[] = [];
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i].trim();
+    if (k && !unique.includes(k)) unique.push(k);
+  }
+  if (unique.length === 0) return '';
+  unique.sort();
+  return unique.join('\n');
+}
+
+export function computeGroupDifferences<T extends ThreadGroupDiffMember>(members: T[]): GroupDifferences {
+  if (members.length <= 1) {
+    return { environment: false, model: false, pullRequest: false, project: false, multiline: false };
+  }
+  const first = members[0];
+  const firstEnv = itemEnvId(first);
+  const firstProj = itemProjectKey(first);
+  const firstModel = (first.providerInstanceId || '') + '\u0000' + (first.model || '');
+  const firstPr = normalizedPrIdentity(first.pullRequestKeys);
+  let envDiff = false;
+  let projDiff = false;
+  let modelDiff = false;
+  let prDiff = false;
+  for (let i = 1; i < members.length; i += 1) {
+    const m = members[i];
+    if (!envDiff && itemEnvId(m) !== firstEnv) envDiff = true;
+    if (!projDiff && itemProjectKey(m) !== firstProj) projDiff = true;
+    if (!modelDiff && ((m.providerInstanceId || '') + '\u0000' + (m.model || '')) !== firstModel) modelDiff = true;
+    if (!prDiff && normalizedPrIdentity(m.pullRequestKeys) !== firstPr) prDiff = true;
+  }
+  const detailDiffCount = (envDiff ? 1 : 0) + (modelDiff ? 1 : 0) + (prDiff ? 1 : 0);
+  return {
+    environment: envDiff,
+    model: modelDiff,
+    pullRequest: prDiff,
+    project: projDiff,
+    multiline: detailDiffCount > 1
+  };
+}
+
+export function threadGroupPullRequestCount<T extends ThreadGroupDiffMember>(members: T[]): number {
+  const seen = new Set<string>();
+  for (let i = 0; i < members.length; i += 1) {
+    const keys = members[i].pullRequestKeys;
+    if (!keys) continue;
+    for (let j = 0; j < keys.length; j += 1) {
+      const k = keys[j].trim();
+      if (k) seen.add(k);
+    }
+  }
+  return seen.size;
+}
+
+export function deriveSettledPageWithGroups<T extends ThreadGroupDiffMember>(
+  settledThreads: T[],
+  settledLimit: number,
+  selectedKey: string,
+  expanded: boolean
+): SettledGroupPageResult<T> {
+  const limit = Math.max(0, settledLimit);
+  const limited = settledThreads.length > limit ? settledThreads.slice(0, limit) : settledThreads.slice();
+  if (selectedKey) {
+    let found = false;
+    for (let i = 0; i < limited.length; i += 1) {
+      if (itemThreadKey(limited[i]) === selectedKey) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      for (let i = 0; i < settledThreads.length; i += 1) {
+        if (itemThreadKey(settledThreads[i]) === selectedKey) {
+          limited.push(settledThreads[i]);
+          break;
+        }
+      }
+    }
+  }
+  const visible = adjacentGroupMembers(
+    limited.length === settledThreads.length ? settledThreads : limited,
+    false
+  );
+  if (expanded) {
+    return { visible, rendered: visible };
+  }
+  const selectedRows: T[] = [];
+  if (selectedKey) {
+    for (let i = 0; i < visible.length; i += 1) {
+      if (itemThreadKey(visible[i]) === selectedKey) {
+        selectedRows.push(visible[i]);
+        break;
+      }
+    }
+  }
+  return { visible, rendered: selectedRows };
+}
+
+export function layoutThreadGroupSection<T extends ThreadGroupDiffMember>(
+  input: LayoutThreadGroupSectionInput<T>
+): ThreadGroupSectionEntry<T>[] {
+  const threads = input.threads;
+  const section = input.section;
+  const groups = threadGroupsMap(threads);
+  const out: ThreadGroupSectionEntry<T>[] = [];
+  if (groups.size === 0) {
+    for (let i = 0; i < threads.length; i += 1) {
+      const t = threads[i];
+      out.push({ kind: 'thread', key: 'thr:' + itemThreadKey(t), thread: t });
+    }
+    return out;
+  }
+  const loadedGroups = input.loaded !== undefined && input.loaded !== threads
+    ? threadGroupsMap(input.loaded)
+    : null;
+  const collapsedIds = new Set<string>();
+  const metaByGroupId = new Map<string, InternalGroupLayoutMeta<T>>();
+
+  for (let i = 0; i < threads.length; i += 1) {
+    const thread = threads[i];
+    const key = itemThreadKey(thread);
+    const group = thread.group;
+    if (!group || !group.id) {
+      out.push({ kind: 'thread', key: 'thr:' + key, thread });
+      continue;
+    }
+    const members = groups.get(group.id);
+    if (members !== undefined) {
+      groups.delete(group.id);
+      const collapsed = threadGroupCollapsed(section, group.id, input.toggledGroupKeys);
+      if (collapsed) collapsedIds.add(group.id);
+
+      let selectedMember: T | undefined = undefined;
+      for (let m = 0; m < members.length; m += 1) {
+        if (itemThreadKey(members[m]) === input.selectedKey) {
+          selectedMember = members[m];
+          break;
+        }
+      }
+      const active = selectedMember !== undefined;
+      const lastVisible = collapsed ? selectedMember : members[members.length - 1];
+
+      let resolvedIcon: ThreadGroupIcon | undefined = input.groupIcons !== undefined
+        ? input.groupIcons.get(group.id)
+        : undefined;
+      if (resolvedIcon === undefined) {
+        for (let m = 0; m < members.length; m += 1) {
+          const mg = members[m].group;
+          if (mg && mg.icon !== undefined) {
+            resolvedIcon = mg.icon;
+            break;
+          }
+        }
+      }
+      const resolvedGroup: ThreadGroup = resolvedIcon !== undefined
+        ? { id: group.id, name: group.name, icon: resolvedIcon }
+        : { id: group.id, name: group.name };
+      const tintColor = resolvedIcon !== undefined && resolvedIcon.kind !== 'emoji' && resolvedIcon.color
+        ? normalizePaletteColor(resolvedIcon.color)
+        : '';
+
+      const firstWake = (members[0].snoozedUntil || '').trim();
+      let sharedWakeAt: string | null = null;
+      if (section === 'snoozed' && firstWake.length > 0) {
+        let allSameWake = true;
+        for (let m = 1; m < members.length; m += 1) {
+          if ((members[m].snoozedUntil || '').trim() !== firstWake) {
+            allSameWake = false;
+            break;
+          }
+        }
+        if (allSameWake) sharedWakeAt = firstWake;
+      }
+
+      const loadedMembers = loadedGroups !== null ? loadedGroups.get(group.id) : undefined;
+      const partial = loadedMembers !== undefined && loadedMembers.length > members.length;
+      const dot = collapsed && input.resolveDot !== undefined ? input.resolveDot(members) : null;
+      const pullRequestCount = threadGroupPullRequestCount(members);
+
+      const envIds: string[] = [];
+      const localIds: string[] = [];
+      const threadKeys: string[] = [];
+      for (let m = 0; m < members.length; m += 1) {
+        const mem = members[m];
+        threadKeys.push(itemThreadKey(mem));
+        const eid = itemEnvId(mem);
+        if (eid && !envIds.includes(eid)) envIds.push(eid);
+        const lid = mem.localId || mem.environmentId || '';
+        if (lid && !localIds.includes(lid)) localIds.push(lid);
+      }
+      envIds.sort();
+      localIds.sort();
+
+      const headingKey = 'group:' + section + ':' + group.id;
+      const heading: ThreadGroupHeading = {
+        key: headingKey,
+        group: resolvedGroup,
+        section,
+        count: members.length,
+        partial,
+        collapsed,
+        active,
+        dot,
+        pullRequestCount,
+        sharedWakeAt,
+        environmentIds: envIds,
+        localIds,
+        threadKeys,
+        tintColor
+      };
+      const entryKey = headingKey + '\u001f' + resolvedGroup.name + '\u001f' +
+        String(members.length) + (partial ? '+' : '') + '\u001f' +
+        (collapsed ? '1' : '0') + (active ? '1' : '0') + '\u001f' +
+        (dot || '') + '\u001f' + (sharedWakeAt || '') + '\u001f' +
+        String(pullRequestCount) + '\u001f' + tintColor + '\u001f' +
+        threadGroupIconKey(resolvedGroup.icon);
+      out.push({ kind: 'group-header', key: entryKey, heading });
+
+      metaByGroupId.set(group.id, {
+        differences: computeGroupDifferences(members),
+        last: lastVisible,
+        active,
+        tintColor,
+        suppressWakeLabel: sharedWakeAt !== null
+      });
+    }
+    if (!collapsedIds.has(group.id) || key === input.selectedKey) {
+      const gm = metaByGroupId.get(group.id);
+      if (gm !== undefined) {
+        const memberMeta: ThreadGroupMemberMeta = {
+          groupId: group.id,
+          differences: gm.differences,
+          groupEnd: thread === gm.last,
+          groupActive: gm.active,
+          tintColor: gm.tintColor,
+          suppressWakeLabel: gm.suppressWakeLabel
+        };
+        out.push({ kind: 'thread', key: 'thr:' + key, thread, memberMeta });
+      } else {
+        out.push({ kind: 'thread', key: 'thr:' + key, thread });
+      }
+    }
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------

@@ -26,6 +26,8 @@ test('R3 preferences validate grouping, sort, filter bounds and default omitted 
     schemaVersion: 1, projectGroupingMode: 'repository_path', environmentFilter: 'a', projectFilterKey: 'repo',
     projectFilterGroupingMode: 'repository_path',
     threadSortOrder: 'created_at', archivedSortOrder: 'oldest', workingShelfEnabled: true,
+    boringSidebarEnabled: false, sidebarThreadGroupTint: false,
+    toggledThreadGroups: [], collapsedProjectFolders: [],
     useLastProjectForNewThreads: true, lastThreadProject: undefined,
     workingShelfExpanded: false, snoozedShelfExpanded: false, settledShelfExpanded: false, followUpBehavior: 'steer', terminalFontSize: DEFAULT_TERMINAL_FONT_SIZE, codeFontSize: null, codeWordBreak: false, pullRequestHideTestFiles: false, sideThreadOpenTarget: 'panel', modelFavorites: [], pullRequestSavedViews: [], issueSavedViews: [], homeReviewSubTab: 'pulls', displayOrientation: 'auto', splitSidebarCollapsed: false, hostPressureDismissals: []
   });
@@ -284,4 +286,90 @@ test('displayOrientation and splitSidebarCollapsed default cleanly, migrate lega
   assert.equal(published.get('t3SplitSidebarCollapsed'), true);
   assert.deepEqual(saved, [['landscape', false], ['landscape', true]]);
   await assert.rejects(P.setDisplayOrientation('bogus'), /方向/);
+});
+
+test('sidebar preferences migrate older records, dedupe stored keys and keep the newest 200 group toggles', () => {
+  const initial = P.defaultWorkspacePreferences();
+  assert.equal(initial.boringSidebarEnabled, false);
+  assert.equal(initial.sidebarThreadGroupTint, false);
+  const toggles = Array.from({ length: 203 }, (_, index) => 'group-' + index);
+  const saved = P.workspacePreferences({
+    ...initial, boringSidebarEnabled: true, sidebarThreadGroupTint: true, threadGroupsEnabled: true,
+    toggledThreadGroups: [...toggles, null, '', 1, 'release', 'release', 'settled:release'],
+    collapsedProjectFolders: [null, false, 'env:/work', '', 'env:/work', 'repo']
+  });
+  assert.deepEqual(saved.toggledThreadGroups, [...toggles.slice(5), 'release', 'settled:release']);
+  assert.deepEqual(saved.collapsedProjectFolders, ['env:/work', 'repo']);
+  assert.equal(saved.boringSidebarEnabled, true);
+  assert.equal(saved.sidebarThreadGroupTint, true);
+  assert.equal(saved.workingShelfEnabled, true, 'boring mode must not erase Working preference');
+  assert.equal('threadGroupsEnabled' in saved, false, 'machine-specific flag must stay out of local preferences');
+  assert.deepEqual(P.workspacePreferences(JSON.parse(JSON.stringify(saved))), saved);
+  const damaged = P.workspacePreferences({
+    ...initial, boringSidebarEnabled: 'false', sidebarThreadGroupTint: 1,
+    toggledThreadGroups: {}, collapsedProjectFolders: 'repo', followUpBehavior: 'queue'
+  });
+  assert.equal(damaged.boringSidebarEnabled, false);
+  assert.equal(damaged.sidebarThreadGroupTint, false);
+  assert.deepEqual(damaged.toggledThreadGroups, []);
+  assert.deepEqual(damaged.collapsedProjectFolders, []);
+  assert.equal(damaged.followUpBehavior, 'queue');
+});
+
+test('sidebar changes survive restart, notify observers and preserve committed settings on failed writes', async () => {
+  await P.prepareWorkspacePreferences('/synthetic');
+  const previousSave = P.workspacePrefsStore.save;
+  const writes = [];
+  const changes = [];
+  const unsubscribe = P.subscribeWorkspacePrefs(() => changes.push(P.workspacePrefs.boringSidebarEnabled));
+  try {
+    P.workspacePrefsStore.save = async next => { writes.push(JSON.parse(JSON.stringify(next))); };
+    await P.setBoringSidebarEnabled(true);
+    assert.equal(changes.at(-1), true);
+    assert.equal(published.get('t3BoringSidebarEnabled'), true);
+    await P.setSidebarThreadGroupTint(true);
+    assert.equal(published.get('t3SidebarThreadGroupTint'), true);
+    await P.setToggledThreadGroups(['g', 'snoozed:g', 'settled:g']);
+    const folders = Array.from({ length: 204 }, (_, i) => 'repo-' + i);
+    await P.setCollapsedProjectFolders(folders);
+    const restarted = P.workspacePreferences(writes.at(-1));
+    assert.deepEqual(restarted.collapsedProjectFolders, folders.slice(-200));
+    assert.deepEqual(restarted.toggledThreadGroups, ['g', 'snoozed:g', 'settled:g']);
+    assert.equal(restarted.boringSidebarEnabled, true);
+    assert.equal(restarted.sidebarThreadGroupTint, true);
+    P.workspacePrefsStore.save = async () => { throw Error('disk full'); };
+    await assert.rejects(P.setBoringSidebarEnabled(false), /disk full/);
+    await assert.rejects(P.setSidebarThreadGroupTint(false), /disk full/);
+    await assert.rejects(P.setToggledThreadGroups([]), /disk full/);
+    await assert.rejects(P.setCollapsedProjectFolders([]), /disk full/);
+    assert.equal(P.workspacePrefs.boringSidebarEnabled, true);
+    assert.equal(published.get('t3SidebarThreadGroupTint'), true);
+    assert.deepEqual(P.workspacePrefs.toggledThreadGroups, restarted.toggledThreadGroups);
+    assert.deepEqual(P.workspacePrefs.collapsedProjectFolders, restarted.collapsedProjectFolders);
+  } finally {
+    unsubscribe();
+    P.workspacePrefsStore.save = previousSave;
+  }
+});
+
+test('Back-to-back Index toggles compose while a sidebar preference write is pending', async () => {
+  await P.prepareWorkspacePreferences('/synthetic');
+  const index = await readFile(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
+  const methods = index.slice(index.indexOf('  private toggleThreadGroup('), index.indexOf('  private toggleProjectFolderShowAll('));
+  const { toggleThreadGroupCollapse } = await import('../entry/src/main/ets/protocol/ThreadGroups.ts');
+  const deps = { ...P, toggleThreadGroupCollapse };
+  const Page = new Function(...Object.keys(deps),
+    ts.transpileModule('return class { ' + methods + ' }', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+  )(...Object.values(deps));
+  const page = new Page();
+  const writes = [];
+  P.workspacePrefsStore.save = async value => { writes.push(JSON.parse(JSON.stringify(value))); };
+  page.toggleThreadGroup('active', 'g');
+  page.toggleThreadGroup('pinned', 'g');
+  page.toggleProjectFolder('first');
+  page.toggleProjectFolder('second');
+  // The setters serialize through the same queue. This final write drains all prior transforms.
+  await P.setSidebarThreadGroupTint(true);
+  assert.deepEqual(writes.at(-1).toggledThreadGroups, []);
+  assert.deepEqual(writes.at(-1).collapsedProjectFolders, ['first', 'second']);
 });

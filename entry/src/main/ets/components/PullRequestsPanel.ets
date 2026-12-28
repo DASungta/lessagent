@@ -3154,9 +3154,12 @@ export struct PullRequestsPanel {
             }
           }
         }.width('100%').layoutWeight(1)
-          .backgroundColor($r('app.color.card')).borderRadius(Radius.card).clip(true)
+          .backgroundColor($r('app.color.card')).borderRadius({ topLeft: Radius.card, topRight: Radius.card })
+          .cachedCount(4, true)
+          .clipContent(ContentClipMode.SAFE_AREA)
+          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
           .divider({ strokeWidth: Sizes.hairline, color: $r('app.color.separator') })
-          .contentEndOffset(this.embedded && !this.selected ? this.bottomInset : 0)
+          .contentEndOffset(this.embedded && !this.selected ? this.bottomInset : Space.md)
       } else if (this.loading) {
         GroupCard() {
           Row({ space: Space.xs }) {
@@ -3176,7 +3179,8 @@ export struct PullRequestsPanel {
           }.width('100%').padding(Space.lg)
         }
       }
-    }.width('100%').layoutWeight(1).padding({ left: Space.sm, right: Space.sm, top: Space.xxs, bottom: Space.sm })
+    }.width('100%').layoutWeight(1).padding({ left: Space.sm, right: Space.sm, top: Space.xxs, bottom: 0 })
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
   }
 
   private checkList(): PullRequestCheckView[] {
@@ -4074,6 +4078,7 @@ export struct PullRequestsPanel {
       this.header()
       if (this.selected) { this.detailView() } else { this.listView() }
     }.width('100%').height('100%').backgroundColor($r('app.color.group')).foregroundColor($r('app.color.ink'))
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
       .bindSheet($$this.filterSheetOpen, this.scopeFilterSheet(), {
         height: '66%',
         showClose: false,

@@ -1,3 +1,4 @@
+import { loadThreadListClass } from './load-thread-list.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
@@ -583,39 +584,6 @@ async function loadThreadBatchBarClass() {
   return (await import(data(compile(js)))).ThreadBatchBar;
 }
 
-async function loadThreadListClass() {
-  const threadGroupsUrl = data(compile(
-    await readFile(new URL('../entry/src/main/ets/protocol/ThreadGroups.ts', import.meta.url), 'utf8')
-  ));
-  const threadRowUrl = data(compile(
-    (await readFile(new URL('../entry/src/main/ets/protocol/ThreadRow.ts', import.meta.url), 'utf8'))
-      .replace("'./ThreadGroups'", JSON.stringify(threadGroupsUrl))
-  ));
-  const raw = await readFile(new URL('../entry/src/main/ets/components/ThreadList.ets', import.meta.url), 'utf8');
-  // Extract class fields & pure methods before the first @Builder
-  const body = raw.split('  @Builder')[0] + '}';
-  const js = body
-    .replace("import { LengthMetrics } from '@kit.ArkUI';", '')
-    .replace("import { EnvironmentEntry } from '../protocol/Environment';", '')
-    .replace(/^import\s+[^\n]*?from\s+['"](?:\.\/|\.\.\/common\/Theme)[^'"]*['"];\n/gm, '')
-    .replace("'../protocol/Projects'", JSON.stringify(projectsUrl))
-    .replace("'../protocol/ThreadRow'", JSON.stringify(threadRowUrl))
-    .replace("'../protocol/ThreadGroups'", JSON.stringify(threadGroupsUrl))
-    .replace("'../protocol/ThreadListPerf'", JSON.stringify(threadListPerfUrl))
-    .replace(/@Prop\s+@Watch\([^)]*\)\s+/g, '')
-    .replace(/@(?:Prop|State)\s+/g, '')
-    .replace(/new Scroller\(\)/g, '{}')
-    .replace(/new TextInputController\(\)/g, '{}')
-    .replace(/:\s*Scroller\b/g, ': any')
-    .replace(/:\s*TextInputController\b/g, ': any')
-    .replace(/:\s*KeyEvent\b/g, ': any')
-    .replace(/:\s*Resource\b/g, ': any')
-    .replace(/:\s*ResourceColor\b/g, ': any')
-    .replace(/\$r\(([^)]+)\)/g, '$1')
-    .replace('@Component\nexport struct ThreadList', 'export class ThreadList');
-  return (await import(data(compile(js)))).ThreadList;
-}
-
 test('ThreadBatchBar enforces in-flight busy guard against rapid double-taps and recovers on failure', async () => {
   const ThreadBatchBar = await loadThreadBatchBarClass();
   const bar = new ThreadBatchBar();
@@ -765,14 +733,17 @@ test('ThreadList self-contained multi-select toggles, selects all, prunes disapp
   assert.notEqual(list.rowKey(t1), keyBeforeLayout);
 });
 
-test('ThreadBatchBar.ets and ThreadList.ets obey HarmonyOS API 20 / resource hygiene and Index.ets needs zero root @State', async () => {
+test('Thread list and grouping panels obey HarmonyOS API 20 and resource hygiene', async () => {
   const batchBarSrc = await readFile(new URL('../entry/src/main/ets/components/ThreadBatchBar.ets', import.meta.url), 'utf8');
   const threadListSrc = await readFile(new URL('../entry/src/main/ets/components/ThreadList.ets', import.meta.url), 'utf8');
   const colorJson = JSON.parse(await readFile(path.join(REPO_ROOT, 'entry/src/main/resources/base/element/color.json'), 'utf8'));
   const validColors = new Set(colorJson.color.map((c) => c.name));
   const mediaDir = path.join(REPO_ROOT, 'entry/src/main/resources/base/media');
 
-  for (const [name, src] of [['ThreadBatchBar.ets', batchBarSrc], ['ThreadList.ets', threadListSrc]]) {
+  const panels = ['ThreadGroupAssignPanel.ets', 'ThreadGroupEditPanel.ets', 'LabsSettingsPanel.ets'];
+  const panelSources = await Promise.all(panels.map(async name =>
+    [name, await readFile(path.join(REPO_ROOT, 'entry/src/main/ets/components', name), 'utf8')]));
+  for (const [name, src] of [['ThreadBatchBar.ets', batchBarSrc], ['ThreadList.ets', threadListSrc], ...panelSources]) {
     assert.equal(/Circle\s*\(\s*\)\s*\.fill\s*\(/.test(src), false, name + ' must never use Circle().fill(...)');
     assert.equal(/\bany\b/.test(src), false, name + ' must avoid ArkTS-forbidden any type');
 
@@ -1136,4 +1107,48 @@ test('Mobile UX Regression [Bottom Reading Anchor & Prepend Scroll Restoration]:
     ThreadListPerf.computeWorkspaceRebuildSignature(sigInput(t0)),
     ThreadListPerf.computeWorkspaceRebuildSignature(sigInput(t0 + 60_000))
   );
+});
+
+test('Batch select all and keyboard navigation agree on collapsed groups, selected tail rows and folder previews', async () => {
+  const ThreadList = await loadThreadListClass();
+  const list = new ThreadList();
+  const group = { id: 'g', name: 'Release' };
+  const grouped = (id, local = 'mac') => ({ ...makeScopedThread(local, id), group });
+  const pinned = [grouped('same'), grouped('same', 'linux')];
+  const active = Array.from({ length: 8 }, (_, i) => makeScopedThread('mac', 'a' + i));
+  const settled = [grouped('s1'), makeScopedThread('mac', 'plain'), grouped('tail')];
+  const shelves = makeShelves({ pinned, active, settled, settledCount: 3 });
+  const scope = Projects.buildProjectGroups([{
+    localId: 'mac', environmentId: 'env-mac', id: 'proj-1', label: 'Project', workspaceRoot: '/work',
+    isScratch: false, archivedAt: '', pinnedAt: ''
+  }], 'separate')[0];
+  Object.assign(list, {
+    shelves, threadGroupsEnabled: true, threadGroupEnabledByLocalId: { mac: true, linux: true },
+    threadGroups: { 'mac:same': group, 'linux:same': group, 'mac:s1': group, 'mac:tail': group },
+    toggledThreadGroups: ['g'], selectedKey: 'linux:same', settledLimit: 2,
+    settledShelfExpanded: true, projectFolderScopes: [scope], boringSidebarEnabled: true
+  });
+  const check = expected => {
+    const projectFolders = Projects.buildProjectFolderSections({
+      scopes: [scope], activeThreads: active, selectedKey: list.selectedKey, filterActive: false,
+      collapsedKeys: list.collapsedProjectFolders, showAllKeys: list.showAllProjectFolders
+    });
+    const keys = Keyboard.visibleThreadListEntries(shelves, {
+      query: '', selectedKey: list.selectedKey, toggledThreadGroups: list.toggledThreadGroups,
+      settledLimit: 2, settledShelfExpanded: list.settledShelfExpanded, projectFolders
+    }).map(entry => entry.key);
+    assert.deepEqual(keys, expected);
+    list.selectedKeys = [];
+    list.selectAllVisibleThreads();
+    assert.deepEqual(list.selectedKeys, expected);
+  };
+  list.selectionMode = true;
+  check(['linux:same', 'mac:a0', 'mac:a1', 'mac:a2', 'mac:a3', 'mac:a4', 'mac:a5', 'mac:plain']);
+  list.collapsedProjectFolders = [scope.key];
+  list.selectedKey = 'mac:a7';
+  check(['mac:a7', 'mac:plain']);
+  list.selectedKey = 'mac:tail';
+  check(['mac:tail', 'mac:plain']);
+  list.settledShelfExpanded = false;
+  check(['mac:tail']);
 });

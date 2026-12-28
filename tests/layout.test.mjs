@@ -191,6 +191,36 @@ test('resolveSheetKind, resolveSheetHeight, and resolveSplitSidebarMode handle l
   assert.equal(layout.resolveRailActiveTab('linked-thread', 'workflows', 'workflows'), 'workflows');
 });
 
+test('bottom navigation indicator immersion helpers adapt HomeBottomBar and composer spacing cleanly', () => {
+  const portraitWithNav = layout.deriveAdaptiveLayout({
+    widthVp: 388,
+    heightVp: 837,
+    navigationIndicatorBottomVp: 28
+  });
+  assert.equal(portraitWithNav.navigationIndicatorBottomVp, 28);
+  assert.equal(layout.resolveHomeBottomBarPaddingBottom(28), 0);
+  assert.equal(layout.resolveHomeBottomBarPaddingBottom(16), 0);
+  assert.equal(layout.resolveHomeBottomBarPaddingBottom(10), 6);
+  assert.equal(layout.resolveHomeBottomBarPaddingBottom(0), 16);
+
+  assert.equal(layout.resolveHomeBottomBarContentInset(false, 28), 72);
+  assert.equal(layout.resolveHomeBottomBarContentInset(false, 0), 88);
+  assert.equal(layout.resolveHomeBottomBarContentInset(true, 28), 16);
+
+  assert.equal(layout.resolveChatComposerPaddingBottom(false, false, 28), 4);
+  assert.equal(layout.resolveChatComposerPaddingBottom(false, false, 0), 12);
+  assert.equal(layout.resolveChatComposerPaddingBottom(true, false, 28), 8);
+  assert.equal(layout.resolveChatComposerPaddingBottom(false, true, 28), 8);
+
+  // Oversized bogus nav indicator height is clamped to 15% of window height
+  const clamped = layout.deriveAdaptiveLayout({
+    widthVp: 388,
+    heightVp: 800,
+    navigationIndicatorBottomVp: 400
+  });
+  assert.equal(clamped.navigationIndicatorBottomVp, 120);
+});
+
 test('HarmonyOS manifest, EntryAbility, Index, and Settings wire landscape orientation and dual-pane layout', async () => {
   const manifest = await readFile(new URL('../entry/src/main/module.json5', import.meta.url), 'utf8');
   assert.match(manifest, /"tablet"/);
@@ -223,4 +253,22 @@ test('HarmonyOS manifest, EntryAbility, Index, and Settings wire landscape orien
   assert.ok(settingsPanel.includes("this.orientationChoice('跟随系统旋转'"));
   assert.ok(settingsPanel.includes("this.orientationChoice('锁定横屏'"));
   assert.ok(settingsPanel.includes("this.orientationChoice('锁定竖屏'"));
+  assert.ok(settingsPanel.includes('clipContent(ContentClipMode.SAFE_AREA)'));
+
+  assert.ok(windowLayout.includes("AppStorage.setOrCreate('t3NavIndicatorBottomVp'"));
+  assert.ok(index.includes("@StorageProp('t3NavIndicatorBottomVp')"));
+  assert.ok(index.includes('resolveHomeBottomBarPaddingBottom('));
+  assert.ok(index.includes('resolveHomeBottomBarContentInset('));
+
+  for (const rel of [
+    '../entry/src/main/ets/components/ThreadList.ets',
+    '../entry/src/main/ets/components/PullRequestsPanel.ets',
+    '../entry/src/main/ets/components/IssuesPanel.ets',
+    '../entry/src/main/ets/components/WorkflowsPanel.ets',
+    '../entry/src/main/ets/components/UsagePanel.ets'
+  ]) {
+    const src = await readFile(new URL(rel, import.meta.url), 'utf8');
+    assert.ok(src.includes('clipContent(ContentClipMode.SAFE_AREA)'), `${rel} must clip scrollable content to SAFE_AREA`);
+    assert.ok(src.includes('expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])'), `${rel} must expand bottom safe area`);
+  }
 });

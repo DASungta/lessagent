@@ -22,6 +22,7 @@ export interface WorkspaceSignatureInput {
   selectedKey: string;
   sortOrder: string;
   workingShelfEnabled: boolean;
+  boringSidebarEnabled?: boolean;
   nowMs: number;
   nextSnoozeExpiryMs?: number;
 }
@@ -105,6 +106,7 @@ function encodeCapabilities(caps: ThreadCapabilities | undefined): number {
   if (caps.activeReorder) mask |= 16;
   if (caps.autoSettleOptOut) mask |= 32;
   if (caps.titleRegeneration) mask |= 64;
+  if (caps.threadGroups) mask |= 128;
   return mask;
 }
 
@@ -189,6 +191,7 @@ export function computeWorkspaceRebuildSignature(input: WorkspaceSignatureInput)
     framedSegment(input.selectedKey) + '\u001f' +
     framedSegment(input.sortOrder) + '\u001f' +
     (input.workingShelfEnabled ? '1' : '0') + '\u001f' +
+    (input.boringSidebarEnabled === true ? '1' : '0') + '\u001f' +
     minuteBucket + '\u001f' +
     snoozeBoundary;
 }

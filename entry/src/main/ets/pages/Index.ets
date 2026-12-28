@@ -39,11 +39,21 @@ import {
 import {
   BatchTriageOutcome,
   buildThreadGroupSetCommand,
+  listedThreadGroups,
   newestAgentSidebarRowLayout,
   parseThreadGroup,
+  planThreadGroupEdits,
   sameThreadGroup,
   SidebarRowLayout,
-  ThreadGroup
+  ThreadGroup,
+  ThreadGroupDraft,
+  ThreadGroupHeading,
+  ThreadGroupIcon,
+  threadGroupEditTargets,
+  threadGroupIcons,
+  threadGroupPinTargets,
+  ThreadListSectionKind,
+  toggleThreadGroupCollapse
 } from '../protocol/ThreadGroups';
 import { ReadAloudSettings } from '../protocol/ReadAloud';
 import { readAloudController, ReadAloudSpeakOptions } from '../services/ReadAloudController';
@@ -237,8 +247,8 @@ import { advanceConnectDeviceWatermark, ClerkSsoProvider, CloudDevice, CloudPair
   PendingNewDeviceAlert, takePendingNewDeviceAlert, unseenConnectDevices } from '../protocol/Cloud';
 import { ConnectDevicesSeenStore } from '../storage/CloudPrefsStore';
 import {
-  ArchiveEnvironmentEntry, ArchiveProjectGroup, HistoricalMessageJumpTarget, isProviderNativeReadOnlySubagent, ProjectGroup, ProjectIconView, ProjectView, ScopedProject, ScopedThread, ThreadCapabilities,
-  ThreadHandoffView, ThreadProjectRef, ThreadShelfState, ThreadView, attachPendingSubagentRequests, buildArchiveGroups, buildProjectGroups, buildThreadShelves,
+  ArchiveEnvironmentEntry, ArchiveProjectGroup, HistoricalMessageJumpTarget, isProviderNativeReadOnlySubagent, PreferredProjectRefInput, ProjectFolderGroup, ProjectGroup, ProjectIconView, ProjectView, ScopedProject, ScopedThread, ThreadCapabilities,
+  ThreadHandoffView, ThreadProjectRef, ThreadShelfState, ThreadView, attachPendingSubagentRequests, buildArchiveGroups, buildBoringProjectFolderScopes, buildProjectFolderSections, buildProjectGroups, buildThreadShelves,
   isListedThread, newTaskDestination, pickableProjectGroups, projectGroupRefs, projectView, resolveDraftEnvironmentSwitchTarget, samePath, scopedProjectView, scopedThreadView,
   sortProjectGroups, threadCanArchive, threadCanSnooze, threadComposerReadOnlyReason, threadHandoffClosesComposer, threadIsSettled, threadView, topOfPinnedRun
 } from '../protocol/Projects';
@@ -311,10 +321,12 @@ import {
   localModelFavorites,
   rememberThreadProject,
   saveWorkspacePreferences,
+  setCollapsedProjectFolders,
   setDisplayOrientation,
   setHomeReviewSubTab,
   setLocalModelFavorite,
   setSplitSidebarCollapsed,
+  setToggledThreadGroups,
   setWorkingShelfEnabled,
   localHostPressureDismissals,
   saveHostPressureDismissals,
@@ -328,6 +340,9 @@ import {
 } from '../services/WindowLayout';
 import {
   CHAT_READING_MAX_WIDTH_VP,
+  resolveChatComposerPaddingBottom,
+  resolveHomeBottomBarContentInset,
+  resolveHomeBottomBarPaddingBottom,
   resolveRailActiveTab,
   resolveSheetHeight,
   resolveSheetKind,
@@ -342,6 +357,8 @@ import { SettingsPanel } from '../components/SettingsPanel';
 import { UsagePanel } from '../components/UsagePanel';
 import { SnoozePanel } from '../components/SnoozePanel';
 import { ThreadRenamePanel } from '../components/ThreadRenamePanel';
+import { ThreadGroupEditPanel } from '../components/ThreadGroupEditPanel';
+import { ThreadGroupAssignPanel } from '../components/ThreadGroupAssignPanel';
 import { FontSize, LineHeight, Opacity, Radius, Sizes, Space, Weight } from '../common/Theme';
 import { TopBar } from '../components/ui/TopBar';
 import { GroupCard } from '../components/ui/GroupCard';
@@ -617,6 +634,7 @@ struct Index {
   @StorageProp('t3WindowHeightVp') windowHeightVp: number = 0;
   @StorageProp('t3SafeLeftVp') safeLeftVp: number = 0;
   @StorageProp('t3SafeRightVp') safeRightVp: number = 0;
+  @StorageProp('t3NavIndicatorBottomVp') navIndicatorBottomVp: number = 0;
   @StorageProp('t3IsLandscape') @Watch('onLandscapeWindowChanged') isLandscapeWindow: boolean = false;
   @StorageProp('t3CompactHeight') compactHeightWindow: boolean = false;
   @StorageProp('t3UsesSplitView') splitViewWindow: boolean = false;
@@ -901,6 +919,11 @@ struct Index {
   private settingsDrafts: Map<string, TaskSettings> = new Map();
   private contextDrafts: Map<string, ComposerContextRecord[]> = new Map();
   private worktreeDraftRecoveries: Map<string, WorktreeDraftRecovery> = new Map<string, WorktreeDraftRecovery>();
+  private editGroupTarget: ThreadGroup | undefined = undefined;
+  private editGroupIcon: ThreadGroupIcon | undefined = undefined;
+  private assignGroupThread: ScopedThread | undefined = undefined;
+  private snoozeGroupHeading: ThreadGroupHeading | undefined = undefined;
+  private showAllProjectFolders: string[] = [];
   private unsubscribeWorkspacePrefs: (() => void) | undefined = undefined;
 
   private projectPlatformsMap(): Record<string, string> {
@@ -1824,7 +1847,8 @@ struct Index {
         pinning: value.supports('threadPinning'), pinReorder: value.supports('threadPinReorder'),
         activeReorder: value.supports('threadActiveReorder'),
         autoSettleOptOut: value.supports('threadAutoSettleOptOut'),
-        titleRegeneration: value.supports('threadTitleRegeneration')
+        titleRegeneration: value.supports('threadTitleRegeneration'),
+        threadGroups: value.supports('threadGroups') && value.threadGroupsEnabled === true
       };
       capabilities[id] = caps;
       value.shell.projects.forEach((project: ProjectView) => {
@@ -1931,6 +1955,8 @@ struct Index {
     const threads = this.projectFilterKey && !this.projectFilterRefs.length ? [] : this.scopedThreads;
     const nextSnooze = computeNextSnoozeBoundaryMs(this.scopedThreads, now);
     const envEntries: WorkspaceEnvSignatureEntry[] = [];
+    const threadGroupsEnabledByLocalId: Record<string, boolean> = {};
+    const tgSigParts: string[] = [];
     let hasLiveChangeTracking = false;
     for (let i = 0; i < this.environmentEntries.length; i += 1) {
       const entry = this.environmentEntries[i];
@@ -1938,6 +1964,9 @@ struct Index {
       const seq = conn ? conn.shell.changeSeq : 0;
       const epoch = conn ? conn.shell.liveSyncEpoch : 0;
       if (seq > 0 || epoch > 0) hasLiveChangeTracking = true;
+      const tgOn = !!conn && conn.supports('threadGroups') && conn.threadGroupsEnabled === true;
+      threadGroupsEnabledByLocalId[entry.localId] = tgOn;
+      tgSigParts.push(entry.localId + '=' + (tgOn ? '1' : '0'));
       envEntries.push({
         localId: entry.localId,
         shellChangeSeq: seq,
@@ -1947,6 +1976,14 @@ struct Index {
         canTurnFromScratch: conn ? conn.supports('threadProjectFromScratch') : false
       });
     }
+    const boringOn = workspacePrefs.boringSidebarEnabled === true;
+    const tintOn = workspacePrefs.sidebarThreadGroupTint === true;
+    const collapsedFoldersSig = Array.isArray(workspacePrefs.collapsedProjectFolders)
+      ? workspacePrefs.collapsedProjectFolders.join(',')
+      : '';
+    const toggledGroupsSig = Array.isArray(workspacePrefs.toggledThreadGroups)
+      ? workspacePrefs.toggledThreadGroups.join(',')
+      : '';
     const workspaceSig = computeWorkspaceRebuildSignature({
       environments: envEntries,
       environmentFilter: this.environmentFilter,
@@ -1957,9 +1994,11 @@ struct Index {
       selectedKey: this.selectedLocalId + ':' + this.threadId,
       sortOrder: this.threadSortOrder,
       workingShelfEnabled: workspacePrefs.workingShelfEnabled,
+      boringSidebarEnabled: boringOn,
       nowMs: now,
       nextSnoozeExpiryMs: nextSnooze
-    }) + '|c=' + String(this.scopedThreads.length) + ':' + String(this.scopedProjects.length);
+    }) + '|c=' + String(this.scopedThreads.length) + ':' + String(this.scopedProjects.length) +
+      '|sb=' + (tintOn ? '1' : '0') + ':' + collapsedFoldersSig + ':' + toggledGroupsSig + ':' + tgSigParts.join(',');
     if (!force && hasLiveChangeTracking && this.lastWorkspaceSignature === workspaceSig) {
       return;
     }
@@ -1981,7 +2020,10 @@ struct Index {
       threads, environmentId: this.environmentFilter,
       projectRefs: this.projectFilterRefs, query: this.threadQuery, searchHits: this.threadSearchHits,
       nowMs: this.nowMs, capabilities: this.threadCapabilities, sortOrder: this.threadSortOrder,
-      selectedKey: this.selectedLocalId + ':' + this.threadId, workingShelfEnabled: workspacePrefs.workingShelfEnabled
+      selectedKey: this.selectedLocalId + ':' + this.threadId,
+      workingShelfEnabled: workspacePrefs.workingShelfEnabled,
+      boringSidebarEnabled: boringOn,
+      threadGroupsEnabledByLocalId
     });
     if (typeof this.keepListKeyboardFocusValid === 'function') {
       this.keepListKeyboardFocusValid();
@@ -2093,16 +2135,30 @@ struct Index {
   }
 
   private visibleThreadEntries(): VisibleThreadListEntry[] {
+    const selectedKey = (!this.usesSplitView() || this.page !== 'sessions') ? (this.selectedLocalId + ':' + this.threadId) : '';
+    const projectFolders: ProjectFolderGroup[] | undefined = workspacePrefs.boringSidebarEnabled === true
+      ? buildProjectFolderSections({
+        scopes: this.boringProjectFolderScopes(),
+        activeThreads: this.shelves.active,
+        collapsedKeys: workspacePrefs.collapsedProjectFolders,
+        showAllKeys: this.showAllProjectFolders,
+        selectedKey,
+        filterActive: !!this.projectFilterKey,
+        nowMs: this.nowMs
+      })
+      : undefined;
     return visibleThreadListEntries(this.shelves, {
       query: this.threadQuery,
       searchOpen: this.searchOpen,
       hasFilters: !!(this.environmentFilter || this.projectFilterKey),
       loading: this.homeThreadListLoading(),
-      selectedKey: (!this.usesSplitView() || this.page !== 'sessions') ? (this.selectedLocalId + ':' + this.threadId) : '',
+      selectedKey,
       workingShelfExpanded: this.workingExpanded,
       snoozedShelfExpanded: this.snoozedExpanded,
       settledShelfExpanded: this.settledExpanded,
-      settledLimit: this.settledLimit
+      settledLimit: this.settledLimit,
+      toggledThreadGroups: workspacePrefs.toggledThreadGroups,
+      projectFolders
     });
   }
 
@@ -3864,9 +3920,412 @@ struct Index {
   }
 
   private threadGroupsEnabled(): boolean {
-    if (!client.supports('threadGroups')) return false;
-    const settings = optionalRecord(client.config.settings);
-    return settings !== undefined && settings.threadGroupsEnabled === true;
+    const reg = this.optionalRegistry();
+    if (reg && reg.clients.size > 0) {
+      for (let i = 0; i < this.environmentEntries.length; i += 1) {
+        const entry = this.environmentEntries[i];
+        if (!entry.enabled || entry.deleting) continue;
+        const conn = reg.clients.get(entry.localId);
+        if (conn && conn.supports('threadGroups') && conn.threadGroupsEnabled === true) {
+          return true;
+        }
+      }
+      return false;
+    }
+    return client.supports('threadGroups') && client.threadGroupsEnabled === true;
+  }
+
+  private threadGroupEnabledByLocalIdMap(): Record<string, boolean> {
+    const out: Record<string, boolean> = {};
+    const reg = this.optionalRegistry();
+    if (!reg) return out;
+    for (let i = 0; i < this.environmentEntries.length; i += 1) {
+      const entry = this.environmentEntries[i];
+      if (!entry.enabled || entry.deleting) continue;
+      const conn = reg.clients.get(entry.localId);
+      out[entry.localId] = !!conn && conn.supports('threadGroups') && conn.threadGroupsEnabled === true;
+    }
+    return out;
+  }
+
+  private canOperateByLocalIdMap(): Record<string, boolean> {
+    const out: Record<string, boolean> = {};
+    const reg = this.optionalRegistry();
+    if (!reg) return out;
+    for (let i = 0; i < this.environmentEntries.length; i += 1) {
+      const entry = this.environmentEntries[i];
+      if (!entry.enabled || entry.deleting) continue;
+      const conn = reg.clients.get(entry.localId);
+      out[entry.localId] = !!conn && conn.ready && conn.canScope('orchestration:operate') !== false;
+    }
+    return out;
+  }
+
+  private canTriageByLocalIdMap(): Record<string, boolean> {
+    const out: Record<string, boolean> = {};
+    const reg = this.optionalRegistry();
+    if (!reg) return out;
+    for (let i = 0; i < this.environmentEntries.length; i += 1) {
+      const entry = this.environmentEntries[i];
+      if (!entry.enabled || entry.deleting) continue;
+      const conn = reg.clients.get(entry.localId);
+      out[entry.localId] = !!conn && conn.ready &&
+        (conn.canScope('orchestration:triage') === true || conn.canScope('orchestration:operate') !== false);
+    }
+    return out;
+  }
+
+  private boringProjectFolderScopes(): ProjectGroup[] {
+    const sourceGroups = this.environmentFilter
+      ? buildProjectGroups(
+        this.scopedProjects.filter((p: ScopedProject) => p.localId === this.environmentFilter),
+        workspacePrefs.projectGroupingMode,
+        typeof this.projectPlatformsMap === 'function' ? this.projectPlatformsMap() : undefined
+      )
+      : this.projectGroups;
+    const sourceThreads = this.environmentFilter
+      ? this.scopedThreads.filter((t: ScopedThread) => t.localId === this.environmentFilter)
+      : this.scopedThreads;
+    return buildBoringProjectFolderScopes({
+      projectGroups: sourceGroups,
+      threads: sourceThreads,
+      filterGroup: this.selectedProjectFilter()
+    });
+  }
+
+  private filterableProjectGroups(): ProjectGroup[] {
+    return pickableProjectGroups(sortProjectGroups(this.projectGroups, this.scopedThreads));
+  }
+
+  private preferredNewThreadProjectRef(): PreferredProjectRefInput | undefined {
+    if (!this.selectedLocalId || !this.projectId) return undefined;
+    return { localId: this.selectedLocalId, projectId: this.projectId };
+  }
+
+  private toggleThreadGroup(section: ThreadListSectionKind, groupId: string): void {
+    void setToggledThreadGroups((current: string[]): string[] =>
+      toggleThreadGroupCollapse(current, section, groupId)
+    ).catch(() => {});
+  }
+
+  private toggleProjectFolder(folderKey: string): void {
+    void setCollapsedProjectFolders((current: string[]): string[] => {
+      const next: string[] = [];
+      let removed = false;
+      for (let i = 0; i < current.length; i += 1) {
+        if (current[i] === folderKey) removed = true;
+        else next.push(current[i]);
+      }
+      if (!removed) next.push(folderKey);
+      return next;
+    }).catch(() => {});
+  }
+
+  private toggleProjectFolderShowAll(folderKey: string): void {
+    const next: string[] = [];
+    let removed = false;
+    for (let i = 0; i < this.showAllProjectFolders.length; i += 1) {
+      if (this.showAllProjectFolders[i] === folderKey) removed = true;
+      else next.push(this.showAllProjectFolders[i]);
+    }
+    if (!removed) next.push(folderKey);
+    this.showAllProjectFolders = next;
+    this.nowMs = Date.now();
+    this.keepListKeyboardFocusValid();
+  }
+
+  private resolveThreadsByKeys(keys: string[]): ScopedThread[] {
+    const byKey: Map<string, ScopedThread> = new Map();
+    for (let i = 0; i < this.scopedThreads.length; i += 1) {
+      const row = this.scopedThreads[i];
+      byKey.set(row.localId + ':' + row.id, row);
+    }
+    const out: ScopedThread[] = [];
+    for (let i = 0; i < keys.length; i += 1) {
+      const hit = byKey.get(keys[i]);
+      if (hit !== undefined) out.push(hit);
+    }
+    return out;
+  }
+
+  private liveGroupOfThread(thread: ScopedThread): ThreadGroup | null {
+    const reg = this.optionalRegistry();
+    const owner = reg ? reg.clients.get(thread.localId) : undefined;
+    if (owner && owner.shell && typeof owner.shell.rawThread === 'function') {
+      const raw = owner.shell.rawThread(thread.id);
+      if (raw !== undefined) {
+        return raw.group !== undefined && raw.group !== null ? parseThreadGroup(raw.group) : null;
+      }
+    }
+    return thread.group !== undefined ? thread.group : null;
+  }
+
+  private resolveGroupMembersForHeading(heading: ThreadGroupHeading): ScopedThread[] {
+    const candidates = this.resolveThreadsByKeys(heading.threadKeys);
+    const out: ScopedThread[] = [];
+    for (let i = 0; i < candidates.length; i += 1) {
+      const row = candidates[i];
+      if (row.archivedAt) continue;
+      const liveGroup = this.liveGroupOfThread(row);
+      if (liveGroup !== null && liveGroup.id === heading.group.id) {
+        out.push(row);
+      }
+    }
+    return out;
+  }
+
+  private async handleGroupAction(heading: ThreadGroupHeading, action: string): Promise<void> {
+    if (this.busy) return;
+    if (action === 'edit') {
+      const iconMap = threadGroupIcons<ScopedThread>(this.scopedThreads);
+      this.editGroupTarget = heading.group;
+      this.editGroupIcon = iconMap.get(heading.group.id) || heading.group.icon;
+      this.openPanel('group-edit');
+      return;
+    }
+    if (action === 'ungroup') {
+      AlertDialog.show({
+        title: '解散分组？',
+        message: '将把「' + heading.group.name + '」内的全部未归档会话移出分组，会话本身不会被删除。',
+        primaryButton: { value: '取消', action: () => {} },
+        secondaryButton: {
+          value: '解散',
+          action: () => { void this.ungroupAllMembers(heading.group.id, heading.group.name); }
+        }
+      });
+      return;
+    }
+    const members = this.resolveGroupMembersForHeading(heading);
+    if (action === 'snooze') {
+      if (members.length === 0) return;
+      const now = Date.now();
+      const blocked = members.filter((m: ScopedThread) => !threadCanSnooze(m, now));
+      if (blocked.length > 0) {
+        const sample = blocked.slice(0, 3).map((m: ScopedThread) => '「' + m.label + '」').join('、');
+        const more = blocked.length > 3 ? ' 等 ' + String(blocked.length) + ' 个会话' : '';
+        AlertDialog.show({
+          title: '无法暂缓整组',
+          message: sample + more + '当前无法暂缓（可能存在待处理的审批请求、来宾消息或正在启动的运行）。请先处理后再试。',
+          confirm: { value: '知道了', action: () => {} }
+        });
+        return;
+      }
+      this.snoozeGroupHeading = heading;
+      this.openPanel('group-snooze');
+      return;
+    }
+    this.busy = true;
+    try {
+      if (action === 'pin' || action === 'unpin') {
+        const liveGroupAll = this.scopedThreads.filter((row: ScopedThread) => {
+          if (row.archivedAt) return false;
+          const g = this.liveGroupOfThread(row);
+          return g !== null && g.id === heading.group.id;
+        });
+        const targets = threadGroupPinTargets(heading.section, heading.group.id, members, liveGroupAll);
+        if (targets.length === 0) return;
+        if (action === 'pin') {
+          const topKey = topOfPinnedRun(this.shelves.pinned);
+          for (let i = 0; i < targets.length; i += 1) {
+            await this.workspace().pin(targets[i], topKey);
+          }
+          this.status = '已固定分组「' + heading.group.name + '」';
+        } else {
+          for (let i = 0; i < targets.length; i += 1) {
+            await this.workspace().unpin(targets[i]);
+          }
+          this.status = '已取消固定分组「' + heading.group.name + '」';
+        }
+      } else if (action === 'settle' || action === 'unsettle') {
+        if (members.length === 0) return;
+        for (let i = 0; i < members.length; i += 1) {
+          if (action === 'settle') await this.workspace().settle(members[i]);
+          else await this.workspace().unsettle(members[i]);
+        }
+        this.status = action === 'settle'
+          ? ('已将分组「' + heading.group.name + '」标记为已完成')
+          : ('已重新打开分组「' + heading.group.name + '」');
+      } else if (action === 'wake') {
+        if (members.length === 0) return;
+        for (let i = 0; i < members.length; i += 1) {
+          await this.workspace().unsnooze(members[i]);
+        }
+        this.status = '已唤醒分组「' + heading.group.name + '」';
+      }
+    } catch (error) {
+      this.status = (error as Error).message || '分组操作失败';
+    } finally {
+      this.busy = false;
+      this.rebuildWorkspace(true);
+    }
+  }
+
+  private async snoozeGroupMembers(snoozedUntil: string): Promise<void> {
+    const heading = this.snoozeGroupHeading;
+    if (!heading) return;
+    const members = this.resolveGroupMembersForHeading(heading);
+    if (members.length === 0) {
+      this.panelOpen = false;
+      this.snoozeGroupHeading = undefined;
+      return;
+    }
+    const now = Date.now();
+    const blocked = members.filter((m: ScopedThread) => !threadCanSnooze(m, now));
+    if (blocked.length > 0) {
+      throw new Error('「' + blocked[0].label + '」当前无法暂缓，已取消整组暂缓');
+    }
+    this.busy = true;
+    try {
+      for (let i = 0; i < members.length; i += 1) {
+        await this.workspace().snooze(members[i], snoozedUntil);
+      }
+      this.panelOpen = false;
+      this.snoozeGroupHeading = undefined;
+      this.status = '已暂缓分组「' + heading.group.name + '」';
+    } finally {
+      this.busy = false;
+      this.rebuildWorkspace(true);
+    }
+  }
+
+  private async saveEditedThreadGroup(draft: ThreadGroupDraft): Promise<void> {
+    const reg = this.optionalRegistry();
+    if (!reg) throw new Error('当前无可用环境连接');
+    const edits = planThreadGroupEdits<ScopedThread>(draft, this.scopedThreads);
+    if (edits.length === 0) {
+      this.panelOpen = false;
+      this.editGroupTarget = undefined;
+      this.editGroupIcon = undefined;
+      return;
+    }
+    this.busy = true;
+    try {
+      let updatedCount = 0;
+      for (let i = 0; i < edits.length; i += 1) {
+        const edit = edits[i];
+        const owner = reg.clients.get(edit.thread.localId);
+        if (!owner || !owner.ready || !owner.supports('threadGroups') ||
+          owner.threadGroupsEnabled !== true || owner.canScope('orchestration:operate') === false) {
+          continue;
+        }
+        const liveGroup = this.liveGroupOfThread(edit.thread);
+        if (liveGroup === null || liveGroup.id !== draft.id) {
+          continue;
+        }
+        const expectedGroup = edit.thread.group !== undefined && edit.thread.group !== null &&
+          edit.thread.group.id === draft.id
+          ? edit.thread.group
+          : liveGroup;
+        const cmd = buildThreadGroupSetCommand(edit.thread.id, edit.group, expectedGroup);
+        await owner.setThreadGroup(cmd);
+        updatedCount += 1;
+      }
+      this.panelOpen = false;
+      this.editGroupTarget = undefined;
+      this.editGroupIcon = undefined;
+      this.status = updatedCount > 0 ? '分组已更新' : '没有可更新的分组会话';
+    } finally {
+      this.busy = false;
+      this.rebuildWorkspace(true);
+    }
+  }
+
+  private async ungroupAllMembers(groupId: string, groupName: string): Promise<void> {
+    if (this.busy) return;
+    const reg = this.optionalRegistry();
+    if (!reg) return;
+    const targets = threadGroupEditTargets<ScopedThread>(this.scopedThreads, groupId);
+    if (targets.length === 0) return;
+    this.busy = true;
+    try {
+      let cleared = 0;
+      for (let i = 0; i < targets.length; i += 1) {
+        const target = targets[i];
+        const owner = reg.clients.get(target.localId);
+        if (!owner || !owner.ready || !owner.supports('threadGroups') ||
+          owner.threadGroupsEnabled !== true || owner.canScope('orchestration:operate') === false) {
+          continue;
+        }
+        const liveGroup = this.liveGroupOfThread(target);
+        if (liveGroup === null || liveGroup.id !== groupId) {
+          continue;
+        }
+        const expectedGroup = target.group !== undefined && target.group !== null && target.group.id === groupId
+          ? target.group
+          : liveGroup;
+        const cmd = buildThreadGroupSetCommand(target.id, null, expectedGroup);
+        await owner.setThreadGroup(cmd);
+        cleared += 1;
+      }
+      this.status = cleared > 0 ? ('已解散分组「' + groupName + '」') : '没有可解散的分组会话';
+    } catch (error) {
+      this.status = (error as Error).message || '解散分组失败';
+    } finally {
+      this.busy = false;
+      this.rebuildWorkspace(true);
+    }
+  }
+
+  private async handleThreadGroupMenu(thread: ScopedThread, action: string): Promise<void> {
+    if (action === 'assign') {
+      this.assignGroupThread = thread;
+      this.openPanel('group-assign');
+      return;
+    }
+    if (action === 'remove') {
+      try {
+        await this.setSingleThreadGroup(thread, null);
+      } catch (error) {
+        this.status = (error as Error).message || '移出分组失败';
+      }
+    }
+  }
+
+  private async setSingleThreadGroup(thread: ScopedThread, nextGroup: ThreadGroup | null): Promise<void> {
+    const reg = this.optionalRegistry();
+    const owner = reg ? reg.clients.get(thread.localId) : undefined;
+    if (!owner || !owner.ready) {
+      throw new Error('目标环境未连接');
+    }
+    if (!owner.supports('threadGroups') || owner.threadGroupsEnabled !== true) {
+      throw new Error('该环境未启用会话分组');
+    }
+    if (owner.canScope('orchestration:operate') === false) {
+      throw new Error('当前无权修改该环境的会话分组');
+    }
+    const priorGroup = thread.group !== undefined && thread.group !== null
+      ? thread.group
+      : (this.activeThreadGroupsMap()[thread.localId + ':' + thread.id] || null);
+    const liveGroup = this.liveGroupOfThread(thread);
+    if (nextGroup === null) {
+      if (priorGroup !== null && (liveGroup === null || liveGroup.id !== priorGroup.id)) {
+        throw new Error('该会话已变更分组，请刷新后重试');
+      }
+    }
+    const expectedGroup = priorGroup !== null ? priorGroup : liveGroup;
+    this.busy = true;
+    try {
+      const cmd = buildThreadGroupSetCommand(thread.id, nextGroup, expectedGroup);
+      await owner.setThreadGroup(cmd);
+      if (this.panel === 'group-assign') {
+        this.panelOpen = false;
+        this.assignGroupThread = undefined;
+      }
+      this.status = nextGroup === null ? '已将会话移出分组' : ('已加入分组「' + nextGroup.name + '」');
+    } finally {
+      this.busy = false;
+      this.rebuildWorkspace(true);
+    }
+  }
+
+  private async createAndJoinThreadGroup(thread: ScopedThread, name: string): Promise<void> {
+    const existing = listedThreadGroups<ScopedThread>(this.scopedThreads);
+    const needle = name.trim().toLowerCase();
+    const matched = existing.find((item: ThreadGroup) => item.name.toLowerCase() === needle);
+    const target: ThreadGroup = matched !== undefined
+      ? matched
+      : { id: util.generateRandomUUID(), name: name.trim() };
+    await this.setSingleThreadGroup(thread, target);
   }
 
   private currentSidebarRowLayout(): SidebarRowLayout | undefined {
@@ -3906,6 +4365,11 @@ struct Index {
         const item = list[j];
         const owner = reg.clients.get(item.localId);
         if (!owner) continue;
+        if (!owner.supports('threadGroups') || owner.threadGroupsEnabled !== true) continue;
+        if (item.group !== undefined && item.group !== null) {
+          out[item.localId + ':' + item.id] = item.group;
+          continue;
+        }
         const raw = owner.shell.rawThread(item.id);
         if (!raw || raw.group === undefined || raw.group === null) continue;
         const parsed = parseThreadGroup(raw.group);
@@ -4067,7 +4531,9 @@ struct Index {
           const key = item.localId + ':' + item.id;
           const owner = reg.clients.get(item.localId);
           const latest = this.resolveLatestScopedThread(item);
-          if (!owner || !owner.ready || !latest || latest.archivedAt || !owner.supports('threadGroups')) {
+          if (!owner || !owner.ready || !latest || latest.archivedAt ||
+            !owner.supports('threadGroups') || owner.threadGroupsEnabled !== true ||
+            owner.canScope('orchestration:operate') === false) {
             skippedKeys.push(key);
             continue;
           }
@@ -8758,6 +9224,9 @@ struct Index {
       }
       else {
         if (this.panel === 'snooze') this.snoozeThread = undefined;
+        if (this.panel === 'group-snooze') this.snoozeGroupHeading = undefined;
+        if (this.panel === 'group-edit') { this.editGroupTarget = undefined; this.editGroupIcon = undefined; }
+        if (this.panel === 'group-assign') this.assignGroupThread = undefined;
         if (this.panel === 'rename') this.renameThread = undefined;
         if (this.panel === 'mcp-app') this.fullscreenMcpApp = undefined;
         if (this.panel === 'secret-paste') {
@@ -11696,6 +12165,43 @@ struct Index {
       SnoozePanel({ thread: this.snoozeThread, settings: this.workspace().presets(this.snoozeThread.localId),
         onClose: () => { this.panelOpen = false; this.snoozeThread = undefined; },
         onSnooze: (thread: ScopedThread, value: string) => this.snoozeSelected(thread, value) })
+    } else if (this.panel === 'group-snooze' && this.snoozeGroupHeading) {
+      SnoozePanel({
+        thread: this.resolveThreadsByKeys(this.snoozeGroupHeading.threadKeys)[0],
+        title: '暂缓整组',
+        subtitleText: this.snoozeGroupHeading.group.name + ' · ' + String(this.snoozeGroupHeading.count) + ' 个会话',
+        settings: this.workspace().presets(this.snoozeGroupHeading.localIds[0] || this.selectedLocalId),
+        onClose: () => { this.panelOpen = false; this.snoozeGroupHeading = undefined; },
+        onSnooze: async (_thread: ScopedThread, value: string): Promise<void> => {
+          await this.snoozeGroupMembers(value);
+        }
+      })
+    } else if (this.panel === 'group-edit' && this.editGroupTarget) {
+      ThreadGroupEditPanel({
+        group: this.editGroupTarget,
+        existingIcon: this.editGroupIcon,
+        onClose: () => {
+          this.panelOpen = false;
+          this.editGroupTarget = undefined;
+          this.editGroupIcon = undefined;
+        },
+        onSave: (draft: ThreadGroupDraft): Promise<void> => this.saveEditedThreadGroup(draft)
+      })
+    } else if (this.panel === 'group-assign' && this.assignGroupThread) {
+      ThreadGroupAssignPanel({
+        thread: this.assignGroupThread,
+        currentGroup: this.assignGroupThread.group ||
+          this.activeThreadGroupsMap()[this.assignGroupThread.localId + ':' + this.assignGroupThread.id] ||
+          null,
+        groups: listedThreadGroups<ScopedThread>(this.scopedThreads),
+        onClose: () => {
+          this.panelOpen = false;
+          this.assignGroupThread = undefined;
+        },
+        onJoinGroup: (thread: ScopedThread, group: ThreadGroup): Promise<void> => this.setSingleThreadGroup(thread, group),
+        onCreateGroup: (thread: ScopedThread, name: string): Promise<void> => this.createAndJoinThreadGroup(thread, name),
+        onRemoveGroup: (thread: ScopedThread): Promise<void> => this.setSingleThreadGroup(thread, null)
+      })
     } else if (this.panel === 'rename' && this.renameThread) {
       ThreadRenamePanel({ thread: this.renameThread,
         onClose: () => { this.panelOpen = false; this.renameThread = undefined; },
@@ -11728,10 +12234,10 @@ struct Index {
               Row({ space: 10 }) {
                 Text('项目').fontSize(FontSize.body).fontColor($r('app.color.ink')).flexShrink(0)
                 Select([{ value: '所有项目' } as SelectOption].concat(
-                  pickableProjectGroups(this.projectGroups).map((group: ProjectGroup) => {
+                  this.filterableProjectGroups().map((group: ProjectGroup) => {
                     return { value: group.label } as SelectOption;
                   }))).value(this.projectFilterLabel)
-                  .onSelect((index: number) => this.filterProjectKey(index === 0 ? '' : pickableProjectGroups(this.projectGroups)[index - 1]?.key || ''))
+                  .onSelect((index: number) => this.filterProjectKey(index === 0 ? '' : this.filterableProjectGroups()[index - 1]?.key || ''))
                   .layoutWeight(1).constraintSize({ minHeight: 38 })
                   .backgroundColor(Color.Transparent).fontColor($r('app.color.ink'))
               }
@@ -12374,7 +12880,7 @@ struct Index {
           }
         }
         Blank()
-      }.layoutWeight(1).width('100%').padding({ bottom: this.usesSplitView() ? Space.md : 88 })
+      }.layoutWeight(1).width('100%').padding({ bottom: this.homeTabBottomInset() })
     } else {
       Column() {
         if (this.strainedMachines().length > 0) {
@@ -12401,7 +12907,7 @@ struct Index {
         snoozedShelfExpanded: this.snoozedExpanded, settledShelfExpanded: this.settledExpanded,
         settledLimit: this.settledLimit,
         searchOpen: this.searchOpen,
-        bottomInset: this.usesSplitView() ? Space.md : 88,
+        bottomInset: this.homeTabBottomInset(),
         splitMode: this.usesSplitView(),
         keyboardFocusedKey: this.listFocusedThreadKey,
         keyboardListActive: shouldShowListSelectionHighlight(
@@ -12483,6 +12989,34 @@ struct Index {
         rowLayout: this.currentSidebarRowLayout(),
         threadGroups: this.activeThreadGroupsMap(),
         threadGroupsEnabled: this.threadGroupsEnabled(),
+        boringSidebarEnabled: workspacePrefs.boringSidebarEnabled === true,
+        sidebarThreadGroupTint: workspacePrefs.sidebarThreadGroupTint === true,
+        toggledThreadGroups: workspacePrefs.toggledThreadGroups.slice(),
+        projectFolderScopes: this.boringProjectFolderScopes(),
+        collapsedProjectFolders: workspacePrefs.collapsedProjectFolders.slice(),
+        showAllProjectFolders: this.showAllProjectFolders.slice(),
+        canOperateByLocalId: this.canOperateByLocalIdMap(),
+        canTriageByLocalId: this.canTriageByLocalIdMap(),
+        threadGroupEnabledByLocalId: this.threadGroupEnabledByLocalIdMap(),
+        preferredNewThreadProjectRef: this.preferredNewThreadProjectRef(),
+        onToggleThreadGroup: (section: ThreadListSectionKind, groupId: string) => {
+          this.toggleThreadGroup(section, groupId);
+        },
+        onGroupAction: (heading: ThreadGroupHeading, action: string) => {
+          void this.handleGroupAction(heading, action);
+        },
+        onThreadGroupMenu: (thread: ScopedThread, action: string) => {
+          void this.handleThreadGroupMenu(thread, action);
+        },
+        onToggleProjectFolder: (folderKey: string) => {
+          this.toggleProjectFolder(folderKey);
+        },
+        onToggleProjectFolderShowAll: (folderKey: string) => {
+          this.toggleProjectFolderShowAll(folderKey);
+        },
+        onNewThreadInProject: (project: ScopedProject) => {
+          void this.chooseProject(project);
+        },
         onBatchSettle: (threads: ScopedThread[]): Promise<BatchTriageOutcome> => this.batchTriageThreads(threads, 'settle'),
         onBatchArchive: (threads: ScopedThread[]): Promise<BatchTriageOutcome> => this.batchTriageThreads(threads, 'archive'),
         onBatchSnooze: (threads: ScopedThread[]): Promise<BatchTriageOutcome> => this.batchTriageThreads(threads, 'snooze'),
@@ -12504,8 +13038,10 @@ struct Index {
           saveWorkspacePreferences({ settledShelfExpanded: this.settledExpanded });
         },
         onShowMoreSettled: () => { this.settledLimit += 25; }
-      }).layoutWeight(1).width('100%')
+        }).layoutWeight(1).width('100%')
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
       }.layoutWeight(1).width('100%')
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
     }
   }
 
@@ -14009,7 +14545,7 @@ struct Index {
       left: Space.sm,
       right: Space.sm,
       top: Space.xxs,
-      bottom: this.composerFocused || this.compactHeightWindow ? Space.xs : Space.sm
+      bottom: resolveChatComposerPaddingBottom(this.composerFocused, this.compactHeightWindow, this.navIndicatorBottomVp)
     })
     .alignItems(HorizontalAlign.Center)
   }
@@ -14053,9 +14589,17 @@ struct Index {
     return this.voiceSnapshot.notice !== null && this.voiceSnapshot.notice.length > 0;
   }
 
+  private homeTabBottomInset(): number {
+    return resolveHomeBottomBarContentInset(this.usesSplitView(), this.navIndicatorBottomVp);
+  }
+
+  private homeBottomBarPaddingBottom(): number {
+    return resolveHomeBottomBarPaddingBottom(this.navIndicatorBottomVp);
+  }
+
   private floatingVoiceBottomOffset(): number {
     const undoExtra = this.undoNotice ? 56 : 0;
-    if (this.showHomeBottomBar()) return 82 + undoExtra;
+    if (this.showHomeBottomBar()) return 66 + this.homeBottomBarPaddingBottom() + undoExtra;
     if (this.page === 'chat') return Math.max(76, Math.ceil(this.composerAreaHeight) + 20) + undoExtra;
     if (this.page === 'terminal' || this.page === 'files' || this.page === 'git' || this.page === 'preview' ||
       this.page === 'review' || this.page === 'share') {
@@ -14833,7 +15377,7 @@ struct Index {
                 activeLocalId: this.selectedLocalId,
                 connectionFor: (localId: string): T3Client | undefined => this.registry().clients.get(localId),
                 projectId: '', projectLabel: '',
-                embedded: true, bottomInset: this.usesSplitView() ? Space.md : 88,
+                embedded: true, bottomInset: this.homeTabBottomInset(),
                 showIssuesSwitch: true,
                 panelVisible: this.page === 'home-pulls',
                 refreshTick: this.workflowRevision,
@@ -14862,6 +15406,7 @@ struct Index {
             }
             .width('100%')
             .height('100%')
+            .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
             .visibility(this.page === 'home-pulls' ? Visibility.Visible : Visibility.None)
             .enabled(this.page === 'home-pulls')
             .hitTestBehavior(this.page === 'home-pulls' ? HitTestMode.Default : HitTestMode.None)
@@ -14880,7 +15425,7 @@ struct Index {
                 projectId: '',
                 projectLabel: '',
                 embedded: true,
-                bottomInset: this.usesSplitView() ? Space.md : 88,
+                bottomInset: this.homeTabBottomInset(),
                 refreshTick: this.workflowRevision + this.issueRevision,
                 openTarget: this.issueOpenTarget,
                 onConsumeOpenTarget: (token: number) => { this.consumeIssueOpenTarget(token); },
@@ -14937,6 +15482,7 @@ struct Index {
             }
             .width('100%')
             .height('100%')
+            .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
             .visibility(this.page === 'home-issues' ? Visibility.Visible : Visibility.None)
             .enabled(this.page === 'home-issues')
             .hitTestBehavior(this.page === 'home-issues' ? HitTestMode.Default : HitTestMode.None)
@@ -15059,7 +15605,7 @@ struct Index {
                   scheduledConnectionKey: this.scheduledConnectionKey,
                   settingsWriteAllowed: this.settingsWriteAllowed,
                   voiceEnvSignature: this.voiceEnvSignature,
-                  embedded: true, splitRole: this.usesSplitView() ? 'detail' : 'both', bottomInset: this.usesSplitView() ? Space.md : 88,
+                  embedded: true, splitRole: this.usesSplitView() ? 'detail' : 'both', bottomInset: this.homeTabBottomInset(),
                   connectionFor: (localId: string): T3Client | undefined => this.registry().clients.get(localId), section: $settingsSection, groupingMode: workspacePrefs.projectGroupingMode, projectCount: this.projectGroups.length,
                   archivedCount: this.archivedThreadCount(), environmentCount: this.environmentEntries.filter((entry: EnvironmentEntry) => !entry.deleting).length,
                   cloudConfigured: this.cloudConfigured, cloudSignedIn: this.cloudSignedIn,
@@ -15087,7 +15633,7 @@ struct Index {
                   WorkflowsPanel({
                     entries: this.workflowEntries,
                     refreshTick: this.workflowRevision,
-                    bottomInset: 96,
+                    bottomInset: this.homeTabBottomInset() + Space.xs,
                     onRefresh: () => { this.refreshWorkflows(); },
                     onOpenRun: (localId: string, environmentId: string, runId: string) => {
                       this.openWorkflowRun(localId, environmentId, runId, 'workflows');
@@ -15103,7 +15649,7 @@ struct Index {
               } else if (this.page === 'usage') {
           UsagePanel({ connection: client, environments: this.environmentEntries,
             connectionFor: (localId: string): T3Client | undefined => this.registry().clients.get(localId),
-            embedded: true, bottomInset: this.usesSplitView() ? Space.md : 88,
+            embedded: true, bottomInset: this.homeTabBottomInset(),
             onDetailChange: (open: boolean) => { this.homeTabDetailOpen = open; },
             onBack: () => { this.homeTabDetailOpen = false; this.page = 'sessions'; } })
         } else if (this.page === 'choose-project') {
@@ -15685,6 +16231,7 @@ struct Index {
           if (this.showHomeBottomBar()) {
             HomeBottomBar({ activeTab: this.activeHomeTab(),
               workflowsBadgeCount: this.workflowsNeedsYouCount(),
+              bottomPadding: this.homeBottomBarPaddingBottom(),
               onSelectTab: (tab: HomeTab) => this.selectHomeTab(tab),
               onNewTask: () => { void this.startNewTask(); } })
           }

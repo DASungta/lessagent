@@ -455,6 +455,78 @@
     {
       "name": "proj_icon_rose_bg",
       "value": "#3f1621"
+    },
+    {
+      "name": "thread_group_tint_gray",
+      "value": "#246b7280"
+    },
+    {
+      "name": "thread_group_tint_red",
+      "value": "#24ef4444"
+    },
+    {
+      "name": "thread_group_tint_orange",
+      "value": "#24f97316"
+    },
+    {
+      "name": "thread_group_tint_amber",
+      "value": "#24f59e0b"
+    },
+    {
+      "name": "thread_group_tint_yellow",
+      "value": "#24eab308"
+    },
+    {
+      "name": "thread_group_tint_lime",
+      "value": "#2484cc16"
+    },
+    {
+      "name": "thread_group_tint_green",
+      "value": "#2422c55e"
+    },
+    {
+      "name": "thread_group_tint_emerald",
+      "value": "#2410b981"
+    },
+    {
+      "name": "thread_group_tint_teal",
+      "value": "#2414b8a6"
+    },
+    {
+      "name": "thread_group_tint_cyan",
+      "value": "#2406b6d4"
+    },
+    {
+      "name": "thread_group_tint_sky",
+      "value": "#240ea5e9"
+    },
+    {
+      "name": "thread_group_tint_blue",
+      "value": "#243b82f6"
+    },
+    {
+      "name": "thread_group_tint_indigo",
+      "value": "#246366f1"
+    },
+    {
+      "name": "thread_group_tint_violet",
+      "value": "#248b5cf6"
+    },
+    {
+      "name": "thread_group_tint_purple",
+      "value": "#24a855f7"
+    },
+    {
+      "name": "thread_group_tint_fuchsia",
+      "value": "#24d946ef"
+    },
+    {
+      "name": "thread_group_tint_pink",
+      "value": "#24ec4899"
+    },
+    {
+      "name": "thread_group_tint_rose",
+      "value": "#24f43f5e"
     }
   ]
 }

@@ -61,6 +61,7 @@ struct HomeTabButton {
 export struct HomeBottomBar {
   @Prop activeTab: HomeTab = 'sessions';
   @Prop workflowsBadgeCount: number = 0;
+  @Prop bottomPadding: number = Space.md;
   onSelectTab: (tab: HomeTab) => void = () => {};
   onNewTask: () => void = () => {};
 
@@ -105,7 +106,7 @@ export struct HomeBottomBar {
       .onClick(() => this.onNewTask())
     }
     .width('100%')
-    .padding({ left: Space.md, right: Space.md, bottom: Space.md, top: Space.xs })
+    .padding({ left: Space.md, right: Space.md, bottom: this.bottomPadding, top: Space.xs })
     .alignItems(VerticalAlign.Center)
     .hitTestBehavior(HitTestMode.Transparent)
   }

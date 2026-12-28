@@ -16,6 +16,8 @@ function localTime(value: Date): string { return pad(value.getHours()) + ':' + p
 @Component
 export struct SnoozePanel {
   thread: ScopedThread | undefined = undefined;
+  title: string = '暂缓会话';
+  subtitleText: string = '';
   @Prop settings: SnoozePresetSetting[] = [];
   @State presets: SnoozePreset[] = [];
   @State amount: string = '2';
@@ -60,8 +62,8 @@ export struct SnoozePanel {
   build() {
     Column({ space: 0 }) {
       TopBar({
-        title: '暂缓会话',
-        subtitle: this.thread ? this.thread.label : '',
+        title: this.title,
+        subtitle: this.subtitleText || (this.thread ? this.thread.label : ''),
         showBack: true,
         closeStyle: true,
         backLabel: '关闭暂缓',

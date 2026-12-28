@@ -1,4 +1,4 @@
-import type { ScopedThread, ThreadShelfState } from './Projects';
+import type { ProjectFolderGroup, ScopedThread, ThreadShelfState } from './Projects';
 import type { ChatMessage } from './Wire';
 
 // Harmony SDK key codes; kept platform-free so shortcut guards run in host tests.
@@ -82,6 +82,11 @@ export interface KeyboardHelpItem {
   detail: string;
 }
 
+export interface VisibleThreadListSlot {
+  kind: 'thread' | 'header' | 'other';
+  thread?: ScopedThread;
+}
+
 export interface VisibleThreadListOptions {
   query: string;
   searchOpen: boolean;
@@ -92,6 +97,9 @@ export interface VisibleThreadListOptions {
   snoozedShelfExpanded: boolean;
   settledShelfExpanded: boolean;
   settledLimit: number;
+  toggledThreadGroups?: string[];
+  projectFolders?: ProjectFolderGroup[];
+  renderedItems?: VisibleThreadListSlot[];
 }
 
 export interface VisibleThreadListEntry {
@@ -125,13 +133,129 @@ export function threadFocusKey(localId: string, threadId: string): string {
   return localId + ':' + threadId;
 }
 
+function kbGroupStartsCollapsed(section: string): boolean {
+  return section === 'snoozed' || section === 'settled';
+}
+
+function kbGroupCollapsed(section: string, groupId: string, toggled: Set<string>): boolean {
+  const key = kbGroupStartsCollapsed(section) ? (section + ':' + groupId) : groupId;
+  return toggled.has(key) !== kbGroupStartsCollapsed(section);
+}
+
+function appendGroupedSectionEntries(
+  entries: VisibleThreadListEntry[],
+  threads: ScopedThread[],
+  section: string,
+  toggled: Set<string>,
+  selectedKey: string,
+  startIdx: number
+): number {
+  let idx = startIdx;
+  const seenGroups: Set<string> = new Set();
+  const collapsedGroups: Set<string> = new Set();
+  for (let i = 0; i < threads.length; i += 1) {
+    const thread = threads[i];
+    const group = thread.group;
+    const key = threadFocusKey(thread.localId, thread.id);
+    if (group !== undefined && group !== null && group.id) {
+      if (!seenGroups.has(group.id)) {
+        seenGroups.add(group.id);
+        idx += 1; // group header ListItem
+        if (kbGroupCollapsed(section, group.id, toggled)) {
+          collapsedGroups.add(group.id);
+        }
+      }
+      if (collapsedGroups.has(group.id) && key !== selectedKey) {
+        continue;
+      }
+    }
+    entries.push({ thread, key, listIndex: idx });
+    idx += 1;
+  }
+  return idx;
+}
+
+function kbAdjacentSettledPage(
+  settled: ScopedThread[],
+  limit: number,
+  selectedKey: string,
+  expanded: boolean
+): ScopedThread[] {
+  const clamped = Math.max(0, limit);
+  const limited = settled.length > clamped ? settled.slice(0, clamped) : settled.slice();
+  if (selectedKey) {
+    let foundInLimited = false;
+    for (let i = 0; i < limited.length; i += 1) {
+      if (threadFocusKey(limited[i].localId, limited[i].id) === selectedKey) {
+        foundInLimited = true;
+        break;
+      }
+    }
+    if (!foundInLimited) {
+      for (let i = 0; i < settled.length; i += 1) {
+        if (threadFocusKey(settled[i].localId, settled[i].id) === selectedKey) {
+          limited.push(settled[i]);
+          break;
+        }
+      }
+    }
+  }
+  const byGroup = new Map<string, ScopedThread[]>();
+  for (let i = 0; i < limited.length; i += 1) {
+    const g = limited[i].group;
+    if (!g || !g.id) continue;
+    const list = byGroup.get(g.id);
+    if (list) list.push(limited[i]);
+    else byGroup.set(g.id, [limited[i]]);
+  }
+  const visible: ScopedThread[] = [];
+  if (byGroup.size === 0) {
+    for (let i = 0; i < limited.length; i += 1) visible.push(limited[i]);
+  } else {
+    for (let i = 0; i < limited.length; i += 1) {
+      const item = limited[i];
+      const g = item.group;
+      if (!g || !g.id) {
+        visible.push(item);
+      } else {
+        const members = byGroup.get(g.id);
+        if (members) {
+          for (let j = 0; j < members.length; j += 1) visible.push(members[j]);
+          byGroup.delete(g.id);
+        }
+      }
+    }
+  }
+  if (expanded) return visible;
+  if (!selectedKey) return [];
+  for (let i = 0; i < visible.length; i += 1) {
+    if (threadFocusKey(visible[i].localId, visible[i].id) === selectedKey) {
+      return [visible[i]];
+    }
+  }
+  return [];
+}
+
 export function visibleThreadListEntries(
   shelves: ThreadShelfState,
   options: VisibleThreadListOptions
 ): VisibleThreadListEntry[] {
   const entries: VisibleThreadListEntry[] = [];
-  let idx = 0;
   if (options.loading) return entries;
+  if (options.renderedItems !== undefined) {
+    for (let i = 0; i < options.renderedItems.length; i += 1) {
+      const slot = options.renderedItems[i];
+      if (slot.kind === 'thread' && slot.thread !== undefined) {
+        entries.push({
+          thread: slot.thread,
+          key: threadFocusKey(slot.thread.localId, slot.thread.id),
+          listIndex: i
+        });
+      }
+    }
+    return entries;
+  }
+  let idx = 0;
   if (options.query.trim()) {
     if (shelves.matches.length === 0) return entries;
     for (const thread of shelves.matches) {
@@ -140,50 +264,72 @@ export function visibleThreadListEntries(
     }
     return entries;
   }
+  const folders = options.projectFolders;
   const totalCount = shelves.pinned.length + shelves.active.length +
     shelves.workingCount + shelves.snoozedCount + shelves.settledCount;
-  if (totalCount === 0) return entries;
+  if (totalCount === 0 && (!folders || folders.length === 0)) return entries;
 
+  const toggled = new Set<string>(options.toggledThreadGroups ?? []);
+
+  // Pinned: no top section header (inline pin icon identifies pinned rows)
   if (shelves.pinned.length > 0) {
-    idx += 1;
-    for (const thread of shelves.pinned) {
-      entries.push({ thread, key: threadFocusKey(thread.localId, thread.id), listIndex: idx });
-      idx += 1;
+    idx = appendGroupedSectionEntries(entries, shelves.pinned, 'pinned', toggled, options.selectedKey, idx);
+  }
+  // Active: either Boring Sidebar project folders or flat/grouped active rows (no top section header)
+  if (folders !== undefined) {
+    for (let i = 0; i < folders.length; i += 1) {
+      const folder = folders[i];
+      idx += 1; // project folder header ListItem
+      for (let j = 0; j < folder.visibleThreads.length; j += 1) {
+        const thread = folder.visibleThreads[j];
+        entries.push({ thread, key: threadFocusKey(thread.localId, thread.id), listIndex: idx });
+        idx += 1;
+      }
+      if ((!folder.collapsed && folder.hiddenCount > 0) || folder.canShowLess) {
+        idx += 1; // "Show N more" / "Show less" ListItem
+      }
     }
-  }
-  if (shelves.active.length > 0 && (shelves.settledCount > 0 || shelves.workingCount > 0 ||
-    shelves.snoozedCount > 0 || shelves.pinned.length > 0)) {
-    idx += 1;
-  }
-  for (const thread of shelves.active) {
-    entries.push({ thread, key: threadFocusKey(thread.localId, thread.id), listIndex: idx });
-    idx += 1;
+  } else if (shelves.active.length > 0) {
+    idx = appendGroupedSectionEntries(entries, shelves.active, 'active', toggled, options.selectedKey, idx);
   }
   if (shelves.workingCount > 0) {
-    idx += 1;
-    const rows = options.workingShelfExpanded
-      ? shelves.working
-      : shelves.working.filter((thread: ScopedThread) => threadFocusKey(thread.localId, thread.id) === options.selectedKey);
-    for (const thread of rows) {
-      entries.push({ thread, key: threadFocusKey(thread.localId, thread.id), listIndex: idx });
-      idx += 1;
+    idx += 1; // '进行中' shelf header
+    if (options.workingShelfExpanded) {
+      idx = appendGroupedSectionEntries(entries, shelves.working, 'working', toggled, options.selectedKey, idx);
+    } else {
+      const rows = shelves.working.filter((thread: ScopedThread) =>
+        threadFocusKey(thread.localId, thread.id) === options.selectedKey);
+      for (const thread of rows) {
+        entries.push({ thread, key: threadFocusKey(thread.localId, thread.id), listIndex: idx });
+        idx += 1;
+      }
     }
   }
   if (shelves.snoozedCount > 0) {
-    idx += 1;
-    const rows = options.snoozedShelfExpanded
-      ? shelves.snoozed
-      : shelves.snoozed.filter((thread: ScopedThread) => threadFocusKey(thread.localId, thread.id) === options.selectedKey);
-    for (const thread of rows) {
-      entries.push({ thread, key: threadFocusKey(thread.localId, thread.id), listIndex: idx });
-      idx += 1;
+    idx += 1; // '暂缓' shelf header
+    if (options.snoozedShelfExpanded) {
+      idx = appendGroupedSectionEntries(entries, shelves.snoozed, 'snoozed', toggled, options.selectedKey, idx);
+    } else {
+      const rows = shelves.snoozed.filter((thread: ScopedThread) =>
+        threadFocusKey(thread.localId, thread.id) === options.selectedKey);
+      for (const thread of rows) {
+        entries.push({ thread, key: threadFocusKey(thread.localId, thread.id), listIndex: idx });
+        idx += 1;
+      }
     }
   }
   if (shelves.settledCount > 0) {
-    idx += 1;
+    idx += 1; // '已完成' shelf header
+    const settledRows = kbAdjacentSettledPage(
+      shelves.settled,
+      options.settledLimit,
+      options.selectedKey,
+      options.settledShelfExpanded
+    );
     if (options.settledShelfExpanded) {
-      const limit = Math.max(0, options.settledLimit);
-      for (const thread of shelves.settled.slice(0, limit)) {
+      idx = appendGroupedSectionEntries(entries, settledRows, 'settled', toggled, options.selectedKey, idx);
+    } else {
+      for (const thread of settledRows) {
         entries.push({ thread, key: threadFocusKey(thread.localId, thread.id), listIndex: idx });
         idx += 1;
       }

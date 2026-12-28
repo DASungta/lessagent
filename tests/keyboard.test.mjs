@@ -354,18 +354,8 @@ test('visibleThreadListEntries mirrors ThreadList shelves, headers, collapsed sh
     matches: [a2, s1]
   });
 
-  // Collapsed working (selected w2 stays visible), collapsed snoozed, expanded settled with limit 2, no header:
-  // idx 0: header '固定'
-  // idx 1: p1
-  // idx 2: header '未完成'
-  // idx 3: a1
-  // idx 4: a2
-  // idx 5: header '进行中'
-  // idx 6: w2 (selected)
-  // idx 7: header '暂缓'
-  // idx 8: header '已完成'
-  // idx 9: s1
-  // idx 10: s2
+  // The first three rows have no section headings. Working, Snoozed and Settled
+  // still consume indices 3, 5 and 6. Only selected w2 survives Working collapse.
   const entries = visibleThreadListEntries(shelves, {
     query: '',
     searchOpen: false,
@@ -379,7 +369,7 @@ test('visibleThreadListEntries mirrors ThreadList shelves, headers, collapsed sh
   });
   assert.deepEqual(
     entries.map((e) => [e.thread.id, e.listIndex]),
-    [['p1', 1], ['a1', 3], ['a2', 4], ['w2', 6], ['s1', 9], ['s2', 10]]
+    [['p1', 0], ['a1', 1], ['a2', 2], ['w2', 4], ['s1', 7], ['s2', 8]]
   );
 
   // Search/filter header is pinned outside List, so opening search or filters never shifts shelf listIndex.
@@ -396,7 +386,7 @@ test('visibleThreadListEntries mirrors ThreadList shelves, headers, collapsed sh
   });
   assert.deepEqual(
     searchOpenEntries.map((e) => [e.thread.id, e.listIndex]),
-    [['p1', 1], ['a1', 3], ['a2', 4], ['w2', 6], ['s1', 9], ['s2', 10]]
+    [['p1', 0], ['a1', 1], ['a2', 2], ['w2', 4], ['s1', 7], ['s2', 8]]
   );
 
   // Search open with query: header is pinned outside List, so matches start at idx 0, 1.
@@ -635,4 +625,37 @@ test('KEYBOARD_HELP entries are unique and Index/ThreadList wire pre-IME and foc
   assert.ok(indexSource.includes(".id('keyboard-root')"));
   assert.ok(listSource.includes(".id('thread-list-focus')"));
   assert.ok(listSource.includes('.onKeyPreIme((event: KeyEvent): boolean => this.onSearchKeyPreIme(event))'));
+});
+
+test('keyboard skips hidden children, counts group headings and keeps a selected Settled row beyond the page', () => {
+  const grouped = (id, localId) => ({ ...makeThread(id, localId), group: { id: 'g', name: 'Group' } });
+  const shelves = emptyShelves({
+    pinned: [grouped('same'), grouped('same', 'env-2')], active: [makeThread('plain')],
+    settled: [grouped('first'), makeThread('second'), grouped('third')], settledCount: 3
+  });
+  const visible = (selectedKey, settledShelfExpanded, toggledThreadGroups) => visibleThreadListEntries(shelves, {
+    query: '', selectedKey, settledLimit: 2, settledShelfExpanded, toggledThreadGroups
+  }).map(e => [e.key, e.listIndex]);
+  assert.deepEqual(visible('env-2:same', true, ['g']),
+    [['env-2:same', 1], ['env-1:plain', 2], ['env-1:second', 5]]);
+  assert.deepEqual(visible('env-1:third', true, ['g', 'settled:g']),
+    [['env-1:plain', 1], ['env-1:first', 4], ['env-1:third', 5], ['env-1:second', 6]]);
+  assert.deepEqual(visible('env-1:third', false, ['g']),
+    [['env-1:plain', 1], ['env-1:third', 3]]);
+});
+
+test('keyboard indexes account for empty folders, preview controls and collapsed folders without entering hidden rows', () => {
+  const active = [makeThread('show'), makeThread('hide'), makeThread('selected')];
+  const shelves = emptyShelves({ active, snoozedCount: 1, snoozed: [makeThread('sleep')] });
+  const projectFolders = [
+    { visibleThreads: [], hiddenCount: 0 },
+    { visibleThreads: [active[0]], hiddenCount: 1 },
+    { visibleThreads: [active[2]], collapsed: true, hiddenCount: 3 }
+  ];
+  const visible = () => visibleThreadListEntries(shelves, {
+    query: '', selectedKey: 'env-1:selected', projectFolders, snoozedShelfExpanded: true
+  }).map(e => [e.thread.id, e.listIndex]);
+  assert.deepEqual(visible(), [['show', 2], ['selected', 5], ['sleep', 7]]);
+  projectFolders[1] = { visibleThreads: active.slice(0, 2), hiddenCount: 0, canShowLess: true };
+  assert.deepEqual(visible(), [['show', 2], ['hide', 3], ['selected', 6], ['sleep', 8]]);
 });

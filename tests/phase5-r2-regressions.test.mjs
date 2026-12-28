@@ -1,3 +1,4 @@
+import { loadThreadListClass } from './load-thread-list.mjs';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
@@ -9,16 +10,11 @@ import {
   capabilitiesUrl, rpcPermissionsUrl, shellWireUrl, serverConfigWireUrl,
   hostPressureUrl, threadDeltaUrl, threadHandoffUrl, pastedSecretsUrl,
   agentToolsUrl, mcpGatewayUrl, threadGroupsUrl, threadItemsUrl,
-  threadListPerfUrl, compile, data
+  compile, data
 } from './load-core.mjs';
 
 const wireUrl = new URL('../entry/src/main/ets/protocol/Wire.ts', import.meta.url).href;
 const hostsUrl = new URL('../entry/src/main/ets/protocol/Hosts.ts', import.meta.url).href;
-const threadRowUrl = data(compile(
-  (await readFile(new URL('../entry/src/main/ets/protocol/ThreadRow.ts', import.meta.url), 'utf8'))
-    .replace("'./Projects'", JSON.stringify(projectsUrl))
-    .replace("'./ThreadGroups'", JSON.stringify(threadGroupsUrl))
-));
 const keyboardUrl = data(compile(
   (await readFile(new URL('../entry/src/main/ets/protocol/Keyboard.ts', import.meta.url), 'utf8'))
     .replace("'./Projects'", JSON.stringify(projectsUrl))
@@ -202,43 +198,6 @@ async function loadIndexMethodHarness(methodSignatures, bindings) {
   `;
   const mod = await import(data(compile(wrappedTs)));
   return mod.createHarness(bindings);
-}
-
-async function loadThreadListClass() {
-  const raw = await readFile(new URL('../entry/src/main/ets/components/ThreadList.ets', import.meta.url), 'utf8');
-  const buildIdx = raw.indexOf('  @Builder');
-  const structIdx = raw.indexOf('export struct ThreadList {');
-  assert.ok(structIdx >= 0 && buildIdx > structIdx);
-  const body = raw.slice(structIdx + 'export struct ThreadList {'.length, buildIdx)
-    .replace(/@Prop\s+@Watch\([^)]*\)\s+/g, '')
-    .replace(/@Prop\s+/g, '')
-    .replace(/@State\s+/g, '')
-    .replace(/listScroller:\s*Scroller\s*=\s*new Scroller\(\);/g, 'listScroller: any = {};')
-    .replace(/searchController:\s*TextInputController\s*=\s*new TextInputController\(\);/g, 'searchController: any = {};');
-  const wrapped = `
-    import {
-      scopedThreadView, threadCanArchive, threadCanSnooze, threadIsSettled, threadStatus,
-      canMoveBeforeActiveNeighbor, effectiveSnoozed
-    } from ${JSON.stringify(projectsUrl)};
-    import {
-      compactTime, resolveThreadRowRenderOptions, threadRowLayoutSignature, threadSubline, threadTone
-    } from ${JSON.stringify(threadRowUrl)};
-    import {
-      flattenThreadGroupPartition, groupThreadsByThreadGroup, resolveThreadGroupForKey,
-      threadGroupIconKey, toggleCollapsedGroupId
-    } from ${JSON.stringify(threadGroupsUrl)};
-    import { stableThreadRowKey } from ${JSON.stringify(threadListPerfUrl)};
-    const EMPTY_THREAD_CAPABILITIES = {
-      settlement: false, snooze: false, pinning: false, pinReorder: false,
-      activeReorder: false, autoSettleOptOut: false, titleRegeneration: false
-    };
-    const EMPTY_SCOPED_THREADS = [];
-    export class ThreadListHarness {
-      ${body}
-    }
-  `;
-  const mod = await import(data(compile(wrapped)));
-  return mod.ThreadListHarness;
 }
 
 async function loadThreadAgentsPanelClass() {

@@ -3313,10 +3313,13 @@ export struct WorkflowRunPanel {
         .layoutWeight(1)
         .scrollBar(BarState.Off)
         .align(Alignment.TopStart)
+        .clipContent(ContentClipMode.SAFE_AREA)
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
       }
     }
     .width('100%')
     .height('100%')
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
   }
 
   build() {
@@ -3333,6 +3336,7 @@ export struct WorkflowRunPanel {
     .width('100%')
     .height('100%')
     .backgroundColor($r('app.color.group'))
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
     .foregroundColor($r('app.color.ink'))
     .opacity(1)
   }

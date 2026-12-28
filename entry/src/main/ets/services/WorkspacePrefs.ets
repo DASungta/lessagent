@@ -17,6 +17,7 @@ import { DEFAULT_TERMINAL_FONT_SIZE, validTerminalFontSize } from '../protocol/T
 export const DEFAULT_CODE_FONT_SIZE = 13;
 export const MIN_CODE_FONT_SIZE = 8;
 export const MAX_CODE_FONT_SIZE = 18;
+export const MAX_SIDEBAR_TOGGLE_KEYS = 200;
 
 export interface WorkspacePreferences {
   schemaVersion: number;
@@ -45,6 +46,10 @@ export interface WorkspacePreferences {
   displayOrientation?: string;
   splitSidebarCollapsed?: boolean;
   hostPressureDismissals?: HostPressureDismissal[];
+  boringSidebarEnabled: boolean;
+  sidebarThreadGroupTint: boolean;
+  collapsedProjectFolders: string[];
+  toggledThreadGroups: string[];
 }
 
 export function defaultWorkspacePreferences(): WorkspacePreferences {
@@ -52,8 +57,25 @@ export function defaultWorkspacePreferences(): WorkspacePreferences {
     schemaVersion: 1, projectGroupingMode: 'repository', environmentFilter: '', projectFilterKey: '',
     threadSortOrder: 'updated_at', archivedSortOrder: 'newest', workingShelfEnabled: true,
     useLastProjectForNewThreads: true,
-    workingShelfExpanded: false, snoozedShelfExpanded: false, settledShelfExpanded: true, followUpBehavior: 'steer', terminalFontSize: DEFAULT_TERMINAL_FONT_SIZE, codeFontSize: null, codeWordBreak: false, pullRequestHideTestFiles: false, sideThreadOpenTarget: 'panel', modelFavorites: [], pullRequestSavedViews: [], issueSavedViews: [], homeReviewSubTab: 'pulls', displayOrientation: 'auto', splitSidebarCollapsed: false, hostPressureDismissals: []
+    workingShelfExpanded: false, snoozedShelfExpanded: false, settledShelfExpanded: true, followUpBehavior: 'steer', terminalFontSize: DEFAULT_TERMINAL_FONT_SIZE, codeFontSize: null, codeWordBreak: false, pullRequestHideTestFiles: false, sideThreadOpenTarget: 'panel', modelFavorites: [], pullRequestSavedViews: [], issueSavedViews: [], homeReviewSubTab: 'pulls', displayOrientation: 'auto', splitSidebarCollapsed: false, hostPressureDismissals: [],
+    boringSidebarEnabled: false, sidebarThreadGroupTint: false, collapsedProjectFolders: [], toggledThreadGroups: []
   };
+}
+
+function parseBoundedToggleKeys(value: Object | undefined, maxCount: number = MAX_SIDEBAR_TOGGLE_KEYS): string[] {
+  if (!Array.isArray(value)) return [];
+  const raw = value as Object[];
+  const seen: Set<string> = new Set();
+  const out: string[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.length > 512 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out.length > maxCount ? out.slice(out.length - maxCount) : out;
 }
 
 function parseLocalModelFavorites(value: Object | undefined): ModelFavoriteEntry[] {
@@ -132,7 +154,11 @@ export function workspacePreferences(value: Object): WorkspacePreferences {
     homeReviewSubTab: reviewSubTab,
     displayOrientation: displayOrientation as string,
     splitSidebarCollapsed: row.splitSidebarCollapsed === true,
-    hostPressureDismissals: parseHostPressureDismissals(row.hostPressureDismissals)
+    hostPressureDismissals: parseHostPressureDismissals(row.hostPressureDismissals),
+    boringSidebarEnabled: row.boringSidebarEnabled === true,
+    sidebarThreadGroupTint: row.sidebarThreadGroupTint === true,
+    collapsedProjectFolders: parseBoundedToggleKeys(row.collapsedProjectFolders, MAX_SIDEBAR_TOGGLE_KEYS),
+    toggledThreadGroups: parseBoundedToggleKeys(row.toggledThreadGroups, MAX_SIDEBAR_TOGGLE_KEYS)
   };
 }
 
@@ -202,6 +228,10 @@ export interface WorkspacePrefsPatch {
   snoozedShelfExpanded?: boolean;
   settledShelfExpanded?: boolean;
   lastThreadProject?: ThreadProjectRef;
+  boringSidebarEnabled?: boolean;
+  sidebarThreadGroupTint?: boolean;
+  collapsedProjectFolders?: string[];
+  toggledThreadGroups?: string[];
 }
 
 function applyWorkspacePrefsPatch(target: WorkspacePreferences, patch: WorkspacePrefsPatch): void {
@@ -219,6 +249,14 @@ function applyWorkspacePrefsPatch(target: WorkspacePreferences, patch: Workspace
   if (patch.snoozedShelfExpanded !== undefined) target.snoozedShelfExpanded = patch.snoozedShelfExpanded;
   if (patch.settledShelfExpanded !== undefined) target.settledShelfExpanded = patch.settledShelfExpanded;
   if (patch.lastThreadProject !== undefined) target.lastThreadProject = patch.lastThreadProject;
+  if (patch.boringSidebarEnabled !== undefined) target.boringSidebarEnabled = patch.boringSidebarEnabled;
+  if (patch.sidebarThreadGroupTint !== undefined) target.sidebarThreadGroupTint = patch.sidebarThreadGroupTint;
+  if (patch.collapsedProjectFolders !== undefined) {
+    target.collapsedProjectFolders = parseBoundedToggleKeys(patch.collapsedProjectFolders, MAX_SIDEBAR_TOGGLE_KEYS);
+  }
+  if (patch.toggledThreadGroups !== undefined) {
+    target.toggledThreadGroups = parseBoundedToggleKeys(patch.toggledThreadGroups, MAX_SIDEBAR_TOGGLE_KEYS);
+  }
 }
 
 function publishDisplayPreferences(): void {
@@ -227,6 +265,8 @@ function publishDisplayPreferences(): void {
   AppStorage.setOrCreate('t3HideTestFiles', workspacePrefs.pullRequestHideTestFiles);
   AppStorage.setOrCreate('t3DisplayOrientation', workspacePrefs.displayOrientation || 'auto');
   AppStorage.setOrCreate('t3SplitSidebarCollapsed', workspacePrefs.splitSidebarCollapsed === true);
+  AppStorage.setOrCreate('t3BoringSidebarEnabled', workspacePrefs.boringSidebarEnabled === true);
+  AppStorage.setOrCreate('t3SidebarThreadGroupTint', workspacePrefs.sidebarThreadGroupTint === true);
 }
 
 async function ensureWorkspacePrefsLoadedForWrite(notifyOnReload: boolean = true): Promise<boolean> {
@@ -780,6 +820,88 @@ export async function saveHostPressureDismissals(dismissals: HostPressureDismiss
     snapshot.hostPressureDismissals = sanitized;
     await workspacePrefsStore.save(snapshot);
     workspacePrefs.hostPressureDismissals = sanitized;
+    notifyWorkspacePrefsListeners();
+    return sanitized.slice();
+  });
+}
+
+export async function setBoringSidebarEnabled(value: boolean): Promise<void> {
+  if (typeof value !== 'boolean') throw new Error('侧栏项目文件夹设置无效');
+  await runSerializedPrefsWrite(async (): Promise<void> => {
+    await ensureWorkspacePrefsLoadedForWrite();
+    if (!workspacePrefsStore) {
+      workspacePrefs.boringSidebarEnabled = value;
+      AppStorage.setOrCreate('t3BoringSidebarEnabled', value);
+      notifyWorkspacePrefsListeners();
+      return;
+    }
+    const snapshot = workspacePreferences(JSON.parse(JSON.stringify(workspacePrefs)) as Object);
+    snapshot.boringSidebarEnabled = value;
+    await workspacePrefsStore.save(snapshot);
+    workspacePrefs.boringSidebarEnabled = value;
+    AppStorage.setOrCreate('t3BoringSidebarEnabled', value);
+    notifyWorkspacePrefsListeners();
+  });
+}
+
+export async function setSidebarThreadGroupTint(value: boolean): Promise<void> {
+  if (typeof value !== 'boolean') throw new Error('分组配色背景设置无效');
+  await runSerializedPrefsWrite(async (): Promise<void> => {
+    await ensureWorkspacePrefsLoadedForWrite();
+    if (!workspacePrefsStore) {
+      workspacePrefs.sidebarThreadGroupTint = value;
+      AppStorage.setOrCreate('t3SidebarThreadGroupTint', value);
+      notifyWorkspacePrefsListeners();
+      return;
+    }
+    const snapshot = workspacePreferences(JSON.parse(JSON.stringify(workspacePrefs)) as Object);
+    snapshot.sidebarThreadGroupTint = value;
+    await workspacePrefsStore.save(snapshot);
+    workspacePrefs.sidebarThreadGroupTint = value;
+    AppStorage.setOrCreate('t3SidebarThreadGroupTint', value);
+    notifyWorkspacePrefsListeners();
+  });
+}
+
+export type ToggleKeysUpdater = string[] | ((current: string[]) => string[]);
+
+export async function setCollapsedProjectFolders(keysOrUpdater: ToggleKeysUpdater): Promise<string[]> {
+  return await runSerializedPrefsWrite(async (): Promise<string[]> => {
+    await ensureWorkspacePrefsLoadedForWrite();
+    const raw = typeof keysOrUpdater === 'function'
+      ? keysOrUpdater(workspacePrefs.collapsedProjectFolders.slice())
+      : keysOrUpdater;
+    const sanitized = parseBoundedToggleKeys(raw, MAX_SIDEBAR_TOGGLE_KEYS);
+    if (!workspacePrefsStore) {
+      workspacePrefs.collapsedProjectFolders = sanitized;
+      notifyWorkspacePrefsListeners();
+      return sanitized.slice();
+    }
+    const snapshot = workspacePreferences(JSON.parse(JSON.stringify(workspacePrefs)) as Object);
+    snapshot.collapsedProjectFolders = sanitized;
+    await workspacePrefsStore.save(snapshot);
+    workspacePrefs.collapsedProjectFolders = sanitized;
+    notifyWorkspacePrefsListeners();
+    return sanitized.slice();
+  });
+}
+
+export async function setToggledThreadGroups(keysOrUpdater: ToggleKeysUpdater): Promise<string[]> {
+  return await runSerializedPrefsWrite(async (): Promise<string[]> => {
+    await ensureWorkspacePrefsLoadedForWrite();
+    const raw = typeof keysOrUpdater === 'function'
+      ? keysOrUpdater(workspacePrefs.toggledThreadGroups.slice())
+      : keysOrUpdater;
+    const sanitized = parseBoundedToggleKeys(raw, MAX_SIDEBAR_TOGGLE_KEYS);
+    if (!workspacePrefsStore) {
+      workspacePrefs.toggledThreadGroups = sanitized;
+      notifyWorkspacePrefsListeners();
+      return sanitized.slice();
+    }
+    const snapshot = workspacePreferences(JSON.parse(JSON.stringify(workspacePrefs)) as Object);
+    snapshot.toggledThreadGroups = sanitized;
+    await workspacePrefsStore.save(snapshot);
+    workspacePrefs.toggledThreadGroups = sanitized;
     notifyWorkspacePrefsListeners();
     return sanitized.slice();
   });

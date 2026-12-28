@@ -1086,12 +1086,17 @@ export struct FilesPanel {
           }
         }
         .width('100%').layoutWeight(1)
-        .backgroundColor($r('app.color.card')).borderRadius(Radius.card).clip(true)
+        .backgroundColor($r('app.color.card')).borderRadius({ topLeft: Radius.card, topRight: Radius.card })
+        .cachedCount(4, true)
+        .clipContent(ContentClipMode.SAFE_AREA)
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+        .contentEndOffset(Space.md)
         .divider({ strokeWidth: Sizes.hairline, color: $r('app.color.separator') })
         .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
         .nestedScroll({ scrollForward: NestedScrollMode.SELF_ONLY, scrollBackward: NestedScrollMode.SELF_ONLY })
       }
-    }.width('100%').layoutWeight(1).padding({ left: Space.sm, right: Space.sm, top: Space.xxs, bottom: Space.sm })
+    }.width('100%').layoutWeight(1).padding({ left: Space.sm, right: Space.sm, top: Space.xxs, bottom: 0 })
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
   }
 
   @Builder
@@ -1549,6 +1554,7 @@ export struct FilesPanel {
       }
       if (this.selectedPath) { this.preview() } else { this.browser() }
     }.width('100%').height('100%').backgroundColor($r('app.color.group')).foregroundColor($r('app.color.ink'))
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
       .hitTestBehavior(HitTestMode.Default)
   }
 }

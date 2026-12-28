@@ -1111,6 +1111,8 @@ export struct ReviewPanel {
             }
           }.width('100%').alignItems(HorizontalAlign.Start).padding({ bottom: Space.md })
         }.width('100%').layoutWeight(1).align(Alignment.TopStart)
+          .clipContent(ContentClipMode.SAFE_AREA)
+          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
       } else {
         List({ space: 0 }) {
           ForEach(this.visibleFiles(), (file: DiffFile, index: number) => {
@@ -1119,10 +1121,15 @@ export struct ReviewPanel {
             }
           }, (file: DiffFile, index: number) => (file.path || file.previousPath) + ':' + file.changeType + ':' + index)
         }.width('100%').layoutWeight(1)
-          .backgroundColor($r('app.color.card')).borderRadius(Radius.card).clip(true)
+          .backgroundColor($r('app.color.card')).borderRadius({ topLeft: Radius.card, topRight: Radius.card })
+          .cachedCount(4, true)
+          .clipContent(ContentClipMode.SAFE_AREA)
+          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+          .contentEndOffset(Space.md)
           .divider({ strokeWidth: Sizes.hairline, color: $r('app.color.separator') })
       }
-    }.width('100%').layoutWeight(1).padding({ left: Space.sm, right: Space.sm, bottom: Space.sm })
+    }.width('100%').layoutWeight(1).padding({ left: Space.sm, right: Space.sm, bottom: 0 })
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
   }
 
   @Builder
@@ -1287,5 +1294,6 @@ export struct ReviewPanel {
       if (!this.selectedPath) { this.controls() }
       if (this.selectedPath) { this.diffDetail() } else { this.fileList() }
     }.width('100%').height('100%').backgroundColor($r('app.color.group')).foregroundColor($r('app.color.ink'))
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
   }
 }

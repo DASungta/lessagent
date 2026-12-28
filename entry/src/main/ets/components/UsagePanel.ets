@@ -2677,6 +2677,8 @@ export struct UsagePanel {
       .alignItems(HorizontalAlign.Start)
       .padding({ left: Space.page, right: Space.page, top: Space.md, bottom: 28 })
     }.width('100%').height('100%').align(Alignment.TopStart)
+      .clipContent(ContentClipMode.SAFE_AREA)
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
   }
 
   @Builder
@@ -2844,9 +2846,12 @@ export struct UsagePanel {
             .height('100%')
             .scrollBar(BarState.Off)
             .align(Alignment.TopStart)
+            .clipContent(ContentClipMode.SAFE_AREA)
+            .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
           }
           .width('100%')
           .height('100%')
+          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
           .onRefreshing(() => {
             void this.handlePullRefresh();
           })

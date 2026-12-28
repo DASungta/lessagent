@@ -1338,12 +1338,17 @@ export struct GitPanel {
       this.header()
       if (this.view === 'commit') {
         Scroll() { this.commitView() }.width('100%').layoutWeight(1).align(Alignment.TopStart)
+          .clipContent(ContentClipMode.SAFE_AREA)
+          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
       }
       else if (this.view === 'branches') { this.branchesView() }
       else {
         Scroll() { this.overview() }.width('100%').layoutWeight(1).align(Alignment.TopStart)
+          .clipContent(ContentClipMode.SAFE_AREA)
+          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
       }
       if (this.busy) { LoadingProgress().width(24).height(24).margin({ bottom: Space.xs }) }
     }.width('100%').height('100%').backgroundColor($r('app.color.group')).foregroundColor($r('app.color.ink'))
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
   }
 }

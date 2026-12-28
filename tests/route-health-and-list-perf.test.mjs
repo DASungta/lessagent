@@ -389,6 +389,10 @@ test('computeWorkspaceRebuildSignature stays stable during chat streaming ticks 
   assert.notEqual(computeWorkspaceRebuildSignature(baseInput({ selectedKey: 'a:t2' })), sig0);
   assert.notEqual(computeWorkspaceRebuildSignature(baseInput({ sortOrder: 'created_at' })), sig0);
   assert.notEqual(computeWorkspaceRebuildSignature(baseInput({ workingShelfEnabled: false })), sig0);
+  assert.notEqual(computeWorkspaceRebuildSignature(baseInput({ boringSidebarEnabled: true })), sig0);
+  const changed = baseInput();
+  changed.environments[1].caps = fullCaps({ threadGroups: true });
+  assert.notEqual(computeWorkspaceRebuildSignature(changed), sig0);
 
   // Order-independent search hits signature.
   assert.equal(

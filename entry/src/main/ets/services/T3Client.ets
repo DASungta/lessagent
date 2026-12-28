@@ -435,7 +435,7 @@ export interface ConnectOutcome {
 const SHELL_CACHE_CAPABILITIES: string[] = [
   'threadSettlement', 'threadSnooze', 'threadPinning', 'threadPinReorder',
   'threadActiveReorder', 'threadAutoSettleOptOut', 'threadTitleRegeneration',
-  'threadProjectFromScratch', 'projectOrganization'
+  'threadProjectFromScratch', 'projectOrganization', 'threadGroups'
 ];
 const PRECHECKED_DESCRIPTOR_TTL_MS = 5000;
 const NEARBY_DESCRIPTOR_TIMEOUT_MS = 3000;
@@ -662,6 +662,7 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
   addProjectBaseDirectory: string = '';
   ghqCloneLayout: boolean = false;
   workflowsEnabled: boolean = false;
+  threadGroupsEnabled: boolean = false;
   snoozePresets: SnoozePresetSetting[] = snoozeSettingsFrom(undefined);
   offeredSourceControlProviders: Record<string, boolean> = {};
   sessionAccess: Object | undefined = undefined;
@@ -2590,6 +2591,7 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
     }
     this.offersPeerLinks = offersPeerLinksFromConfig(config);
     this.workflowsEnabled = !!settings && record(settings).workflowsEnabled === true;
+    this.threadGroupsEnabled = !!settings && record(settings).threadGroupsEnabled === true;
     const state = record(await this.httpJson(this.activeBase(), '/api/auth/session', http.RequestMethod.GET,
       '', saved?.token || '', false, !!this.cloud));
     if (rpc !== this.rpc) throw new Error('连接已变更');
@@ -2702,6 +2704,7 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
           const settingsObj = refreshed.settings !== undefined && refreshed.settings !== null
             ? record(refreshed.settings) : undefined;
           this.workflowsEnabled = settingsObj !== undefined && settingsObj.workflowsEnabled === true;
+          this.threadGroupsEnabled = settingsObj !== undefined && settingsObj.threadGroupsEnabled === true;
           this.config = refreshed;
         }
         this.emitUpdate();
@@ -3783,6 +3786,7 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
     this.addProjectBaseDirectory = objectText(this.serverSettings, 'addProjectBaseDirectory');
     this.ghqCloneLayout = objectBool(this.serverSettings, 'ghqCloneLayout');
     this.workflowsEnabled = this.serverSettings.workflowsEnabled === true;
+    this.threadGroupsEnabled = this.serverSettings.threadGroupsEnabled === true;
     this.config = nextConfig;
     this.snoozePresets = snoozeSettingsFrom(this.serverSettings.snoozePresets);
     this.offeredSourceControlProviders = offeredProvidersFrom(this.serverSettings.offeredSourceControlProviders);
@@ -3968,6 +3972,7 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
     this.addProjectBaseDirectory = '';
     this.ghqCloneLayout = false;
     this.workflowsEnabled = false;
+    this.threadGroupsEnabled = false;
     this.snoozePresets = snoozeSettingsFrom(undefined);
     this.offeredSourceControlProviders = {};
     this.sessionAccess = undefined;

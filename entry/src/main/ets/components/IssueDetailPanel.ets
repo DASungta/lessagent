@@ -5070,6 +5070,7 @@ export struct IssueDetailPanel {
     .width('100%')
     .height('100%')
     .backgroundColor($r('app.color.group'))
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
     .foregroundColor($r('app.color.ink'))
   }
 }

@@ -1,5 +1,6 @@
 import { compactArray, compactObjects, objects, parseModelSelection, record, sequence, text } from './Wire';
 import type { ModelSelection } from './Wire';
+import type { ThreadGroup, ThreadGroupIcon } from './ThreadGroups';
 
 // Upstream mobile project/* and home/* rules translated without depending on React or Effect.
 
@@ -114,9 +115,11 @@ export interface ThreadView {
   pinnedAt: string;
   pinOrderKey: string;
   activeOrderKey: string;
+  activeOrderAt?: string;
   autoSettleDisabledAt: string;
   latestUserMessageAt: string;
   latestUserAuthoredMessageAt: string;
+  hasLatestUserAuthoredMessageAt?: boolean;
   lastVisitedAt: string;
   pendingRequestId: string;
   pendingKind: string;
@@ -140,6 +143,8 @@ export interface ThreadView {
   linkOrigin?: ThreadLinkOriginView;
   handoffBlocked?: boolean;
   isProviderNativeSubagent?: boolean;
+  group?: ThreadGroup | null;
+  pullRequestKeys?: string[];
 }
 
 export interface ScopedProject extends ProjectView {
@@ -308,6 +313,7 @@ export interface ThreadCapabilities {
   activeReorder: boolean;
   autoSettleOptOut: boolean;
   titleRegeneration: boolean;
+  threadGroups?: boolean;
 }
 
 export interface ThreadSearchHit { threadId: string; snippet: string; }
@@ -613,6 +619,95 @@ export function threadComposerReadOnlyReason(thread: ThreadView | undefined): st
   return '';
 }
 
+function parseThreadGroupIconRaw(raw: Object | null | undefined): ThreadGroupIcon | undefined {
+  if (raw === undefined || raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const row = raw as Record<string, Object>;
+  const kind = typeof row.kind === 'string' ? row.kind.trim() : '';
+  const rawColor = typeof row.color === 'string' ? row.color.trim().toLowerCase() : '';
+  const validColor = PROJECT_ICON_COLORS.includes(rawColor) ? rawColor : '';
+  if (kind === 'emoji') {
+    if (typeof row.emoji !== 'string') return undefined;
+    const emoji = row.emoji.trim();
+    if (!emoji || emoji.length > 32 || /[\u0000-\u001f\u007f-\u009f]/.test(emoji)) return undefined;
+    return { kind: 'emoji', emoji };
+  }
+  if (kind === 'lucide') {
+    if (typeof row.name !== 'string') return undefined;
+    const name = row.name.trim().toLowerCase();
+    if (!name || name.length > 64 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) return undefined;
+    return { kind: 'lucide', name, color: validColor || 'gray' };
+  }
+  if (kind === 'monogram') {
+    if (typeof row.text !== 'string') return undefined;
+    const mono = row.text.trim();
+    if (!mono || mono.length > 32 || /[\u0000-\u001f\u007f-\u009f]/.test(mono)) return undefined;
+    return { kind: 'monogram', text: mono, color: validColor || 'blue' };
+  }
+  return undefined;
+}
+
+function parseThreadGroupFromWire(raw: Object | null | undefined): ThreadGroup | null {
+  if (raw === undefined || raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const row = raw as Record<string, Object>;
+  if (typeof row.id !== 'string' || typeof row.name !== 'string') return null;
+  const id = row.id.trim();
+  if (!id || id.length > 64 || !/^[a-zA-Z0-9_-]+$/.test(id)) return null;
+  const name = row.name.trim();
+  if (!name || name.length > 80 || /[\u0000-\u001f\u007f-\u009f]/.test(name)) return null;
+  const group: ThreadGroup = { id, name };
+  const icon = parseThreadGroupIconRaw(row.icon);
+  if (icon !== undefined) group.icon = icon;
+  return group;
+}
+
+function extractUrlHostname(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  const match = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/(?:[^/?#@]*@)?(\[[^\]]+\]|[^/?#:]+)/.exec(trimmed);
+  if (!match || !match[1]) return '';
+  return match[1].trim().toLowerCase();
+}
+
+function normalizePullRequestEntryKey(entry: Object | null | undefined): string {
+  if (entry === undefined || entry === null || typeof entry !== 'object' || Array.isArray(entry)) return '';
+  const row = entry as Record<string, Object>;
+  if (row.dismissedAt !== undefined && row.dismissedAt !== null && row.dismissedAt !== '') return '';
+  if (typeof row.source === 'string' && row.source === 'stack-dismissed') return '';
+  const url = typeof row.url === 'string' ? row.url.trim() : '';
+  const rawAuthority = typeof row.authority === 'string' ? row.authority.trim().toLowerCase() : '';
+  const rawHost = typeof row.host === 'string' ? row.host.trim().toLowerCase() : '';
+  const host = rawAuthority || rawHost || extractUrlHostname(url);
+  const rawRepo = typeof row.repository === 'string'
+    ? row.repository.trim().replace(/^\/+|\/+$/g, '').toLowerCase()
+    : '';
+  const num = typeof row.number === 'number' && Number.isFinite(row.number) && row.number > 0
+    ? String(Math.floor(row.number))
+    : '';
+  if (rawRepo && num) return (host || 'unknown') + '/' + rawRepo + '#' + num;
+  if (url) return url.toLowerCase();
+  return num ? '#' + num : '';
+}
+
+function parseThreadPullRequestKeys(row: Record<string, Object>): string[] {
+  const keys: string[] = [];
+  if (Array.isArray(row.pullRequests)) {
+    const list = row.pullRequests as Object[];
+    for (let i = 0; i < list.length; i += 1) {
+      const k = normalizePullRequestEntryKey(list[i]);
+      if (k && !keys.includes(k)) keys.push(k);
+    }
+  }
+  if (keys.length === 0) {
+    const legacy = row.linkedPullRequest !== undefined && row.linkedPullRequest !== null
+      ? row.linkedPullRequest
+      : row.branchPullRequest;
+    const k = normalizePullRequestEntryKey(legacy);
+    if (k) keys.push(k);
+  }
+  if (keys.length > 1) keys.sort();
+  return keys;
+}
+
 export function threadView(value: Object): ThreadView {
   const row = record(value);
   const model = modelSelection(row.modelSelection);
@@ -626,6 +721,8 @@ export function threadView(value: Object): ThreadView {
   const linkOrigin = parseThreadLinkOrigin(row.linkOrigin);
   const handoffBlocked = optionalBoolean(row.handoffBlocked);
   const isProviderNativeSubagent = creationSource === 'provider' && lineageRelationship === 'subagent';
+  const group = parseThreadGroupFromWire(row.group);
+  const pullRequestKeys = parseThreadPullRequestKeys(row);
   return {
     id: cleanId(row.id, '会话标识'),
     label: cleanDisplayText(row.title, '会话名称', '新会话'),
@@ -661,9 +758,11 @@ export function threadView(value: Object): ThreadView {
     pinnedAt: optionalIso(row.pinnedAt, '会话固定时间'),
     pinOrderKey: optionalDisplayText(row.pinOrderKey),
     activeOrderKey: optionalDisplayText(row.activeOrderKey),
+    activeOrderAt: optionalSafeIso(row.activeOrderAt),
     autoSettleDisabledAt: optionalIso(row.autoSettleDisabledAt, '自动 settle 设置时间'),
     latestUserMessageAt: optionalIso(row.latestUserMessageAt, '最近用户消息时间'),
     latestUserAuthoredMessageAt: optionalIso(row.latestUserAuthoredMessageAt, '最近用户编写消息时间'),
+    hasLatestUserAuthoredMessageAt: row.latestUserAuthoredMessageAt !== undefined,
     lastVisitedAt: optionalIso(row.lastVisitedAt, '最近访问时间'),
     pendingRequestId: pending === undefined ? '' : optionalText(pending.id, '请求标识'),
     pendingKind: pending !== undefined && typeof pending.kind === 'string' ? pending.kind : '',
@@ -688,7 +787,9 @@ export function threadView(value: Object): ThreadView {
     handoff,
     linkOrigin,
     handoffBlocked,
-    isProviderNativeSubagent
+    isProviderNativeSubagent,
+    group,
+    pullRequestKeys
   };
 }
 
@@ -733,6 +834,7 @@ export function threadIsSettled(thread: ThreadView, caps?: ThreadCapabilities): 
 
 export function threadHasUnseenCompletion(thread: ThreadView): boolean {
   if (thread.settledOverride === 'settled') return false;
+  if (thread.latestRunQuiet === true) return false;
   if (!thread.latestRunCompletedAt || !thread.lastVisitedAt) return false;
   const status = thread.activityRunStatus || thread.status;
   if (status === 'interrupted' || status === 'cancelled' || status === 'failed') return false;
@@ -853,36 +955,364 @@ function settledTimestamp(thread: ThreadView): number {
 }
 
 function identityTiebreak(left: ScopedThread, right: ScopedThread): number {
-  return left.id.localeCompare(right.id) || left.environmentId.localeCompare(right.environmentId);
+  return left.id.localeCompare(right.id) || (left.environmentId || '').localeCompare(right.environmentId || '');
+}
+
+const LEADING_ORDER_TIER: string = '0';
+const IMPLIED_KEY_WIDTH: number = 10;
+const IMPLIED_KEY_MAX_MS: number = Math.pow(26, IMPLIED_KEY_WIDTH) - 1;
+const ORDER_CLOCK_SKEW_MS: number = 60000;
+
+interface OwnedGroupOrderEntry {
+  thread: ScopedThread;
+  key: string;
+  at: number;
+}
+
+interface ActiveSortSpec {
+  key: (thread: ScopedThread) => string;
+  arrangedKey: (thread: ScopedThread, since: number) => string | null;
+  originAt?: (thread: ScopedThread, formedAt: number) => number;
+}
+
+function toSortableTimestamp(iso: string | undefined): number | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export function activeOrderKeyAt(timestamp: number): string {
+  const clamped = Math.min(Math.max(timestamp, 0), IMPLIED_KEY_MAX_MS);
+  let value = IMPLIED_KEY_MAX_MS - clamped;
+  const chars: number[] = [];
+  for (let i = 0; i < IMPLIED_KEY_WIDTH; i += 1) {
+    chars.push(97 + (value % 26));
+    value = Math.floor(value / 26);
+  }
+  let body = '';
+  for (let i = IMPLIED_KEY_WIDTH - 1; i >= 0; i -= 1) {
+    body += String.fromCharCode(chars[i]);
+  }
+  return LEADING_ORDER_TIER + body + 'n';
+}
+
+function activeAnchorTimestampMs(thread: ScopedThread): number {
+  return Math.max(
+    toSortableTimestamp(thread.createdAt) ?? 0,
+    toSortableTimestamp(thread.unsettledAt) ?? 0
+  );
+}
+
+function groupMemberKeys(
+  threads: ScopedThread[],
+  context: ScopedThread[],
+  ownKey: (thread: ScopedThread, formedAt?: number) => string | null,
+  firstKey: (thread: ScopedThread, formedAt: number) => string | null,
+  ownKeyAt: (thread: ScopedThread) => number
+): Map<ScopedThread, string | null> {
+  const keys = new Map<ScopedThread, string | null>();
+  let anyGrouped = false;
+  for (let i = 0; i < threads.length; i += 1) {
+    if (threads[i].group && threads[i].group?.id) {
+      anyGrouped = true;
+      break;
+    }
+  }
+  if (!anyGrouped) return keys;
+  const rowKey = (thread: ScopedThread): string => (thread.environmentId || thread.localId || '') + ':' + thread.id;
+  const rows = new Map<string, ScopedThread>();
+  if (context !== threads) {
+    for (let i = 0; i < context.length; i += 1) {
+      const t = context[i];
+      if (t.group && t.group.id && !t.archivedAt) {
+        rows.set(rowKey(t), t);
+      }
+    }
+  }
+  for (let i = 0; i < threads.length; i += 1) {
+    rows.set(rowKey(threads[i]), threads[i]);
+  }
+  const groups = new Map<string, ScopedThread[]>();
+  rows.forEach((thread: ScopedThread) => {
+    const g = thread.group;
+    if (!g || !g.id) return;
+    const members = groups.get(g.id);
+    if (members !== undefined) members.push(thread);
+    else groups.set(g.id, [thread]);
+  });
+  const listed = new Set<ScopedThread>(threads);
+  const createdAtMs = new Map<ScopedThread, number>();
+  groups.forEach((members: ScopedThread[]) => {
+    let hasListed = false;
+    for (let i = 0; i < members.length; i += 1) {
+      if (listed.has(members[i])) {
+        hasListed = true;
+        break;
+      }
+    }
+    if (!hasListed) return;
+    for (let i = 0; i < members.length; i += 1) {
+      createdAtMs.set(members[i], toSortableTimestamp(members[i].createdAt) ?? 0);
+    }
+    if (members.length > 1) {
+      members.sort((left: ScopedThread, right: ScopedThread): number =>
+        ((createdAtMs.get(left) ?? 0) - (createdAtMs.get(right) ?? 0)) || identityTiebreak(left, right));
+    }
+    const first = members[0];
+    const formedAt = members.length > 1 ? (createdAtMs.get(members[1]) ?? 0) : Number.POSITIVE_INFINITY;
+    const own: OwnedGroupOrderEntry[] = [];
+    const memberOwnKeys: Array<string | null> = [];
+    let firstHasOwn = false;
+    for (let i = 0; i < members.length; i += 1) {
+      const thread = members[i];
+      const key = i === 0 ? ownKey(thread, formedAt) : ownKey(thread);
+      memberOwnKeys.push(key);
+      if (key !== null) {
+        if (i === 0) firstHasOwn = true;
+        own.push({ thread, key, at: ownKeyAt(thread) });
+      }
+    }
+    const firstPlace = firstHasOwn ? memberOwnKeys[0] : firstKey(first, formedAt);
+    let floor = firstPlace;
+    if (firstHasOwn && floor !== null) {
+      for (let i = 0; i < own.length; i += 1) {
+        if (own[i].key < floor) floor = own[i].key;
+      }
+    }
+    for (let i = 0; i < members.length; i += 1) {
+      const thread = members[i];
+      let key = i === 0 ? firstPlace : memberOwnKeys[i];
+      if (key === null) {
+        const threadCreatedAt = createdAtMs.get(thread) ?? 0;
+        let base = floor;
+        for (let j = 0; j < own.length; j += 1) {
+          const row = own[j];
+          if (row.at < threadCreatedAt && (base === null || row.key > base)) {
+            base = row.key;
+          }
+        }
+        key = base === null ? null : base + 'n';
+        floor = key;
+      }
+      if (listed.has(thread)) {
+        keys.set(thread, key);
+      }
+    }
+  });
+  return keys;
 }
 
 export function sortPinned(threads: ScopedThread[]): ScopedThread[] {
-  return threads.slice().sort((left: ScopedThread, right: ScopedThread) => {
-    if (left.pinOrderKey !== right.pinOrderKey) return left.pinOrderKey < right.pinOrderKey ? -1 : 1;
-    return Date.parse(left.createdAt) - Date.parse(right.createdAt) || identityTiebreak(left, right);
-  });
-}
-
-export function sortActive(threads: ScopedThread[]): ScopedThread[] {
-  return threads.slice().sort((left: ScopedThread, right: ScopedThread) => {
-    if (!left.activeOrderKey && right.activeOrderKey) return -1;
-    if (left.activeOrderKey && !right.activeOrderKey) return 1;
-    if (left.activeOrderKey && right.activeOrderKey) {
-      return (left.activeOrderKey < right.activeOrderKey ? -1 : left.activeOrderKey > right.activeOrderKey ? 1 : 0) ||
-        identityTiebreak(left, right);
+  if (threads.length < 2) return threads.slice();
+  const pinOwnKey = (thread: ScopedThread): string | null => (thread.pinOrderKey ? thread.pinOrderKey : null);
+  const memberKeys = groupMemberKeys(
+    threads,
+    threads,
+    pinOwnKey,
+    (thread: ScopedThread): string | null => pinOwnKey(thread),
+    (): number => Number.NEGATIVE_INFINITY
+  );
+  const keyed: ScopedThread[] = [];
+  const keyless: ScopedThread[] = [];
+  const keys = new Map<ScopedThread, string>();
+  for (let i = 0; i < threads.length; i += 1) {
+    const thread = threads[i];
+    const resolved = memberKeys.has(thread) ? memberKeys.get(thread) : pinOwnKey(thread);
+    if (resolved === null || resolved === undefined) {
+      keyless.push(thread);
+    } else {
+      keys.set(thread, resolved);
+      keyed.push(thread);
     }
-    return newestTimestamp([right.createdAt, right.unsettledAt]) -
-      newestTimestamp([left.createdAt, left.unsettledAt]) || identityTiebreak(left, right);
+  }
+  keyed.sort((left: ScopedThread, right: ScopedThread): number => {
+    const leftKey = keys.get(left) || '';
+    const rightKey = keys.get(right) || '';
+    return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : identityTiebreak(left, right);
+  });
+  const timestamps = new Map<ScopedThread, number>();
+  const groupTimes = new Map<string, number>();
+  for (let i = 0; i < keyless.length; i += 1) {
+    const thread = keyless[i];
+    const ts = toSortableTimestamp(thread.createdAt) ?? 0;
+    timestamps.set(thread, ts);
+    if (thread.group && thread.group.id) {
+      const prev = groupTimes.get(thread.group.id);
+      if (prev === undefined || ts < prev) groupTimes.set(thread.group.id, ts);
+    }
+  }
+  const placeOf = (thread: ScopedThread): number =>
+    thread.group && thread.group.id ? (groupTimes.get(thread.group.id) ?? 0) : (timestamps.get(thread) ?? 0);
+  keyless.sort((left: ScopedThread, right: ScopedThread): number =>
+    (placeOf(right) - placeOf(left)) ||
+    (left.group?.id || '').localeCompare(right.group?.id || '') ||
+    ((timestamps.get(left) ?? 0) - (timestamps.get(right) ?? 0)) ||
+    identityTiebreak(left, right));
+  return keyed.concat(keyless);
+}
+
+function sortActiveWithOrder(
+  threads: ScopedThread[],
+  order: ActiveSortSpec,
+  context: ScopedThread[]
+): ScopedThread[] {
+  if (threads.length < 2) return threads.slice();
+  const placedAt = (thread: ScopedThread, formedAt?: number): number =>
+    Math.max(
+      activeAnchorTimestampMs(thread),
+      formedAt !== undefined && order.originAt !== undefined ? order.originAt(thread, formedAt) : 0
+    );
+  const arranged = (thread: ScopedThread, formedAt?: number): string | null =>
+    order.arrangedKey(thread, placedAt(thread, formedAt));
+  const memberKeys = groupMemberKeys(
+    threads,
+    context,
+    arranged,
+    (thread: ScopedThread, formedAt: number): string | null =>
+      arranged(thread, formedAt) ?? activeOrderKeyAt(placedAt(thread, formedAt)),
+    (thread: ScopedThread): number => toSortableTimestamp(thread.activeOrderAt) ?? Number.NEGATIVE_INFINITY
+  );
+  const keys = new Map<ScopedThread, string>();
+  for (let i = 0; i < threads.length; i += 1) {
+    const thread = threads[i];
+    const resolved = memberKeys.get(thread);
+    keys.set(thread, resolved !== undefined && resolved !== null ? resolved : order.key(thread));
+  }
+  return threads.slice().sort((left: ScopedThread, right: ScopedThread): number => {
+    const leftKey = keys.get(left) || '';
+    const rightKey = keys.get(right) || '';
+    return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : identityTiebreak(left, right);
   });
 }
 
-function newestTimestamp(values: string[]): number {
-  return Math.max(0, ...values.map((value: string) => Date.parse(value) || 0));
+const DEFAULT_ACTIVE_ORDER: ActiveSortSpec = {
+  key: (thread: ScopedThread): string =>
+    thread.activeOrderKey ? thread.activeOrderKey : activeOrderKeyAt(activeAnchorTimestampMs(thread)),
+  arrangedKey: (thread: ScopedThread): string | null => (thread.activeOrderKey ? thread.activeOrderKey : null)
+};
+
+function arrangedInboxKey(thread: ScopedThread, returnedAt: number): string | null {
+  if (!thread.activeOrderKey) return null;
+  const orderedAt = toSortableTimestamp(thread.activeOrderAt);
+  if (orderedAt === null || returnedAt > orderedAt) return null;
+  const top = activeOrderKeyAt(orderedAt + ORDER_CLOCK_SKEW_MS);
+  return thread.activeOrderKey < top ? top : thread.activeOrderKey;
 }
 
-function inboxReturnAt(thread: ScopedThread): number {
-  return newestTimestamp([thread.createdAt, thread.unsettledAt, thread.latestRunRequestedAt,
-    thread.latestRunCompletedAt, thread.pendingAt]);
+const originReturns: Map<string, number> = new Map();
+
+function inboxOriginAt(thread: ScopedThread, formedAt: number): number {
+  const requestedAt = toSortableTimestamp(thread.latestRunRequestedAt) ?? 0;
+  const completedAt = toSortableTimestamp(thread.latestRunCompletedAt) ?? 0;
+  const envId = thread.environmentId || thread.localId || '';
+  const key = envId + ':' + thread.id + ':' + String(formedAt);
+  if (requestedAt > formedAt || completedAt > formedAt) {
+    const remembered = originReturns.get(key);
+    return remembered !== undefined ? remembered : formedAt;
+  }
+  const returnedAt = requestedAt > completedAt ? requestedAt : completedAt;
+  if (formedAt !== Number.POSITIVE_INFINITY) {
+    originReturns.set(key, returnedAt);
+  }
+  return returnedAt;
+}
+
+const INBOX_ACTIVE_ORDER: ActiveSortSpec = {
+  key: (thread: ScopedThread): string => {
+    const returnedAt = Math.max(
+      toSortableTimestamp(thread.createdAt) ?? 0,
+      toSortableTimestamp(thread.unsettledAt) ?? 0,
+      toSortableTimestamp(thread.latestRunRequestedAt) ?? 0,
+      toSortableTimestamp(thread.latestRunCompletedAt) ?? 0,
+      toSortableTimestamp(thread.pendingAt) ?? 0
+    );
+    return arrangedInboxKey(thread, returnedAt) ?? activeOrderKeyAt(returnedAt);
+  },
+  arrangedKey: arrangedInboxKey,
+  originAt: inboxOriginAt
+};
+
+export function sortActive(threads: ScopedThread[], context?: ScopedThread[]): ScopedThread[] {
+  return sortActiveWithOrder(threads, DEFAULT_ACTIVE_ORDER, context ?? threads);
+}
+
+export function sortInboxThreadsByReturn(threads: ScopedThread[], context?: ScopedThread[]): ScopedThread[] {
+  return sortActiveWithOrder(threads, INBOX_ACTIVE_ORDER, context ?? threads);
+}
+
+export function sortWorkingThreadsBySend(threads: ScopedThread[]): ScopedThread[] {
+  if (threads.length < 2) return threads.slice();
+  const timestamps = new Map<ScopedThread, number>();
+  for (let i = 0; i < threads.length; i += 1) {
+    const thread = threads[i];
+    const authoredOrRequested = thread.latestUserAuthoredMessageAt
+      ? thread.latestUserAuthoredMessageAt
+      : (thread.hasLatestUserAuthoredMessageAt === true ? '' : thread.latestRunRequestedAt);
+    timestamps.set(
+      thread,
+      Math.max(
+        toSortableTimestamp(thread.createdAt) ?? 0,
+        toSortableTimestamp(authoredOrRequested) ?? 0
+      )
+    );
+  }
+  return threads.slice().sort((left: ScopedThread, right: ScopedThread): number =>
+    ((timestamps.get(right) ?? 0) - (timestamps.get(left) ?? 0)) || identityTiebreak(left, right));
+}
+
+function adjacentGroupedThreads(threads: ScopedThread[], groupsFirst: boolean): ScopedThread[] {
+  const groups = new Map<string, ScopedThread[]>();
+  for (let i = 0; i < threads.length; i += 1) {
+    const g = threads[i].group;
+    if (!g || !g.id) continue;
+    const list = groups.get(g.id);
+    if (list !== undefined) list.push(threads[i]);
+    else groups.set(g.id, [threads[i]]);
+  }
+  if (groups.size === 0) return threads.slice();
+  const result: ScopedThread[] = [];
+  if (groupsFirst) {
+    groups.forEach((members: ScopedThread[]) => {
+      for (let i = 0; i < members.length; i += 1) result.push(members[i]);
+    });
+    for (let i = 0; i < threads.length; i += 1) {
+      if (!threads[i].group || !threads[i].group?.id) result.push(threads[i]);
+    }
+    return result;
+  }
+  for (let i = 0; i < threads.length; i += 1) {
+    const thread = threads[i];
+    if (!thread.group || !thread.group.id) {
+      result.push(thread);
+    } else {
+      const members = groups.get(thread.group.id);
+      if (members !== undefined) {
+        for (let j = 0; j < members.length; j += 1) result.push(members[j]);
+        groups.delete(thread.group.id);
+      }
+    }
+  }
+  return result;
+}
+
+function promotePinnedGroupMembers(pinned: ScopedThread[], active: ScopedThread[]): void {
+  const pinnedGroups = new Set<string>();
+  for (let i = 0; i < pinned.length; i += 1) {
+    const g = pinned[i].group;
+    if (g && g.id) pinnedGroups.add(g.id);
+  }
+  if (pinnedGroups.size === 0) return;
+  const stay: ScopedThread[] = [];
+  const moving = active.splice(0, active.length);
+  for (let i = 0; i < moving.length; i += 1) {
+    const thread = moving[i];
+    if (thread.group && pinnedGroups.has(thread.group.id)) {
+      pinned.push(thread);
+    } else {
+      stay.push(thread);
+    }
+  }
+  for (let i = 0; i < stay.length; i += 1) active.push(stay[i]);
 }
 
 export function sortSettled(threads: ScopedThread[]): ScopedThread[] {
@@ -1243,37 +1673,145 @@ export function isShownUnderParent(thread: ScopedThread, delegatedUnderParent: S
   return delegatedUnderParent.has(threadScopeKey(thread.environmentId || thread.localId, thread.id));
 }
 
-export function buildThreadShelves(input: {
-  threads: ScopedThread[]; environmentId: string; projectRefs: string[]; query: string;
-  searchHits: Record<string, string>; nowMs: number; capabilities: Record<string, ThreadCapabilities>;
-  sortOrder: string; selectedKey: string; workingShelfEnabled?: boolean;
-}): ThreadShelfState {
-  const workingShelfEnabled = input.workingShelfEnabled !== false;
+export interface BuildThreadShelvesInput {
+  threads: ScopedThread[];
+  environmentId: string;
+  projectRefs: string[];
+  query: string;
+  searchHits: Record<string, string>;
+  nowMs: number;
+  capabilities: Record<string, ThreadCapabilities>;
+  sortOrder: string;
+  selectedKey: string;
+  workingShelfEnabled?: boolean;
+  boringSidebarEnabled?: boolean;
+  threadGroupsEnabledByLocalId?: Record<string, boolean>;
+}
+
+function envThreadGroupsAllowed(
+  localId: string,
+  capabilities: Record<string, ThreadCapabilities>,
+  enabledByLocalId?: Record<string, boolean>
+): boolean {
+  if (enabledByLocalId !== undefined && Object.prototype.hasOwnProperty.call(enabledByLocalId, localId)) {
+    return enabledByLocalId[localId] === true;
+  }
+  const caps = capabilities[localId];
+  return caps !== undefined && caps.threadGroups === true;
+}
+
+function threadWithoutGroup(thread: ScopedThread): ScopedThread {
+  return {
+    id: thread.id,
+    label: thread.label,
+    projectId: thread.projectId,
+    providerInstanceId: thread.providerInstanceId,
+    model: thread.model,
+    interactionMode: thread.interactionMode,
+    creationSource: thread.creationSource,
+    branch: thread.branch,
+    worktreePath: thread.worktreePath,
+    status: thread.status,
+    activityRunStatus: thread.activityRunStatus,
+    activityRunStartedAt: thread.activityRunStartedAt,
+    blockedOnThreadWait: thread.blockedOnThreadWait,
+    activeRunId: thread.activeRunId,
+    latestRunId: thread.latestRunId,
+    latestRunRequestedAt: thread.latestRunRequestedAt,
+    latestRunStartedAt: thread.latestRunStartedAt,
+    latestRunCompletedAt: thread.latestRunCompletedAt,
+    latestRunStopRequested: thread.latestRunStopRequested,
+    latestRunBackgroundWake: thread.latestRunBackgroundWake,
+    latestRunQuiet: thread.latestRunQuiet,
+    lastError: thread.lastError,
+    lastErrorClass: thread.lastErrorClass,
+    createdAt: thread.createdAt,
+    updatedAt: thread.updatedAt,
+    archivedAt: thread.archivedAt,
+    settledOverride: thread.settledOverride,
+    settledAt: thread.settledAt,
+    unsettledAt: thread.unsettledAt,
+    snoozedUntil: thread.snoozedUntil,
+    snoozedAt: thread.snoozedAt,
+    pinnedAt: thread.pinnedAt,
+    pinOrderKey: thread.pinOrderKey,
+    activeOrderKey: thread.activeOrderKey,
+    activeOrderAt: thread.activeOrderAt,
+    autoSettleDisabledAt: thread.autoSettleDisabledAt,
+    latestUserMessageAt: thread.latestUserMessageAt,
+    latestUserAuthoredMessageAt: thread.latestUserAuthoredMessageAt,
+    hasLatestUserAuthoredMessageAt: thread.hasLatestUserAuthoredMessageAt,
+    lastVisitedAt: thread.lastVisitedAt,
+    pendingRequestId: thread.pendingRequestId,
+    pendingKind: thread.pendingKind,
+    pendingAt: thread.pendingAt,
+    pendingUserOnly: thread.pendingUserOnly,
+    pendingGuestMessageCount: thread.pendingGuestMessageCount,
+    hasActionableProposedPlan: thread.hasActionableProposedPlan,
+    titleRegenerationRequestId: thread.titleRegenerationRequestId,
+    titleRegenerationStartedAt: thread.titleRegenerationStartedAt,
+    lineageRelationship: thread.lineageRelationship,
+    lineageParentThreadId: thread.lineageParentThreadId,
+    lineageSideChat: thread.lineageSideChat,
+    lineageWorkflowStep: thread.lineageWorkflowStep,
+    delegatedFromEnvironmentId: thread.delegatedFromEnvironmentId,
+    delegatedFromThreadId: thread.delegatedFromThreadId,
+    lastSnoozeWakeAt: thread.lastSnoozeWakeAt,
+    pendingBackgroundTasks: thread.pendingBackgroundTasks,
+    goal: thread.goal,
+    deletedAt: thread.deletedAt,
+    handoff: thread.handoff,
+    linkOrigin: thread.linkOrigin,
+    handoffBlocked: thread.handoffBlocked,
+    isProviderNativeSubagent: thread.isProviderNativeSubagent,
+    group: null,
+    pullRequestKeys: thread.pullRequestKeys,
+    localId: thread.localId,
+    environmentId: thread.environmentId,
+    environmentLabel: thread.environmentLabel,
+    projectLabel: thread.projectLabel,
+    projectIcon: thread.projectIcon,
+    pendingSubagentRequest: thread.pendingSubagentRequest
+  };
+}
+
+export function buildThreadShelves(input: BuildThreadShelvesInput): ThreadShelfState {
+  const boringMode = input.boringSidebarEnabled === true;
+  const workingShelfEnabled = input.workingShelfEnabled !== false && !boringMode;
   const annotatedThreads = attachPendingSubagentRequests(input.threads);
   const underParent = delegatedUnderParentKeys(annotatedThreads);
+  const visibleThreads: ScopedThread[] = [];
   const matching: ScopedThread[] = [];
   const pinned: ScopedThread[] = [];
   const active: ScopedThread[] = [];
   const working: ScopedThread[] = [];
   const snoozed: ScopedThread[] = [];
   const settled: ScopedThread[] = [];
-  for (const thread of annotatedThreads) {
-    if (thread.archivedAt || isShownUnderParent(thread, underParent)) continue;
-    if (input.environmentId && thread.localId !== input.environmentId) continue;
-    if (!threadInProjectRefs(thread, input.projectRefs)) continue;
+  const hasQuery = input.query.trim().length > 0;
+  for (const rawThread of annotatedThreads) {
+    if (rawThread.archivedAt || isShownUnderParent(rawThread, underParent)) continue;
+    if (input.environmentId && rawThread.localId !== input.environmentId) continue;
+    if (!threadInProjectRefs(rawThread, input.projectRefs)) continue;
+    const thread = rawThread.group && !envThreadGroupsAllowed(rawThread.localId, input.capabilities, input.threadGroupsEnabledByLocalId)
+      ? threadWithoutGroup(rawThread)
+      : rawThread;
+    visibleThreads.push(thread);
     const hitKey = thread.localId + ':' + thread.id;
     const snippet = input.searchHits[hitKey] || '';
     const hasHit = input.searchHits[hitKey] !== undefined;
     if (!hasHit && !threadMatchesQuery(thread, input.query, snippet)) continue;
-    if (input.query.trim()) { matching.push(thread); continue; }
+    if (hasQuery) { matching.push(thread); continue; }
     const caps = input.capabilities[thread.localId] || {
       settlement: false, snooze: false, pinning: false, pinReorder: false,
-      activeReorder: false, autoSettleOptOut: false, titleRegeneration: false
+      activeReorder: false, autoSettleOptOut: false, titleRegeneration: false, threadGroups: false
     };
     if (caps.snooze && effectiveSnoozed(thread, input.nowMs)) { snoozed.push(thread); continue; }
     if (threadIsSettled(thread, caps)) { settled.push(thread); continue; }
     if (thread.pinnedAt) { pinned.push(thread); continue; }
-    if (workingShelfEnabled && threadIsWorking(thread)) { working.push(thread); continue; }
+    if (workingShelfEnabled && !(thread.group && thread.group.id) && threadIsWorking(thread)) {
+      working.push(thread);
+      continue;
+    }
     active.push(thread);
   }
   matching.sort((left: ScopedThread, right: ScopedThread) => {
@@ -1284,21 +1822,240 @@ export function buildThreadShelves(input: {
       threadSortTimestamp(right, input.sortOrder) - threadSortTimestamp(left, input.sortOrder) ||
       identityTiebreak(left, right);
   });
+  promotePinnedGroupMembers(pinned, active);
+  const pinnedOrdered = adjacentGroupedThreads(sortPinned(pinned), false);
+  const activeOrdered = boringMode
+    ? sortWorkingThreadsBySend(active)
+    : adjacentGroupedThreads(
+        workingShelfEnabled
+          ? sortInboxThreadsByReturn(active, visibleThreads)
+          : sortActive(active, visibleThreads),
+        true
+      );
+  const workingOrdered = adjacentGroupedThreads(sortWorkingThreadsBySend(working), true);
+  const snoozedOrdered = adjacentGroupedThreads(sortSnoozed(snoozed), true);
+  const settledOrdered = sortSettled(settled);
   return {
     workingShelfEnabled,
-    pinned: sortPinned(pinned),
-    active: workingShelfEnabled
-      ? active.sort((left: ScopedThread, right: ScopedThread) => inboxReturnAt(right) - inboxReturnAt(left) || identityTiebreak(left, right))
-      : sortActive(active),
-    working: working.slice().sort((left: ScopedThread, right: ScopedThread) =>
-      threadSortTimestamp(right, input.sortOrder) - threadSortTimestamp(left, input.sortOrder)),
-    snoozed: sortSnoozed(snoozed),
-    settled: sortSettled(settled),
+    pinned: pinnedOrdered,
+    active: activeOrdered,
+    working: workingOrdered,
+    snoozed: snoozedOrdered,
+    settled: settledOrdered,
     matches: matching,
-    workingCount: working.length,
-    snoozedCount: snoozed.length,
-    settledCount: settled.length
+    workingCount: workingOrdered.length,
+    snoozedCount: snoozedOrdered.length,
+    settledCount: settledOrdered.length
   };
+}
+
+// ---------------------------------------------------------------------------
+// Boring Sidebar (group active threads by logical project folders)
+// ---------------------------------------------------------------------------
+
+export const PROJECT_FOLDER_PREVIEW_COUNT: number = 6;
+
+export type ProjectFolderDot = 'attention' | 'failed' | 'working' | 'unread';
+
+export interface ProjectFolderGroup {
+  key: string;
+  scope: ProjectGroup;
+  threads: ScopedThread[];
+  visibleThreads: ScopedThread[];
+  collapsed: boolean;
+  showAll: boolean;
+  hiddenCount: number;
+  canShowLess: boolean;
+  dot: ProjectFolderDot | null;
+}
+
+export interface BuildBoringProjectFolderScopesInput {
+  projectGroups: ProjectGroup[];
+  threads: ScopedThread[];
+  filterGroup?: ProjectGroup | null;
+}
+
+export interface BuildProjectFolderSectionsInput {
+  scopes: ProjectGroup[];
+  activeThreads: ScopedThread[];
+  collapsedKeys: string[] | Set<string>;
+  showAllKeys: string[] | Set<string>;
+  selectedKey: string;
+  filterActive: boolean;
+  nowMs?: number;
+  previewCount?: number;
+}
+
+export interface PreferredProjectRefInput {
+  localId?: string;
+  environmentId?: string;
+  projectId: string;
+}
+
+export interface ResolveProjectFolderNewThreadInput {
+  scope: ProjectGroup;
+  preferredProjectRef?: PreferredProjectRefInput | null;
+  canOperate: (localId: string, environmentId: string) => boolean;
+}
+
+/**
+ * Resolves the most urgent dot state across hidden/collapsed threads (attention > failed > working > unread).
+ */
+export function resolveProjectFolderDot(
+  threads: ScopedThread[],
+  nowMs: number = Date.now()
+): ProjectFolderDot | null {
+  let hasFailed = false;
+  let hasWorking = false;
+  let hasUnread = false;
+  for (let i = 0; i < threads.length; i += 1) {
+    const thread = threads[i];
+    const status = threadStatus(thread, nowMs);
+    if (
+      status === '等待批准' ||
+      status === '等待回答' ||
+      status === '访客消息' ||
+      status === '用量受限' ||
+      threadBackgroundNeedsUserAction(thread.pendingBackgroundTasks) ||
+      (thread.interactionMode === 'plan' && thread.hasActionableProposedPlan && !threadIsWorking(thread))
+    ) {
+      return 'attention';
+    }
+    if (status === '失败') {
+      hasFailed = true;
+    } else if (status === '运行中' || status === '等待') {
+      hasWorking = true;
+    } else if (threadHasUnseenCompletion(thread)) {
+      hasUnread = true;
+    }
+  }
+  return hasFailed ? 'failed' : (hasWorking ? 'working' : (hasUnread ? 'unread' : null));
+}
+
+/**
+ * Boring Sidebar project folder order: pinned open projects first, then remaining open projects by
+ * latest activity, then archived projects last (only rendered if they still hold active threads).
+ */
+export function buildBoringProjectFolderScopes(input: BuildBoringProjectFolderScopesInput): ProjectGroup[] {
+  if (input.filterGroup !== undefined && input.filterGroup !== null) {
+    return [input.filterGroup];
+  }
+  const sorted = sortProjectGroups(input.projectGroups, input.threads);
+  const pinnedOpen: ProjectGroup[] = [];
+  const otherOpen: ProjectGroup[] = [];
+  const archived: ProjectGroup[] = [];
+  for (let i = 0; i < sorted.length; i += 1) {
+    const group = sorted[i];
+    if (group.archived) {
+      archived.push(group);
+    } else if (group.pinned) {
+      pinnedOpen.push(group);
+    } else {
+      otherOpen.push(group);
+    }
+  }
+  return pinnedOpen.concat(otherOpen).concat(archived);
+}
+
+function keySetFrom(keys: string[] | Set<string>): Set<string> {
+  if (Array.isArray(keys)) return new Set<string>(keys);
+  return keys;
+}
+
+/**
+ * Buckets active threads into Boring Sidebar project folders, applying collapse, 6-row preview cap,
+ * selected-row exposure, keepEmpty for pinned/filtered folders, and urgent dot rollup.
+ */
+export function buildProjectFolderSections(input: BuildProjectFolderSectionsInput): ProjectFolderGroup[] {
+  const scopes = input.scopes;
+  const collapsedSet = keySetFrom(input.collapsedKeys);
+  const showAllSet = keySetFrom(input.showAllKeys);
+  const previewLimit = input.previewCount !== undefined ? Math.max(0, input.previewCount) : PROJECT_FOLDER_PREVIEW_COUNT;
+  const nowMs = input.nowMs !== undefined ? input.nowMs : Date.now();
+
+  const indexByLocalProject = new Map<string, number>();
+  const indexByEnvProject = new Map<string, number>();
+  const buckets: ScopedThread[][] = [];
+  for (let i = 0; i < scopes.length; i += 1) {
+    buckets.push([]);
+    const refs = scopes[i].projectRefs;
+    for (let j = 0; j < refs.length; j += 1) {
+      const ref = refs[j];
+      if (ref.localId) indexByLocalProject.set(ref.localId + '\u0000' + ref.projectId, i);
+      if (ref.environmentId) indexByEnvProject.set(ref.environmentId + '\u0000' + ref.projectId, i);
+    }
+  }
+
+  for (let i = 0; i < input.activeThreads.length; i += 1) {
+    const thread = input.activeThreads[i];
+    let idx = indexByLocalProject.get(thread.localId + '\u0000' + thread.projectId);
+    if (idx === undefined && thread.environmentId) {
+      idx = indexByEnvProject.get(thread.environmentId + '\u0000' + thread.projectId);
+    }
+    if (idx !== undefined) {
+      buckets[idx].push(thread);
+    }
+  }
+
+  const folders: ProjectFolderGroup[] = [];
+  for (let i = 0; i < scopes.length; i += 1) {
+    const scope = scopes[i];
+    const threads = buckets[i];
+    const keepEmpty = input.filterActive || (scope.pinned && !scope.archived && !scope.representative.isScratch);
+    if (threads.length === 0 && !keepEmpty) continue;
+    const collapsed = collapsedSet.has(scope.key);
+    const showAll = !collapsed && showAllSet.has(scope.key);
+    const previewCount = collapsed ? 0 : previewLimit;
+    const tail = threads.slice(previewCount);
+    const hidden: ScopedThread[] = [];
+    const selectedTail: ScopedThread[] = [];
+    for (let j = 0; j < tail.length; j += 1) {
+      const t = tail[j];
+      const isSelected = input.selectedKey.length > 0 && (t.localId + ':' + t.id) === input.selectedKey;
+      if (isSelected) selectedTail.push(t);
+      else hidden.push(t);
+    }
+    const listsAll = showAll || hidden.length === 0;
+    const visibleThreads = listsAll ? threads.slice() : threads.slice(0, previewCount).concat(selectedTail);
+    const hiddenThreads = listsAll ? [] : hidden;
+    folders.push({
+      key: scope.key,
+      scope,
+      threads,
+      visibleThreads,
+      collapsed,
+      showAll,
+      hiddenCount: hiddenThreads.length,
+      canShowLess: showAll && hidden.length > 0,
+      dot: resolveProjectFolderDot(hiddenThreads, nowMs)
+    });
+  }
+  return folders;
+}
+
+export function resolveProjectFolderNewThreadProject(
+  input: ResolveProjectFolderNewThreadInput
+): ScopedProject | undefined {
+  if (input.scope.archived) return undefined;
+  const eligible = (project: ScopedProject): boolean =>
+    !project.isScratch && !project.archivedAt && input.canOperate(project.localId, project.environmentId);
+  const preferred = input.preferredProjectRef;
+  if (preferred !== undefined && preferred !== null) {
+    for (let i = 0; i < input.scope.projects.length; i += 1) {
+      const candidate = input.scope.projects[i];
+      const matchEnv = preferred.localId
+        ? candidate.localId === preferred.localId
+        : (preferred.environmentId ? candidate.environmentId === preferred.environmentId : true);
+      if (matchEnv && candidate.id === preferred.projectId && eligible(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  if (eligible(input.scope.representative)) return input.scope.representative;
+  for (let i = 0; i < input.scope.projects.length; i += 1) {
+    if (eligible(input.scope.projects[i])) return input.scope.projects[i];
+  }
+  return undefined;
 }
 
 export function flattenSearchResults(shelves: ThreadShelfState, query: string): ScopedThread[] {
@@ -1386,15 +2143,18 @@ export function scopedThreadView(thread: ThreadView, localId: string, environmen
     latestRunCompletedAt: thread.latestRunCompletedAt,
     latestRunStopRequested: thread.latestRunStopRequested,
     latestRunBackgroundWake: thread.latestRunBackgroundWake,
+    latestRunQuiet: thread.latestRunQuiet === true,
     lastError: thread.lastError,
     lastErrorClass: thread.lastErrorClass, createdAt: thread.createdAt, updatedAt: thread.updatedAt,
     archivedAt: thread.archivedAt, settledOverride: thread.settledOverride,
     settledAt: thread.settledAt, unsettledAt: thread.unsettledAt,
     snoozedUntil: thread.snoozedUntil, snoozedAt: thread.snoozedAt,
     pinnedAt: thread.pinnedAt, pinOrderKey: thread.pinOrderKey,
-    activeOrderKey: thread.activeOrderKey, autoSettleDisabledAt: thread.autoSettleDisabledAt,
+    activeOrderKey: thread.activeOrderKey, activeOrderAt: thread.activeOrderAt,
+    autoSettleDisabledAt: thread.autoSettleDisabledAt,
     latestUserMessageAt: thread.latestUserMessageAt,
     latestUserAuthoredMessageAt: thread.latestUserAuthoredMessageAt,
+    hasLatestUserAuthoredMessageAt: thread.hasLatestUserAuthoredMessageAt,
     lastVisitedAt: thread.lastVisitedAt, pendingRequestId: thread.pendingRequestId,
     pendingKind: thread.pendingKind,
     pendingAt: thread.pendingAt, pendingUserOnly: thread.pendingUserOnly,
@@ -1416,6 +2176,8 @@ export function scopedThreadView(thread: ThreadView, localId: string, environmen
     linkOrigin: thread.linkOrigin,
     handoffBlocked: thread.handoffBlocked === true,
     isProviderNativeSubagent: isProviderNativeReadOnlySubagent(thread),
+    group: thread.group ?? null,
+    pullRequestKeys: thread.pullRequestKeys ? thread.pullRequestKeys.slice() : [],
     localId, environmentId, environmentLabel, projectLabel, projectIcon,
     pendingSubagentRequest: ''
   };
@@ -1718,9 +2480,11 @@ export function threadMovePayload(threads: ScopedThread[], moved: ScopedThread, 
 const PIN_ORDER_DIGITS = 'abcdefghijklmnopqrstuvwxyz';
 
 function validOrderKey(key: string): boolean {
-  if (!key) return false;
-  for (const char of key) if (!PIN_ORDER_DIGITS.includes(char)) return false;
-  return key.charAt(key.length - 1) !== PIN_ORDER_DIGITS.charAt(0);
+  let body = key;
+  if (body.startsWith(LEADING_ORDER_TIER)) body = body.slice(LEADING_ORDER_TIER.length);
+  if (!body) return false;
+  for (const char of body) if (!PIN_ORDER_DIGITS.includes(char)) return false;
+  return body.charAt(body.length - 1) !== PIN_ORDER_DIGITS.charAt(0);
 }
 
 function orderMidpoint(a: string, b: string): string {
@@ -1740,6 +2504,12 @@ function orderMidpoint(a: string, b: string): string {
 export function pinOrderKeyBetween(before: string, after: string): string {
   if ((before && !validOrderKey(before)) || (after && !validOrderKey(after)) ||
     (after && before >= after)) return '';
+  if (after.startsWith(LEADING_ORDER_TIER)) {
+    return LEADING_ORDER_TIER + orderMidpoint(before.slice(LEADING_ORDER_TIER.length), after.slice(LEADING_ORDER_TIER.length));
+  }
+  if (before.startsWith(LEADING_ORDER_TIER)) {
+    return LEADING_ORDER_TIER + orderMidpoint(before.slice(LEADING_ORDER_TIER.length), '');
+  }
   return orderMidpoint(before || '', after || '');
 }
 

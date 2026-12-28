@@ -1,7 +1,7 @@
 // 首页会话行（对齐原版 Thread List V2）的纯展示逻辑。
 // Uses `import type` only so ArkTS strict mode (API 20) and Node strip-types share one source.
 
-import type { SidebarRowItemId, SidebarRowLayout, ThreadGroup } from './ThreadGroups';
+import type { GroupDifferences, SidebarRowItemId, SidebarRowLayout, ThreadGroup } from './ThreadGroups';
 
 /** 状态色调：run 主色、done 完成绿、wait 警告色、danger 危险色、neutral 次要色。 */
 export type ThreadTone = 'run' | 'done' | 'wait' | 'danger' | 'neutral';
@@ -322,4 +322,29 @@ export function threadRowLayoutSignature(layout?: SidebarRowLayout | null): stri
     layout.title + '|' +
     layout.environment + '|' +
     layout.branch;
+}
+
+export interface GroupedThreadRowVisibility {
+  showProjectIcon: boolean;
+  showEnvironment: boolean;
+  showAgents: boolean;
+  showPullRequest: boolean;
+  multiline: boolean;
+  minimal: boolean;
+}
+
+/**
+ * Resolves compact grouped member row visibility from `GroupDifferences`.
+ * Identical traits across siblings are hidden; >= 2 detail differences fold onto a second line.
+ */
+export function resolveGroupedRowVisibility(differences: GroupDifferences): GroupedThreadRowVisibility {
+  const minimal = !differences.project && !differences.environment && !differences.model && !differences.pullRequest;
+  return {
+    showProjectIcon: differences.project,
+    showEnvironment: differences.environment,
+    showAgents: differences.model,
+    showPullRequest: differences.pullRequest,
+    multiline: differences.multiline,
+    minimal
+  };
 }

@@ -7340,10 +7340,12 @@ export struct IssuesPanel {
         .width('100%')
         .layoutWeight(1)
         .backgroundColor($r('app.color.card'))
-        .borderRadius(Radius.card)
-        .clip(true)
+        .borderRadius({ topLeft: Radius.card, topRight: Radius.card })
+        .cachedCount(4, true)
+        .clipContent(ContentClipMode.SAFE_AREA)
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
         .divider({ strokeWidth: Sizes.hairline, color: $r('app.color.separator') })
-        .contentEndOffset(this.embedded ? this.bottomInset : 0)
+        .contentEndOffset(this.embedded ? this.bottomInset : Space.md)
       } else if (this.loading) {
         GroupCard() {
           Row({ space: Space.xs }) {
@@ -7399,7 +7401,8 @@ export struct IssuesPanel {
     }
     .width('100%')
     .layoutWeight(1)
-    .padding({ left: Space.sm, right: Space.sm, top: Space.xxs, bottom: Space.sm })
+    .padding({ left: Space.sm, right: Space.sm, top: Space.xxs, bottom: 0 })
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
   }
 
   @Builder
@@ -8024,6 +8027,7 @@ export struct IssuesPanel {
     .height('100%')
     .backgroundColor($r('app.color.group'))
     .foregroundColor($r('app.color.ink'))
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
   }
 
   @Builder
@@ -8647,6 +8651,7 @@ export struct IssuesPanel {
     .height('100%')
     .backgroundColor($r('app.color.group'))
     .foregroundColor($r('app.color.ink'))
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
   }
 
   private detailHostKey(): string {
@@ -8756,5 +8761,6 @@ export struct IssuesPanel {
     .height('100%')
     .backgroundColor($r('app.color.group'))
     .foregroundColor($r('app.color.ink'))
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
   }
 }

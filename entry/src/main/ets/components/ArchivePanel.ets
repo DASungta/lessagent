@@ -142,7 +142,12 @@ export struct ArchivePanel {
             .swipeAction({ end: this.swipe(thread), edgeEffect: SwipeEdgeEffect.Spring })
           }, (thread: ScopedThread) => thread.localId + ':' + thread.id)
         }, (group: ArchiveProjectGroup) => group.key)
-      }.width('100%').layoutWeight(1).padding({ bottom: Space.lg })
+      }.width('100%').layoutWeight(1)
+        .cachedCount(4, true)
+        .contentEndOffset(Space.lg)
+        .clipContent(ContentClipMode.SAFE_AREA)
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
     }.width('100%').height('100%').foregroundColor($r('app.color.ink')).backgroundColor($r('app.color.group'))
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
   }
 }

@@ -1043,9 +1043,12 @@ export struct WorkflowsPanel {
         .height('100%')
         .scrollBar(BarState.Off)
         .align(Alignment.TopStart)
+        .clipContent(ContentClipMode.SAFE_AREA)
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
       }
       .width('100%')
       .layoutWeight(1)
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
       .onRefreshing(() => {
         this.handlePullRefresh();
       })
@@ -1053,6 +1056,7 @@ export struct WorkflowsPanel {
     .width('100%')
     .height('100%')
     .backgroundColor($r('app.color.group'))
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
     .foregroundColor($r('app.color.ink'))
     .opacity(1)
   }

@@ -3,7 +3,11 @@ import { AgentFeedbackMode, parseAgentFeedbackMode } from './AgentFeedback';
 import { resolvePeerLinksAvailability } from './Capabilities';
 import { WorktreeSettingsConnection } from './WorktreeSettings';
 
-export type LabsSettingKey = 'linkedEnvironmentsEnabled' | 'fastWorktreeCheckout' | 'workflowsEnabled';
+export type LabsSettingKey =
+  | 'linkedEnvironmentsEnabled'
+  | 'fastWorktreeCheckout'
+  | 'workflowsEnabled'
+  | 'threadGroupsEnabled';
 
 export interface LabsField {
   value: boolean | undefined;
@@ -21,12 +25,14 @@ export interface LabsSettings {
   linkedEnvironmentsEnabled: LabsField;
   fastWorktreeCheckout: LabsField;
   workflowsEnabled: LabsField;
+  threadGroupsEnabled: LabsField;
   agentFeedback: LabsAgentFeedbackField;
 }
 
 function labsFieldOf(settings: LabsSettings, key: LabsSettingKey): LabsField {
   if (key === 'linkedEnvironmentsEnabled') return settings.linkedEnvironmentsEnabled;
   if (key === 'fastWorktreeCheckout') return settings.fastWorktreeCheckout;
+  if (key === 'threadGroupsEnabled') return settings.threadGroupsEnabled;
   return settings.workflowsEnabled;
 }
 
@@ -60,6 +66,7 @@ export function labsSettings(config: Object, expectedEnvironment: string): LabsS
     linkedEnvironmentsEnabled: linkedField,
     fastWorktreeCheckout: field('fastWorktreeCheckout', capabilities.fastWorktreeCheckout === true),
     workflowsEnabled: field('workflowsEnabled', true),
+    threadGroupsEnabled: field('threadGroupsEnabled', capabilities.threadGroups === true),
     agentFeedback: {
       value: feedbackMode,
       locked: isLocked('agentFeedback')
@@ -76,7 +83,8 @@ export async function readLabsSettings(connection: WorktreeSettingsConnection, e
 
 export async function writeLabsSetting(connection: WorktreeSettingsConnection,
   environmentId: string, key: LabsSettingKey, value: boolean): Promise<LabsSettings> {
-  if ((key !== 'linkedEnvironmentsEnabled' && key !== 'fastWorktreeCheckout' && key !== 'workflowsEnabled') ||
+  if ((key !== 'linkedEnvironmentsEnabled' && key !== 'fastWorktreeCheckout' &&
+    key !== 'workflowsEnabled' && key !== 'threadGroupsEnabled') ||
     typeof value !== 'boolean') {
     throw new Error('不支持此实验设置');
   }
@@ -93,7 +101,9 @@ export async function writeLabsSetting(connection: WorktreeSettingsConnection,
     ? { linkedEnvironmentsEnabled: value }
     : key === 'fastWorktreeCheckout'
       ? { fastWorktreeCheckout: value }
-      : { workflowsEnabled: value };
+      : key === 'threadGroupsEnabled'
+        ? { threadGroupsEnabled: value }
+        : { workflowsEnabled: value };
   await connection.rpcRequest('server.updateSettings', { patch }, 15000, false);
   const result = await readLabsSettings(connection, environmentId);
   if (labsFieldOf(result, key).value !== value) throw new Error('回读结果与修改不一致，请刷新核对');
