@@ -398,6 +398,7 @@ interface PendingSearchJumpEntry {
   pagedOlder: boolean;
 }
 interface TerminalClosePayload { threadId: string; terminalId: string; deleteHistory: boolean; }
+interface GroupMemberChange { thread: ScopedThread; group: ThreadGroup | null; }
 interface ProjectUpdatePatch { title?: string; pinned?: boolean; archived?: boolean; }
 interface ShareUploadPlan {
   shareId: number; draftId: string; localId: string; environmentId: string; projectId: string;
@@ -4060,6 +4061,37 @@ struct Index {
     return thread.group !== undefined ? thread.group : null;
   }
 
+  // Return a skip reason for a former member. An unavailable owner, on the
+  // other hand, must block the whole operation before the first write.
+  private groupWriteTarget(thread: ScopedThread): T3Client | string {
+    const owner = this.optionalRegistry()?.clients.get(thread.localId);
+    const env = thread.environmentLabel ? '「' + thread.environmentLabel + '」' : '目标环境';
+    if (!owner || !owner.ready) throw new Error(env + '未连接');
+    if (!owner.shell.liveSynced || owner.shell.cursor < 0) throw new Error(env + '正在同步，请稍后重试');
+    const liveEnv = owner.activeEnvironmentId();
+    if (thread.environmentId && liveEnv && thread.environmentId !== liveEnv) {
+      throw new Error(env + '连接的环境已切换，请刷新后重试');
+    }
+    const raw = owner.shell.rawThread(thread.id);
+    if (!raw) return '会话已移除或不存在';
+    if (typeof raw.archivedAt === 'string' && raw.archivedAt.trim().length > 0) return '会话已归档';
+    const live = raw.group ? parseThreadGroup(raw.group) : null;
+    if (!live || live.id !== thread.group?.id) return '会话已变更分组';
+
+    if (!owner.supports('threadGroups')) throw new Error(env + '不支持会话分组');
+    if (!owner.threadGroupsEnabled) throw new Error(env + '未启用会话分组');
+    const scope = owner.canScope('orchestration:operate');
+    if (scope !== true) {
+      throw new Error(env + (scope === false ? '没有修改分组的权限' : '权限状态未确认'));
+    }
+    return owner;
+  }
+
+  private showGroupFailure(title: string, message: string): void {
+    this.status = message;
+    AlertDialog.show({ title: title, message: message, confirm: { value: '知道了', action: () => {} } });
+  }
+
   private resolveGroupMembersForHeading(heading: ThreadGroupHeading): ScopedThread[] {
     const candidates = this.resolveThreadsByKeys(heading.threadKeys);
     const out: ScopedThread[] = [];
@@ -4076,6 +4108,24 @@ struct Index {
 
   private async handleGroupAction(heading: ThreadGroupHeading, action: string): Promise<void> {
     if (this.busy) return;
+    if (action === 'edit' || action === 'ungroup') {
+      // The heading may only contain a filtered subset of the group.
+      const targets = threadGroupEditTargets<ScopedThread>(this.scopedThreads, heading.group.id);
+      try {
+        let hasVisibleMember = false;
+        for (const thread of targets) {
+          if (typeof this.groupWriteTarget(thread) === 'string') continue;
+          if (heading.threadKeys.includes(thread.localId + ':' + thread.id)) hasVisibleMember = true;
+        }
+        if (!hasVisibleMember) {
+          this.status = '分组成员已变化，请刷新后重试';
+          return;
+        }
+      } catch (error) {
+        this.showGroupFailure(action === 'edit' ? '无法编辑分组' : '无法解散分组', (error as Error).message);
+        return;
+      }
+    }
     if (action === 'edit') {
       const iconMap = threadGroupIcons<ScopedThread>(this.scopedThreads);
       this.editGroupTarget = heading.group;
@@ -4188,42 +4238,55 @@ struct Index {
     }
   }
 
-  private async saveEditedThreadGroup(draft: ThreadGroupDraft): Promise<void> {
-    const reg = this.optionalRegistry();
-    if (!reg) throw new Error('当前无可用环境连接');
-    const edits = planThreadGroupEdits<ScopedThread>(draft, this.scopedThreads);
-    if (edits.length === 0) {
-      this.panelOpen = false;
-      this.editGroupTarget = undefined;
-      this.editGroupIcon = undefined;
-      return;
+  private async applyGroupChanges(changes: GroupMemberChange[], verb: string): Promise<number> {
+    // Preflight the entire write set before touching any machine. Once an RPC
+    // yields, recheck the remaining members without advancing expectedGroup.
+    const pending: GroupMemberChange[] = [];
+    for (const change of changes) {
+      if (typeof this.groupWriteTarget(change.thread) !== 'string') pending.push(change);
     }
+    let succeeded = 0;
+    let skipped = 0;
+    let failed = 0;
+    let firstReason = '';
+    for (const change of pending) {
+      const thread = change.thread;
+      try {
+        const owner = this.groupWriteTarget(thread);
+        if (typeof owner === 'string') {
+          skipped++;
+          if (!firstReason) firstReason = owner;
+          continue;
+        }
+        await owner.setThreadGroup(buildThreadGroupSetCommand(thread.id, change.group, thread.group));
+        succeeded++;
+      } catch (error) {
+        failed++;
+        if (!firstReason) firstReason = (error as Error).message || '请求失败';
+      }
+    }
+    if (failed > 0 || skipped > 0) {
+      const details: string[] = ['已' + verb + ' ' + String(succeeded) + ' 个会话'];
+      if (failed > 0) details.push(String(failed) + ' 个失败');
+      if (skipped > 0) details.push(String(skipped) + ' 个已跳过');
+      throw new Error(details.join('，') + '（' + firstReason + '）');
+    }
+    return succeeded;
+  }
+
+  private async saveEditedThreadGroup(draft: ThreadGroupDraft): Promise<void> {
+    if (this.busy) return;
     this.busy = true;
     try {
-      let updatedCount = 0;
-      for (let i = 0; i < edits.length; i += 1) {
-        const edit = edits[i];
-        const owner = reg.clients.get(edit.thread.localId);
-        if (!owner || !owner.ready || !owner.supports('threadGroups') ||
-          owner.threadGroupsEnabled !== true || owner.canScope('orchestration:operate') === false) {
-          continue;
-        }
-        const liveGroup = this.liveGroupOfThread(edit.thread);
-        if (liveGroup === null || liveGroup.id !== draft.id) {
-          continue;
-        }
-        const expectedGroup = edit.thread.group !== undefined && edit.thread.group !== null &&
-          edit.thread.group.id === draft.id
-          ? edit.thread.group
-          : liveGroup;
-        const cmd = buildThreadGroupSetCommand(edit.thread.id, edit.group, expectedGroup);
-        await owner.setThreadGroup(cmd);
-        updatedCount += 1;
+      const changes: GroupMemberChange[] = [];
+      for (const edit of planThreadGroupEdits<ScopedThread>(draft, this.scopedThreads)) {
+        changes.push({ thread: edit.thread, group: edit.group });
       }
+      const updated = await this.applyGroupChanges(changes, '更新');
       this.panelOpen = false;
       this.editGroupTarget = undefined;
       this.editGroupIcon = undefined;
-      this.status = updatedCount > 0 ? '分组已更新' : '没有可更新的分组会话';
+      this.status = updated > 0 ? '分组已更新' : '没有可更新的分组会话';
     } finally {
       this.busy = false;
       this.rebuildWorkspace(true);
@@ -4232,34 +4295,16 @@ struct Index {
 
   private async ungroupAllMembers(groupId: string, groupName: string): Promise<void> {
     if (this.busy) return;
-    const reg = this.optionalRegistry();
-    if (!reg) return;
-    const targets = threadGroupEditTargets<ScopedThread>(this.scopedThreads, groupId);
-    if (targets.length === 0) return;
     this.busy = true;
     try {
-      let cleared = 0;
-      for (let i = 0; i < targets.length; i += 1) {
-        const target = targets[i];
-        const owner = reg.clients.get(target.localId);
-        if (!owner || !owner.ready || !owner.supports('threadGroups') ||
-          owner.threadGroupsEnabled !== true || owner.canScope('orchestration:operate') === false) {
-          continue;
-        }
-        const liveGroup = this.liveGroupOfThread(target);
-        if (liveGroup === null || liveGroup.id !== groupId) {
-          continue;
-        }
-        const expectedGroup = target.group !== undefined && target.group !== null && target.group.id === groupId
-          ? target.group
-          : liveGroup;
-        const cmd = buildThreadGroupSetCommand(target.id, null, expectedGroup);
-        await owner.setThreadGroup(cmd);
-        cleared += 1;
+      const changes: GroupMemberChange[] = [];
+      for (const thread of threadGroupEditTargets<ScopedThread>(this.scopedThreads, groupId)) {
+        changes.push({ thread: thread, group: null });
       }
+      const cleared = await this.applyGroupChanges(changes, '解散');
       this.status = cleared > 0 ? ('已解散分组「' + groupName + '」') : '没有可解散的分组会话';
     } catch (error) {
-      this.status = (error as Error).message || '解散分组失败';
+      this.showGroupFailure('分组未完全解散', (error as Error).message || '解散分组失败');
     } finally {
       this.busy = false;
       this.rebuildWorkspace(true);
@@ -12952,7 +12997,7 @@ struct Index {
         onAction: (thread: ScopedThread, action: string) => { void this.threadAction(thread, action); },
         onSnooze: (thread: ScopedThread) => { this.snoozeThread = thread; this.openPanel('snooze'); },
         onMove: (thread: ScopedThread, ordered: ScopedThread[], up: boolean) => {
-          if (!thread.pinnedAt && workspacePrefs.workingShelfEnabled) return;
+          if (!thread.pinnedAt && (workspacePrefs.workingShelfEnabled || workspacePrefs.boringSidebarEnabled === true)) return;
           this.busy = true;
           void this.workspace().move(thread, ordered, up)
             .catch((error: Error) => this.status = error.message)

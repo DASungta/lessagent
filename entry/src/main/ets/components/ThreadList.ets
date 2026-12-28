@@ -567,13 +567,20 @@ export struct ThreadList {
   private caps(thread: ScopedThread): ThreadCapabilities {
     return this.capabilities[thread.localId] || EMPTY_THREAD_CAPABILITIES;
   }
+  private activeReorderDisabled(): boolean {
+    return this.shelves.workingShelfEnabled || this.boringSidebarEnabled;
+  }
+  private canReorderThread(thread: ScopedThread): boolean {
+    const caps = this.caps(thread);
+    return thread.pinnedAt ? caps.pinReorder : !this.activeReorderDisabled() && caps.activeReorder;
+  }
   private shift(thread: ScopedThread, up: boolean): void {
+    if (!this.canMove(thread, up)) return;
     const ordered = thread.pinnedAt ? this.shelves.pinned : this.shelves.active;
     this.onMove(thread, ordered, up);
   }
   private canMove(thread: ScopedThread, up: boolean): boolean {
-    const caps = this.caps(thread);
-    if (thread.pinnedAt ? !caps.pinReorder : this.shelves.workingShelfEnabled || !caps.activeReorder) return false;
+    if (!this.canReorderThread(thread)) return false;
     const ordered = thread.pinnedAt ? this.shelves.pinned : this.shelves.active;
     const index = ordered.findIndex((item: ScopedThread) => item.localId === thread.localId && item.id === thread.id);
     if (up ? index <= 0 : index < 0 || index >= ordered.length - 1) return false;
@@ -861,6 +868,10 @@ export struct ThreadList {
     if (dot === 'working') return $r('app.color.primary_text');
     if (dot === 'unread') return $r('app.color.success');
     return Color.Transparent;
+  }
+
+  private groupRailColor(active: boolean): ResourceColor {
+    return active ? $r('app.color.thread_group_rail_active') : $r('app.color.thread_group_rail');
   }
 
   private groupTintBg(color: string): ResourceColor {
@@ -1209,28 +1220,7 @@ export struct ThreadList {
     focused: boolean,
     snippet: string
   ) {
-    Flex({ direction: FlexDirection.Row, alignItems: ItemAlign.Stretch }) {
-      Column({ space: 0 }) {
-        Column()
-          .width(11)
-          .height(20)
-          .margin({ left: 10 })
-          .border({ width: { left: 1.5, bottom: 1.5 }, color: $r('app.color.ink') })
-          .borderRadius({ bottomLeft: 6 })
-        if (!meta.groupEnd) {
-          Row()
-            .width(1.5)
-            .layoutWeight(1)
-            .margin({ left: 10, top: -6 })
-            .backgroundColor($r('app.color.ink'))
-        }
-      }
-      .width(Sizes.monogram)
-      .alignItems(HorizontalAlign.Start)
-      .flexShrink(0)
-      .opacity(meta.groupActive ? 0.42 : 0.20)
-      .accessibilityLevel('no')
-
+    Stack({ alignContent: Alignment.TopStart }) {
       Column() {
         Column({ space: 3 }) {
           Row({ space: Space.xs }) {
@@ -1357,11 +1347,34 @@ export struct ThreadList {
         .onClick(() => this.handleRowClick(thread))
         .bindContextMenu(this.rowMenu(thread), ResponseType.LongPress)
       }
-      .layoutWeight(1)
-      .padding({ top: 1, bottom: meta.groupEnd ? 4 : 1 })
+      .width('100%')
+      .padding({ left: Sizes.monogram - 10 - 1.5, top: 1, bottom: meta.groupEnd ? 4 : 1 })
+      .border({
+        width: { left: 1.5 },
+        color: meta.groupEnd ? Color.Transparent : this.groupRailColor(meta.groupActive)
+      })
+
+      if (!meta.groupEnd) {
+        Column()
+          .width(11)
+          .height(6)
+          .margin({ top: 14 })
+          .border({ width: { left: 1.5, bottom: 1.5 }, color: this.groupRailColor(meta.groupActive) })
+          .borderRadius({ bottomLeft: 6 })
+          .hitTestBehavior(HitTestMode.None)
+          .accessibilityLevel('no')
+      } else {
+        Column()
+          .width(11)
+          .height(20)
+          .border({ width: { left: 1.5, bottom: 1.5 }, color: this.groupRailColor(meta.groupActive) })
+          .borderRadius({ bottomLeft: 6 })
+          .hitTestBehavior(HitTestMode.None)
+          .accessibilityLevel('no')
+      }
     }
     .width('100%')
-    .padding({ left: Space.sm, right: Space.xs })
+    .padding({ left: Space.sm + 10, right: Space.xs })
     .borderRadius(meta.groupEnd ? { topLeft: 0, topRight: 0, bottomLeft: 14, bottomRight: 14 } : 0)
     .backgroundColor(this.sidebarThreadGroupTint && meta.tintColor
       ? this.groupTintBg(meta.tintColor)
@@ -1823,7 +1836,7 @@ export struct ThreadList {
             .onClick(() => this.onThreadGroupMenu(thread, 'remove'))
         }
       }
-      if (thread.pinnedAt ? this.caps(thread).pinReorder : !this.shelves.workingShelfEnabled && this.caps(thread).activeReorder) {
+      if (this.canReorderThread(thread)) {
         MenuItem({ content: '上移' }).enabled(this.canMove(thread, true)).onClick(() => this.shift(thread, true))
         MenuItem({ content: '下移' }).enabled(this.canMove(thread, false)).onClick(() => this.shift(thread, false))
       }

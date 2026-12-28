@@ -618,6 +618,8 @@ test('Group header and member builders render real entries, a left chevron, opti
   const member = builder('groupedMemberRow');
   assert.match(member, /border\(\{ width: \{ left: [\d.]+, bottom: [\d.]+/);
   assert.match(member, /if \(!meta\.groupEnd\)/);
+  assert.doesNotMatch(member, /ItemAlign\.Stretch/);
+  assert.doesNotMatch(member, /Row\(\)\s*\.width\([\d.]+\)\s*\.layoutWeight\(1\)/);
   assert.match(member, /this\.sidebarThreadGroupTint && meta\.tintColor/);
   for (const flag of ['showProjectIcon', 'showEnvironment', 'showPullRequest', 'showAgents', 'multiline']) {
     assert.ok(member.includes('resolveGroupedRowVisibility(meta.differences).' + flag), flag);
@@ -681,6 +683,115 @@ test('Project folder slots render a fixed empty folder, preview, show less, coll
   assert.deepEqual(list.boringFolderSlots(), []);
 });
 
+// Run rowMenu with a MenuItem recorder so a click can outlive the preferences used to build it.
+async function reorderList() {
+  const List = await loadThreadListClass();
+  const raw = await source('components/ThreadList.ets');
+  const body = raw.match(/  rowMenu\(thread: ScopedThread\) \{\s*Menu\(\) \{([^]*?)\n    \}\n  \}/)[1];
+  const render = new Function('thread', 'MenuItem', ...Object.keys(P), compile(body));
+  const rows = ['a', 'b', 'c'].flatMap((order, i) => [
+    thread('active-' + order, { activeOrderKey: order, day: 3 - i }),
+    thread('pin-' + order, { ...pin, pinOrderKey: order })
+  ]);
+  const moves = [];
+  const list = Object.assign(new List(), {
+    nowMs, capabilities: { a: { ...caps, activeReorder: true, pinReorder: true } },
+    onMove: (...args) => moves.push(args)
+  });
+  function configure(boringSidebarEnabled, workingShelfEnabled) {
+    list.boringSidebarEnabled = boringSidebarEnabled;
+    list.shelves = shelves(rows, { boringSidebarEnabled, workingShelfEnabled });
+  }
+  function menu(row) {
+    const items = new Map();
+    render.call(list, row, ({ content }) => {
+      const item = {
+        enabled(value) { this.available = value; return this; },
+        onClick(click) { this.click = click; }
+      };
+      items.set(content, item);
+      return item;
+    }, ...Object.values(P));
+    return items;
+  }
+  return { list, configure, moves, menu };
+}
+
+test('Boring Sidebar omits both Active move entries regardless of the stored Working preference', async () => {
+  const { list, configure, menu, moves } = await reorderList();
+  for (const working of [false, true]) {
+    configure(true, working);
+    const row = list.shelves.active[1];
+    const items = menu(row);
+    assert.ok(items.has('固定'));
+    assert.equal(items.has('上移'), false);
+    assert.equal(items.has('下移'), false);
+    for (const up of [true, false]) {
+      assert.equal(list.canMove(row, up), false);
+      list.shift(row, up);
+      assert.equal(moves.length, 0);
+    }
+  }
+});
+
+test('Old Active menu callbacks cannot dispatch after switching to folders or Working', async () => {
+  const { list, configure, menu, moves } = await reorderList();
+  configure(false, false);
+  const items = menu(list.shelves.active[1]);
+  for (const [folders, working] of [[true, false], [true, true], [false, true]]) {
+    configure(folders, working);
+    items.get('上移').click();
+    items.get('下移').click();
+    assert.equal(moves.length, 0);
+  }
+});
+
+test('Ordinary Active and pinned rows still move in both directions using their own shelf', async () => {
+  const { list, configure, menu, moves } = await reorderList();
+  for (const [folders, working] of [[false, false], [false, true], [true, false], [true, true]]) {
+    configure(folders, working);
+    const { pinned, active } = list.shelves;
+    for (const rows of folders || working ? [pinned] : [pinned, active]) {
+      const items = menu(rows[1]);
+      for (const [label, up] of [['上移', true], ['下移', false]]) {
+        assert.equal(items.get(label).available, true);
+        items.get(label).click();
+        assert.deepEqual(moves.splice(0), [[rows[1], rows, up]]);
+      }
+    }
+  }
+});
+
+test('Index onMove rechecks live folder and Working preferences independently of the row menu', async () => {
+  const page = await source('pages/Index.ets');
+  const callback = page.slice(page.indexOf('ThreadList({')).match(/\bonMove:\s*([^]*?),\n        \w+:/)[1];
+  const prefs = { boringSidebarEnabled: false, workingShelfEnabled: false };
+  const moves = [];
+  const instance = {
+    workspace: () => ({ move: async (...args) => moves.push(args) }),
+    busy: false, rebuildWorkspace() {}
+  };
+  const onMove = new Function('workspacePrefs', ...Object.keys(P), compile('return (' + callback + ');'))
+    .call(instance, prefs, ...Object.values(P));
+  const { list, configure } = await reorderList();
+  for (const [folders, working] of [[true, false], [true, true], [false, true], [false, false]]) {
+    prefs.boringSidebarEnabled = folders;
+    prefs.workingShelfEnabled = working;
+    configure(folders, working);
+    instance.shelves = list.shelves;
+    const { active, pinned } = instance.shelves;
+    for (const rows of [active, pinned]) {
+      for (const up of [true, false]) {
+        onMove(rows[1], rows, up);
+        await new Promise(setImmediate);
+        assert.equal(instance.busy, false);
+        if (rows === active && (folders || working)) assert.equal(moves.length, 0);
+        else assert.deepEqual(moves.splice(0), [[rows[1], rows, up]]);
+      }
+    }
+  }
+});
+
 test('Group menus check the target machine and every heading member, including colliding thread ids', async () => {
   const List = await loadThreadListClass();
   const rows = [thread('same', { group }), thread('same', { localId: 'b', group })];
@@ -741,22 +852,194 @@ async function groupPage(threads, visible = threads) {
   return { instance, clients, commands, actions, alerts, live };
 }
 
-test('Index rename and dissolve include filtered members and use their individual expectedGroup snapshots', async () => {
+// Start with a previously opened editor or a confirmed dissolve. A menu-time check
+// alone cannot protect these callbacks from a permission change before submission.
+async function submitGroupChange(instance, action) {
+  if (action === 'dissolve') {
+    await instance.ungroupAllMembers(group.id, group.name);
+    return instance.status;
+  }
+  instance.editGroupTarget = group;
+  instance.openPanel('group-edit');
+  const panel = await panelInstance('ThreadGroupEditPanel');
+  panel.group = group;
+  panel.onSave = draft => instance.saveEditedThreadGroup(draft);
+  panel.aboutToAppear();
+  if (action === 'rename') panel.groupName = 'New';
+  else Object.assign(panel, { mode: 'emoji', emoji: '🌙' });
+  await panel.submit();
+  assert.equal(panel.busy, false);
+  return instance.panelOpen ? panel.error : instance.status;
+}
+
+const readOnly = { canScope: scope => scope !== 'orchestration:operate' };
+
+test('A visible heading reports the hidden read-only environment before opening an editor or confirmation', async () => {
+  const first = thread('same', { group });
+  const hidden = thread('same', { localId: 'b', group, ...settled });
+  for (const action of ['edit', 'ungroup']) {
+    const { instance, clients, commands, alerts } = await groupPage([first, hidden], [first]);
+    Object.assign(clients.get('b'), readOnly);
+    await instance.handleGroupAction(layout('active', [first])[0].heading, action);
+    assert.equal(instance.panelOpen, false);
+    assert.equal(alerts.length, 1);
+    assert.match(alerts[0].message, /b/);
+    assert.match(alerts[0].message, /权限|无权|只读/);
+    assert.equal(alerts[0].secondaryButton, undefined);
+    assert.deepEqual(commands, []);
+  }
+});
+
+for (const action of ['rename', 'icon', 'dissolve']) {
+  test('Index ' + action + ' preflights filtered and settled read-only siblings before the first write', async () => {
+    const first = thread('same', { group });
+    for (const parked of [false, true]) {
+      const second = thread('same', { localId: 'b', group, ...(parked ? settled : {}) });
+      const rows = [first, second];
+      const { instance, clients, commands } = await groupPage(rows, parked ? rows : [first]);
+      assert.deepEqual(instance.shelves.active.map(key), ['a:same']);
+      assert.deepEqual(instance.shelves.settled.map(key), parked ? ['b:same'] : []);
+      Object.assign(clients.get('b'), readOnly);
+      const feedback = await submitGroupChange(instance, action);
+      assert.deepEqual(commands, [], parked ? 'settled' : 'filtered');
+      assert.match(feedback, /权限|无权|只读/);
+      assert.equal(instance.busy, false);
+    }
+  });
+}
+
+for (const [state, unavailable, reason] of [
+  ['offline', { ready: false }, /连接|离线/],
+  ['unsupported', { supports: feature => feature !== 'threadGroups' }, /不支持|未启用/],
+  ['disabled in Labs', { threadGroupsEnabled: false }, /未启用|关闭/],
+  // T3Client.setThreadGroup requires a granted scope. Unknown is rejected too.
+  ['unverified', { canScope: () => undefined }, /权限|无权|只读/]
+]) {
+  test('Index edit and dissolve write nothing when a hidden environment is ' + state, async () => {
+    const first = thread('same', { group });
+    const hidden = thread('same', { localId: 'b', group });
+    for (const action of ['rename', 'dissolve']) {
+      const { instance, clients, commands } = await groupPage([first, hidden], [first]);
+      Object.assign(clients.get('b'), unavailable);
+      const feedback = await submitGroupChange(instance, action);
+      assert.deepEqual(commands, [], action);
+      assert.match(feedback, reason);
+      assert.equal(instance.busy, false);
+    }
+  });
+}
+
+test('An open dissolve confirmation cannot bypass a later permission change on a hidden member', async () => {
+  const first = thread('same', { group });
+  const hidden = thread('same', { localId: 'b', group });
+  const { instance, clients, commands, alerts } = await groupPage([first, hidden], [first]);
+  await instance.handleGroupAction(layout('active', [first])[0].heading, 'ungroup');
+  Object.assign(clients.get('b'), readOnly);
+  alerts[0].secondaryButton.action();
+  await new Promise(setImmediate);
+  assert.deepEqual(commands, []);
+  assert.match(instance.status, /权限|无权|只读/);
+});
+
+test('Group changes cannot use a stale shell during reconnect or after an environment switch', async () => {
+  const first = thread('same', { group });
+  const hidden = thread('same', { localId: 'b', group });
+  for (const action of ['rename', 'dissolve']) {
+    for (const change of ['reconnect', 'switch']) {
+      const { instance, clients, commands } = await groupPage([first, hidden], [first]);
+      const b = clients.get('b');
+      if (change === 'reconnect') Object.assign(b.shell, { liveSynced: false, cursor: -1 });
+      else b.activeEnvironmentId = () => 'replacement';
+      const feedback = await submitGroupChange(instance, action);
+      assert.deepEqual(commands, [], action + ' ' + change);
+      assert.match(feedback, /同步|环境|连接/);
+      assert.equal(instance.busy, false);
+    }
+  }
+});
+
+test('Index skips archived and unrelated read-only rows when preflighting a whole group', async () => {
+  const first = thread('same', { group });
+  const rows = [first, thread('same', { localId: 'b', group: other }),
+    thread('archived', { localId: 'b', group, archivedAt: at(7) })];
+  for (const action of ['rename', 'dissolve']) {
+    const { instance, clients, commands } = await groupPage(rows, [first]);
+    Object.assign(clients.get('b'), readOnly);
+    await submitGroupChange(instance, action);
+    assert.deepEqual(commands.map(([id, cmd]) => id + ':' + cmd.threadId), [key(first)]);
+  }
+});
+
+for (const [change, reason] of [
+  ['moved', /变更分组|移出分组/], ['archived', /归档/], ['removed', /删除|不存在|移除/],
+  ['read-only', /权限|无权/], ['failed', /B conflict/]
+]) {
+  test('Index reports partial group changes after the first write (' + change + ')', async () => {
+    const first = thread('same', { group });
+    const hidden = thread('same', { group: { ...group, name: 'Earlier' }, localId: 'b', ...settled });
+    for (const action of ['rename', 'icon', 'dissolve']) {
+      const { instance, clients, commands, live, alerts } = await groupPage([first, hidden], [first]);
+      const a = clients.get('a');
+      const b = clients.get('b');
+      const write = a.setThreadGroup;
+      a.setThreadGroup = async cmd => {
+        await write(cmd);
+        if (change === 'read-only') {
+          Object.assign(b, readOnly);
+          return;
+        }
+        if (change === 'removed') {
+          live.delete(key(hidden));
+          b.shell.threads = [];
+          return;
+        }
+        // Even if B changes its name under the same group id, do not authorize the
+        // old edit against that newer snapshot by replacing the expectedGroup.
+        const next = { ...hidden };
+        if (change === 'moved') next.group = other;
+        if (change === 'archived') next.archivedAt = at(10);
+        if (change === 'failed') next.group = { ...group, name: 'Concurrent' };
+        live.set(key(hidden), next);
+        b.shell.threads = next.archivedAt ? [] : [next];
+      };
+      if (change === 'failed') {
+        b.setThreadGroup = async cmd => {
+          commands.push(['b', cmd]);
+          if (!G.sameThreadGroup(cmd.expectedGroup, live.get(key(hidden)).group)) throw Error('B conflict');
+        };
+      }
+      const feedback = await submitGroupChange(instance, action);
+      assert.deepEqual(commands.map(([id]) => id), change === 'failed' ? ['a', 'b'] : ['a'], change);
+      assert.deepEqual(commands[0][1].expectedGroup, first.group);
+      if (change === 'failed') assert.deepEqual(commands[1][1].expectedGroup, hidden.group);
+      assert.match(feedback, /已(?:更新|解散)\s*1\s*个会话/);
+      assert.match(feedback, ['moved', 'archived', 'removed'].includes(change) ? /1\s*个已跳过/ : /1\s*个失败/);
+      assert.match(feedback, reason);
+      if (action === 'dissolve') assert.equal(alerts.at(-1)?.message, feedback);
+      else assert.equal(instance.panelOpen, true);
+      assert.equal(instance.busy, false);
+    }
+  });
+}
+
+test('Index rename, icon and dissolve include filtered members and use their individual expectedGroup snapshots', async () => {
   const first = thread('same', { group });
   const hidden = thread('same', { group: { ...group, icon: { kind: 'emoji', emoji: '🚀' } }, localId: 'b', ...settled });
   const rows = [first, hidden, thread('skip', { group: other }), thread('archived', { group, archivedAt: at(7) })];
-  for (const dissolve of [false, true]) {
+  for (const action of ['rename', 'icon', 'dissolve']) {
     const { instance, commands } = await groupPage(rows, [first]);
-    if (dissolve) await instance.ungroupAllMembers(group.id, group.name);
-    else await instance.saveEditedThreadGroup({ ...G.createThreadGroupDraft(group), name: 'New' });
+    const feedback = await submitGroupChange(instance, action);
     assert.equal(commands.length, 2);
     for (const row of [first, hidden]) {
       const cmd = commands.find(([id]) => id === row.localId)[1];
       assert.equal(cmd.type, 'thread.group.set');
       assert.equal(cmd.threadId, row.id);
       assert.deepEqual(cmd.expectedGroup, row.group);
-      assert.deepEqual(cmd.group, dissolve ? null : { ...row.group, name: 'New' });
+      const edit = action === 'rename' ? { name: 'New' } : { icon: { kind: 'emoji', emoji: '🌙' } };
+      assert.deepEqual(cmd.group, action === 'dissolve' ? null : { ...row.group, ...edit });
     }
+    assert.match(feedback, action === 'dissolve' ? /已解散/ : /已更新/);
+    assert.equal(instance.panelOpen, false);
     assert.equal(instance.busy, false);
   }
 });
@@ -782,12 +1065,14 @@ test('Index unpins hidden pins, ignores members that moved away and rechecks a d
   assert.deepEqual(actions.map(a => a.slice(0, 2)), [['settle', 'a:first']]);
 });
 
-test('Index never authorizes removing a replacement group using a stale edit target', async () => {
+test('Index never writes to a replacement group using a stale edit target', async () => {
   const row = thread('same', { group });
   const { instance, commands, live } = await groupPage([row]);
   live.set(key(row), { ...row, group: other });
-  await instance.ungroupAllMembers(group.id, group.name);
-  for (const [, cmd] of commands) assert.deepEqual(cmd.expectedGroup, group);
+  for (const action of ['rename', 'dissolve']) {
+    await submitGroupChange(instance, action);
+    assert.deepEqual(commands, []);
+  }
 });
 
 test('A pending approval blocks the entire group Snooze before opening the sheet or writing anything', async () => {

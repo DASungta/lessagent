@@ -527,6 +527,14 @@
     {
       "name": "thread_group_tint_rose",
       "value": "#24f43f5e"
+    },
+    {
+      "name": "thread_group_rail",
+      "value": "#33f2f2f2"
+    },
+    {
+      "name": "thread_group_rail_active",
+      "value": "#6Bf2f2f2"
     }
   ]
 }
