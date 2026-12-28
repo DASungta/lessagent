@@ -18,6 +18,7 @@ import { parseDisplayOrientation } from '../protocol/Layout';
 import { prepareDrafts } from '../storage/DraftStore';
 import { prepareVoicePrefs } from '../storage/VoicePrefsStore';
 import { sweepPdfPreviewCache } from '../services/PdfPreviewCache';
+import { setMathResourceManager } from '../services/MathRenderer';
 import { voiceSession } from '../services/VoiceSession';
 import { window, KeyboardAvoidMode } from '@kit.ArkUI';
 
@@ -90,6 +91,7 @@ export default class EntryAbility extends UIAbility {
   private keepAwake: boolean = false;
   onCreate(want: Want): void {
     if (acceptShortcutWant(want)) return;
+    setMathResourceManager(this.context.resourceManager);
     activeEntryAbility = this;
     voiceSession.setKeepAwakeHandlers(acquireKeepAwake, releaseKeepAwake);
     this.keepAwake = want.parameters?.['r1KeepAwake'] === true;
@@ -114,6 +116,7 @@ export default class EntryAbility extends UIAbility {
   }
   onWindowStageCreate(stage: window.WindowStage): void {
     activeEntryAbility = this;
+    setMathResourceManager(this.context.resourceManager);
     voiceSession.setKeepAwakeHandlers(acquireKeepAwake, releaseKeepAwake);
     try { sweepPdfPreviewCache(this.context.cacheDir); } catch (_) {}
     preparePrivacyConsent(this.context.filesDir);

@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "LessAgent (码度) entry module",
   "dependencies": {
-    "libt3device.so": "file:./src/main/cpp/types/libt3device"
+    "libt3device.so": "file:./src/main/cpp/types/libt3device",
+    "libt3math.so": "file:./src/main/cpp/types/libt3math"
   }
 }

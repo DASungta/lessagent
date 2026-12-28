@@ -12623,7 +12623,7 @@ struct Index {
               collapsible: true,
               onToggle: () => { this.toggleUserMessage(message.id); }
             }) {
-              MarkdownView({ markdown: message.text, selectable: true,
+              MarkdownView({ markdown: message.text, selectable: true, literalMath: true,
                 mediaScopeKey: this.markdownMediaScopeKey(),
                 mediaReady: this.ready,
                 onCopy: (value: string) => { void this.copy(value); },

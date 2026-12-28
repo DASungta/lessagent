@@ -1,0 +1,23 @@
+[package]
+name = "ratex-ohos"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+name = "ratex_ohos"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ratex-font = "0.1.16"
+ratex-layout = { version = "0.1.16", features = ["mhchem"] }
+ratex-parser = { version = "0.1.16", features = ["mhchem"] }
+ratex-types = "0.1.16"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

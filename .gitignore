@@ -3,6 +3,7 @@
 oh_modules/
 **/build/
 **/.cxx/
+entry/src/main/cpp/ratex-ohos/target/
 local.properties
 *.p12
 *.p7b

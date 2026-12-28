@@ -9,6 +9,8 @@ export interface InlineSpan {
   bold?: boolean;
   italic?: boolean;
   strike?: boolean;
+  display?: boolean;
+  raw?: string;
 }
 
 export interface MarkdownListItem {
@@ -25,6 +27,7 @@ export interface MarkdownListItem {
 export interface MarkdownBlock {
   kind: string;
   text: string;
+  raw?: string;
   level: number;
   spans: InlineSpan[];
   language: string;
@@ -57,17 +60,347 @@ const SUMMARY = /<summary\b[^>]*>([\s\S]*?)<\/summary\s*>/i;
 
 function isBlank(line: string): boolean { return !line.trim(); }
 
-function isBlockStart(line: string, next: string | undefined, defs?: Record<string, string>): boolean {
+interface ScannedInlineMath {
+  tex: string;
+  display: boolean;
+  raw: string;
+  end: number;
+}
+
+interface ScannedMathBlock {
+  tex: string;
+  raw: string;
+  next: number;
+}
+
+function isSubstantiveBracketMath(body: string): boolean {
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (ch !== ' ' && ch !== '\t' && ch !== '\r' && ch !== '\n' && ch !== ',' && !(ch >= '0' && ch <= '9')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findUnescapedDelimiter(line: string, delimiter: string, from: number = 0): number {
+  let pos = from;
+  while (pos + delimiter.length <= line.length) {
+    if (line[pos] === '\\') {
+      if (delimiter[0] === '\\' && line.startsWith(delimiter, pos)) {
+        return pos;
+      }
+      pos += 2;
+      continue;
+    }
+    if (delimiter[0] !== '\\' && line.startsWith(delimiter, pos)) {
+      return pos;
+    }
+    pos += 1;
+  }
+  return -1;
+}
+
+function scanDisplayMathBlock(lines: string[], start: number): ScannedMathBlock | undefined {
+  const line = lines[start];
+  if (!line) return undefined;
+  const dollarOpen = /^ {0,3}\$\$/.exec(line);
+  if (dollarOpen) {
+    const afterOpen = line.slice(dollarOpen[0].length);
+    const sameLineClose = findUnescapedDelimiter(afterOpen, '$$', 0);
+    if (sameLineClose >= 0) {
+      if (afterOpen.slice(sameLineClose + 2).trim().length > 0) return undefined;
+      const tex = afterOpen.slice(0, sameLineClose).trim();
+      if (!tex) return undefined;
+      return { tex, raw: line.trim(), next: start + 1 };
+    }
+    const body: string[] = [];
+    if (afterOpen.trim().length > 0) body.push(afterOpen);
+    for (let probe = start + 1; probe < lines.length; probe += 1) {
+      const candidate = lines[probe];
+      const closeIdx = findUnescapedDelimiter(candidate, '$$', 0);
+      if (closeIdx >= 0 && candidate.slice(closeIdx + 2).trim().length === 0) {
+        const beforeClose = candidate.slice(0, closeIdx);
+        if (beforeClose.trim().length > 0) body.push(beforeClose);
+        const tex = body.join('\n').trim();
+        if (!tex) return undefined;
+        return { tex, raw: lines.slice(start, probe + 1).join('\n'), next: probe + 1 };
+      }
+      body.push(candidate);
+    }
+    return undefined;
+  }
+
+  const bracketOpen = /^ {0,3}\\\[(.*)$/.exec(line);
+  if (bracketOpen) {
+    const afterOpen = bracketOpen[1];
+    const sameLineClose = findUnescapedDelimiter(afterOpen, '\\]', 0);
+    if (sameLineClose >= 0) {
+      if (afterOpen.slice(sameLineClose + 2).trim().length > 0) return undefined;
+      const tex = afterOpen.slice(0, sameLineClose).trim();
+      if (!tex || !isSubstantiveBracketMath(tex)) return undefined;
+      return { tex, raw: line.trim(), next: start + 1 };
+    }
+    const body: string[] = [];
+    if (afterOpen.trim().length > 0) body.push(afterOpen);
+    for (let probe = start + 1; probe < lines.length; probe += 1) {
+      const candidate = lines[probe];
+      const closeIdx = findUnescapedDelimiter(candidate, '\\]', 0);
+      if (closeIdx >= 0 && candidate.slice(closeIdx + 2).trim().length === 0) {
+        const beforeClose = candidate.slice(0, closeIdx);
+        if (beforeClose.trim().length > 0) body.push(beforeClose);
+        const tex = body.join('\n').trim();
+        if (!tex || !isSubstantiveBracketMath(tex)) return undefined;
+        return { tex, raw: lines.slice(start, probe + 1).join('\n'), next: probe + 1 };
+      }
+      body.push(candidate);
+    }
+    return undefined;
+  }
+
+  return undefined;
+}
+
+function scanTexMath(source: string, start: number): ScannedInlineMath | undefined {
+  if (source[start] !== '\\') return undefined;
+  const openChar = source[start + 1];
+  if (openChar !== '(' && openChar !== '[') return undefined;
+  const closeChar = openChar === '(' ? ')' : ']';
+  let pos = start + 2;
+  let substantive = false;
+  while (pos < source.length) {
+    const ch = source[pos];
+    if (ch === '`') return undefined;
+    if (ch === '\\' && pos + 1 < source.length) {
+      if (source[pos + 1] === closeChar) {
+        const body = source.slice(start + 2, pos);
+        const tex = body.trim();
+        if (!tex) return undefined;
+        if (openChar === '[' && !substantive) return undefined;
+        return { tex, display: openChar === '[', raw: source.slice(start, pos + 2), end: pos + 2 };
+      }
+      substantive = true;
+      pos += 2;
+      continue;
+    }
+    if (ch !== ' ' && ch !== '\t' && ch !== '\r' && ch !== '\n' && ch !== ',' && !(ch >= '0' && ch <= '9')) {
+      substantive = true;
+    }
+    pos += 1;
+  }
+  return undefined;
+}
+
+function hasClosingLinkLabelTail(source: string, from: number, openBrackets: number): boolean {
+  let depth = openBrackets;
+  let mathBrackets = 0;
+  let escaped = false;
+  for (let i = from; i < source.length; i += 1) {
+    const ch = source[i];
+    if (ch === '\n' || ch === '\r') return false;
+    if (!escaped && ch === '$' && depth > openBrackets) {
+      mathBrackets = depth - openBrackets;
+    }
+    if (!escaped && ch === '[') depth += 1;
+    if (!escaped && ch === ']') {
+      depth -= 1;
+      if (depth === 0 || depth === mathBrackets) {
+        if (source[i + 1] === '(') return true;
+        if (depth === 0) return false;
+      }
+    }
+    escaped = !escaped && ch === '\\';
+  }
+  return false;
+}
+
+function scanDollarMath(source: string, start: number, inLinkLabel: boolean = false): ScannedInlineMath | undefined {
+  if (source[start] !== '$') return undefined;
+  let sizeOpen = 1;
+  while (source[start + sizeOpen] === '$') sizeOpen += 1;
+  if (sizeOpen > 2) return undefined;
+
+  const afterOpen = source[start + sizeOpen];
+  if (afterOpen === undefined) return undefined;
+  if (sizeOpen === 1 && (afterOpen === '\n' || afterOpen === '\r')) return undefined;
+  const openNewline = afterOpen === '\n' || afterOpen === '\r';
+  const openWhitespace = afterOpen === ' ' || afterOpen === '\t' || afterOpen === ',';
+  if (sizeOpen === 1 && openWhitespace) return undefined;
+
+  let pos = start + sizeOpen;
+  let slashes = 0;
+  let brackets = 0;
+  let destination = 0;
+  let labelEnd = false;
+  let sawNewline = openNewline;
+
+  while (pos < source.length) {
+    const ch = source[pos];
+    if (ch === '`') return undefined;
+    if (ch === '\n' || ch === '\r') {
+      if (sizeOpen === 1) return undefined;
+      sawNewline = true;
+      slashes = 0;
+      pos += 1;
+      continue;
+    }
+    if (ch === '$' && slashes % 2 === 0) {
+      let sizeClose = 1;
+      while (source[pos + sizeClose] === '$') sizeClose += 1;
+      if (sizeClose === sizeOpen) {
+        if (pos === start + sizeOpen) return undefined;
+        const charBeforeClose = source[pos - 1];
+        const charAfterClose = source[pos + sizeClose];
+        const closeNewline = charBeforeClose === '\n' || charBeforeClose === '\r';
+        const isValidClose = ((): boolean => {
+          if (sizeOpen === 1 && closeNewline) return false;
+          if (charAfterClose !== undefined && charAfterClose >= '0' && charAfterClose <= '9') return false;
+          if (
+            charBeforeClose === ',' &&
+            !openWhitespace &&
+            charAfterClose !== undefined &&
+            !/[\s.,;:)\]}]/.test(charAfterClose)
+          ) {
+            return false;
+          }
+          if (sizeOpen === 2 && sawNewline) {
+            const beforeLineStart = source.lastIndexOf('\n', start - 1) + 1;
+            const beforeOpener = source.slice(beforeLineStart, start).trim();
+            const afterCloseEnd = source.indexOf('\n', pos + sizeClose);
+            const trailing = source.slice(pos + sizeClose, afterCloseEnd < 0 ? source.length : afterCloseEnd).trim();
+            if (beforeOpener.length > 0 && openNewline) return false;
+            if (trailing.length > 0 && !closeNewline) return false;
+            if (beforeOpener.length > 0 && trailing.length > 0) return false;
+          } else {
+            const closeWhitespace =
+              charBeforeClose === ' ' ||
+              charBeforeClose === '\t' ||
+              (charBeforeClose === ',' && openWhitespace);
+            if (openWhitespace !== closeWhitespace) return false;
+          }
+          if (destination > 0) return false;
+          if (sizeOpen === 1 && brackets > 0 && !inLinkLabel && hasClosingLinkLabelTail(source, pos + sizeClose, brackets)) {
+            return false;
+          }
+          return true;
+        })();
+
+        if (isValidClose) {
+          const tex = source.slice(start + sizeOpen, pos).trim();
+          if (!tex) return undefined;
+          return {
+            tex,
+            display: sizeOpen === 2,
+            raw: source.slice(start, pos + sizeClose),
+            end: pos + sizeClose
+          };
+        }
+        return undefined;
+      }
+      pos += sizeClose;
+      slashes = 0;
+      continue;
+    }
+
+    if (ch === '/' && pos >= 2 && source[pos - 1] === '/' && source[pos - 2] === ':') {
+      return undefined;
+    }
+    if (sizeOpen === 1 && slashes % 2 === 0) {
+      if (ch === '(' && labelEnd) {
+        if (brackets === 0) return undefined;
+        brackets -= 1;
+        destination += 1;
+      } else {
+        if (labelEnd && brackets > 0) brackets -= 1;
+        if (ch === '[') brackets += 1;
+        if (destination > 0 && ch === '(') destination += 1;
+        if (destination > 0 && ch === ')') destination -= 1;
+      }
+      labelEnd = ch === ']';
+    }
+    slashes = ch === '\\' ? slashes + 1 : 0;
+    pos += 1;
+  }
+  return undefined;
+}
+
+function isLiteralFileLinkLabelText(rawLabel: string, url: string): boolean {
+  const cleanLabel = rawLabel.replace(/\\([\\`*_{}\[\]()#+\-.!>~|$])/g, '$1').trim();
+  if (!cleanLabel) return false;
+  if (cleanLabel.startsWith('$') && cleanLabel.endsWith('$') && cleanLabel.length >= 3) {
+    return false;
+  }
+  if (cleanLabel.startsWith('\\(') && cleanLabel.endsWith('\\)')) {
+    return false;
+  }
+  const cleanUrl = decodeURIComponentSafe(url.split(/[?#]/)[0].replace(/:\d+(?::\d+|-\d+)?$/, ''));
+  return cleanUrl === cleanLabel || cleanUrl.endsWith('/' + cleanLabel) || cleanUrl.endsWith('\\' + cleanLabel);
+}
+
+function decodeURIComponentSafe(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function isMathOperatorSetextLine(lines: string[], index: number, literalMath: boolean): boolean {
+  if (literalMath) return false;
+  const line = lines[index];
+  const next = lines[index + 1];
+  if (!line || !next || !/^ {0,3}[=-]\s*$/.test(next)) return false;
+  // Check whether an unclosed \[ on `line` closes on a subsequent line before a blank line.
+  let pos = 0;
+  let unclosedBracket = false;
+  while (pos < line.length) {
+    if (line[pos] === '`') {
+      let run = 1;
+      while (line[pos + run] === '`') run += 1;
+      const close = line.indexOf('`'.repeat(run), pos + run);
+      if (close >= 0) { pos = close + run; continue; }
+    }
+    if (line[pos] === '\\' && pos + 1 < line.length) {
+      if (line[pos + 1] === '[') unclosedBracket = true;
+      else if (line[pos + 1] === ']') unclosedBracket = false;
+      pos += 2;
+      continue;
+    }
+    pos += 1;
+  }
+  if (!unclosedBracket) return false;
+  for (let probe = index + 2; probe < lines.length; probe += 1) {
+    if (isBlank(lines[probe])) return false;
+    if (findUnescapedDelimiter(lines[probe], '\\]', 0) >= 0) return true;
+  }
+  return false;
+}
+
+function isBlockStart(
+  line: string,
+  next: string | undefined,
+  defs?: Record<string, string>,
+  lines?: string[],
+  index?: number,
+  literalMath: boolean = false
+): boolean {
   if (isBlank(line)) return true;
   if (FENCE.test(line) || HEADING.test(line) || HR.test(line) || DETAILS.test(line)) return true;
   if (/^ {0,3}>/.test(line)) return true;
   if (LIST.test(line)) return true;
-  if (/^\s*\$\$/.test(line)) return true;
+  if (!literalMath && lines !== undefined && index !== undefined && (/^ {0,3}\$\$/.test(line) || /^ {0,3}\\\[/.test(line))) {
+    if (scanDisplayMathBlock(lines, index) !== undefined) return true;
+  }
   if (isTableHeader(line, next)) return true;
   if (/^\s*<video\b/i.test(line)) return true;
   if (standaloneImage(line, defs) !== undefined) return true;
   if (REFERENCE_DEF.test(line)) return true;
-  if (next !== undefined && /^ {0,3}(=+|-+)\s*$/.test(next) && line.trim()) return true;
+  if (next !== undefined && /^ {0,3}(=+|-+)\s*$/.test(next) && line.trim()) {
+    if (lines !== undefined && index !== undefined && isMathOperatorSetextLine(lines, index, literalMath)) {
+      return false;
+    }
+    return true;
+  }
   return false;
 }
 
@@ -80,6 +413,33 @@ function splitTableRow(line: string): string[] {
   for (let index = 0; index < value.length; index += 1) {
     const char = value[index];
     if (char === '\\' && value[index + 1] === '|') { cell += '|'; index += 1; continue; }
+    if (char === '`') {
+      let run = 1;
+      while (value[index + run] === '`') run += 1;
+      const marker = '`'.repeat(run);
+      const close = value.indexOf(marker, index + run);
+      if (close >= 0) {
+        cell += value.slice(index, close + run);
+        index = close + run - 1;
+        continue;
+      }
+    }
+    if (char === '\\' && (value[index + 1] === '(' || value[index + 1] === '[')) {
+      const texMath = scanTexMath(value, index);
+      if (texMath) {
+        cell += value.slice(index, texMath.end);
+        index = texMath.end - 1;
+        continue;
+      }
+    }
+    if (char === '$') {
+      const dollarMath = scanDollarMath(value, index);
+      if (dollarMath) {
+        cell += value.slice(index, dollarMath.end);
+        index = dollarMath.end - 1;
+        continue;
+      }
+    }
     if (char === '|') { cells.push(cell.trim()); cell = ''; continue; }
     cell += char;
   }
@@ -224,7 +584,21 @@ function scanLink(value: string, start: number, defs?: Record<string, string>): 
   let brackets = 0;
   for (let pos = start + 1; pos < value.length; pos += 1) {
     const ch = value[pos];
+    if (ch === '\\' && (value[pos + 1] === '(' || value[pos + 1] === '[')) {
+      const texMath = scanTexMath(value, pos);
+      if (texMath) { pos = texMath.end - 1; continue; }
+    }
     if (ch === '\\' && pos + 1 < value.length) { pos += 1; continue; }
+    if (ch === '`') {
+      let run = 1;
+      while (value[pos + run] === '`') run += 1;
+      const closeTick = value.indexOf('`'.repeat(run), pos + run);
+      if (closeTick >= 0) { pos = closeTick + run - 1; continue; }
+    }
+    if (ch === '$') {
+      const dollarMath = scanDollarMath(value, pos, true);
+      if (dollarMath) { pos = dollarMath.end - 1; continue; }
+    }
     if (ch === '[') { brackets += 1; continue; }
     if (ch === ']') {
       if (brackets === 0) { close = pos; break; }
@@ -437,6 +811,8 @@ function applyInlineStyle(
     }
     const next: InlineSpan = { kind, text: child.text };
     if (child.href !== undefined) next.href = child.href;
+    if (child.display !== undefined) next.display = child.display;
+    if (child.raw !== undefined) next.raw = child.raw;
     if (bold && kind !== 'strong') next.bold = true;
     if (italic && kind !== 'em') next.italic = true;
     if (strike && kind !== 'strike') next.strike = true;
@@ -445,7 +821,13 @@ function applyInlineStyle(
   return out;
 }
 
-export function inlineSpans(source: string, defs?: Record<string, string>, depth: number = 0): InlineSpan[] {
+export function inlineSpans(
+  source: string,
+  defs?: Record<string, string>,
+  depth: number = 0,
+  literalMath: boolean = false,
+  inLinkLabel: boolean = false
+): InlineSpan[] {
   source = stripLeadingBom(source);
   const spans: InlineSpan[] = [];
   let buffer = '';
@@ -454,10 +836,24 @@ export function inlineSpans(source: string, defs?: Record<string, string>, depth
     if (kind === 'text' && buffer) { spans.push({ kind: 'text', text: buffer }); buffer = ''; }
     spans.push({ kind, text, ...(href === undefined ? {} : { href }) });
   };
+  const pushMath = (math: ScannedInlineMath): void => {
+    const span: InlineSpan = { kind: 'math', text: math.tex, raw: math.raw };
+    if (math.display) span.display = true;
+    spans.push(span);
+  };
   const flush = (): void => { if (buffer) { spans.push({ kind: 'text', text: buffer }); buffer = ''; } };
   let index = 0;
   while (index < source.length) {
     const char = source[index];
+    if (!literalMath && char === '\\' && (source[index + 1] === '(' || source[index + 1] === '[')) {
+      const texMath = scanTexMath(source, index);
+      if (texMath) {
+        flush();
+        pushMath(texMath);
+        index = texMath.end;
+        continue;
+      }
+    }
     if (char === '\\' && index + 1 < source.length) { buffer += source[index + 1]; index += 2; continue; }
     if (char === '`') {
       let run = 1;
@@ -486,12 +882,22 @@ export function inlineSpans(source: string, defs?: Record<string, string>, depth
         flush();
         const rawLabel = link.text;
         const cleaned = plainInline(rawLabel).replace(/^`+([^`]+)`+$/, '$1');
-        if (depth < 4 && /[*_~`<!]/.test(rawLabel)) {
-          const inner = inlineSpans(rawLabel, defs, depth + 1);
+        const maybeMathLabel = !literalMath && (rawLabel.includes('$') || rawLabel.includes('\\(') || rawLabel.includes('\\[')) &&
+          !isLiteralFileLinkLabelText(rawLabel, link.url);
+        if (depth < 4 && (/[*_~`<!]/.test(rawLabel) || maybeMathLabel)) {
+          const inner = inlineSpans(rawLabel, defs, depth + 1, literalMath || isLiteralFileLinkLabelText(rawLabel, link.url), true);
           if (inner.length > 0 && !inner.some((item: InlineSpan) => item.kind === 'link')) {
             for (const child of inner) {
               if (child.kind === 'image') {
                 spans.push(child);
+              } else if (child.kind === 'math') {
+                const mathLink: InlineSpan = { kind: 'math', text: child.text, href: link.url };
+                if (child.display) mathLink.display = true;
+                if (child.raw !== undefined) mathLink.raw = child.raw;
+                if (child.bold) mathLink.bold = true;
+                if (child.italic) mathLink.italic = true;
+                if (child.strike) mathLink.strike = true;
+                spans.push(mathLink);
               } else {
                 const linkSpan: InlineSpan = { kind: 'link', text: decodeEntity(child.text), href: link.url };
                 if (child.bold || child.kind === 'strong') linkSpan.bold = true;
@@ -546,10 +952,13 @@ export function inlineSpans(source: string, defs?: Record<string, string>, depth
         }
       }
     }
-    if (char === '$' && source[index + 1] !== '$') {
-      const close = findClosing(source, '$', index + 1);
-      if (close > index + 1) {
-        flush(); push('math', source.slice(index + 1, close)); index = close + 1; continue;
+    if (!literalMath && char === '$') {
+      const dollarMath = scanDollarMath(source, index, inLinkLabel);
+      if (dollarMath) {
+        flush();
+        pushMath(dollarMath);
+        index = dollarMath.end;
+        continue;
       }
     }
     if ((char === '*' || char === '_') && source[index + 1] === char && source[index + 2] === char &&
@@ -560,7 +969,7 @@ export function inlineSpans(source: string, defs?: Record<string, string>, depth
         flush();
         const inner = source.slice(index + 3, close);
         const nested = depth < 4
-          ? applyInlineStyle(inlineSpans(inner, defs, depth + 1), true, true, false)
+          ? applyInlineStyle(inlineSpans(inner, defs, depth + 1, literalMath, inLinkLabel), true, true, false)
           : [{ kind: 'strong' as InlineKind, text: inner, italic: true }];
         for (const item of nested) spans.push(item);
         index = close + 3;
@@ -574,7 +983,7 @@ export function inlineSpans(source: string, defs?: Record<string, string>, depth
         flush();
         const inner = source.slice(index + 2, close);
         const nested = depth < 4
-          ? applyInlineStyle(inlineSpans(inner, defs, depth + 1), true, false, false)
+          ? applyInlineStyle(inlineSpans(inner, defs, depth + 1, literalMath, inLinkLabel), true, false, false)
           : [{ kind: 'strong' as InlineKind, text: inner }];
         for (const item of nested) spans.push(item);
         index = close + 2;
@@ -587,7 +996,7 @@ export function inlineSpans(source: string, defs?: Record<string, string>, depth
         flush();
         const inner = source.slice(index + 2, close);
         const nested = depth < 4
-          ? applyInlineStyle(inlineSpans(inner, defs, depth + 1), false, false, true)
+          ? applyInlineStyle(inlineSpans(inner, defs, depth + 1, literalMath, inLinkLabel), false, false, true)
           : [{ kind: 'strike' as InlineKind, text: inner }];
         for (const item of nested) spans.push(item);
         index = close + 2;
@@ -600,7 +1009,7 @@ export function inlineSpans(source: string, defs?: Record<string, string>, depth
         flush();
         const inner = source.slice(index + 1, close);
         const nested = depth < 4
-          ? applyInlineStyle(inlineSpans(inner, defs, depth + 1), false, true, false)
+          ? applyInlineStyle(inlineSpans(inner, defs, depth + 1, literalMath, inLinkLabel), false, true, false)
           : [{ kind: 'em' as InlineKind, text: inner }];
         for (const item of nested) spans.push(item);
         index = close + 1;
@@ -652,7 +1061,12 @@ interface ListLevelState {
   nextNumber: number;
 }
 
-function parseItems(lines: string[], start: number, defs?: Record<string, string>): { items: MarkdownListItem[]; next: number } {
+function parseItems(
+  lines: string[],
+  start: number,
+  defs?: Record<string, string>,
+  literalMath: boolean = false
+): { items: MarkdownListItem[]; next: number } {
   const items: MarkdownListItem[] = [];
   const stack: ListLevelState[] = [];
   let index = start;
@@ -706,11 +1120,26 @@ function parseItems(lines: string[], start: number, defs?: Record<string, string
     while (index < lines.length && !isBlank(lines[index]) && !LIST.test(lines[index]) &&
       /^\s{2,}|^\t/.test(lines[index]) && !FENCE.test(lines[index]) &&
       standaloneImage(lines[index], defs) === undefined) {
-      text += ' ' + lines[index].trim();
+      const trimmedLine = lines[index].trim();
+      if (!literalMath && (trimmedLine.startsWith('$$') || trimmedLine.startsWith('\\['))) {
+        const subLines: string[] = [];
+        let probe = index;
+        while (probe < lines.length && !isBlank(lines[probe]) && /^\s{2,}|^\t/.test(lines[probe])) {
+          subLines.push(lines[probe].replace(/^(?: {1,4}|\t)/, ''));
+          probe += 1;
+        }
+        const subMath = scanDisplayMathBlock(subLines, 0);
+        if (subMath) {
+          text += '\n' + subMath.raw;
+          index += subMath.next;
+          continue;
+        }
+      }
+      text += ' ' + trimmedLine;
       index += 1;
     }
     items.push({ depth, ordered, marker, number: itemNumber, displayMarker, checked,
-      text: plainInline(text), spans: inlineSpans(text, defs) });
+      text: plainInline(text), spans: inlineSpans(text, defs, 0, literalMath) });
     while (index < lines.length && isBlank(lines[index])) {
       const ahead = lines.findIndex((line: string, position: number) => position > index && !isBlank(line));
       if (ahead < 0 || !LIST.test(lines[ahead])) break;
@@ -720,7 +1149,7 @@ function parseItems(lines: string[], start: number, defs?: Record<string, string
   return { items, next: index };
 }
 
-export function markdownDocument(source: string): MarkdownBlock[] {
+export function markdownDocument(source: string, literalMath: boolean = false): MarkdownBlock[] {
   const blocks: MarkdownBlock[] = [];
   const lines = stripLeadingBom(source).replace(/\r\n?/g, '\n').split('\n');
   const defs = collectReferenceDefinitions(lines);
@@ -731,16 +1160,32 @@ export function markdownDocument(source: string): MarkdownBlock[] {
     const fence = FENCE.exec(line);
     if (fence) {
       const marker = fence[1][0];
+      const fenceLen = fence[1].length;
       const language = fence[2].trim().split(/\s+/)[0] || '';
       const body: string[] = [];
+      const fenceStart = index;
+      let closed = false;
       index += 1;
-      while (index < lines.length && !new RegExp('^ {0,3}' + marker + '{3,}\\s*$').test(lines[index])) {
+      const closePattern = new RegExp('^ {0,3}' + marker + '{' + String(fenceLen) + ',}\\s*$');
+      while (index < lines.length) {
+        if (closePattern.test(lines[index])) {
+          closed = true;
+          index += 1;
+          break;
+        }
         body.push(lines[index]);
         index += 1;
       }
-      index += 1;
+      const joinedBody = body.join('\n');
+      if (closed && !literalMath && language.toLowerCase() === 'math' && joinedBody.trim().length > 0) {
+        const math = block('math');
+        math.text = joinedBody.trim();
+        math.raw = lines.slice(fenceStart, index).join('\n');
+        blocks.push(math);
+        continue;
+      }
       const code = block('code');
-      code.text = body.join('\n');
+      code.text = joinedBody;
       code.language = language;
       blocks.push(code);
       continue;
@@ -756,47 +1201,37 @@ export function markdownDocument(source: string): MarkdownBlock[] {
       index = fold.next;
       continue;
     }
-    if (/^\s*\$\$/.test(line)) {
-      const body: string[] = [];
-      const rest = line.replace(/^\s*\$\$\s*/, '');
-      const singleLine = /^(.*?)\s*\$\$\s*$/.exec(rest);
-      if (singleLine) {
+    if (!literalMath && (/^ {0,3}\$\$/.test(line) || /^ {0,3}\\\[/.test(line))) {
+      const mathBlock = scanDisplayMathBlock(lines, index);
+      if (mathBlock) {
         const math = block('math');
-        math.text = singleLine[1].trim();
+        math.text = mathBlock.tex;
+        math.raw = mathBlock.raw;
         blocks.push(math);
-        index += 1;
+        index = mathBlock.next;
         continue;
       }
-      if (rest.trim()) body.push(rest);
-      index += 1;
-      while (index < lines.length && !/\$\$\s*$/.test(lines[index])) { body.push(lines[index]); index += 1; }
-      if (index < lines.length) {
-        const tail = lines[index].replace(/\s*\$\$\s*$/, '');
-        if (tail.trim()) body.push(tail);
-        index += 1;
-      }
-      const math = block('math');
-      math.text = body.join('\n');
-      blocks.push(math);
-      continue;
     }
     const heading = HEADING.exec(line);
     if (heading) {
-      const text = plainInline((heading[2] || '').replace(/\s+#+\s*$/, ''));
+      const rawHeading = (heading[2] || '').replace(/\s+#+\s*$/, '');
+      const text = plainInline(rawHeading);
       const title = block('heading');
       title.level = heading[1].length;
       title.text = text;
-      title.spans = inlineSpans(text, defs);
+      title.spans = inlineSpans(rawHeading, defs, 0, literalMath);
       blocks.push(title);
       index += 1;
       continue;
     }
-    if (index + 1 < lines.length && line.trim() && /^ {0,3}(=+|-+)\s*$/.test(lines[index + 1])) {
-      const text = plainInline(line.trim());
+    if (index + 1 < lines.length && line.trim() && /^ {0,3}(=+|-+)\s*$/.test(lines[index + 1]) &&
+      !isMathOperatorSetextLine(lines, index, literalMath)) {
+      const rawHeading = line.trim();
+      const text = plainInline(rawHeading);
       const title = block('heading');
       title.level = lines[index + 1].trim().startsWith('=') ? 1 : 2;
       title.text = text;
-      title.spans = inlineSpans(text, defs);
+      title.spans = inlineSpans(rawHeading, defs, 0, literalMath);
       blocks.push(title);
       index += 2;
       continue;
@@ -809,15 +1244,21 @@ export function markdownDocument(source: string): MarkdownBlock[] {
         body.push(lines[index].replace(/^ {0,3}>\s?/, ''));
         index += 1;
       }
-      const textValue = plainInline(body.join('\n'));
       const quote = block('quote');
-      quote.text = textValue;
-      quote.spans = inlineSpans(body.join('\n'), defs);
+      const wholeQuoteMath = !literalMath ? scanDisplayMathBlock(body, 0) : undefined;
+      if (wholeQuoteMath && wholeQuoteMath.next === body.length) {
+        quote.text = wholeQuoteMath.tex;
+        quote.spans = [{ kind: 'math', text: wholeQuoteMath.tex, display: true, raw: wholeQuoteMath.raw }];
+      } else {
+        const joined = body.join('\n');
+        quote.text = plainInline(joined);
+        quote.spans = inlineSpans(joined, defs, 0, literalMath);
+      }
       blocks.push(quote);
       continue;
     }
     if (LIST.test(line)) {
-      const parsed = parseItems(lines, index, defs);
+      const parsed = parseItems(lines, index, defs, literalMath);
       const ordered = parsed.items.length > 0 && parsed.items[0].ordered;
       const startValue = ordered ? parsed.items[0].number : 1;
       const list = block('list');
@@ -903,14 +1344,14 @@ export function markdownDocument(source: string): MarkdownBlock[] {
     const paragraphLines: string[] = [line];
     index += 1;
     while (index < lines.length && !isBlank(lines[index]) &&
-      !isBlockStart(lines[index], lines[index + 1], defs)) {
+      !isBlockStart(lines[index], lines[index + 1], defs, lines, index, literalMath)) {
       paragraphLines.push(lines[index]);
       index += 1;
     }
     const textValue = paragraphLines.map((value: string) => value.trim()).join('\n');
     const paragraph = block('paragraph');
     paragraph.text = plainInline(textValue);
-    paragraph.spans = inlineSpans(textValue, defs);
+    paragraph.spans = inlineSpans(textValue, defs, 0, literalMath);
     blocks.push(paragraph);
   }
   return blocks;
@@ -979,8 +1420,10 @@ export function mathText(latex: string): string {
   value = value.replace(/\\mathrm\{([^{}]*)\}/g, '$1');
   value = value.replace(/\\mathbf\{([^{}]*)\}/g, '$1');
   for (const command of Object.keys(MATH_COMMANDS)) {
-    value = value.split(command).join(MATH_COMMANDS[command]);
-    if (command.endsWith('m') || command.endsWith('a')) value = value.split(command + ' ').join(MATH_COMMANDS[command]);
+    const escaped = command.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const isWordCmd = /^\\[a-zA-Z]+$/.test(command);
+    const pattern = new RegExp(isWordCmd ? escaped + '(?![A-Za-z])' : escaped, 'g');
+    value = value.replace(pattern, MATH_COMMANDS[command]);
   }
   value = value.replace(/\^\{([^{}]*)\}|\^([A-Za-z0-9+\-=()])/g,
     (match: string, group: string | undefined, single: string | undefined): string => {
@@ -1492,6 +1935,22 @@ export function resolveAssetCacheExpiresAt(
   }
   const offset = Number.isFinite(serverOffsetMs) ? serverOffsetMs : 0;
   return raw - offset;
+}
+
+export const CODE_BLOCK_COLLAPSE_LINES = 20;
+export const CODE_BLOCK_COLLAPSED_MAX_HEIGHT_VP = 360;
+export const TABLE_DEFAULT_COLUMN_WIDTH_VP = 136;
+export const TABLE_MATH_MAX_COLUMN_WIDTH_VP = 680;
+export const TABLE_MATH_CELL_PADDING_VP = 24;
+
+export function shouldCollapseCodeBlock(lineCount: number): boolean {
+  return lineCount > CODE_BLOCK_COLLAPSE_LINES;
+}
+
+export function computeTableMathColumnWidth(currentWidthVp: number, formulaWidthVp: number): number {
+  if (!Number.isFinite(formulaWidthVp) || formulaWidthVp <= 0) return currentWidthVp;
+  const needed = Math.min(TABLE_MATH_MAX_COLUMN_WIDTH_VP, Math.ceil(formulaWidthVp) + TABLE_MATH_CELL_PADDING_VP);
+  return needed > currentWidthVp ? needed : currentWidthVp;
 }
 
 export interface CodeToken {
