@@ -14,8 +14,8 @@
 <p>
   <img src="https://img.shields.io/badge/HarmonyOS_API-20%2B-0C4146?style=flat-square" alt="HarmonyOS API 20+" />
   <img src="https://img.shields.io/badge/ArkTS_%2B_ArkUI-Native-166B64?style=flat-square" alt="ArkTS + ArkUI Native" />
-  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.29"><img src="https://img.shields.io/badge/Release-v0.1.29-22C9A8?style=flat-square" alt="Release v0.1.29" /></a>
-  <img src="https://img.shields.io/badge/Tests-1672_passing-16A34A?style=flat-square" alt="1672 Tests Passing" />
+  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.30"><img src="https://img.shields.io/badge/Release-v0.1.30-22C9A8?style=flat-square" alt="Release v0.1.30" /></a>
+  <img src="https://img.shields.io/badge/Tests-1680_passing-16A34A?style=flat-square" alt="1680 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
   <a href="https://github.com/DASungta/lessagent/issues/1"><img src="https://img.shields.io/badge/WeChat_Group-Join-07C160?style=flat-square&logo=wechat&logoColor=white" alt="Join WeChat Group" /></a>
 </p>
@@ -51,7 +51,7 @@
 > **How to Install**:
 > - **Huawei AppGallery (Overseas)**: Now available on Huawei AppGallery outside Mainland China — search for **LessAgent** to install directly.
 > - **Huawei AGC Invite Testing**: Join the [WeChat Group](https://github.com/DASungta/lessagent/issues/1) to request Huawei AppGallery Connect Invite Testing access and install the officially signed build.
-> - **Sideload / Build from Source**: You can also download the unsigned HAP from [GitHub Releases](https://github.com/DASungta/lessagent/releases/tag/v0.1.29) or follow [Development & Build](#development--build).
+> - **Sideload / Build from Source**: You can also download the unsigned HAP from [GitHub Releases](https://github.com/DASungta/lessagent/releases/tag/v0.1.30) or follow [Development & Build](#development--build).
 
 ## Screenshots
 
@@ -132,8 +132,8 @@ For full changelogs and release artifacts across versions, see [GitHub Releases]
 ### Download & Install
 
 - **Huawei AppGallery (Overseas)**: Now available on Huawei AppGallery outside Mainland China — search for **LessAgent** directly in AppGallery to install.
-- **Huawei AGC Invite Testing**: The corresponding signed `API 20+` release `.app` for `v0.1.29` (`versionCode: 30`) is built for Huawei AppGallery Connect Invite Testing distribution; join the [WeChat Group](https://github.com/DASungta/lessagent/issues/1) to request access with your Huawei ID.
-- **GitHub Release Sideload HAP (self-signed install)**: Download the prebuilt **unsigned debug-mode HAP** (`lessagent-v0.1.29-unsigned.hap`, with `.sha256` checksum, bundle `com.dasungta.lessagent`, compatible with `HarmonyOS API 20+`) from [GitHub Releases (`v0.1.29`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.29).
+- **Huawei AGC Invite Testing**: The corresponding signed `API 20+` release `.app` for `v0.1.30` (`versionCode: 31`) is built for Huawei AppGallery Connect Invite Testing distribution; join the [WeChat Group](https://github.com/DASungta/lessagent/issues/1) to request access with your Huawei ID.
+- **GitHub Release Sideload HAP (self-signed install)**: Download the prebuilt **unsigned debug-mode HAP** (`lessagent-v0.1.30-unsigned.hap`, with `.sha256` checksum, bundle `com.dasungta.lessagent`, compatible with `HarmonyOS API 20+`) from [GitHub Releases (`v0.1.30`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.30).
 
 > **Sideloading Note**: Devices reject unsigned HAPs as well as debug packages signed for another device's UDID. Sign unsigned packages with your own developer certificate/profile, or clone the repo and build with automatic signing for `com.dasungta.lessagent` in DevEco Studio.
 
@@ -149,7 +149,7 @@ For full changelogs and release artifacts across versions, see [GitHub Releases]
 git clone https://github.com/DASungta/lessagent.git
 cd lessagent
 
-# Run all host unit tests and theme contrast checks (1672/1672)
+# Run all host unit tests and theme contrast checks (1680/1680)
 node --experimental-strip-types --test tests/*.test.mjs
 
 # Build the Debug HAP (override DevEco Studio path via DEVECO_HOME if needed)
