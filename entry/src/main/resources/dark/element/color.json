@@ -45,8 +45,16 @@
       "value": "#000000"
     },
     {
+      "name": "screen_transparent",
+      "value": "#00000000"
+    },
+    {
       "name": "group",
       "value": "#000000"
+    },
+    {
+      "name": "group_transparent",
+      "value": "#00000000"
     },
     {
       "name": "shell",

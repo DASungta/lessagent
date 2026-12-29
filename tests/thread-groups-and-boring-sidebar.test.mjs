@@ -649,10 +649,41 @@ test('Group list keys invalidate stale menus after same-size membership changes 
   const before = list.sectionEntryKey(first);
   assert.notEqual(list.sectionEntryKey(entry([next])), before);
   assert.notEqual(list.sectionEntryKey(entry([thread('a', { group, ...attention })])), before);
+  assert.notEqual(list.sectionEntryKey(entry([{ ...row, projectLabel: 'OtherProj' }])), before);
+  assert.notEqual(list.sectionEntryKey(entry([{ ...row, environmentLabel: 'OtherHost' }])), before);
+  assert.notEqual(list.sectionEntryKey(entry([{ ...row, providerInstanceId: 'openai', model: 'gpt-5' }])), before);
   list.sidebarThreadGroupTint = true;
   assert.notEqual(list.sectionEntryKey(first), before);
   const snoozedKey = until => list.sectionEntryKey(list.sectionGroupEntries('snoozed', [{ ...row, snoozedUntil: until }])[0]);
   assert.notEqual(snoozedKey(at(11)), snoozedKey(at(12)));
+});
+
+test('Group headings roll up shared project, environment and provider only when members do not differ', () => {
+  const projIcon = { kind: 'lucide', name: 'globe-2', color: 'blue', emoji: '', text: '' };
+  const a = {
+    ...thread('a', { group, projectId: 'p1' }),
+    projectLabel: 'Network Ops', projectIcon: projIcon, environmentLabel: 'iMac Pro',
+    providerInstanceId: 'antigravity', model: 'neon'
+  };
+  const b = {
+    ...thread('b', { group, projectId: 'p1' }),
+    projectLabel: 'Network Ops', environmentLabel: 'iMac Pro',
+    providerInstanceId: 'antigravity', model: 'neon'
+  };
+  const sameAll = layout('active', [a, b])[0].heading;
+  assert.deepEqual(sameAll.sharedProject, { id: 'p1', label: 'Network Ops', icon: projIcon });
+  assert.equal(sameAll.sharedEnvironmentLabel, 'iMac Pro');
+  assert.deepEqual(sameAll.sharedProvider, { providerInstanceId: 'antigravity', model: 'neon' });
+
+  const diffModel = layout('active', [a, { ...b, providerInstanceId: 'codex', model: 'gpt-5' }])[0].heading;
+  assert.deepEqual(diffModel.sharedProject, { id: 'p1', label: 'Network Ops', icon: projIcon });
+  assert.equal(diffModel.sharedEnvironmentLabel, 'iMac Pro');
+  assert.equal(diffModel.sharedProvider, undefined);
+
+  const diffProjAndEnv = layout('active', [a, { ...b, localId: 'b', environmentId: 'env-b', environmentLabel: 'ca02', projectId: 'p2', projectLabel: 'Deploy' }])[0].heading;
+  assert.equal(diffProjAndEnv.sharedProject, undefined);
+  assert.equal(diffProjAndEnv.sharedEnvironmentLabel, undefined);
+  assert.deepEqual(diffProjAndEnv.sharedProvider, { providerInstanceId: 'antigravity', model: 'neon' });
 });
 
 test('Project folder slots render a fixed empty folder, preview, show less, collapse and search-safe creation target', async () => {

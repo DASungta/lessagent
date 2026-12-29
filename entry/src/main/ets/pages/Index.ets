@@ -16277,10 +16277,14 @@ struct Index {
             HomeBottomBar({ activeTab: this.activeHomeTab(),
               workflowsBadgeCount: this.workflowsNeedsYouCount(),
               bottomPadding: this.homeBottomBarPaddingBottom(),
+              navIndicatorBottom: this.navIndicatorBottomVp,
+              fadeSurface: (this.activeHomeTab() === 'sessions' || this.activeHomeTab() === 'usage') ? 'screen' : 'group',
               onSelectTab: (tab: HomeTab) => this.selectHomeTab(tab),
               onNewTask: () => { void this.startNewTask(); } })
           }
-        }.width('100%').padding({ left: this.safeLeftVp, right: this.safeRightVp }).hitTestBehavior(HitTestMode.Transparent)
+        }.width('100%').padding({ left: this.safeLeftVp, right: this.safeRightVp })
+          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+          .hitTestBehavior(HitTestMode.Transparent)
       }
       if (shouldShowFloatingVoicePill(this.voiceSnapshot)) {
         FloatingVoicePill({

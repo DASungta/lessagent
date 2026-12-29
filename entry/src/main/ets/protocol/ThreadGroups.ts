@@ -498,7 +498,29 @@ export const THREAD_GROUP_LUCIDE_ICONS: string[] = [
   'message-square-dashed'
 ];
 
+export interface ThreadGroupProjectIcon {
+  kind: string;
+  name: string;
+  color: string;
+  emoji: string;
+  text: string;
+}
+
+export interface ThreadGroupSharedProject {
+  id: string;
+  label: string;
+  icon?: ThreadGroupProjectIcon;
+}
+
+export interface ThreadGroupSharedProvider {
+  providerInstanceId: string;
+  model: string;
+}
+
 export interface ThreadGroupDiffMember extends ThreadGroupableItem {
+  projectLabel?: string;
+  projectIcon?: ThreadGroupProjectIcon;
+  environmentLabel?: string;
   providerInstanceId?: string;
   model?: string;
   pullRequestKeys?: string[];
@@ -528,6 +550,9 @@ export interface ThreadGroupHeading {
   dot: ThreadGroupStatusDot | null;
   pullRequestCount: number;
   sharedWakeAt: string | null;
+  sharedProject?: ThreadGroupSharedProject;
+  sharedEnvironmentLabel?: string;
+  sharedProvider?: ThreadGroupSharedProvider;
   environmentIds: string[];
   localIds: string[];
   threadKeys: string[];
@@ -1167,6 +1192,42 @@ export function layoutThreadGroupSection<T extends ThreadGroupDiffMember>(
       envIds.sort();
       localIds.sort();
 
+      const differences = computeGroupDifferences(members);
+      const firstMember = members[0];
+      let sharedProject: ThreadGroupSharedProject | undefined = undefined;
+      if (!differences.project) {
+        const projLabel = (firstMember.projectLabel || '').trim();
+        if (projLabel.length > 0) {
+          let projIcon: ThreadGroupProjectIcon | undefined = firstMember.projectIcon;
+          if (projIcon === undefined) {
+            for (let m = 1; m < members.length; m += 1) {
+              if (members[m].projectIcon !== undefined) {
+                projIcon = members[m].projectIcon;
+                break;
+              }
+            }
+          }
+          sharedProject = projIcon !== undefined
+            ? { id: (firstMember.projectId || '').trim(), label: projLabel, icon: projIcon }
+            : { id: (firstMember.projectId || '').trim(), label: projLabel };
+        }
+      }
+      let sharedEnvironmentLabel: string | undefined = undefined;
+      if (!differences.environment) {
+        const envLabel = (firstMember.environmentLabel || '').trim();
+        if (envLabel.length > 0) {
+          sharedEnvironmentLabel = envLabel;
+        }
+      }
+      let sharedProvider: ThreadGroupSharedProvider | undefined = undefined;
+      if (!differences.model) {
+        const providerId = (firstMember.providerInstanceId || '').trim();
+        const model = (firstMember.model || '').trim();
+        if (providerId.length > 0 || model.length > 0) {
+          sharedProvider = { providerInstanceId: providerId, model };
+        }
+      }
+
       const headingKey = 'group:' + section + ':' + group.id;
       const heading: ThreadGroupHeading = {
         key: headingKey,
@@ -1179,21 +1240,34 @@ export function layoutThreadGroupSection<T extends ThreadGroupDiffMember>(
         dot,
         pullRequestCount,
         sharedWakeAt,
+        sharedProject,
+        sharedEnvironmentLabel,
+        sharedProvider,
         environmentIds: envIds,
         localIds,
         threadKeys,
         tintColor
       };
+      const sharedProjKey = sharedProject !== undefined
+        ? (sharedProject.id + ':' + sharedProject.label + ':' +
+          (sharedProject.icon !== undefined
+            ? (sharedProject.icon.kind + ':' + sharedProject.icon.name + ':' + sharedProject.icon.color + ':' + sharedProject.icon.emoji + ':' + sharedProject.icon.text)
+            : ''))
+        : '';
+      const sharedProvKey = sharedProvider !== undefined
+        ? (sharedProvider.providerInstanceId + ':' + sharedProvider.model)
+        : '';
       const entryKey = headingKey + '\u001f' + resolvedGroup.name + '\u001f' +
         String(members.length) + (partial ? '+' : '') + '\u001f' +
         (collapsed ? '1' : '0') + (active ? '1' : '0') + '\u001f' +
         (dot || '') + '\u001f' + (sharedWakeAt || '') + '\u001f' +
         String(pullRequestCount) + '\u001f' + tintColor + '\u001f' +
-        threadGroupIconKey(resolvedGroup.icon);
+        threadGroupIconKey(resolvedGroup.icon) + '\u001f' +
+        sharedProjKey + '\u001f' + (sharedEnvironmentLabel || '') + '\u001f' + sharedProvKey;
       out.push({ kind: 'group-header', key: entryKey, heading });
 
       metaByGroupId.set(group.id, {
-        differences: computeGroupDifferences(members),
+        differences,
         last: lastVisible,
         active,
         tintColor,

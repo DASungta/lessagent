@@ -13,7 +13,7 @@ import {
 } from '../protocol/ThreadRow';
 import {
   BatchTriageOutcome, SettledGroupPageResult, ThreadGroupHeading, ThreadGroupIcon, ThreadGroupListEntry,
-  ThreadGroupMemberMeta, ThreadGroupSection, ThreadGroupSectionEntry, ThreadListSectionKind,
+  ThreadGroupMemberMeta, ThreadGroupSection, ThreadGroupSectionEntry, ThreadGroupSharedProject, ThreadListSectionKind,
   SidebarRowItemId, SidebarRowLayout, ThreadGroup, deriveSettledPageWithGroups,
   flattenThreadGroupPartition, groupThreadsByThreadGroup, layoutThreadGroupSection,
   resolveThreadGroupForKey, threadGroupIconKey, threadGroupIcons, threadGroupPinnable,
@@ -598,6 +598,18 @@ export struct ThreadList {
   private cardOpacityForStatus(status: string, selected: boolean): number {
     return (!selected && (status === '运行中' || status === '等待')) ? 0.72 : 1;
   }
+  private isProminentRow(thread: ScopedThread, status: string, selected: boolean): boolean {
+    if (selected) return true;
+    if (this.isSlimRow(thread)) return false;
+    return status === '已回复' || status === '等待批准' || status === '等待回答' ||
+      status === '访客消息' || status === '失败' || status === '用量受限';
+  }
+  private rowTitleWeight(thread: ScopedThread, status: string, selected: boolean): number {
+    return this.isProminentRow(thread, status, selected) ? Weight.medium : Weight.regular;
+  }
+  private memberBodyId(thread: ScopedThread): string {
+    return 'gm_body_' + thread.localId + '_' + thread.id;
+  }
   private settledMeta(thread: ScopedThread): string {
     const time = this.rowTime(thread);
     if (this.query.trim()) return time ? '已完成 · ' + time : '已完成';
@@ -870,10 +882,6 @@ export struct ThreadList {
     return Color.Transparent;
   }
 
-  private groupRailColor(active: boolean): ResourceColor {
-    return active ? $r('app.color.thread_group_rail_active') : $r('app.color.thread_group_rail');
-  }
-
   private groupTintBg(color: string): ResourceColor {
     switch (color) {
       case 'red': return $r('app.color.thread_group_tint_red');
@@ -953,7 +961,48 @@ export struct ThreadList {
     return { canPin, canSettle, canSnooze, canEdit };
   }
 
+  private sharedProjectIconView(project: ThreadGroupSharedProject | undefined): ProjectIconView | undefined {
+    if (project === undefined || project.icon === undefined) return undefined;
+    return {
+      kind: project.icon.kind,
+      name: project.icon.name,
+      color: project.icon.color,
+      emoji: project.icon.emoji,
+      text: project.icon.text
+    };
+  }
+
+  private headingHasSharedMeta(heading: ThreadGroupHeading): boolean {
+    return heading.sharedProject !== undefined ||
+      !!heading.sharedEnvironmentLabel ||
+      heading.sharedProvider !== undefined;
+  }
+
+  private headingMetaId(heading: ThreadGroupHeading): string {
+    return 'gh_meta_' + heading.section + '_' + heading.group.id;
+  }
+
+  private groupHeadingA11y(heading: ThreadGroupHeading): string {
+    const parts: string[] = [heading.group.name];
+    if (heading.sharedProject !== undefined && heading.sharedProject.label) {
+      parts.push(heading.sharedProject.label);
+    }
+    if (heading.sharedEnvironmentLabel) {
+      parts.push(heading.sharedEnvironmentLabel);
+    }
+    parts.push(String(heading.count) + (heading.partial ? '+' : '') + ' 个会话');
+    parts.push(heading.collapsed ? '已折叠' : '已展开');
+    return parts.join('，');
+  }
+
   private groupHeadingRowKey(heading: ThreadGroupHeading): string {
+    const sp = heading.sharedProject;
+    const spKey = sp !== undefined
+      ? (sp.id + ':' + sp.label + ':' +
+        (sp.icon !== undefined ? (sp.icon.kind + ':' + sp.icon.name + ':' + sp.icon.color + ':' + sp.icon.emoji + ':' + sp.icon.text) : ''))
+      : '';
+    const spr = heading.sharedProvider;
+    const sprKey = spr !== undefined ? (spr.providerInstanceId + ':' + spr.model) : '';
     return heading.key +
       '\u001d' + heading.group.name +
       '\u001d' + threadGroupIconKey(heading.group.icon) +
@@ -965,6 +1014,9 @@ export struct ThreadList {
       '\u001d' + String(heading.pullRequestCount) +
       '\u001d' + heading.tintColor +
       '\u001d' + (this.sidebarThreadGroupTint ? 'T1' : 'T0') +
+      '\u001d' + spKey +
+      '\u001d' + (heading.sharedEnvironmentLabel || '') +
+      '\u001d' + sprKey +
       '\u001d' + heading.localIds.join(',') +
       '\u001d' + heading.threadKeys.join(',');
   }
@@ -1050,136 +1102,254 @@ export struct ThreadList {
 
   @Builder
   groupHeadingRow(heading: ThreadGroupHeading) {
-    Row({ space: Space.xs }) {
-      Row() {
-        Image($r('app.media.ui_chevron_down'))
-          .width(13)
-          .height(13)
-          .opacity(0.65)
-          .rotate({ angle: heading.collapsed ? -90 : 0 })
-          .accessibilityLevel('no')
-      }
-      .width(Sizes.monogram)
-      .height(22)
-      .justifyContent(FlexAlign.Center)
-      .alignItems(VerticalAlign.Center)
-      .flexShrink(0)
+    Column({ space: 0 }) {
+      Column({ space: 0 }) {
+        Row({ space: Space.xs }) {
+          Row() {
+            Image($r('app.media.ui_chevron_down'))
+              .width(12)
+              .height(12)
+              .opacity(0.6)
+              .rotate({ angle: heading.collapsed ? -90 : 0 })
+              .accessibilityLevel('no')
+          }
+          .width(Sizes.monogram)
+          .height(22)
+          .justifyContent(FlexAlign.Start)
+          .alignItems(VerticalAlign.Center)
+          .flexShrink(0)
 
-      if (heading.group.icon !== undefined && heading.group.icon.kind === 'emoji' && heading.group.icon.emoji) {
-        Row() {
-          Text(heading.group.icon.emoji || '')
-            .fontSize(13)
-            .maxLines(1)
-            .accessibilityLevel('no')
-        }
-        .width(18)
-        .height(18)
-        .justifyContent(FlexAlign.Center)
-        .alignItems(VerticalAlign.Center)
-        .flexShrink(0)
-      } else if (heading.group.icon !== undefined && heading.group.icon.kind === 'lucide') {
-        ProjectMonogram({
-          projectId: heading.group.id,
-          name: heading.group.name,
-          icon: this.groupIconView(heading.group.icon),
-          boxSize: 18
-        })
-      } else if (heading.group.icon !== undefined && heading.group.icon.kind === 'monogram' && heading.group.icon.text) {
-        Row() {
-          Text(heading.group.icon.text || '')
-            .fontSize(9)
-            .fontWeight(Weight.bold)
-            .fontColor(this.groupAccentFg(heading.group.icon.color || 'blue'))
-            .maxLines(1)
-            .accessibilityLevel('no')
-        }
-        .width(18)
-        .height(18)
-        .borderRadius(Radius.badge)
-        .backgroundColor(this.groupAccentBg(heading.group.icon.color || 'blue'))
-        .justifyContent(FlexAlign.Center)
-        .alignItems(VerticalAlign.Center)
-        .flexShrink(0)
-      }
-
-      Text(heading.group.name)
-        .fontSize(FontSize.callout)
-        .lineHeight(LineHeight.callout)
-        .fontWeight(Weight.semibold)
-        .fontColor($r('app.color.ink'))
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .layoutWeight(1)
-
-      Row({ space: 6 }) {
-        if (heading.collapsed && heading.dot !== null) {
-          Row()
-            .width(7)
-            .height(7)
-            .borderRadius(Radius.full)
-            .backgroundColor(this.folderDotColor(heading.dot))
+          if (heading.group.icon !== undefined && heading.group.icon.kind === 'emoji' && heading.group.icon.emoji) {
+            Row() {
+              Text(heading.group.icon.emoji || '')
+                .fontSize(13)
+                .maxLines(1)
+                .accessibilityLevel('no')
+            }
+            .width(18)
+            .height(18)
+            .justifyContent(FlexAlign.Center)
+            .alignItems(VerticalAlign.Center)
             .flexShrink(0)
-            .accessibilityLevel('no')
-        }
-        if (heading.sharedWakeAt && this.sharedWakeText(heading.sharedWakeAt)) {
-          Row({ space: 3 }) {
-            Image($r('app.media.ui_clock')).width(11).height(11).opacity(0.6).accessibilityLevel('no')
-            Text(this.sharedWakeText(heading.sharedWakeAt))
+          } else if (heading.group.icon !== undefined && heading.group.icon.kind === 'lucide') {
+            ProjectMonogram({
+              projectId: heading.group.id,
+              name: heading.group.name,
+              icon: this.groupIconView(heading.group.icon),
+              boxSize: 18
+            })
+          } else if (heading.group.icon !== undefined && heading.group.icon.kind === 'monogram' && heading.group.icon.text) {
+            Row() {
+              Text(heading.group.icon.text || '')
+                .fontSize(9)
+                .fontWeight(Weight.bold)
+                .fontColor(this.groupAccentFg(heading.group.icon.color || 'blue'))
+                .maxLines(1)
+                .accessibilityLevel('no')
+            }
+            .width(18)
+            .height(18)
+            .borderRadius(Radius.badge)
+            .backgroundColor(this.groupAccentBg(heading.group.icon.color || 'blue'))
+            .justifyContent(FlexAlign.Center)
+            .alignItems(VerticalAlign.Center)
+            .flexShrink(0)
+          }
+
+          Text(heading.group.name)
+            .fontSize(FontSize.callout)
+            .lineHeight(LineHeight.callout)
+            .fontWeight(Weight.medium)
+            .fontColor(heading.active ? $r('app.color.ink') : $r('app.color.muted'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+
+          Row({ space: 4 }) {
+            if (heading.collapsed && heading.dot !== null) {
+              Row()
+                .width(6)
+                .height(6)
+                .borderRadius(Radius.full)
+                .backgroundColor(this.folderDotColor(heading.dot))
+                .flexShrink(0)
+                .accessibilityLevel('no')
+            }
+            if (heading.sharedWakeAt && this.sharedWakeText(heading.sharedWakeAt)) {
+              Row({ space: 3 }) {
+                Image($r('app.media.ui_clock')).width(11).height(11).opacity(0.6).accessibilityLevel('no')
+                Text(this.sharedWakeText(heading.sharedWakeAt))
+                  .fontSize(FontSize.caption)
+                  .fontColor($r('app.color.muted'))
+                  .maxLines(1)
+              }.alignItems(VerticalAlign.Center).flexShrink(0)
+            }
+            if (heading.pullRequestCount > 0) {
+              Row({ space: 2 }) {
+                Image($r('app.media.ui_tab_pulls')).width(11).height(11).opacity(0.6).accessibilityLevel('no')
+                Text(String(heading.pullRequestCount) + (heading.partial ? '+' : ''))
+                  .fontSize(FontSize.caption)
+                  .fontColor($r('app.color.muted'))
+                  .maxLines(1)
+              }.alignItems(VerticalAlign.Center).flexShrink(0)
+            }
+            Text(String(heading.count) + (heading.partial ? '+' : ''))
               .fontSize(FontSize.caption)
+              .fontWeight(Weight.regular)
               .fontColor($r('app.color.muted'))
+              .opacity(0.85)
               .maxLines(1)
-          }.alignItems(VerticalAlign.Center).flexShrink(0)
+            Row() {
+              Image($r('app.media.ui_more')).width(15).height(15).opacity(0.68).accessibilityLevel('no')
+            }
+            .width(24)
+            .height(26)
+            .borderRadius(Radius.button)
+            .justifyContent(FlexAlign.Center)
+            .alignItems(VerticalAlign.Center)
+            .accessibilityText(heading.group.name + ' 分组操作')
+            .bindMenu(this.groupMenu(heading))
+          }
+          .alignItems(VerticalAlign.Center)
+          .flexShrink(0)
         }
-        if (heading.pullRequestCount > 0) {
-          Row({ space: 2 }) {
-            Image($r('app.media.ui_tab_pulls')).width(12).height(12).opacity(0.6).accessibilityLevel('no')
-            Text(String(heading.pullRequestCount) + (heading.partial ? '+' : ''))
-              .fontSize(FontSize.caption)
-              .fontColor($r('app.color.muted'))
-              .maxLines(1)
-          }.alignItems(VerticalAlign.Center).flexShrink(0)
-        }
-        Text(String(heading.count) + (heading.partial ? '+' : ''))
-          .fontSize(FontSize.caption)
-          .fontWeight(Weight.medium)
-          .fontColor($r('app.color.muted'))
-          .maxLines(1)
-        Row() {
-          Image($r('app.media.ui_more')).width(15).height(15).opacity(0.7).accessibilityLevel('no')
-        }
-        .width(26)
-        .height(26)
-        .borderRadius(Radius.button)
-        .justifyContent(FlexAlign.Center)
+        .width('100%')
+        .constraintSize({ minHeight: this.headingHasSharedMeta(heading) ? 28 : 34 })
+        .padding({
+          left: Space.sm,
+          right: Space.sm - 5,
+          top: 6,
+          bottom: this.headingHasSharedMeta(heading) ? 2 : 3
+        })
         .alignItems(VerticalAlign.Center)
-        .accessibilityText(heading.group.name + ' 分组操作')
-        .bindMenu(this.groupMenu(heading))
+
+        if (this.headingHasSharedMeta(heading)) {
+          RelativeContainer() {
+            Row({ space: Space.xs }) {
+              Row({ space: 5 }) {
+                if (heading.sharedProject !== undefined) {
+                  ProjectMonogram({
+                    projectId: heading.sharedProject.id,
+                    name: heading.sharedProject.label,
+                    icon: this.sharedProjectIconView(heading.sharedProject),
+                    boxSize: 16
+                  })
+                  Text(heading.sharedProject.label)
+                    .fontSize(FontSize.caption)
+                    .lineHeight(LineHeight.caption)
+                    .fontColor($r('app.color.muted'))
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .constraintSize({ maxWidth: 140 })
+                    .flexShrink(1)
+                }
+                if (heading.sharedProject !== undefined && heading.sharedEnvironmentLabel) {
+                  Text('·')
+                    .fontSize(FontSize.caption)
+                    .fontColor($r('app.color.dot_separator'))
+                    .flexShrink(0)
+                    .accessibilityLevel('no')
+                }
+                if (heading.sharedEnvironmentLabel) {
+                  Row({ space: 3 }) {
+                    Image($r('app.media.ui_env_desktop'))
+                      .width(11)
+                      .height(11)
+                      .opacity(0.6)
+                      .accessibilityLevel('no')
+                    Text(heading.sharedEnvironmentLabel)
+                      .fontSize(FontSize.caption)
+                      .lineHeight(LineHeight.caption)
+                      .fontColor($r('app.color.muted'))
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .flexShrink(1)
+                  }
+                  .alignItems(VerticalAlign.Center)
+                  .flexShrink(1)
+                }
+              }
+              .layoutWeight(1)
+              .alignItems(VerticalAlign.Center)
+
+              if (heading.sharedProvider !== undefined) {
+                Row() {
+                  ProviderLogo({
+                    driver: heading.sharedProvider.providerInstanceId,
+                    model: heading.sharedProvider.model,
+                    logoSize: 13
+                  })
+                }
+                .opacity(0.72)
+                .flexShrink(0)
+              }
+            }
+            .id(this.headingMetaId(heading))
+            .width('100%')
+            .padding({
+              left: Space.sm + Sizes.monogram + Space.xs,
+              right: Space.sm,
+              top: 1,
+              bottom: 5
+            })
+            .alignItems(VerticalAlign.Center)
+
+            if (!heading.collapsed || heading.active) {
+              Column()
+                .width(1)
+                .backgroundColor($r('app.color.ink'))
+                .alignRules({
+                  top: { anchor: this.headingMetaId(heading), align: VerticalAlign.Top },
+                  bottom: { anchor: this.headingMetaId(heading), align: VerticalAlign.Bottom },
+                  left: { anchor: this.headingMetaId(heading), align: HorizontalAlign.Start }
+                })
+                .margin({ left: Space.sm + 5.5, top: 2 })
+                .opacity(heading.active ? 0.40 : 0.20)
+                .hitTestBehavior(HitTestMode.None)
+                .accessibilityLevel('no')
+            }
+          }
+          .width('100%')
+          .height('auto')
+        }
       }
-      .alignItems(VerticalAlign.Center)
-      .flexShrink(0)
+      .width('100%')
+      .borderRadius(heading.collapsed && !heading.active
+        ? { topLeft: 12, topRight: 12, bottomLeft: 12, bottomRight: 12 }
+        : { topLeft: 12, topRight: 12, bottomLeft: 0, bottomRight: 0 })
+      .backgroundColor(this.sidebarThreadGroupTint && heading.tintColor
+        ? this.groupTintBg(heading.tintColor)
+        : Color.Transparent)
+      .accessibilityGroup(true)
+      .accessibilityText(this.groupHeadingA11y(heading))
+      .onClick(() => this.onToggleThreadGroup(heading.section, heading.group.id))
+      .bindContextMenu(this.groupMenu(heading), ResponseType.LongPress)
+
+      if (heading.collapsed && !heading.active) {
+        if (!this.splitMode && !(this.sidebarThreadGroupTint && heading.tintColor)) {
+          Column() {
+            Row()
+              .width('100%')
+              .height(0.5)
+              .backgroundColor($r('app.color.border_subtle'))
+          }
+          .width('100%')
+          .padding({ left: Space.sm, right: Space.sm, top: 4, bottom: 2 })
+          .accessibilityLevel('no')
+        } else {
+          Column().height(4).accessibilityLevel('no')
+        }
+      }
     }
     .width('100%')
-    .constraintSize({ minHeight: 38 })
-    .padding({ left: Space.sm, right: Space.xs, top: 6, bottom: 6 })
-    .borderRadius(heading.collapsed && !heading.active
-      ? { topLeft: 14, topRight: 14, bottomLeft: 14, bottomRight: 14 }
-      : { topLeft: 14, topRight: 14, bottomLeft: 0, bottomRight: 0 })
-    .backgroundColor(this.sidebarThreadGroupTint && heading.tintColor
-      ? this.groupTintBg(heading.tintColor)
-      : Color.Transparent)
-    .alignItems(VerticalAlign.Center)
-    .accessibilityGroup(true)
-    .accessibilityText(heading.group.name + '，' + String(heading.count) + (heading.partial ? '+' : '') +
-      ' 个会话，' + (heading.collapsed ? '已折叠' : '已展开'))
-    .onClick(() => this.onToggleThreadGroup(heading.section, heading.group.id))
-    .bindContextMenu(this.groupMenu(heading), ResponseType.LongPress)
+    .padding({ top: 4 })
   }
 
   @Builder
   groupedMemberTrailing(thread: ScopedThread, meta: ThreadGroupMemberMeta, status: string) {
     Row({ space: 4 }) {
       if (thread.pinnedAt) {
-        Image($r('app.media.ui_pin')).width(12).height(12).opacity(0.6).accessibilityLevel('no')
+        Image($r('app.media.ui_pin')).width(12).height(12).opacity(0.55).accessibilityLevel('no')
       }
       if (this.isSnoozed(thread)) {
         if (!meta.suppressWakeLabel) {
@@ -1220,165 +1390,197 @@ export struct ThreadList {
     focused: boolean,
     snippet: string
   ) {
-    Stack({ alignContent: Alignment.TopStart }) {
-      Column() {
-        Column({ space: 3 }) {
-          Row({ space: Space.xs }) {
-            if (this.selectionMode) {
-              this.selectionCheckbox(this.isMultiSelected(thread))
-            }
-            if (resolveGroupedRowVisibility(meta.differences).showProjectIcon) {
-              ProjectMonogram({
-                projectId: thread.projectId,
-                name: thread.projectLabel,
-                icon: thread.projectIcon,
-                boxSize: 18
-              })
-            }
-            Text(thread.label)
-              .fontSize(FontSize.body)
-              .lineHeight(LineHeight.body)
-              .fontWeight(this.isSlimRow(thread) ? Weight.regular : Weight.medium)
-              .fontColor(this.isSlimRow(thread) && !selected ? $r('app.color.muted') : $r('app.color.ink'))
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .layoutWeight(1)
-            if (!resolveGroupedRowVisibility(meta.differences).multiline) {
-              if (resolveGroupedRowVisibility(meta.differences).showEnvironment) {
-                Row({ space: 3 }) {
-                  Image($r('app.media.ui_env_desktop')).width(11).height(11).opacity(0.65).accessibilityLevel('no')
-                  Text(thread.environmentLabel)
-                    .fontSize(FontSize.caption)
-                    .fontColor($r('app.color.muted'))
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .constraintSize({ maxWidth: 84 })
-                }.alignItems(VerticalAlign.Center).flexShrink(1)
-              }
-              if (resolveGroupedRowVisibility(meta.differences).showPullRequest &&
-                thread.pullRequestKeys && thread.pullRequestKeys.length > 0) {
-                Row({ space: 2 }) {
-                  Image($r('app.media.ui_tab_pulls')).width(11).height(11).opacity(0.65).accessibilityLevel('no')
-                  Text(String(thread.pullRequestKeys.length))
-                    .fontSize(FontSize.caption)
-                    .fontColor($r('app.color.muted'))
-                    .maxLines(1)
-                }.alignItems(VerticalAlign.Center).flexShrink(0)
-              }
-              if (resolveGroupedRowVisibility(meta.differences).showAgents) {
-                ProviderLogo({ driver: thread.providerInstanceId, model: thread.model, logoSize: 14 })
-              }
-            }
-            this.groupedMemberTrailing(thread, meta, status)
-          }.width('100%').alignItems(VerticalAlign.Center)
-
-          if (resolveGroupedRowVisibility(meta.differences).multiline) {
-            Row({ space: Space.xs }) {
-              if (resolveGroupedRowVisibility(meta.differences).showProjectIcon) {
-                Text(thread.projectLabel)
-                  .fontSize(FontSize.caption)
-                  .fontColor($r('app.color.muted'))
+    Column({ space: 0 }) {
+      Column({ space: 0 }) {
+        RelativeContainer() {
+          Column() {
+            Column({ space: 3 }) {
+              Row({ space: Space.xs }) {
+                if (this.selectionMode) {
+                  this.selectionCheckbox(this.isMultiSelected(thread))
+                }
+                if (resolveGroupedRowVisibility(meta.differences).showProjectIcon) {
+                  ProjectMonogram({
+                    projectId: thread.projectId,
+                    name: thread.projectLabel,
+                    icon: thread.projectIcon,
+                    boxSize: 18
+                  })
+                }
+                Text(thread.label)
+                  .fontSize(FontSize.body)
+                  .lineHeight(LineHeight.body)
+                  .fontWeight(this.rowTitleWeight(thread, status, selected))
+                  .fontColor(this.isSlimRow(thread) && !selected ? $r('app.color.muted') : $r('app.color.ink'))
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .flexShrink(1)
-              }
-              if (resolveGroupedRowVisibility(meta.differences).showEnvironment) {
-                Row({ space: 3 }) {
-                  Image($r('app.media.ui_env_desktop')).width(11).height(11).opacity(0.65).accessibilityLevel('no')
-                  Text(thread.environmentLabel)
-                    .fontSize(FontSize.caption)
-                    .fontColor($r('app.color.muted'))
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                }.alignItems(VerticalAlign.Center).flexShrink(1)
-              }
-              if (resolveGroupedRowVisibility(meta.differences).showPullRequest &&
-                thread.pullRequestKeys && thread.pullRequestKeys.length > 0) {
-                Row({ space: 2 }) {
-                  Image($r('app.media.ui_tab_pulls')).width(11).height(11).opacity(0.65).accessibilityLevel('no')
-                  Text(String(thread.pullRequestKeys.length))
-                    .fontSize(FontSize.caption)
-                    .fontColor($r('app.color.muted'))
-                    .maxLines(1)
+                  .layoutWeight(1)
+                Row({ space: 6 }) {
+                  if (!resolveGroupedRowVisibility(meta.differences).multiline) {
+                    if (resolveGroupedRowVisibility(meta.differences).showEnvironment) {
+                      Row({ space: 3 }) {
+                        Image($r('app.media.ui_env_desktop')).width(11).height(11).opacity(0.6).accessibilityLevel('no')
+                        Text(thread.environmentLabel)
+                          .fontSize(FontSize.caption)
+                          .fontColor($r('app.color.muted'))
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .constraintSize({ maxWidth: 84 })
+                      }.alignItems(VerticalAlign.Center).flexShrink(1)
+                    }
+                    if (resolveGroupedRowVisibility(meta.differences).showPullRequest &&
+                      thread.pullRequestKeys && thread.pullRequestKeys.length > 0) {
+                      Row({ space: 2 }) {
+                        Image($r('app.media.ui_tab_pulls')).width(11).height(11).opacity(0.6).accessibilityLevel('no')
+                        Text(String(thread.pullRequestKeys.length))
+                          .fontSize(FontSize.caption)
+                          .fontColor($r('app.color.muted'))
+                          .maxLines(1)
+                      }.alignItems(VerticalAlign.Center).flexShrink(0)
+                    }
+                    if (resolveGroupedRowVisibility(meta.differences).showAgents) {
+                      Row() {
+                        ProviderLogo({ driver: thread.providerInstanceId, model: thread.model, logoSize: 13 })
+                      }.opacity(0.72).flexShrink(0)
+                    }
+                  }
+                  this.groupedMemberTrailing(thread, meta, status)
                 }.alignItems(VerticalAlign.Center).flexShrink(0)
+              }.width('100%').alignItems(VerticalAlign.Center)
+
+              if (resolveGroupedRowVisibility(meta.differences).multiline) {
+                Row({ space: Space.xs }) {
+                  if (resolveGroupedRowVisibility(meta.differences).showProjectIcon) {
+                    Text(thread.projectLabel)
+                      .fontSize(FontSize.caption)
+                      .fontColor($r('app.color.muted'))
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .flexShrink(1)
+                  }
+                  if (resolveGroupedRowVisibility(meta.differences).showEnvironment) {
+                    Row({ space: 3 }) {
+                      Image($r('app.media.ui_env_desktop')).width(11).height(11).opacity(0.6).accessibilityLevel('no')
+                      Text(thread.environmentLabel)
+                        .fontSize(FontSize.caption)
+                        .fontColor($r('app.color.muted'))
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }.alignItems(VerticalAlign.Center).flexShrink(1)
+                  }
+                  if (resolveGroupedRowVisibility(meta.differences).showPullRequest &&
+                    thread.pullRequestKeys && thread.pullRequestKeys.length > 0) {
+                    Row({ space: 2 }) {
+                      Image($r('app.media.ui_tab_pulls')).width(11).height(11).opacity(0.6).accessibilityLevel('no')
+                      Text(String(thread.pullRequestKeys.length))
+                        .fontSize(FontSize.caption)
+                        .fontColor($r('app.color.muted'))
+                        .maxLines(1)
+                    }.alignItems(VerticalAlign.Center).flexShrink(0)
+                  }
+                  Blank()
+                  if (resolveGroupedRowVisibility(meta.differences).showAgents) {
+                    Row() {
+                      ProviderLogo({ driver: thread.providerInstanceId, model: thread.model, logoSize: 13 })
+                    }.opacity(0.72).flexShrink(0)
+                  }
+                }
+                .width('100%')
+                .padding({ left: resolveGroupedRowVisibility(meta.differences).showProjectIcon ? 18 + Space.xs : 0 })
+                .alignItems(VerticalAlign.Center)
               }
-              Blank()
-              if (resolveGroupedRowVisibility(meta.differences).showAgents) {
-                ProviderLogo({ driver: thread.providerInstanceId, model: thread.model, logoSize: 14 })
+
+              if (this.hasErrorSubline(status, thread.lastError)) {
+                Text(threadSubline(status, thread.lastError, thread.environmentLabel).text)
+                  .fontSize(FontSize.caption)
+                  .fontColor($r('app.color.danger'))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+              }
+              if (snippet) {
+                Text(snippet)
+                  .fontSize(FontSize.caption)
+                  .lineHeight(LineHeight.caption)
+                  .fontColor($r('app.color.ink'))
+                  .maxLines(2)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
               }
             }
             .width('100%')
-            .padding({ left: resolveGroupedRowVisibility(meta.differences).showProjectIcon ? 18 + Space.xs : 0 })
-            .alignItems(VerticalAlign.Center)
+            .constraintSize({ minHeight: 36 })
+            .padding({ left: Space.xs, right: Space.xs, top: 6, bottom: 6 })
+            .borderRadius(12)
+            .backgroundColor(this.isMultiSelected(thread)
+              ? $r('app.color.info_bg')
+              : (selected
+                ? (this.splitMode ? $r('app.color.tab_bar_active') : $r('app.color.card'))
+                : (focused ? $r('app.color.info_bg') : Color.Transparent)))
+            .border(focused ? { width: 2, color: $r('app.color.primary') } : { width: 0 })
+            .opacity(focused || this.selectionMode || this.isSlimRow(thread) ? 1 : this.cardOpacityForStatus(status, selected))
+            .focusable(false)
+            .accessibilityGroup(true)
+            .accessibilityText(this.rowA11y(thread, status))
+            .onClick(() => this.handleRowClick(thread))
+            .bindContextMenu(this.rowMenu(thread), ResponseType.LongPress)
           }
+          .id(this.memberBodyId(thread))
+          .width('100%')
+          .padding({ left: Space.sm + Sizes.monogram, right: Space.xxs })
 
-          if (this.hasErrorSubline(status, thread.lastError)) {
-            Text(threadSubline(status, thread.lastError, thread.environmentLabel).text)
-              .fontSize(FontSize.caption)
-              .fontColor($r('app.color.danger'))
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .width('100%')
+          Stack({ alignContent: Alignment.TopStart }) {
+            if (!meta.groupEnd) {
+              Column()
+                .width(1)
+                .height('100%')
+                .backgroundColor($r('app.color.ink'))
+            }
+            Column()
+              .width(9)
+              .height('50%')
+              .border({ width: { left: 1, bottom: 1 }, color: $r('app.color.ink') })
+              .borderRadius({ bottomLeft: 4 })
           }
-          if (snippet) {
-            Text(snippet)
-              .fontSize(FontSize.caption)
-              .lineHeight(LineHeight.caption)
-              .fontColor($r('app.color.ink'))
-              .maxLines(2)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .width('100%')
-          }
+          .width(9)
+          .alignRules({
+            top: { anchor: this.memberBodyId(thread), align: VerticalAlign.Top },
+            bottom: { anchor: this.memberBodyId(thread), align: VerticalAlign.Bottom },
+            left: { anchor: this.memberBodyId(thread), align: HorizontalAlign.Start }
+          })
+          .margin({ left: Space.sm + 5.5 })
+          .renderGroup(true)
+          .opacity(meta.groupActive ? 0.40 : 0.20)
+          .hitTestBehavior(HitTestMode.None)
+          .accessibilityLevel('no')
         }
         .width('100%')
-        .constraintSize({ minHeight: 38 })
-        .padding({ left: Space.xs, right: Space.xs, top: 8, bottom: 8 })
-        .borderRadius(14)
-        .backgroundColor(this.isMultiSelected(thread)
-          ? $r('app.color.info_bg')
-          : (selected
-            ? (this.splitMode ? $r('app.color.tab_bar_active') : $r('app.color.card'))
-            : (focused ? $r('app.color.info_bg') : Color.Transparent)))
-        .border(focused ? { width: 2, color: $r('app.color.primary') } : { width: 0 })
-        .opacity(focused || this.selectionMode || this.isSlimRow(thread) ? 1 : this.cardOpacityForStatus(status, selected))
-        .focusable(false)
-        .accessibilityGroup(true)
-        .accessibilityText(this.rowA11y(thread, status))
-        .onClick(() => this.handleRowClick(thread))
-        .bindContextMenu(this.rowMenu(thread), ResponseType.LongPress)
+        .height('auto')
       }
       .width('100%')
-      .padding({ left: Sizes.monogram - 10 - 1.5, top: 1, bottom: meta.groupEnd ? 4 : 1 })
-      .border({
-        width: { left: 1.5 },
-        color: meta.groupEnd ? Color.Transparent : this.groupRailColor(meta.groupActive)
-      })
+      .padding({ bottom: meta.groupEnd ? 4 : 0 })
+      .borderRadius(meta.groupEnd ? { topLeft: 0, topRight: 0, bottomLeft: 12, bottomRight: 12 } : 0)
+      .backgroundColor(this.sidebarThreadGroupTint && meta.tintColor
+        ? this.groupTintBg(meta.tintColor)
+        : Color.Transparent)
 
-      if (!meta.groupEnd) {
-        Column()
-          .width(11)
-          .height(6)
-          .margin({ top: 14 })
-          .border({ width: { left: 1.5, bottom: 1.5 }, color: this.groupRailColor(meta.groupActive) })
-          .borderRadius({ bottomLeft: 6 })
-          .hitTestBehavior(HitTestMode.None)
+      if (meta.groupEnd) {
+        if (!this.splitMode && !(this.sidebarThreadGroupTint && meta.tintColor)) {
+          Column() {
+            Row()
+              .width('100%')
+              .height(0.5)
+              .backgroundColor($r('app.color.border_subtle'))
+          }
+          .width('100%')
+          .padding({ left: Space.sm, right: Space.sm, top: 4, bottom: 2 })
           .accessibilityLevel('no')
-      } else {
-        Column()
-          .width(11)
-          .height(20)
-          .border({ width: { left: 1.5, bottom: 1.5 }, color: this.groupRailColor(meta.groupActive) })
-          .borderRadius({ bottomLeft: 6 })
-          .hitTestBehavior(HitTestMode.None)
-          .accessibilityLevel('no')
+        } else {
+          Column().height(6).accessibilityLevel('no')
+        }
       }
     }
     .width('100%')
-    .padding({ left: Space.sm + 10, right: Space.xs })
-    .borderRadius(meta.groupEnd ? { topLeft: 0, topRight: 0, bottomLeft: 14, bottomRight: 14 } : 0)
-    .backgroundColor(this.sidebarThreadGroupTint && meta.tintColor
-      ? this.groupTintBg(meta.tintColor)
-      : Color.Transparent)
   }
 
   @Builder
@@ -1485,7 +1687,7 @@ export struct ThreadList {
       Text(thread.label)
         .fontSize(FontSize.body)
         .lineHeight(LineHeight.body)
-        .fontWeight(selected ? Weight.medium : Weight.regular)
+        .fontWeight(this.rowTitleWeight(thread, status, selected))
         .fontColor($r('app.color.ink'))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -1762,7 +1964,7 @@ export struct ThreadList {
             ProjectMonogram({ projectId: thread.projectId, name: thread.projectLabel, icon: thread.projectIcon })
           }.constraintSize({ minHeight: LineHeight.body }).justifyContent(FlexAlign.Center)
           Text(thread.label).fontSize(FontSize.body).lineHeight(LineHeight.body)
-            .fontWeight(Weight.medium)
+            .fontWeight(this.rowTitleWeight(thread, status, selected))
             .fontColor($r('app.color.ink')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
           Row({ space: 4 }) {
             if (thread.pinnedAt) {
