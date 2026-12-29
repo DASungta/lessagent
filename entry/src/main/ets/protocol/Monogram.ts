@@ -77,20 +77,42 @@ const VALID_PROJECT_ICON_COLORS: Set<string> = new Set([
   'cyan', 'sky', 'blue', 'indigo', 'violet', 'purple', 'fuchsia', 'pink', 'rose'
 ]);
 
-const LUCIDE_ICON_SLUGS: Set<string> = new Set([
-  'folder-code', 'code-2', 'terminal', 'globe-2', 'server', 'database', 'bot',
-  'sparkles', 'smartphone', 'monitor', 'cloud-cog', 'package', 'book-open',
-  'flask-conical', 'shield-check', 'rocket', 'gamepad-2', 'music', 'image',
-  'shopping-bag', 'git-branch', 'workflow', 'wrench', 'layers-3', 'message-square-dashed'
-]);
+export const CURATED_LUCIDE_ICON_SLUGS: string[] = [
+  // Work
+  'briefcase', 'kanban', 'list-todo', 'clipboard-list', 'calendar', 'target', 'flag', 'trophy',
+  'presentation', 'chart-line', 'chart-pie', 'users', 'message-square', 'mail', 'inbox', 'megaphone', 'handshake',
+  // Code
+  'folder-code', 'code-2', 'terminal', 'braces', 'bug', 'git-branch', 'git-pull-request', 'git-merge',
+  'git-commit-horizontal', 'server', 'database', 'cpu', 'bot', 'sparkles', 'workflow', 'blocks', 'puzzle', 'cloud-cog',
+  // Files
+  'folder', 'folder-open', 'folder-git-2', 'file', 'file-text', 'file-code', 'files', 'archive',
+  'book-open', 'notebook-pen', 'bookmark', 'image', 'paperclip', 'package',
+  // Status
+  'circle-check', 'circle-alert', 'circle-dot', 'clock', 'hourglass', 'timer', 'eye', 'shield-check',
+  'lock', 'flame', 'zap', 'star', 'heart', 'pin', 'bell',
+  // Objects
+  'rocket', 'wrench', 'cog', 'lightbulb', 'flask-conical', 'key', 'palette', 'pen-tool', 'camera',
+  'music', 'gamepad-2', 'gift', 'coffee', 'shopping-bag', 'brain',
+  // Places
+  'globe-2', 'cloud', 'smartphone', 'monitor', 'layers-3', 'house', 'map', 'compass', 'plane', 'leaf', 'sun', 'moon',
+  // Scratch
+  'message-square-dashed'
+];
+
+const LUCIDE_ICON_SLUGS: Set<string> = new Set(CURATED_LUCIDE_ICON_SLUGS);
 
 const LUCIDE_ICON_ALIASES: Record<string, string> = {
+  'alert-circle': 'circle-alert',
+  'check-circle-2': 'circle-check',
   'code-xml': 'code-2',
-  'code': 'code-2',
+  'curly-braces': 'braces',
   'earth': 'globe-2',
-  'globe': 'globe-2',
+  'git-commit': 'git-commit-horizontal',
+  'home': 'house',
   'layers': 'layers-3',
-  'folder': 'folder-code'
+  'line-chart': 'chart-line',
+  'pie-chart': 'chart-pie',
+  'stars': 'sparkles'
 };
 
 /** 将服务端 Lucide 图标名归一为本地内置的图标 slug，不支持时返回空串以便回退首字母块。 */

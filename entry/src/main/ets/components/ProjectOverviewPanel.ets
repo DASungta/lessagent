@@ -10,6 +10,7 @@ import {
   ProjectGroup,
   ProjectTrackedFolder,
   ScopedProject,
+  groupProjectFaviconTargets,
   groupProjectIcon,
   inferProjectTitle
 } from '../protocol/Projects';
@@ -376,6 +377,11 @@ export struct ProjectOverviewPanel {
                   projectId: this.group()?.representative.id || this.group()?.key || '',
                   name: this.group()?.label || '',
                   icon: groupProjectIcon(this.group()),
+                  localId: this.group()?.representative.localId || '',
+                  environmentId: this.group()?.representative.environmentId || '',
+                  workspaceRoot: this.group()?.representative.workspaceRoot || '',
+                  faviconPath: this.group()?.representative.faviconPath || '',
+                  fallbackTargets: groupProjectFaviconTargets(this.group()),
                   boxSize: 36
                 })
                 Column({ space: 2 }) {

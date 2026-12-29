@@ -247,7 +247,7 @@ import { advanceConnectDeviceWatermark, ClerkSsoProvider, CloudDevice, CloudPair
   PendingNewDeviceAlert, takePendingNewDeviceAlert, unseenConnectDevices } from '../protocol/Cloud';
 import { ConnectDevicesSeenStore } from '../storage/CloudPrefsStore';
 import {
-  ArchiveEnvironmentEntry, ArchiveProjectGroup, HistoricalMessageJumpTarget, isProviderNativeReadOnlySubagent, PreferredProjectRefInput, ProjectFolderGroup, ProjectGroup, ProjectIconView, ProjectView, ScopedProject, ScopedThread, ThreadCapabilities,
+  ArchiveEnvironmentEntry, ArchiveProjectGroup, HistoricalMessageJumpTarget, isProviderNativeReadOnlySubagent, PreferredProjectRefInput, ProjectFaviconRef, ProjectFolderGroup, ProjectGroup, ProjectIconView, ProjectView, ScopedProject, ScopedThread, ThreadCapabilities, groupProjectFaviconTargets,
   ThreadHandoffView, ThreadProjectRef, ThreadShelfState, ThreadView, attachPendingSubagentRequests, buildArchiveGroups, buildBoringProjectFolderScopes, buildProjectFolderSections, buildProjectGroups, buildThreadShelves,
   isListedThread, newTaskDestination, pickableProjectGroups, projectGroupRefs, projectView, resolveDraftEnvironmentSwitchTarget, samePath, scopedProjectView, scopedThreadView,
   sortProjectGroups, threadCanArchive, threadCanSnooze, threadComposerReadOnlyReason, threadHandoffClosesComposer, threadIsSettled, threadView, topOfPinnedRun
@@ -1859,7 +1859,7 @@ struct Index {
       value.shell.threads.forEach((thread: ThreadView) => {
         const project = value.shell.projects.find((p: ProjectView) => p.id === thread.projectId);
         threads.push(scopedThreadView(thread, id, entry.environmentId, entry.label,
-          project?.label || '项目', project?.projectIcon));
+          project?.label || '项目', project?.projectIcon, project?.workspaceRoot, project?.faviconPath));
       });
     });
     this.anyEnvironmentReady = anyReady;
@@ -3063,7 +3063,7 @@ struct Index {
           const project = clientOwner.shell.projects?.find((p: ProjectView) => p.id === rawActive.projectId);
           return {
             thread: scopedThreadView(rawActive, envEntry.localId, envEntry.environmentId, envEntry.label || '',
-              project?.label || '项目', project?.projectIcon),
+              project?.label || '项目', project?.projectIcon, project?.workspaceRoot, project?.faviconPath),
             isArchived: false
           };
         }
@@ -3074,7 +3074,7 @@ struct Index {
           const project = clientOwner.shell.projects?.find((p: ProjectView) => p.id === rawArchived.projectId);
           return {
             thread: scopedThreadView(rawArchived, envEntry.localId, envEntry.environmentId, envEntry.label || '',
-              project?.label || '项目', project?.projectIcon),
+              project?.label || '项目', project?.projectIcon, project?.workspaceRoot, project?.faviconPath),
             isArchived: true
           };
         }
@@ -3113,14 +3113,22 @@ struct Index {
               if (parsed.id !== target.threadId) continue;
               let projLabel = '项目';
               let projIcon: ProjectIconView | undefined = undefined;
+              let projRoot = '';
+              let projFavicon = '';
               for (let j = 0; j < snapProjects.length; j += 1) {
                 try {
                   const p = projectView(snapProjects[j]);
-                  if (p.id === parsed.projectId) { projLabel = p.label; projIcon = p.projectIcon; break; }
+                  if (p.id === parsed.projectId) {
+                    projLabel = p.label;
+                    projIcon = p.projectIcon;
+                    projRoot = p.workspaceRoot;
+                    projFavicon = p.faviconPath || '';
+                    break;
+                  }
                 } catch (_) {}
               }
               found = {
-                thread: scopedThreadView(parsed, envEntry.localId, envEntry.environmentId, envEntry.label || '', projLabel, projIcon),
+                thread: scopedThreadView(parsed, envEntry.localId, envEntry.environmentId, envEntry.label || '', projLabel, projIcon, projRoot, projFavicon),
                 isArchived: true
               };
               break;
@@ -4527,7 +4535,9 @@ struct Index {
           connEnvId || (isTarget ? item.environmentId : ''),
           isTarget ? item.environmentLabel : '',
           isTarget ? item.projectLabel : '',
-          isTarget ? item.projectIcon : undefined
+          isTarget ? item.projectIcon : undefined,
+          isTarget ? item.projectWorkspaceRoot : undefined,
+          isTarget ? item.projectFaviconPath : undefined
         ));
       }
     });
@@ -5897,7 +5907,9 @@ struct Index {
               entry.environmentId,
               entry.label,
               project ? project.label : '',
-              project?.projectIcon
+              project?.projectIcon,
+              project?.workspaceRoot,
+              project?.faviconPath
             ));
           } catch (_) {}
         }
@@ -13038,6 +13050,7 @@ struct Index {
         sidebarThreadGroupTint: workspacePrefs.sidebarThreadGroupTint === true,
         toggledThreadGroups: workspacePrefs.toggledThreadGroups.slice(),
         projectFolderScopes: this.boringProjectFolderScopes(),
+        projectGroups: this.projectGroups,
         collapsedProjectFolders: workspacePrefs.collapsedProjectFolders.slice(),
         showAllProjectFolders: this.showAllProjectFolders.slice(),
         canOperateByLocalId: this.canOperateByLocalIdMap(),
@@ -13339,6 +13352,26 @@ struct Index {
     return this.projects.find((project: ProjectView) => project.id === this.projectId);
   }
 
+  private draftScopedProject(): ScopedProject | undefined {
+    return this.scopedProjects.find((project: ScopedProject) =>
+      project.localId === this.selectedLocalId && project.id === this.projectId);
+  }
+
+  private draftProjectFaviconFallbacks(): ProjectFaviconRef[] {
+    const project = this.draftProject();
+    if (!project) return [];
+    for (let i = 0; i < this.projectGroups.length; i += 1) {
+      const group = this.projectGroups[i];
+      for (let j = 0; j < group.projects.length; j += 1) {
+        const member = group.projects[j];
+        if (member.localId === this.selectedLocalId && member.id === project.id) {
+          return groupProjectFaviconTargets(group);
+        }
+      }
+    }
+    return [];
+  }
+
   @Builder
   chatSearchBar() {
     Column() {
@@ -13538,6 +13571,11 @@ struct Index {
                   projectId: this.draftProject()!.id,
                   name: this.draftProject()!.label,
                   icon: this.draftProject()!.projectIcon,
+                  localId: this.selectedLocalId,
+                  environmentId: this.draftScopedProject()?.environmentId || '',
+                  workspaceRoot: this.draftProject()!.workspaceRoot,
+                  faviconPath: this.draftProject()!.faviconPath || '',
+                  fallbackTargets: this.draftProjectFaviconFallbacks(),
                   boxSize: 18
                 })
               } else {

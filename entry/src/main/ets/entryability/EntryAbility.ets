@@ -8,7 +8,7 @@ import { acceptPairingLink } from '../services/PairingInbox';
 import { acceptCloudCallback } from '../services/CloudCallbackInbox';
 import { cloud, prepareCloud } from '../services/CloudManager';
 import { Configuration, UIAbility, Want } from '@kit.AbilityKit';
-import { client } from '../services/T3Client';
+import { client, T3Client } from '../services/T3Client';
 import { environments, prepareEnvironments } from '../services/EnvironmentRegistry';
 import { startNetworkMonitor, stopNetworkMonitor } from '../services/NetworkMonitor';
 import { preparePrivacyConsent, isPrivacyConsentAccepted } from '../services/PrivacyConsent';
@@ -19,6 +19,8 @@ import { prepareDrafts } from '../storage/DraftStore';
 import { prepareVoicePrefs } from '../storage/VoicePrefsStore';
 import { sweepPdfPreviewCache } from '../services/PdfPreviewCache';
 import { setMathResourceManager } from '../services/MathRenderer';
+import { projectFaviconStore } from '../services/ProjectFaviconStore';
+import { lucideIconStore } from '../services/LucideIconStore';
 import { voiceSession } from '../services/VoiceSession';
 import { window, KeyboardAvoidMode } from '@kit.ArkUI';
 
@@ -119,10 +121,21 @@ export default class EntryAbility extends UIAbility {
     setMathResourceManager(this.context.resourceManager);
     voiceSession.setKeepAwakeHandlers(acquireKeepAwake, releaseKeepAwake);
     try { sweepPdfPreviewCache(this.context.cacheDir); } catch (_) {}
+    try { projectFaviconStore.configure(this.context.cacheDir); } catch (_) {}
+    try { lucideIconStore.configure(this.context.resourceManager, this.context.cacheDir); } catch (_) {}
     preparePrivacyConsent(this.context.filesDir);
     const privacyAccepted = isPrivacyConsentAccepted();
     AppStorage.setOrCreate('t3PrivacyAccepted', privacyAccepted);
     prepareEnvironments(this.context.filesDir);
+    projectFaviconStore.setClientLookup((localId: string): T3Client | undefined => environments?.clients.get(localId));
+    if (environments) {
+      environments.onEnvironmentShellUpdated = (localId: string, generation: number): void => {
+        projectFaviconStore.onEnvironmentReady(localId, generation);
+      };
+      environments.onEnvironmentRemoved = (environmentId: string): void => {
+        projectFaviconStore.clearEnvironment(environmentId);
+      };
+    }
     const pendingNotification = peekNotificationTarget();
     if (pendingNotification) {
       environments?.prioritizeNotificationTarget(pendingNotification);

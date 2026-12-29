@@ -1,10 +1,10 @@
 import { LengthMetrics } from '@kit.ArkUI';
 import { EnvironmentEntry } from '../protocol/Environment';
 import {
-  PreferredProjectRefInput, ProjectFolderDot, ProjectFolderGroup, ProjectGroup, ProjectIconView, ScopedProject, ScopedThread,
+  PreferredProjectRefInput, ProjectFaviconRef, ProjectFolderDot, ProjectFolderGroup, ProjectGroup, ProjectIconView, ScopedProject, ScopedThread,
   ThreadCapabilities, ThreadShelfState, buildProjectFolderSections,
-  canMoveBeforeActiveNeighbor, effectiveSnoozed, groupProjectIcon, resolveProjectFolderDot,
-  resolveProjectFolderNewThreadProject, snoozeWakeLabel, threadCanArchive, threadCanSnooze,
+  canMoveBeforeActiveNeighbor, effectiveSnoozed, groupProjectFaviconTargets, groupProjectIcon, projectFaviconTargetsSignature,
+  resolveProjectFolderDot, resolveProjectFolderNewThreadProject, snoozeWakeLabel, threadCanArchive, threadCanSnooze,
   threadIsSettled, threadStatus
 } from '../protocol/Projects';
 import {
@@ -92,6 +92,8 @@ export struct ThreadList {
   @Prop toggledThreadGroups: string[] = [];
   /** 可选：Boring sidebar 逻辑项目文件夹列表（已按置顶+活跃排序）。 */
   @Prop projectFolderScopes: ProjectGroup[] = [];
+  /** 可选：全部逻辑项目分组，用于会话行同仓库组 Favicon 回退。 */
+  @Prop projectGroups: ProjectGroup[] = [];
   /** 可选：已折叠的逻辑项目文件夹 key（来自 WorkspacePrefs）。 */
   @Prop collapsedProjectFolders: string[] = [];
   /** 可选：当前已点击「展开其余 N 条」的项目文件夹 key 列表（由首页同步，用于键盘索引对齐）。 */
@@ -972,6 +974,35 @@ export struct ThreadList {
     };
   }
 
+  private threadFaviconFallbacks(thread: ScopedThread): ProjectFaviconRef[] {
+    const groups = this.projectGroups.length > 0 ? this.projectGroups : this.projectFolderScopes;
+    for (let i = 0; i < groups.length; i += 1) {
+      const group = groups[i];
+      for (let j = 0; j < group.projects.length; j += 1) {
+        const proj = group.projects[j];
+        if (proj.localId === thread.localId && proj.id === thread.projectId) {
+          return groupProjectFaviconTargets(group);
+        }
+      }
+    }
+    return [];
+  }
+
+  private sharedProjectFaviconFallbacks(project: ThreadGroupSharedProject | undefined): ProjectFaviconRef[] {
+    if (project === undefined || !project.id) return [];
+    const groups = this.projectGroups.length > 0 ? this.projectGroups : this.projectFolderScopes;
+    for (let i = 0; i < groups.length; i += 1) {
+      const group = groups[i];
+      for (let j = 0; j < group.projects.length; j += 1) {
+        const proj = group.projects[j];
+        if (proj.id === project.id && (!project.localId || proj.localId === project.localId)) {
+          return groupProjectFaviconTargets(group);
+        }
+      }
+    }
+    return [];
+  }
+
   private headingHasSharedMeta(heading: ThreadGroupHeading): boolean {
     return heading.sharedProject !== undefined ||
       !!heading.sharedEnvironmentLabel ||
@@ -998,7 +1029,7 @@ export struct ThreadList {
   private groupHeadingRowKey(heading: ThreadGroupHeading): string {
     const sp = heading.sharedProject;
     const spKey = sp !== undefined
-      ? (sp.id + ':' + sp.label + ':' +
+      ? (sp.id + ':' + sp.label + ':' + (sp.workspaceRoot || '') + ':' + (sp.faviconPath || '') + ':' +
         (sp.icon !== undefined ? (sp.icon.kind + ':' + sp.icon.name + ':' + sp.icon.color + ':' + sp.icon.emoji + ':' + sp.icon.text) : ''))
       : '';
     const spr = heading.sharedProvider;
@@ -1039,10 +1070,12 @@ export struct ThreadList {
   private folderHeaderKey(folder: ProjectFolderGroup): string {
     const icon = groupProjectIcon(folder.scope);
     const iconSig = icon ? (icon.kind + ':' + icon.name + ':' + icon.color + ':' + icon.emoji + ':' + icon.text) : '';
+    const faviconSig = projectFaviconTargetsSignature(groupProjectFaviconTargets(folder.scope));
     const newTarget = this.newThreadProjectForFolder(folder);
     return 'fh:' + folder.scope.key +
       '\u001d' + folder.scope.label +
       '\u001d' + iconSig +
+      '\u001d' + faviconSig +
       '\u001d' + (folder.collapsed ? 'C1' : 'C0') +
       '\u001d' + String(folder.hiddenCount) +
       '\u001d' + String(folder.threads.length) +
@@ -1232,6 +1265,11 @@ export struct ThreadList {
                     projectId: heading.sharedProject.id,
                     name: heading.sharedProject.label,
                     icon: this.sharedProjectIconView(heading.sharedProject),
+                    localId: heading.sharedProject.localId || '',
+                    environmentId: heading.sharedProject.environmentId || '',
+                    workspaceRoot: heading.sharedProject.workspaceRoot || '',
+                    faviconPath: heading.sharedProject.faviconPath || '',
+                    fallbackTargets: this.sharedProjectFaviconFallbacks(heading.sharedProject),
                     boxSize: 16
                   })
                   Text(heading.sharedProject.label)
@@ -1404,6 +1442,11 @@ export struct ThreadList {
                     projectId: thread.projectId,
                     name: thread.projectLabel,
                     icon: thread.projectIcon,
+                    localId: thread.localId,
+                    environmentId: thread.environmentId,
+                    workspaceRoot: thread.projectWorkspaceRoot || '',
+                    faviconPath: thread.projectFaviconPath || '',
+                    fallbackTargets: this.threadFaviconFallbacks(thread),
                     boxSize: 18
                   })
                 }
@@ -1615,6 +1658,11 @@ export struct ThreadList {
         projectId: folder.scope.representative.id,
         name: folder.scope.label,
         icon: groupProjectIcon(folder.scope),
+        localId: folder.scope.representative.localId,
+        environmentId: folder.scope.representative.environmentId,
+        workspaceRoot: folder.scope.representative.workspaceRoot,
+        faviconPath: folder.scope.representative.faviconPath || '',
+        fallbackTargets: groupProjectFaviconTargets(folder.scope),
         boxSize: 20
       })
       Text(folder.scope.label)
@@ -1770,7 +1818,16 @@ export struct ThreadList {
         if (item === 'spacer') {
           Blank()
         } else if (item === 'projectIcon') {
-          ProjectMonogram({ projectId: thread.projectId, name: thread.projectLabel, icon: thread.projectIcon })
+          ProjectMonogram({
+            projectId: thread.projectId,
+            name: thread.projectLabel,
+            icon: thread.projectIcon,
+            localId: thread.localId,
+            environmentId: thread.environmentId,
+            workspaceRoot: thread.projectWorkspaceRoot || '',
+            faviconPath: thread.projectFaviconPath || '',
+            fallbackTargets: this.threadFaviconFallbacks(thread)
+          })
         } else if (item === 'projectName') {
           Text(thread.projectLabel)
             .fontSize(FontSize.caption)
@@ -1915,7 +1972,16 @@ export struct ThreadList {
             this.selectionCheckbox(this.isMultiSelected(thread))
           }
           Column() {
-            ProjectMonogram({ projectId: thread.projectId, name: thread.projectLabel, icon: thread.projectIcon })
+            ProjectMonogram({
+              projectId: thread.projectId,
+              name: thread.projectLabel,
+              icon: thread.projectIcon,
+              localId: thread.localId,
+              environmentId: thread.environmentId,
+              workspaceRoot: thread.projectWorkspaceRoot || '',
+              faviconPath: thread.projectFaviconPath || '',
+              fallbackTargets: this.threadFaviconFallbacks(thread)
+            })
           }.constraintSize({ minHeight: LineHeight.body }).justifyContent(FlexAlign.Center).opacity(0.4)
           Text(thread.label).fontSize(FontSize.body).lineHeight(LineHeight.body)
             .fontWeight(Weight.regular)
@@ -1961,7 +2027,16 @@ export struct ThreadList {
             }.constraintSize({ minHeight: LineHeight.body }).justifyContent(FlexAlign.Center)
           }
           Column() {
-            ProjectMonogram({ projectId: thread.projectId, name: thread.projectLabel, icon: thread.projectIcon })
+            ProjectMonogram({
+              projectId: thread.projectId,
+              name: thread.projectLabel,
+              icon: thread.projectIcon,
+              localId: thread.localId,
+              environmentId: thread.environmentId,
+              workspaceRoot: thread.projectWorkspaceRoot || '',
+              faviconPath: thread.projectFaviconPath || '',
+              fallbackTargets: this.threadFaviconFallbacks(thread)
+            })
           }.constraintSize({ minHeight: LineHeight.body }).justifyContent(FlexAlign.Center)
           Text(thread.label).fontSize(FontSize.body).lineHeight(LineHeight.body)
             .fontWeight(this.rowTitleWeight(thread, status, selected))

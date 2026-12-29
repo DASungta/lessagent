@@ -20,6 +20,14 @@ export interface ProjectIconView {
   text: string;
 }
 
+export interface ProjectFaviconRef {
+  localId: string;
+  environmentId: string;
+  workspaceRoot: string;
+  faviconPath?: string;
+  projectIcon?: ProjectIconView;
+}
+
 export const PROJECT_ICON_COLORS: string[] = [
   'gray', 'red', 'orange', 'amber', 'yellow', 'lime', 'green', 'emerald', 'teal',
   'cyan', 'sky', 'blue', 'indigo', 'violet', 'purple', 'fuchsia', 'pink', 'rose'
@@ -42,6 +50,7 @@ export interface ProjectView {
   workspaceRoot: string;
   repository: RepositoryIdentityView | undefined;
   trackedFolders?: ProjectTrackedFolder[];
+  faviconPath?: string;
   projectIcon?: ProjectIconView;
   pinnedAt: string;
   archivedAt: string;
@@ -160,6 +169,8 @@ export interface ScopedThread extends ThreadView {
   environmentLabel: string;
   projectLabel: string;
   projectIcon?: ProjectIconView;
+  projectWorkspaceRoot?: string;
+  projectFaviconPath?: string;
   pendingSubagentRequest?: string;
 }
 
@@ -445,6 +456,48 @@ function repositoryIdentity(value: Object | undefined): RepositoryIdentityView |
   }
 }
 
+export const PROJECT_FAVICON_FALLBACK_MARKER: string = 'project-favicon-missing';
+export const PROJECT_FAVICON_MAX_SOURCE_BYTES: number = 4 * 1024 * 1024;
+
+export function parseProjectFaviconPath(value: Object | undefined): string {
+  if (typeof value !== 'string') return '';
+  if (!value.trim() || value.length > 1024 || /[\u0000-\u001f\u007f]/.test(value)) return '';
+  return value;
+}
+
+export function buildProjectFaviconResource(cwd: string, faviconPath?: string): Record<string, Object> {
+  const resource: Record<string, Object> = {};
+  resource['_tag'] = 'project-favicon';
+  resource['cwd'] = cwd;
+  if (faviconPath && faviconPath.trim() && faviconPath.length <= 1024 &&
+    !/[\u0000-\u001f\u007f]/.test(faviconPath) &&
+    /\.(?:avif|gif|icns|ico|jpe?g|png|svg|webp)$/i.test(faviconPath.trim())) {
+    resource['path'] = faviconPath;
+  }
+  return resource;
+}
+
+function faviconLastSegment(url: string): string {
+  const qIdx = url.indexOf('?');
+  const hIdx = url.indexOf('#');
+  let end = -1;
+  if (qIdx >= 0 && hIdx >= 0) end = Math.min(qIdx, hIdx);
+  else if (qIdx >= 0) end = qIdx;
+  else if (hIdx >= 0) end = hIdx;
+  const path = end === -1 ? url : url.slice(0, end);
+  return path.slice(path.lastIndexOf('/') + 1);
+}
+
+export function projectFaviconRevisionFromUrl(url: string): string {
+  if (!url || url.startsWith('data:')) return '';
+  return faviconLastSegment(url);
+}
+
+export function isProjectFaviconFallbackUrl(url: string | null | undefined): boolean {
+  if (!url || url.startsWith('data:')) return false;
+  return faviconLastSegment(url) === PROJECT_FAVICON_FALLBACK_MARKER;
+}
+
 export function parseProjectIcon(value: Object | undefined): ProjectIconView | undefined {
   if (value === undefined || value === null || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const row = value as Record<string, Object>;
@@ -478,6 +531,40 @@ export function groupProjectIcon(group: ProjectGroup | undefined): ProjectIconVi
   if (group === undefined) return undefined;
   if (group.representative.projectIcon !== undefined) return group.representative.projectIcon;
   return group.projects.find((project: ScopedProject) => project.projectIcon !== undefined)?.projectIcon;
+}
+
+export function groupProjectFaviconTargets(group: ProjectGroup | undefined): ProjectFaviconRef[] {
+  if (group === undefined) return [];
+  const targets: ProjectFaviconRef[] = [];
+  const seen = new Set<string>();
+  const append = (project: ScopedProject): void => {
+    const key = project.localId + '\u0000' + project.environmentId + '\u0000' + project.workspaceRoot + '\u0000' + (project.faviconPath || '');
+    if (seen.has(key)) return;
+    if (!project.workspaceRoot && project.projectIcon === undefined) return;
+    seen.add(key);
+    targets.push({
+      localId: project.localId,
+      environmentId: project.environmentId,
+      workspaceRoot: project.workspaceRoot,
+      faviconPath: project.faviconPath || '',
+      projectIcon: project.projectIcon
+    });
+  };
+  append(group.representative);
+  for (let i = 0; i < group.projects.length; i += 1) {
+    append(group.projects[i]);
+  }
+  return targets;
+}
+
+export function projectFaviconTargetsSignature(targets: ProjectFaviconRef[] | undefined): string {
+  if (!targets || targets.length === 0) return '';
+  const parts: string[] = [];
+  for (let i = 0; i < targets.length; i += 1) {
+    const item = targets[i];
+    parts.push(item.localId + ':' + item.environmentId + ':' + item.workspaceRoot + ':' + (item.faviconPath || ''));
+  }
+  return parts.join('|');
 }
 
 export function parseProjectTrackedFolders(value: Object | undefined, platform?: string): ProjectTrackedFolder[] | undefined {
@@ -522,6 +609,7 @@ export function projectView(value: Object): ProjectView {
     workspaceRoot: optionalRawPath(row.workspaceRoot),
     repository: repositoryIdentity(row.repositoryIdentity),
     ...(trackedFolders !== undefined ? { trackedFolders } : {}),
+    faviconPath: parseProjectFaviconPath(row.faviconPath),
     projectIcon: parseProjectIcon(row.projectIcon),
     pinnedAt: optionalIso(row.pinnedAt, '项目固定时间'),
     archivedAt: optionalIso(row.archivedAt, '项目归档时间'),
@@ -1771,6 +1859,8 @@ function threadWithoutGroup(thread: ScopedThread): ScopedThread {
     environmentLabel: thread.environmentLabel,
     projectLabel: thread.projectLabel,
     projectIcon: thread.projectIcon,
+    projectWorkspaceRoot: thread.projectWorkspaceRoot,
+    projectFaviconPath: thread.projectFaviconPath,
     pendingSubagentRequest: thread.pendingSubagentRequest
   };
 }
@@ -2086,7 +2176,7 @@ export function buildArchiveGroups(input: {
       const thread = threadView(value);
       const project = projects.find((candidate: ScopedProject) => candidate.id === thread.projectId);
       return scopedThreadView(thread, localId, entry.environmentId, entry.label,
-        project?.label || '项目', project?.projectIcon);
+        project?.label || '项目', project?.projectIcon, project?.workspaceRoot, project?.faviconPath);
     }).filter((thread: ScopedThread) => !!thread.archivedAt);
     const byProject = new Map<string, ScopedThread[]>();
     for (const thread of archived) {
@@ -2122,6 +2212,7 @@ export function scopedProjectView(project: ProjectView, localId: string, environ
     defaultModelSelection: project.defaultModelSelection,
     workspaceRoot: project.workspaceRoot, repository: project.repository,
     ...(project.trackedFolders !== undefined ? { trackedFolders: project.trackedFolders } : {}),
+    faviconPath: project.faviconPath || '',
     projectIcon: project.projectIcon,
     pinnedAt: project.pinnedAt, archivedAt: project.archivedAt,
     createdAt: project.createdAt, updatedAt: project.updatedAt, hasCustomTitle: project.hasCustomTitle,
@@ -2130,7 +2221,8 @@ export function scopedProjectView(project: ProjectView, localId: string, environ
 }
 
 export function scopedThreadView(thread: ThreadView, localId: string, environmentId: string,
-  environmentLabel: string, projectLabel: string, projectIcon?: ProjectIconView): ScopedThread {
+  environmentLabel: string, projectLabel: string, projectIcon?: ProjectIconView,
+  projectWorkspaceRoot?: string, projectFaviconPath?: string): ScopedThread {
   return {
     id: thread.id, label: thread.label, projectId: thread.projectId,
     providerInstanceId: thread.providerInstanceId, model: thread.model,
@@ -2179,6 +2271,8 @@ export function scopedThreadView(thread: ThreadView, localId: string, environmen
     group: thread.group ?? null,
     pullRequestKeys: thread.pullRequestKeys ? thread.pullRequestKeys.slice() : [],
     localId, environmentId, environmentLabel, projectLabel, projectIcon,
+    projectWorkspaceRoot: projectWorkspaceRoot || '',
+    projectFaviconPath: projectFaviconPath || '',
     pendingSubagentRequest: ''
   };
 }

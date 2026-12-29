@@ -170,7 +170,7 @@ import { actionInput, applyVcsStatus, commentInput, emptyVcs, firstPullRequestCu
   reviewPreview, reviewPreviewInput, ReviewPreview, reviewSubmitInput, setPullRequestFilesViewedInput, switchRefInput, VcsView,
   vcsWatchInput } from '../protocol/R5';
 import { applyAuthAccessEvent, AuthAccess, CloudSessionExpiredError, ConnectApprovalPendingError } from '../protocol/Cloud';
-import { buildThreadSearchInput, capability, HistoricalMessageJumpTarget, MAX_ENTITY_ID_LENGTH, objectBool, objectText, offeredProvidersFrom, ProjectView, sessionAllows,
+import { buildProjectFaviconResource, buildThreadSearchInput, capability, HistoricalMessageJumpTarget, isProjectFaviconFallbackUrl, MAX_ENTITY_ID_LENGTH, objectBool, objectText, offeredProvidersFrom, PROJECT_FAVICON_MAX_SOURCE_BYTES, projectFaviconRevisionFromUrl, ProjectView, sessionAllows,
   snoozeSettingsFrom, SnoozePresetSetting, threadComposerReadOnlyReason, threadView, ThreadView } from '../protocol/Projects';
 import {
   evaluateWorktreeSetupSnapshot,
@@ -459,6 +459,18 @@ export interface WorkspaceFileMetadata {
   mimeType?: string;
 }
 
+export interface ResolvedProjectFaviconUrl {
+  missing: boolean;
+  url: string;
+  revision: string;
+  expiresAt: number;
+}
+
+export interface DownloadedProjectFavicon {
+  bytes: ArrayBuffer;
+  contentType: string;
+}
+
 export interface BoundedBytesResult {
   bytes: Uint8Array;
   truncated: boolean;
@@ -557,6 +569,7 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
   get shellSynced(): boolean { return this.ready && this.shell.liveSynced; }
   get hasShellData(): boolean { return this.shell.hasSnapshot; }
   get connectedBase(): string { return this.activeBase(); }
+  get sessionGeneration(): number { return this.generation; }
   onShellUpdated: (() => void) | undefined = undefined;
   validateIdentity: (environmentId: string) => void = () => {};
   server: string = '';
@@ -2454,6 +2467,7 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
               workspaceRoot: parsed.cwd,
               repository: proj.repository,
               trackedFolders: proj.trackedFolders,
+              faviconPath: proj.faviconPath,
               projectIcon: proj.projectIcon,
               pinnedAt: proj.pinnedAt,
               archivedAt: proj.archivedAt,
@@ -4589,6 +4603,63 @@ export class T3Client implements VoiceHttpClient, ReadAloudHttpClient {
     const value = record(await rpc.request('assets.createUrl', payload, undefined, 15000, false));
     if (rpc !== this.rpc) throw new Error('连接已变更');
     return this.parseSignedAssetUrl(value, '文件链接已过期').url;
+  }
+  async resolveProjectFaviconUrl(cwd: string, faviconPath: string = ''): Promise<ResolvedProjectFaviconUrl> {
+    const rpc = this.requireRpc();
+    const payload: Record<string, Object> = {};
+    payload.resource = buildProjectFaviconResource(cwd, faviconPath);
+    const value = record(await rpc.request('assets.createUrl', payload, undefined, 15000, false));
+    if (rpc !== this.rpc) throw new Error('连接已变更');
+    const relative = text(value.relativeUrl);
+    if (isProjectFaviconFallbackUrl(relative)) {
+      return { missing: true, url: '', revision: '', expiresAt: 0 };
+    }
+    const parsed = this.parseSignedAssetUrl(value, '项目图标链接已过期');
+    return {
+      missing: false,
+      url: parsed.url,
+      revision: projectFaviconRevisionFromUrl(relative),
+      expiresAt: parsed.expiresAt
+    };
+  }
+  async downloadProjectFaviconBytes(url: string): Promise<DownloadedProjectFavicon> {
+    const request = http.createHttp();
+    try {
+      const options: http.HttpRequestOptions = withDirectProxyPolicy(url, {
+        method: http.RequestMethod.GET,
+        usingCache: false,
+        maxRedirects: 0,
+        connectTimeout: 10000,
+        readTimeout: 20000,
+        maxLimit: PROJECT_FAVICON_MAX_SOURCE_BYTES,
+        expectDataType: http.HttpDataType.ARRAY_BUFFER
+      });
+      const response = await request.request(url, options);
+      if (response.responseCode !== 200) {
+        throw new Error('项目图标下载失败（' + response.responseCode + '）');
+      }
+      if (!(response.result instanceof ArrayBuffer)) {
+        throw new Error('项目图标响应不是二进制数据');
+      }
+      if (response.result.byteLength === 0 || response.result.byteLength > PROJECT_FAVICON_MAX_SOURCE_BYTES) {
+        throw new Error('项目图标文件大小超出限制');
+      }
+      let contentType = '';
+      if (response.header && typeof response.header === 'object') {
+        const headerMap = response.header as Record<string, Object>;
+        const keys = Object.keys(headerMap);
+        for (let i = 0; i < keys.length; i += 1) {
+          if (keys[i].toLowerCase() === 'content-type') {
+            const raw = headerMap[keys[i]];
+            if (typeof raw === 'string') contentType = raw;
+            break;
+          }
+        }
+      }
+      return { bytes: response.result, contentType };
+    } finally {
+      request.destroy();
+    }
   }
   async fileMetadata(path: string): Promise<WorkspaceFileMetadata | undefined> {
     if (!path || path.length > FILE_PATH_MAX_LENGTH) return undefined;

@@ -232,6 +232,8 @@ export function stableThreadRowKey(thread: ScopedThread, opts: ThreadRowKeyOptio
     (thread.providerInstanceId || '') + '\u001f' +
     (thread.model || '') + '\u001f' +
     compactProjectIconKey(thread.projectIcon) + '\u001f' +
+    (thread.projectWorkspaceRoot || '') + '\u001f' +
+    (thread.projectFaviconPath || '') + '\u001f' +
     (thread.lastError || '') + '\u001f' +
     (opts.snippet || '');
 }

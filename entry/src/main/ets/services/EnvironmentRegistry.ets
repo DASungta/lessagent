@@ -118,6 +118,8 @@ interface ManualRouteReplacement {
 export class EnvironmentRegistry {
   directory: EnvironmentDirectory = { schemaVersion: 2, generation: 0, selectedLocalId: '', entries: [] };
   clients: Map<string, T3Client> = new Map();
+  onEnvironmentShellUpdated: ((localId: string, generation: number) => void) | undefined = undefined;
+  onEnvironmentRemoved: ((environmentId: string) => void) | undefined = undefined;
   assets: EnvironmentAssets;
   cloudAccountId: string = '';
   private cloudSessionGeneration: number = 0;
@@ -518,7 +520,10 @@ export class EnvironmentRegistry {
     client.reconnectSavedRoutes = () => this.reconnect(entry.localId, '', false);
     client.recoveryStore = new ScopedRecovery(this, entry.localId);
     client.onUpdate = () => this.notify();
-    client.onShellUpdated = () => this.scheduleShellCacheSave();
+    client.onShellUpdated = () => {
+      this.scheduleShellCacheSave();
+      this.onEnvironmentShellUpdated?.(entry.localId, client.sessionGeneration);
+    };
     if (entry.kind === 'cloud') {
       client.cloud = this.cloudFactory && entry.cloudAccountId === this.cloudAccountId ? this.cloudFactory(entry) : undefined;
       client.status = client.cloud ? '未连接' : 'T3 Connect 未登录';
@@ -713,9 +718,15 @@ export class EnvironmentRegistry {
         client.reconnectSavedRoutes = () => this.reconnect(localId, '', false);
         client.recoveryStore = new ScopedRecovery(this, localId);
         client.onUpdate = () => this.notify();
-        client.onShellUpdated = () => this.scheduleShellCacheSave();
+        client.onShellUpdated = () => {
+          this.scheduleShellCacheSave();
+          this.onEnvironmentShellUpdated?.(localId, client.sessionGeneration);
+        };
         this.clients.set(localId, client);
-        if (client.shellSynced) this.scheduleShellCacheSave();
+        if (client.shellSynced) {
+          this.scheduleShellCacheSave();
+          this.onEnvironmentShellUpdated?.(localId, client.sessionGeneration);
+        }
         added = localId;
       } catch (error) {
         store.seal();
@@ -1199,8 +1210,14 @@ export class EnvironmentRegistry {
         candidateClient.reconnectSavedRoutes = () => this.reconnect(tempLocalId, '', false);
         candidateClient.recoveryStore = new ScopedRecovery(this, tempLocalId);
         candidateClient.onUpdate = () => this.notify();
-        candidateClient.onShellUpdated = () => this.scheduleShellCacheSave();
-        if (candidateClient.shellSynced) this.scheduleShellCacheSave();
+        candidateClient.onShellUpdated = () => {
+          this.scheduleShellCacheSave();
+          this.onEnvironmentShellUpdated?.(tempLocalId, candidateClient.sessionGeneration);
+        };
+        if (candidateClient.shellSynced) {
+          this.scheduleShellCacheSave();
+          this.onEnvironmentShellUpdated?.(tempLocalId, candidateClient.sessionGeneration);
+        }
       });
       this.notify();
       if (shouldReconnectExisting && isPairingStillCurrent() && !this.clients.get(resultLocalId)?.submitting) {
@@ -1397,6 +1414,9 @@ export class EnvironmentRegistry {
       .filter((e: EnvironmentEntry) => !e.deleting)
       .map((e: EnvironmentEntry) => e.localId);
     await pruneIssueSavedViewsForRemovedEnvironment(localId, remainingLocalIds, this.filesDir);
+    if (entry.environmentId) {
+      this.onEnvironmentRemoved?.(entry.environmentId);
+    }
     await this.commit(next);
     this.scheduleShellCacheSave();
   }

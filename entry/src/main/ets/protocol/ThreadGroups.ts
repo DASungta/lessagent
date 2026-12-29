@@ -491,10 +491,24 @@ export function flattenThreadGroupPartition<T extends ThreadGroupableItem>(
 // ---------------------------------------------------------------------------
 
 export const THREAD_GROUP_LUCIDE_ICONS: string[] = [
-  'folder-code', 'layers-3', 'code-2', 'terminal', 'git-branch', 'workflow',
-  'rocket', 'sparkles', 'bot', 'database', 'server', 'globe-2', 'cloud-cog',
-  'package', 'book-open', 'flask-conical', 'shield-check', 'wrench',
-  'smartphone', 'monitor', 'gamepad-2', 'music', 'image', 'shopping-bag',
+  // Work
+  'briefcase', 'kanban', 'list-todo', 'clipboard-list', 'calendar', 'target', 'flag', 'trophy',
+  'presentation', 'chart-line', 'chart-pie', 'users', 'message-square', 'mail', 'inbox', 'megaphone', 'handshake',
+  // Code
+  'folder-code', 'code-2', 'terminal', 'braces', 'bug', 'git-branch', 'git-pull-request', 'git-merge',
+  'git-commit-horizontal', 'server', 'database', 'cpu', 'bot', 'sparkles', 'workflow', 'blocks', 'puzzle', 'cloud-cog',
+  // Files
+  'folder', 'folder-open', 'folder-git-2', 'file', 'file-text', 'file-code', 'files', 'archive',
+  'book-open', 'notebook-pen', 'bookmark', 'image', 'paperclip', 'package',
+  // Status
+  'circle-check', 'circle-alert', 'circle-dot', 'clock', 'hourglass', 'timer', 'eye', 'shield-check',
+  'lock', 'flame', 'zap', 'star', 'heart', 'pin', 'bell',
+  // Objects
+  'rocket', 'wrench', 'cog', 'lightbulb', 'flask-conical', 'key', 'palette', 'pen-tool', 'camera',
+  'music', 'gamepad-2', 'gift', 'coffee', 'shopping-bag', 'brain',
+  // Places
+  'globe-2', 'cloud', 'smartphone', 'monitor', 'layers-3', 'house', 'map', 'compass', 'plane', 'leaf', 'sun', 'moon',
+  // Scratch
   'message-square-dashed'
 ];
 
@@ -510,6 +524,10 @@ export interface ThreadGroupSharedProject {
   id: string;
   label: string;
   icon?: ThreadGroupProjectIcon;
+  localId?: string;
+  environmentId?: string;
+  workspaceRoot?: string;
+  faviconPath?: string;
 }
 
 export interface ThreadGroupSharedProvider {
@@ -520,6 +538,8 @@ export interface ThreadGroupSharedProvider {
 export interface ThreadGroupDiffMember extends ThreadGroupableItem {
   projectLabel?: string;
   projectIcon?: ThreadGroupProjectIcon;
+  projectWorkspaceRoot?: string;
+  projectFaviconPath?: string;
   environmentLabel?: string;
   providerInstanceId?: string;
   model?: string;
@@ -1199,17 +1219,32 @@ export function layoutThreadGroupSection<T extends ThreadGroupDiffMember>(
         const projLabel = (firstMember.projectLabel || '').trim();
         if (projLabel.length > 0) {
           let projIcon: ThreadGroupProjectIcon | undefined = firstMember.projectIcon;
-          if (projIcon === undefined) {
-            for (let m = 1; m < members.length; m += 1) {
-              if (members[m].projectIcon !== undefined) {
-                projIcon = members[m].projectIcon;
-                break;
-              }
+          let projRoot: string = (firstMember.projectWorkspaceRoot || '').trim();
+          let projFavicon: string = (firstMember.projectFaviconPath || '').trim();
+          let projLocalId: string = (firstMember.localId || '').trim();
+          let projEnvId: string = (firstMember.environmentId || '').trim();
+          for (let m = 1; m < members.length; m += 1) {
+            if (projIcon === undefined && members[m].projectIcon !== undefined) {
+              projIcon = members[m].projectIcon;
+            }
+            if (!projRoot && members[m].projectWorkspaceRoot) {
+              projRoot = (members[m].projectWorkspaceRoot || '').trim();
+              projLocalId = (members[m].localId || '').trim() || projLocalId;
+              projEnvId = (members[m].environmentId || '').trim() || projEnvId;
+            }
+            if (!projFavicon && members[m].projectFaviconPath) {
+              projFavicon = (members[m].projectFaviconPath || '').trim();
             }
           }
           sharedProject = projIcon !== undefined
             ? { id: (firstMember.projectId || '').trim(), label: projLabel, icon: projIcon }
             : { id: (firstMember.projectId || '').trim(), label: projLabel };
+          if (projRoot.length > 0 || projFavicon.length > 0) {
+            if (projLocalId) sharedProject.localId = projLocalId;
+            if (projEnvId) sharedProject.environmentId = projEnvId;
+            if (projRoot) sharedProject.workspaceRoot = projRoot;
+            if (projFavicon) sharedProject.faviconPath = projFavicon;
+          }
         }
       }
       let sharedEnvironmentLabel: string | undefined = undefined;
@@ -1250,6 +1285,7 @@ export function layoutThreadGroupSection<T extends ThreadGroupDiffMember>(
       };
       const sharedProjKey = sharedProject !== undefined
         ? (sharedProject.id + ':' + sharedProject.label + ':' +
+          (sharedProject.workspaceRoot || '') + ':' + (sharedProject.faviconPath || '') + ':' +
           (sharedProject.icon !== undefined
             ? (sharedProject.icon.kind + ':' + sharedProject.icon.name + ':' + sharedProject.icon.color + ':' + sharedProject.icon.emoji + ':' + sharedProject.icon.text)
             : ''))

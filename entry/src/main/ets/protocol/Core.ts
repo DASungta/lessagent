@@ -1,5 +1,5 @@
 import { compactArray, compactObjects, parseModelSelection, record, RpcFailure, text, objects, sequence, serverBase } from './Wire';
-import { MAX_ENTITY_ID_LENGTH, ProjectView, ThreadView, RepositoryIdentityView, projectView, threadView, parseProjectIcon, parseProjectTrackedFolders, samePath, sessionAllows } from './Projects';
+import { MAX_ENTITY_ID_LENGTH, ProjectView, ThreadView, RepositoryIdentityView, projectView, threadView, parseProjectFaviconPath, parseProjectIcon, parseProjectTrackedFolders, samePath, sessionAllows } from './Projects';
 import {
   applyThreadShellPatch,
   cloneShellRecord,
@@ -86,6 +86,7 @@ function cachedProjectView(value: Object): ProjectView {
     workspaceRoot: cachedString(row.workspaceRoot, 1024),
     repository: cachedRepository(row.repository),
     ...(trackedFolders !== undefined ? { trackedFolders } : {}),
+    faviconPath: parseProjectFaviconPath(row.faviconPath),
     projectIcon: parseProjectIcon(row.projectIcon),
     pinnedAt: cachedString(row.pinnedAt, 64),
     archivedAt: cachedString(row.archivedAt, 64),
@@ -328,9 +329,22 @@ export class ShellState {
         const nextProjects = strictCompact
           ? objects(snapshot.projects).map((p: Object) => projectView(p))
           : compactArray(objects(snapshot.projects), (p: Object) => projectView(p));
+        let enrichedChanged = false;
         for (const next of nextProjects) {
           const current = this.projects.find((row: ProjectView) => row.id === next.id && samePath(row.workspaceRoot, next.workspaceRoot));
-          if (current !== undefined && next.repository !== undefined) current.repository = next.repository;
+          if (current !== undefined) {
+            if (next.repository !== undefined) {
+              current.repository = next.repository;
+              enrichedChanged = true;
+            }
+            if ((next.faviconPath || '') !== (current.faviconPath || '')) {
+              current.faviconPath = next.faviconPath || '';
+              enrichedChanged = true;
+            }
+          }
+        }
+        if (enrichedChanged) {
+          this.changeSeq += 1;
         }
         return;
       }

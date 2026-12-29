@@ -513,8 +513,40 @@ test('projectView parses server projectIcon variants safely and propagates them 
   const group = P.buildProjectGroups([scopedA, scopedB], 'repository')[0];
   assert.deepEqual(P.groupProjectIcon(group), { kind: 'lucide', name: 'wrench', color: 'fuchsia', emoji: '', text: '' });
 
-  const st = P.scopedThreadView(P.threadView(thread('t1', 'p1', 'Hello')), 'a', 'env-a', 'Mac A', 'NetworkOps', globe.projectIcon);
+  const st = P.scopedThreadView(
+    P.threadView(thread('t1', 'p1', 'Hello')),
+    'a', 'env-a', 'Mac A', 'NetworkOps',
+    globe.projectIcon,
+    '/work/network-ops',
+    'public/favicon.svg'
+  );
   assert.deepEqual(st.projectIcon, globe.projectIcon);
+  assert.equal(st.projectWorkspaceRoot, '/work/network-ops');
+  assert.equal(st.projectFaviconPath, 'public/favicon.svg');
+
+  const withFavicon = P.projectView({
+    ...project('pf', 'FavApp', '/work/fav-app'),
+    faviconPath: 'assets/icon.png'
+  });
+  assert.equal(withFavicon.faviconPath, 'assets/icon.png');
+  const spA = P.scopedProjectView(withFavicon, 'a', 'env-a', 'Mac A', false);
+  const spB = P.scopedProjectView(
+    P.projectView({ ...project('pf2', 'FavApp', '/work/fav-app-2'), faviconPath: 'favicon.ico' }),
+    'b', 'env-b', 'Win B', false
+  );
+  const targets = P.groupProjectFaviconTargets({
+    key: 'repo:fav',
+    label: 'FavApp',
+    representative: spA,
+    projects: [spA, spB],
+    pinned: false,
+    archived: false
+  });
+  assert.equal(targets.length, 2);
+  assert.equal(targets[0].workspaceRoot, '/work/fav-app');
+  assert.equal(targets[0].faviconPath, 'assets/icon.png');
+  assert.equal(targets[1].workspaceRoot, '/work/fav-app-2');
+  assert.equal(targets[1].faviconPath, 'favicon.ico');
 });
 
 test('ProjectPicker uses pin icon instead of text badge and clean multi-environment filter chips', async () => {

@@ -7,8 +7,8 @@ import { ProjectMonogram } from './ui/ProjectMonogram';
 import { FontSize, LineHeight, Radius, Sizes, Space, Weight } from '../common/Theme';
 import { AddProjectEnvironment } from '../services/Workspace';
 import {
-  ProjectGroup, ProjectIconView, ScopedProject, groupProjectIcon, projectMatchesQuery,
-  resolveScratchEnvironmentId
+  ProjectGroup, ProjectIconView, ScopedProject, groupProjectFaviconTargets, groupProjectIcon,
+  projectFaviconTargetsSignature, projectMatchesQuery, resolveScratchEnvironmentId
 } from '../protocol/Projects';
 import { projectIconSignature } from '../protocol/Monogram';
 import { ComposerDraft, composerDraftLabel } from '../protocol/R4';
@@ -56,7 +56,13 @@ export struct ProjectPicker {
     return this.target(group).projectIcon || groupProjectIcon(group);
   }
   private groupRowKey(group: ProjectGroup): string {
-    return [group.key, group.label, group.pinned ? '1' : '0', projectIconSignature(this.groupIcon(group))].join('|');
+    return [
+      group.key,
+      group.label,
+      group.pinned ? '1' : '0',
+      projectIconSignature(this.groupIcon(group)),
+      projectFaviconTargetsSignature(groupProjectFaviconTargets(group))
+    ].join('|');
   }
   private scratchEnvironment(): AddProjectEnvironment | undefined {
     const targetId = resolveScratchEnvironmentId(
@@ -240,6 +246,11 @@ export struct ProjectPicker {
                       projectId: group.representative.id || group.key,
                       name: group.label,
                       icon: this.groupIcon(group),
+                      localId: this.target(group).localId,
+                      environmentId: this.target(group).environmentId,
+                      workspaceRoot: this.target(group).workspaceRoot,
+                      faviconPath: this.target(group).faviconPath || '',
+                      fallbackTargets: groupProjectFaviconTargets(group),
                       boxSize: 28
                     })
                     Column({ space: 2 }) {
