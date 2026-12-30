@@ -272,3 +272,138 @@ test('HarmonyOS manifest, EntryAbility, Index, and Settings wire landscape orien
     assert.ok(src.includes('expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])'), `${rel} must expand bottom safe area`);
   }
 });
+
+test('undo notice layout anchors cleanly above HomeBottomBar, inside split sidebar, and clear of chat composer', async () => {
+  assert.deepEqual(
+    layout.resolveUndoNoticeLayout({
+      usesSplitView: false,
+      splitSidebarVisible: false,
+      splitSidebarMode: 'sessions',
+      navRailWidthVp: 0,
+      sidebarWidthVp: 0,
+      showHomeBottomBar: true,
+      page: 'sessions',
+      composerAreaHeightVp: 0,
+      navigationIndicatorBottomVp: 28
+    }),
+    {
+      leftInsetVp: 16,
+      rightInsetVp: 16,
+      bottomInsetVp: 0,
+      fixedWidthVp: 0,
+      maxWidthVp: 0,
+      alignStart: false
+    }
+  );
+
+  assert.deepEqual(
+    layout.resolveUndoNoticeLayout({
+      usesSplitView: false,
+      splitSidebarVisible: false,
+      splitSidebarMode: 'sessions',
+      navRailWidthVp: 0,
+      sidebarWidthVp: 0,
+      showHomeBottomBar: false,
+      page: 'sessions',
+      composerAreaHeightVp: 0,
+      navigationIndicatorBottomVp: 28
+    }),
+    {
+      leftInsetVp: 16,
+      rightInsetVp: 16,
+      bottomInsetVp: 12,
+      fixedWidthVp: 0,
+      maxWidthVp: 0,
+      alignStart: false
+    }
+  );
+
+  assert.equal(
+    layout.resolveUndoNoticeLayout({
+      usesSplitView: false,
+      splitSidebarVisible: false,
+      splitSidebarMode: 'sessions',
+      navRailWidthVp: 0,
+      sidebarWidthVp: 0,
+      showHomeBottomBar: false,
+      page: 'sessions',
+      composerAreaHeightVp: 0,
+      navigationIndicatorBottomVp: 0
+    }).bottomInsetVp,
+    16
+  );
+
+  assert.equal(
+    layout.resolveUndoNoticeLayout({
+      usesSplitView: false,
+      splitSidebarVisible: false,
+      splitSidebarMode: 'sessions',
+      navRailWidthVp: 0,
+      sidebarWidthVp: 0,
+      showHomeBottomBar: false,
+      page: 'chat',
+      composerAreaHeightVp: 92,
+      navigationIndicatorBottomVp: 28
+    }).bottomInsetVp,
+    104
+  );
+
+  assert.deepEqual(
+    layout.resolveUndoNoticeLayout({
+      usesSplitView: true,
+      splitSidebarVisible: true,
+      splitSidebarMode: 'sessions',
+      navRailWidthVp: 68,
+      sidebarWidthVp: 320,
+      showHomeBottomBar: false,
+      page: 'chat',
+      composerAreaHeightVp: 92,
+      navigationIndicatorBottomVp: 0
+    }),
+    {
+      leftInsetVp: 80,
+      rightInsetVp: 12,
+      bottomInsetVp: 16,
+      fixedWidthVp: 296,
+      maxWidthVp: 296,
+      alignStart: true
+    }
+  );
+
+  assert.deepEqual(
+    layout.resolveUndoNoticeLayout({
+      usesSplitView: true,
+      splitSidebarVisible: false,
+      splitSidebarMode: 'sessions',
+      navRailWidthVp: 68,
+      sidebarWidthVp: 320,
+      showHomeBottomBar: false,
+      page: 'chat',
+      composerAreaHeightVp: 92,
+      navigationIndicatorBottomVp: 0
+    }),
+    {
+      leftInsetVp: 84,
+      rightInsetVp: 16,
+      bottomInsetVp: 16,
+      fixedWidthVp: 0,
+      maxWidthVp: 380,
+      alignStart: false
+    }
+  );
+
+  const homeBottomBar = await readFile(new URL('../entry/src/main/ets/components/ui/HomeBottomBar.ets', import.meta.url), 'utf8');
+  assert.ok(homeBottomBar.includes('export struct HomeBottomFadeMask'));
+  const barSection = homeBottomBar.slice(homeBottomBar.indexOf('export struct HomeBottomBar'));
+  assert.equal(barSection.includes('linearGradient('), false, 'HomeBottomBar must not inflate its own layout height with the fade mask');
+
+  const undoBanner = await readFile(new URL('../entry/src/main/ets/components/ui/UndoNoticeBanner.ets', import.meta.url), 'utf8');
+  assert.ok(undoBanner.includes("$r('app.media.ui_close')"));
+  assert.ok(undoBanner.includes('padding({ left: this.leftInsetVp, right: this.rightInsetVp, bottom: this.bottomInsetVp })'));
+  assert.equal(undoBanner.includes("Button('×')"), false);
+
+  const index = await readFile(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
+  assert.ok(index.includes('HomeBottomFadeMask({'));
+  assert.ok(index.includes('UndoNoticeBanner({'));
+  assert.ok(index.includes('resolveUndoNoticeLayout('));
+});

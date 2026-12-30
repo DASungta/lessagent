@@ -287,6 +287,82 @@ export function resolveChatComposerPaddingBottom(
   return 12;
 }
 
+export interface UndoNoticeLayoutInput {
+  usesSplitView: boolean;
+  splitSidebarVisible: boolean;
+  splitSidebarMode: 'sessions' | 'workflows' | 'settings' | 'none';
+  navRailWidthVp: number;
+  sidebarWidthVp: number;
+  showHomeBottomBar: boolean;
+  page: string;
+  composerAreaHeightVp: number;
+  navigationIndicatorBottomVp: number;
+}
+
+export interface UndoNoticeLayout {
+  leftInsetVp: number;
+  rightInsetVp: number;
+  bottomInsetVp: number;
+  fixedWidthVp: number;
+  maxWidthVp: number;
+  alignStart: boolean;
+}
+
+/**
+ * Computes floating placement for the bottom undo toast so it sits directly above HomeBottomBar
+ * on portrait phones, stays within the sessions sidebar in split view, and clears the chat
+ * composer if the user navigates into a chat before the undo timer expires.
+ */
+export function resolveUndoNoticeLayout(input: UndoNoticeLayoutInput): UndoNoticeLayout {
+  const navBottomPadding = resolveHomeBottomBarPaddingBottom(input.navigationIndicatorBottomVp);
+  const standaloneBottom = Math.max(12, navBottomPadding);
+  if (input.usesSplitView) {
+    const navRail = nonNegativeFinite(input.navRailWidthVp);
+    const sidebar = nonNegativeFinite(input.sidebarWidthVp);
+    if (input.splitSidebarVisible && input.splitSidebarMode === 'sessions' && sidebar > 144) {
+      const sideInset = 12;
+      const width = Math.max(0, sidebar - sideInset * 2);
+      return {
+        leftInsetVp: navRail + sideInset,
+        rightInsetVp: sideInset,
+        bottomInsetVp: standaloneBottom,
+        fixedWidthVp: width,
+        maxWidthVp: width,
+        alignStart: true
+      };
+    }
+    return {
+      leftInsetVp: navRail + 16,
+      rightInsetVp: 16,
+      bottomInsetVp: standaloneBottom,
+      fixedWidthVp: 0,
+      maxWidthVp: 380,
+      alignStart: false
+    };
+  }
+  if (input.showHomeBottomBar) {
+    return {
+      leftInsetVp: 16,
+      rightInsetVp: 16,
+      bottomInsetVp: 0,
+      fixedWidthVp: 0,
+      maxWidthVp: 0,
+      alignStart: false
+    };
+  }
+  const bottomInsetVp = input.page === 'chat'
+    ? Math.max(76, Math.ceil(nonNegativeFinite(input.composerAreaHeightVp)) + 12)
+    : standaloneBottom;
+  return {
+    leftInsetVp: 16,
+    rightInsetVp: 16,
+    bottomInsetVp,
+    fixedWidthVp: 0,
+    maxWidthVp: 0,
+    alignStart: false
+  };
+}
+
 export function resolveSheetKind(panel: string, usesSplitView: boolean): AdaptiveSheetKind {
   if (!usesSplitView) return 'bottom';
   if (panel === 'markdown-image' || panel === 'mcp-app') return 'center';

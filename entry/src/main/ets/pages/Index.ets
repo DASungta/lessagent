@@ -346,7 +346,9 @@ import {
   resolveRailActiveTab,
   resolveSheetHeight,
   resolveSheetKind,
-  resolveSplitSidebarMode
+  resolveSplitSidebarMode,
+  resolveUndoNoticeLayout,
+  UndoNoticeLayout
 } from '../protocol/Layout';
 import { ThreadList } from '../components/ThreadList';
 import { ProjectPicker } from '../components/ProjectPicker';
@@ -368,7 +370,8 @@ import { composerModelShortName, providerLogoKind } from '../protocol/ThreadRow'
 import { AppButton } from '../components/ui/AppButton';
 import { ProjectMonogram } from '../components/ui/ProjectMonogram';
 import { ProviderLogo } from '../components/ui/ProviderLogo';
-import { HomeBottomBar, HomeTab } from '../components/ui/HomeBottomBar';
+import { HomeBottomBar, HomeBottomFadeMask, HomeTab } from '../components/ui/HomeBottomBar';
+import { UndoNoticeBanner } from '../components/ui/UndoNoticeBanner';
 import { WorkspaceNavRail } from '../components/ui/WorkspaceNavRail';
 
 interface PreviewViewportPayload { _tag: string; width: number; height: number; }
@@ -3850,6 +3853,10 @@ struct Index {
     this.undoNotice = undo;
     if (this.undoTimer) clearTimeout(this.undoTimer);
     this.undoTimer = setTimeout(() => { this.undoNotice = undefined; this.undoTimer = 0; }, 5000) as number;
+  }
+  private dismissUndo(): void {
+    this.undoNotice = undefined;
+    if (this.undoTimer) { clearTimeout(this.undoTimer); this.undoTimer = 0; }
   }
   private async executeUndo(): Promise<void> {
     const undo = this.undoNotice;
@@ -14680,6 +14687,20 @@ struct Index {
     return resolveHomeBottomBarPaddingBottom(this.navIndicatorBottomVp);
   }
 
+  private undoNoticeLayout(): UndoNoticeLayout {
+    return resolveUndoNoticeLayout({
+      usesSplitView: this.usesSplitView(),
+      splitSidebarVisible: this.splitSidebarVisible(),
+      splitSidebarMode: this.splitSidebarMode(),
+      navRailWidthVp: this.navRailWidthVp,
+      sidebarWidthVp: this.sidebarWidthVp,
+      showHomeBottomBar: this.showHomeBottomBar(),
+      page: this.page,
+      composerAreaHeightVp: this.composerAreaHeight,
+      navigationIndicatorBottomVp: this.navIndicatorBottomVp
+    });
+  }
+
   private floatingVoiceBottomOffset(): number {
     const undoExtra = this.undoNotice ? 56 : 0;
     if (this.showHomeBottomBar()) return 66 + this.homeBottomBarPaddingBottom() + undoExtra;
@@ -16297,32 +16318,43 @@ struct Index {
       .height('100%')
       .padding({ left: this.safeLeftVp, right: this.safeRightVp })
       if (this.undoNotice || this.showHomeBottomBar()) {
-        Column({ space: Space.xs }) {
-          if (this.undoNotice) {
-            Row({ space: 10 }) {
-              Text(this.undoNotice.label).fontSize(FontSize.callout).fontColor($r('app.color.ink')).layoutWeight(1)
-              Button('撤销').height(34).backgroundColor(Color.Transparent).fontColor($r('app.color.ink')).fontWeight(Weight.medium)
-                .onClick(() => { void this.executeUndo(); })
-              Button('×').height(34).width(34).backgroundColor(Color.Transparent).fontColor($r('app.color.muted'))
-                .onClick(() => { this.undoNotice = undefined; })
-            }.width('100%').padding({ left: Space.md, right: Space.sm, top: Space.xs, bottom: Space.xs })
-              .margin({ left: this.isRootTab() ? Space.md : 0, right: this.isRootTab() ? Space.md : 0, bottom: this.showHomeBottomBar() ? 0 : Space.sm })
-              .backgroundColor($r('app.color.card')).borderRadius(Radius.card)
-              .border({ width: 0.5, color: $r('app.color.border') })
-              .shadow({ radius: 12, color: '#1a000000', offsetX: 0, offsetY: 2 })
-          }
+        Stack({ alignContent: Alignment.Bottom }) {
           if (this.showHomeBottomBar()) {
-            HomeBottomBar({ activeTab: this.activeHomeTab(),
-              workflowsBadgeCount: this.workflowsNeedsYouCount(),
+            HomeBottomFadeMask({
               bottomPadding: this.homeBottomBarPaddingBottom(),
               navIndicatorBottom: this.navIndicatorBottomVp,
-              fadeSurface: (this.activeHomeTab() === 'sessions' || this.activeHomeTab() === 'usage') ? 'screen' : 'group',
-              onSelectTab: (tab: HomeTab) => this.selectHomeTab(tab),
-              onNewTask: () => { void this.startNewTask(); } })
+              fadeSurface: (this.activeHomeTab() === 'sessions' || this.activeHomeTab() === 'usage') ? 'screen' : 'group'
+            })
           }
-        }.width('100%').padding({ left: this.safeLeftVp, right: this.safeRightVp })
-          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+          Column({ space: Space.xxs }) {
+            if (this.undoNotice) {
+              UndoNoticeBanner({
+                label: this.undoNotice.label,
+                leftInsetVp: this.undoNoticeLayout().leftInsetVp,
+                rightInsetVp: this.undoNoticeLayout().rightInsetVp,
+                bottomInsetVp: this.undoNoticeLayout().bottomInsetVp,
+                fixedWidthVp: this.undoNoticeLayout().fixedWidthVp,
+                maxWidthVp: this.undoNoticeLayout().maxWidthVp,
+                alignStart: this.undoNoticeLayout().alignStart,
+                onUndo: () => { void this.executeUndo(); },
+                onDismiss: () => { this.dismissUndo(); }
+              })
+            }
+            if (this.showHomeBottomBar()) {
+              HomeBottomBar({ activeTab: this.activeHomeTab(),
+                workflowsBadgeCount: this.workflowsNeedsYouCount(),
+                bottomPadding: this.homeBottomBarPaddingBottom(),
+                onSelectTab: (tab: HomeTab) => this.selectHomeTab(tab),
+                onNewTask: () => { void this.startNewTask(); } })
+            }
+          }
+          .width('100%')
           .hitTestBehavior(HitTestMode.Transparent)
+        }
+        .width('100%')
+        .padding({ left: this.safeLeftVp, right: this.safeRightVp })
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+        .hitTestBehavior(HitTestMode.Transparent)
       }
       if (shouldShowFloatingVoicePill(this.voiceSnapshot)) {
         FloatingVoicePill({
