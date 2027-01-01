@@ -14,8 +14,8 @@
 <p>
   <img src="https://img.shields.io/badge/HarmonyOS_API-20%2B-0C4146?style=flat-square" alt="HarmonyOS API 20+" />
   <img src="https://img.shields.io/badge/ArkTS_%2B_ArkUI-Native-166B64?style=flat-square" alt="ArkTS + ArkUI Native" />
-  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.30"><img src="https://img.shields.io/badge/Release-v0.1.30-22C9A8?style=flat-square" alt="Release v0.1.30" /></a>
-  <img src="https://img.shields.io/badge/Tests-1680_passing-16A34A?style=flat-square" alt="1680 Tests Passing" />
+  <a href="https://github.com/DASungta/lessagent/releases/tag/v0.1.31"><img src="https://img.shields.io/badge/Release-v0.1.31-22C9A8?style=flat-square" alt="Release v0.1.31" /></a>
+  <img src="https://img.shields.io/badge/Tests-1684_passing-16A34A?style=flat-square" alt="1684 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat-square" alt="MIT License" />
   <a href="https://github.com/DASungta/lessagent/issues/1"><img src="https://img.shields.io/badge/微信交流群-点击加入-07C160?style=flat-square&logo=wechat&logoColor=white" alt="加入微信交流群" /></a>
 </p>
@@ -51,7 +51,7 @@
 > **获取与体验方式**：
 > - **华为应用市场海外版**：现已上架海外版本，海外地区用户可在华为应用市场（AppGallery）直接搜索 **LessAgent** 下载安装。
 > - **华为 AGC 邀请测试**：欢迎进入[微信交流群](https://github.com/DASungta/lessagent/issues/1)申请加入华为 AppGallery Connect 邀请测试，直接安装正式签名版本。
-> - **自签名侧载 / 源码构建**：亦可前往 [GitHub Releases](https://github.com/DASungta/lessagent/releases/tag/v0.1.30) 下载未签名 HAP，或按[本地开发与构建](#本地开发与构建)自行编译安装。
+> - **自签名侧载 / 源码构建**：亦可前往 [GitHub Releases](https://github.com/DASungta/lessagent/releases/tag/v0.1.31) 下载未签名 HAP，或按[本地开发与构建](#本地开发与构建)自行编译安装。
 
 ## 界面预览
 
@@ -132,8 +132,8 @@
 ### 获取与安装
 
 - **华为应用市场海外版（AppGallery）**：现已上架海外版本，海外地区用户可直接在华为应用市场搜索 **LessAgent** 下载安装。
-- **华为 AGC 邀请测试版本**：同步已构建 `v0.1.30`（`versionCode: 31`）`API 20+` 正式签名 `.app` 用于华为 AppGallery Connect 邀请测试分发；如需加入，请进入[微信交流群](https://github.com/DASungta/lessagent/issues/1)申请添加华为账号。
-- **GitHub 正式版侧载包（自签名安装）**：前往 [GitHub Releases (`v0.1.30`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.30) 下载预编译的 **未签名调试模式 HAP**（`lessagent-v0.1.30-unsigned.hap`，附 `.sha256` 校验文件，包名 `com.dasungta.lessagent`，兼容 `HarmonyOS API 20+`）。
+- **华为 AGC 邀请测试版本**：同步已构建 `v0.1.31`（`versionCode: 32`）`API 20+` 正式签名 `.app` 用于华为 AppGallery Connect 邀请测试分发；如需加入，请进入[微信交流群](https://github.com/DASungta/lessagent/issues/1)申请添加华为账号。
+- **GitHub 正式版侧载包（自签名安装）**：前往 [GitHub Releases (`v0.1.31`)](https://github.com/DASungta/lessagent/releases/tag/v0.1.31) 下载预编译的 **未签名调试模式 HAP**（`lessagent-v0.1.31-unsigned.hap`，附 `.sha256` 校验文件，包名 `com.dasungta.lessagent`，兼容 `HarmonyOS API 20+`）。
 
 > **侧载说明**：出于系统安全机制，真机拒绝直接安装未签名包，而调试签名强绑定单台设备 UDID 与个人证书。下载未签名包后，请使用您自己的开发者账号注入调试签名后安装，或直接克隆源码在 DevEco Studio 中为 `com.dasungta.lessagent` 开启自动签名编译安装。
 
@@ -149,7 +149,7 @@
 git clone https://github.com/DASungta/lessagent.git
 cd lessagent
 
-# 运行全部宿主单元测试与主题对比度校验（1680/1680）
+# 运行全部宿主单元测试与主题对比度校验（1684/1684）
 node --experimental-strip-types --test tests/*.test.mjs
 
 # 构建 Debug HAP（可通过 DEVECO_HOME 指定 DevEco Studio 安装路径）
