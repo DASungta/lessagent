@@ -10,8 +10,10 @@ import { pasteboard } from '@kit.BasicServicesKit';
 import { T3Client } from '../services/T3Client';
 import { configEnvironmentId } from '../protocol/Wire';
 import { ProviderView, ProviderModelView, ProviderAuthView, PROVIDER_CALLBACK_MAX_LENGTH,
+  UsageLimitSourceEntry, UsageLimitSourceKind,
   providerCatalog, providerStatus, providerAuthView, providerAuthActive, providerAuthLabel,
-  providerAuthCompletePayload } from '../protocol/ProviderSettings';
+  providerAuthCompletePayload, parseUsageLimitSources, buildAddUsageLimitSourcePatch,
+  buildRemoveUsageLimitSourcePatch } from '../protocol/ProviderSettings';
 
 interface ProviderAuthIdentityPayload { instanceId: string; }
 interface ProviderAuthCancelPayload { instanceId: string; flowId: string; }
@@ -35,6 +37,14 @@ export struct ProviderSettingsPanel {
   connection: T3Client | undefined = undefined;
   onBack: () => void = () => {};
   @State providers: ProviderView[] = [];
+  @State usageSources: UsageLimitSourceEntry[] = [];
+  @State addingSourceKind: string = '';
+  @State sourceUrlInput: string = '';
+  @State sourceKeyInput: string = '';
+  @State sourceLabelInput: string = '';
+  @State sourceSaving: boolean = false;
+  @State sourceError: string = '';
+  @State showHiddenModels: boolean = false;
   @State query: string = '';
   @State selectedId: string = '';
   @State auth: ProviderAuthView | undefined = undefined;
@@ -51,7 +61,7 @@ export struct ProviderSettingsPanel {
   private callbackFlowRevision: number = 0;
   private authRevision: number = 0;
   private environmentId: string = '';
-  private observedGeneration: number = -1;
+  @State private observedGeneration: number = -1;
   private stream: ((value: Object) => void) | undefined = undefined;
   private streamOwner: T3Client | undefined = undefined;
   private timer: number = 0;
@@ -114,7 +124,9 @@ export struct ProviderSettingsPanel {
       const empty: Record<string, Object> = {};
       const config = await owner.rpcRequest('server.getConfig', empty, 15000, false);
       if (!this.alive || owner !== this.connection || owner.generationValue() !== generation) return;
-      this.providers = providerCatalog(config, expected); this.observedGeneration = generation; this.mutationUnconfirmed = false;
+      this.providers = providerCatalog(config, expected);
+      this.usageSources = parseUsageLimitSources(config);
+      this.observedGeneration = generation; this.mutationUnconfirmed = false;
       if (!this.selected()) this.selectedId = '';
       if (this.selectedId) this.watchAuth();
       this.notice = '已读取当前环境状态';
@@ -147,7 +159,7 @@ export struct ProviderSettingsPanel {
   private choose(id: string): void {
     if (this.busy) return;
     this.resetCallbackState();
-    this.selectedId = id; this.query = ''; this.error = ''; this.notice = ''; this.watchAuth();
+    this.selectedId = id; this.query = ''; this.showHiddenModels = false; this.error = ''; this.notice = ''; this.watchAuth();
   }
   private confirmLogin(): void {
     if (!this.manageable() || !this.auth || this.auth.phase === 'succeeded' || providerAuthActive(this.auth)) return;
@@ -396,9 +408,126 @@ export struct ProviderSettingsPanel {
     const query = this.query.trim().toLowerCase();
     return this.providers.filter(item => (item.name + ' ' + item.driver).toLowerCase().includes(query));
   }
+  private visibleModelCount(provider: ProviderView | undefined): number {
+    if (!provider) return 0;
+    return provider.models.filter((item: ProviderModelView) => item.hidden !== true).length;
+  }
+  private hiddenModelCount(provider: ProviderView | undefined): number {
+    if (!provider) return 0;
+    return provider.models.filter((item: ProviderModelView) => item.hidden === true).length;
+  }
   private visibleModels(): ProviderModelView[] {
     const query = this.query.trim().toLowerCase();
-    return (this.selected()?.models || []).filter(item => (item.name + ' ' + item.id).toLowerCase().includes(query));
+    return (this.selected()?.models || []).filter((item: ProviderModelView) => {
+      if (!this.showHiddenModels && item.hidden === true) return false;
+      return (item.name + ' ' + item.id).toLowerCase().includes(query);
+    });
+  }
+  private canManageSources(): boolean {
+    return !this.busy && !this.sourceSaving && !this.mutationUnconfirmed &&
+      !!this.connection && this.connection.ready &&
+      this.connection.generationValue() === this.observedGeneration &&
+      this.connection.canScope('providers:manage') !== false;
+  }
+  private openAddSource(kind: UsageLimitSourceKind): void {
+    if (!this.canManageSources()) return;
+    this.addingSourceKind = kind;
+    this.sourceUrlInput = '';
+    this.sourceKeyInput = '';
+    this.sourceLabelInput = '';
+    this.sourceError = '';
+  }
+  private closeAddSource(): void {
+    this.addingSourceKind = '';
+    this.sourceUrlInput = '';
+    this.sourceKeyInput = '';
+    this.sourceLabelInput = '';
+    this.sourceError = '';
+  }
+  private async saveUsageSource(): Promise<void> {
+    const owner = this.connection;
+    if (!owner || !owner.ready || !this.canManageSources()) return;
+    const kind: UsageLimitSourceKind = this.addingSourceKind === 'cliproxy' ? 'cliproxy' : 'http';
+    const expected = this.environmentId || configEnvironmentId(owner.config);
+    const generation = owner.generationValue();
+    if (!expected || generation !== this.observedGeneration) return;
+    let patch: Record<string, Object>;
+    try {
+      patch = buildAddUsageLimitSourcePatch(
+        kind,
+        this.sourceUrlInput,
+        this.sourceKeyInput,
+        this.sourceLabelInput,
+        this.usageSources
+      );
+    } catch (error) {
+      this.sourceError = (error as Error).message || '输入无效，请检查后重试';
+      return;
+    }
+    this.sourceSaving = true;
+    this.sourceError = '';
+    this.error = '';
+    this.notice = '';
+    try {
+      const body: Record<string, Object> = {};
+      body['patch'] = patch;
+      await owner.rpcRequest('server.updateSettings', body, 15000, false);
+      try { await owner.refreshProviders(); } catch (_) {}
+      const empty: Record<string, Object> = {};
+      const refreshed = await owner.rpcRequest('server.getConfig', empty, 15000, false);
+      if (!this.alive || owner !== this.connection || owner.generationValue() !== generation) return;
+      try { owner.applyVerifiedSettingsConfig(refreshed, expected, generation); } catch (_) {}
+      this.providers = providerCatalog(refreshed, expected);
+      this.usageSources = parseUsageLimitSources(refreshed);
+      this.closeAddSource();
+      this.notice = kind === 'http' ? '已保存 HTTP 配额源，将在「用量 → 限额」中显示' : '已保存 CLI Proxy 配额源';
+    } catch (_) {
+      if (this.alive) {
+        this.sourceError = '保存失败，请检查权限或网络连接后重试';
+      }
+    } finally {
+      if (this.alive) this.sourceSaving = false;
+    }
+  }
+  private confirmRemoveUsageSource(entry: UsageLimitSourceEntry): void {
+    if (!this.canManageSources()) return;
+    const displayName = entry.label || entry.url;
+    AlertDialog.show({
+      title: '移除配额源？',
+      message: '将从此环境移除「' + displayName + '」及其保存的凭据。',
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: { value: '移除', action: () => { void this.removeUsageSource(entry.id); } }
+    });
+  }
+  private async removeUsageSource(id: string): Promise<void> {
+    const owner = this.connection;
+    if (!owner || !owner.ready || !this.canManageSources()) return;
+    const expected = this.environmentId || configEnvironmentId(owner.config);
+    const generation = owner.generationValue();
+    if (!expected || generation !== this.observedGeneration) return;
+    this.sourceSaving = true;
+    this.error = '';
+    this.notice = '';
+    try {
+      const patch = buildRemoveUsageLimitSourcePatch(id);
+      const body: Record<string, Object> = {};
+      body['patch'] = patch;
+      await owner.rpcRequest('server.updateSettings', body, 15000, false);
+      try { await owner.refreshProviders(); } catch (_) {}
+      const empty: Record<string, Object> = {};
+      const refreshed = await owner.rpcRequest('server.getConfig', empty, 15000, false);
+      if (!this.alive || owner !== this.connection || owner.generationValue() !== generation) return;
+      try { owner.applyVerifiedSettingsConfig(refreshed, expected, generation); } catch (_) {}
+      this.providers = providerCatalog(refreshed, expected);
+      this.usageSources = parseUsageLimitSources(refreshed);
+      this.notice = '已移除配额源';
+    } catch (_) {
+      if (this.alive) {
+        this.error = '移除配额源失败，请刷新核对';
+      }
+    } finally {
+      if (this.alive) this.sourceSaving = false;
+    }
   }
   build() {
     Column({ space: 0 }) {
@@ -588,15 +717,37 @@ export struct ProviderSettingsPanel {
             .width('100%').padding({ left: Space.sm, right: Space.sm }).backgroundColor($r('app.color.card'))
             .borderRadius(Radius.button).margin({ top: Space.md, bottom: Space.xxs }).alignItems(VerticalAlign.Center)
 
+            if (this.hiddenModelCount(this.selected()) > 0) {
+              Row() {
+                Button(this.showHiddenModels
+                  ? '隐藏已屏蔽模型'
+                  : '显示已隐藏模型 (' + String(this.hiddenModelCount(this.selected())) + ')')
+                  .height(30)
+                  .fontSize(FontSize.caption)
+                  .fontColor(this.showHiddenModels ? $r('app.color.primary_text') : $r('app.color.muted'))
+                  .backgroundColor(this.showHiddenModels ? $r('app.color.info_bg') : $r('app.color.card'))
+                  .borderRadius(Radius.full)
+                  .padding({ left: 12, right: 12 })
+                  .onClick(() => { this.showHiddenModels = !this.showHiddenModels; })
+              }.width('100%').padding({ top: Space.xs, bottom: Space.xxs })
+            }
+
             if (!this.visibleModels().length) {
-              GroupCard({ title: '模型目录 · ' + String(this.selected()?.models.length || 0) }) {
+              GroupCard({ title: '模型目录 · ' + String(this.visibleModelCount(this.selected())) }) {
                 FormRow({ kind: 'value', label: '没有匹配的模型', value: '', valueMuted: true, chevron: false, isFirst: true })
               }
             } else {
-              GroupCard({ title: '模型目录 · ' + String(this.selected()?.models.length || 0) }) {
+              GroupCard({ title: '模型目录 · ' + String(this.visibleModelCount(this.selected())) }) {
                 ForEach(this.visibleModels(), (model: ProviderModelView, index: number) => {
-                  FormRow({ kind: 'value', label: model.name, subtitle: model.id, value: '', chevron: false, isFirst: index === 0 })
-                }, (model: ProviderModelView) => model.id)
+                  FormRow({
+                    kind: 'value',
+                    label: model.name,
+                    subtitle: model.id + (model.hidden ? ' · 已在网页版隐藏' : ''),
+                    value: '',
+                    chevron: false,
+                    isFirst: index === 0
+                  })
+                }, (model: ProviderModelView) => model.id + ':' + (model.hidden ? '1' : '0'))
               }
             }
           } else {
@@ -626,7 +777,7 @@ export struct ProviderSettingsPanel {
                       Text(provider.name)
                         .fontSize(FontSize.body).lineHeight(LineHeight.body).fontColor($r('app.color.ink'))
                         .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                      Text(providerStatus(provider) + ' · ' + String(provider.models.length) + ' 个模型')
+                      Text(providerStatus(provider) + ' · ' + String(this.visibleModelCount(provider)) + ' 个模型')
                         .fontSize(FontSize.caption).lineHeight(LineHeight.caption).fontColor($r('app.color.muted'))
                         .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
                     }.alignItems(HorizontalAlign.Start).layoutWeight(1)
@@ -640,9 +791,147 @@ export struct ProviderSettingsPanel {
                   .enabled(!this.busy)
                   .opacity(this.busy ? Opacity.disabled : 1)
                   .accessibilityGroup(true)
-                  .accessibilityText(provider.name + '，' + providerStatus(provider) + '，' + String(provider.models.length) + ' 个模型')
+                  .accessibilityText(provider.name + '，' + providerStatus(provider) + '，' + String(this.visibleModelCount(provider)) + ' 个模型')
                   .onClick(() => { if (!this.busy) this.choose(provider.id); })
                 }, (provider: ProviderView) => provider.id)
+              }
+            }
+
+            GroupCard({
+              title: 'HTTP 配额源与用量来源',
+              footnote: '登记网址后，T3 服务端会定时 GET 请求并解析 JSON（version: 1, accounts），在「用量 → 限额」直接显示成卡片。'
+            }) {
+              if (this.usageSources.length === 0) {
+                FormRow({
+                  kind: 'value',
+                  label: '尚未配置配额源',
+                  value: '',
+                  valueMuted: true,
+                  chevron: false,
+                  isFirst: true
+                })
+              } else {
+                ForEach(this.usageSources, (entry: UsageLimitSourceEntry, index: number) => {
+                  Row({ space: Space.sm }) {
+                    Column({ space: 2 }) {
+                      Text(entry.label || entry.url)
+                        .fontSize(FontSize.body).lineHeight(LineHeight.body).fontColor($r('app.color.ink'))
+                        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                      Text(
+                        (entry.kind === 'http' ? 'HTTP 配额源' : 'CLI Proxy') +
+                          (entry.enabled ? '' : ' · 已停用') +
+                          (entry.label && entry.label !== entry.url ? ' · ' + entry.url : '')
+                      )
+                        .fontSize(FontSize.caption).lineHeight(LineHeight.caption).fontColor($r('app.color.muted'))
+                        .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+                    if (this.connection?.canScope('providers:manage') !== false) {
+                      AppButton({
+                        label: '移除',
+                        kind: 'text',
+                        compact: true,
+                        disabled: !this.canManageSources(),
+                        onTap: () => this.confirmRemoveUsageSource(entry)
+                      })
+                    }
+                  }
+                  .width('100%')
+                  .constraintSize({ minHeight: Sizes.formRowMin })
+                  .padding({ left: 14, right: 14, top: Space.xs, bottom: Space.xs })
+                  .alignItems(VerticalAlign.Center)
+                  .border({ width: { top: index === 0 ? 0 : Sizes.hairline }, color: { top: $r('app.color.separator') } })
+                }, (entry: UsageLimitSourceEntry) => entry.id + ':' + entry.url + ':' + String(entry.enabled))
+              }
+            }
+
+            if (this.connection?.canScope('providers:manage') !== false) {
+              if (this.addingSourceKind) {
+                Column({ space: Space.xs }) {
+                  Text(this.addingSourceKind === 'http' ? '添加 HTTP 配额源' : '添加 CLI Proxy 聚合源')
+                    .fontSize(FontSize.callout).fontWeight(Weight.semibold).fontColor($r('app.color.ink'))
+                    .width('100%')
+                  Text(
+                    this.addingSourceKind === 'http'
+                      ? '填写返回固定格式 JSON 的接口地址（http/https），T3 服务端会定时 GET 拉取并在「用量 → 限额」展示。'
+                      : '填写 CLIProxyAPI 地址与管理密钥，密钥仅保存在当前环境服务端。'
+                  )
+                    .fontSize(FontSize.caption).lineHeight(LineHeight.caption).fontColor($r('app.color.muted'))
+                    .width('100%')
+                  TextInput({
+                    text: this.sourceUrlInput,
+                    placeholder: this.addingSourceKind === 'http' ? 'https://example.com/quota.json' : 'https://hub.example.ts.net:8318'
+                  })
+                    .width('100%').height(40).fontSize(FontSize.body).fontColor($r('app.color.ink'))
+                    .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.group'))
+                    .borderRadius(Radius.button).padding({ left: Space.sm, right: Space.sm })
+                    .enabled(!this.sourceSaving)
+                    .onChange((value: string) => { this.sourceUrlInput = value; this.sourceError = ''; })
+                  TextInput({
+                    text: this.sourceKeyInput,
+                    placeholder: this.addingSourceKind === 'http' ? 'Bearer Token（可选）' : '管理密钥（必填）'
+                  })
+                    .width('100%').height(40).fontSize(FontSize.body).fontColor($r('app.color.ink'))
+                    .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.group'))
+                    .borderRadius(Radius.button).padding({ left: Space.sm, right: Space.sm })
+                    .type(InputType.Password).enableAutoFill(false)
+                    .enabled(!this.sourceSaving)
+                    .onChange((value: string) => { this.sourceKeyInput = value; this.sourceError = ''; })
+                  TextInput({
+                    text: this.sourceLabelInput,
+                    placeholder: '名称（可选，默认使用域名）'
+                  })
+                    .width('100%').height(40).fontSize(FontSize.body).fontColor($r('app.color.ink'))
+                    .placeholderColor($r('app.color.placeholder')).backgroundColor($r('app.color.group'))
+                    .borderRadius(Radius.button).padding({ left: Space.sm, right: Space.sm })
+                    .enabled(!this.sourceSaving)
+                    .onChange((value: string) => { this.sourceLabelInput = value; this.sourceError = ''; })
+                  if (this.sourceError) {
+                    Text(this.sourceError)
+                      .fontSize(FontSize.caption).lineHeight(LineHeight.caption).fontColor($r('app.color.danger'))
+                      .width('100%')
+                  }
+                  Row({ space: Space.xs }) {
+                    AppButton({
+                      label: '取消',
+                      kind: 'secondary',
+                      compact: true,
+                      disabled: this.sourceSaving,
+                      onTap: () => this.closeAddSource()
+                    })
+                    AppButton({
+                      label: this.sourceSaving ? '正在保存…' : '保存',
+                      kind: 'primary',
+                      compact: true,
+                      loading: this.sourceSaving,
+                      disabled: this.sourceSaving || !this.sourceUrlInput.trim(),
+                      onTap: () => { void this.saveUsageSource(); }
+                    })
+                  }.width('100%').justifyContent(FlexAlign.End).padding({ top: Space.xxs })
+                }
+                .width('100%')
+                .margin({ top: Space.sm })
+                .padding(Space.sm)
+                .backgroundColor($r('app.color.card'))
+                .border({ width: Sizes.hairline, color: $r('app.color.border'), radius: Radius.card })
+                .borderRadius(Radius.card)
+                .alignItems(HorizontalAlign.Start)
+              } else {
+                Row({ space: Space.xs }) {
+                  AppButton({
+                    label: '添加 HTTP 配额源',
+                    kind: 'primary',
+                    compact: true,
+                    disabled: !this.canManageSources(),
+                    onTap: () => this.openAddSource('http')
+                  })
+                  AppButton({
+                    label: '添加 CLI Proxy',
+                    kind: 'secondary',
+                    compact: true,
+                    disabled: !this.canManageSources(),
+                    onTap: () => this.openAddSource('cliproxy')
+                  })
+                }.width('100%').padding({ top: Space.sm })
               }
             }
           }

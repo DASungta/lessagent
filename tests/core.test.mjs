@@ -418,3 +418,36 @@ test('composite orchestration v2 IDs longer than 256 chars survive ShellState, c
     'env-1'
   ), /恢复记录无效/);
 });
+
+test('models() marks web-hidden models from settings.providerModelPreferences, keeps custom models visible, and respects modelOrder', () => {
+  const cfg = {
+    providers: [
+      {
+        instanceId: 'codex',
+        enabled: true,
+        installed: true,
+        models: [
+          { slug: 'gpt-5-old', name: 'GPT-5 Old', isLegacy: true },
+          { slug: 'gpt-5-hidden', name: 'GPT-5 Hidden' },
+          { slug: 'gpt-5-a', name: 'GPT-5 A' },
+          { slug: 'gpt-5-b', name: 'GPT-5 B' },
+          { slug: 'my-custom', name: 'My Custom', isCustom: true }
+        ]
+      }
+    ],
+    settings: {
+      providerModelPreferences: {
+        codex: {
+          hiddenModels: ['gpt-5-hidden', 'my-custom'],
+          modelOrder: ['gpt-5-b', 'gpt-5-a']
+        }
+      }
+    }
+  };
+  const list = models(cfg);
+  assert.deepEqual(list.map(m => m.model), ['gpt-5-b', 'gpt-5-a', 'gpt-5-old', 'gpt-5-hidden', 'my-custom']);
+  assert.equal(list.find(m => m.model === 'gpt-5-hidden')?.hidden, true);
+  assert.equal(list.find(m => m.model === 'my-custom')?.hidden, undefined);
+  assert.equal(list.find(m => m.model === 'gpt-5-old')?.legacy, true);
+  assert.equal(list.find(m => m.model === 'gpt-5-b')?.hidden, undefined);
+});

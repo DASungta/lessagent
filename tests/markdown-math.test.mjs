@@ -232,4 +232,9 @@ test('long code block collapse threshold, table formula column widths, and Markd
   assert.match(mdView, /expandedCode/);
   assert.match(mdView, /展开全部/);
   assert.match(mdView, /computeTableMathColumnWidth/);
+  assert.match(mdView, /flattenCodeBlockTokens/);
+  assert.match(mdView, /flowTextGroup/);
+
+  const flat = md.flattenCodeBlockTokens(md.codeTokens('const a = 1;\n\nconst b = 2;', 'ts'));
+  assert.equal(flat.map(t => t.text).join(''), 'const a = 1;\n\nconst b = 2;');
 });

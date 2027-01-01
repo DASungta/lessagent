@@ -8,6 +8,7 @@ import {
   codeTokens,
   computeTableColumnWidth,
   computeTableMathColumnWidth,
+  flattenCodeBlockTokens,
   InlineSpan,
   inlineSpans,
   MarkdownBlock,
@@ -41,6 +42,36 @@ interface InlineSegment {
   hasTallMath: boolean;
   mathSpan?: InlineSpan;
   rendered?: RenderedMath;
+}
+
+interface FlowTextSpan {
+  kind: string;
+  text: string;
+  href?: string;
+  bold?: boolean;
+  italic?: boolean;
+  strike?: boolean;
+  raw?: string;
+  rendered?: RenderedMath;
+  fontSize: number;
+  lineHeight: number;
+  weight: FontWeight;
+  muted?: boolean;
+  accent?: boolean;
+}
+
+interface FlowSpansResult {
+  items: FlowTextSpan[];
+  hasTallMath: boolean;
+}
+
+interface RenderedDocumentItem {
+  kind: 'flow' | 'block';
+  key: string;
+  flowSpans?: FlowTextSpan[];
+  hasTallMath?: boolean;
+  block?: MarkdownBlock;
+  blockIndex: number;
 }
 
 @Component
@@ -456,6 +487,7 @@ export struct MarkdownView {
   @StorageProp('t3SystemColorMode') systemColorMode: number = -1;
   @StorageProp('t3AppearanceMode') appearanceMode: string = '';
   onCopy: (value: string) => void = () => {};
+  onSelectText: (() => void) | undefined = undefined;
   onOpenLink: (url: string) => void = () => {};
   onOpenImage: (path: string) => void = () => {};
   onShareMedia: ((source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => void) | undefined = undefined;
@@ -466,6 +498,27 @@ export struct MarkdownView {
   @State expanded: Record<string, boolean> = {};
   @State wrapCode: Record<string, boolean> = {};
   @State expandedCode: Record<string, boolean> = {};
+
+  private textEditMenuOptions(): EditMenuOptions {
+    return {
+      onCreateMenu: (menuItems: Array<TextMenuItem>): Array<TextMenuItem> => {
+        if (!this.selectable || !this.onSelectText) return menuItems;
+        const freeSelectItem: TextMenuItem = {
+          content: '自由选择全文',
+          id: TextMenuItemId.of('t3.free_select')
+        };
+        return menuItems.concat([freeSelectItem]);
+      },
+      onMenuItemClick: (menuItem: TextMenuItem, _range: TextRange): boolean => {
+        if (menuItem.id.equals(TextMenuItemId.of('t3.free_select'))) {
+          try { this.getUIContext().getFocusController().clearFocus(); } catch (_) {}
+          if (this.onSelectText) this.onSelectText();
+          return false;
+        }
+        return false;
+      }
+    };
+  }
 
   private toggleCodeWrap(key: string): void {
     const next: Record<string, boolean> = {};
@@ -684,6 +737,7 @@ export struct MarkdownView {
           .fontColor($r('app.color.ink'))
           .padding(Space.sm)
           .copyOption(this.selectable ? CopyOptions.LocalDevice : CopyOptions.None)
+          .editMenuOptions(this.textEditMenuOptions())
       }
       .scrollable(ScrollDirection.Horizontal)
       .align(Alignment.Start)
@@ -874,6 +928,299 @@ export struct MarkdownView {
     .fontWeight(weight)
     .textAlign(textAlign)
     .copyOption(this.selectable ? CopyOptions.LocalDevice : CopyOptions.None)
+    .editMenuOptions(this.textEditMenuOptions())
+  }
+
+  private tryBuildSingleTextSpans(
+    spans: InlineSpan[],
+    size: number,
+    lineHeight: number,
+    weight: FontWeight,
+    tone: 'ink' | 'muted'
+  ): FlowSpansResult | undefined {
+    if (this.imageSpans(spans).length > 0) return undefined;
+    const segments = this.buildInlineSegments(spans, size, lineHeight, tone, false);
+    if (segments.length === 0) return { items: [], hasTallMath: false };
+    if (segments.length !== 1 || segments[0].kind !== 'text') return undefined;
+    const seg = segments[0];
+    const out: FlowTextSpan[] = [];
+    for (let i = 0; i < seg.spans.length; i += 1) {
+      const s = seg.spans[i];
+      out.push({
+        kind: s.kind,
+        text: s.text,
+        href: s.href,
+        bold: s.bold,
+        italic: s.italic,
+        strike: s.strike,
+        raw: s.raw,
+        rendered: s.rendered,
+        fontSize: size,
+        lineHeight,
+        weight
+      });
+    }
+    return { items: out, hasTallMath: seg.hasTallMath };
+  }
+
+  private tryBuildFlowSpansForBlock(block: MarkdownBlock): FlowSpansResult | undefined {
+    if (block.kind === 'heading') {
+      const size = this.headingSize(block.level);
+      const lineHeight = Math.round(size * 1.35);
+      return this.tryBuildSingleTextSpans(block.spans, size, lineHeight, FontWeight.Medium, this.bodyTone());
+    }
+    if (block.kind === 'paragraph') {
+      return this.tryBuildSingleTextSpans(
+        block.spans,
+        this.bodySize(),
+        this.bodyLineHeight(),
+        FontWeight.Normal,
+        this.bodyTone()
+      );
+    }
+    if (block.kind === 'list') {
+      const items: FlowTextSpan[] = [];
+      let hasTallMath = false;
+      const bodySize = this.bodySize();
+      const bodyLineHeight = this.bodyLineHeight();
+      const bodyTone = this.bodyTone();
+      for (let i = 0; i < block.items.length; i += 1) {
+        const entry = block.items[i];
+        const built = this.tryBuildSingleTextSpans(entry.spans, bodySize, bodyLineHeight, FontWeight.Normal, bodyTone);
+        if (!built) return undefined;
+        if (built.hasTallMath) hasTallMath = true;
+        if (i > 0) {
+          items.push({
+            kind: 'spacer',
+            text: '\n',
+            fontSize: bodySize,
+            lineHeight: bodyLineHeight,
+            weight: FontWeight.Normal
+          });
+        }
+        const indent = '  '.repeat(Math.min(entry.depth, 4));
+        const markerText = entry.checked === undefined
+          ? (entry.displayMarker || (entry.ordered ? entry.marker : '•'))
+          : (entry.checked ? '☑' : '☐');
+        items.push({
+          kind: 'marker',
+          text: indent + markerText + ' ',
+          fontSize: bodySize,
+          lineHeight: bodyLineHeight,
+          weight: FontWeight.Normal,
+          muted: entry.checked === undefined,
+          accent: entry.checked !== undefined
+        });
+        for (let j = 0; j < built.items.length; j += 1) {
+          items.push(built.items[j]);
+        }
+      }
+      return { items, hasTallMath };
+    }
+    return undefined;
+  }
+
+  private buildRenderedDocumentItems(blocks: MarkdownBlock[]): RenderedDocumentItem[] {
+    const items: RenderedDocumentItem[] = [];
+    let pendingSpans: FlowTextSpan[] = [];
+    let pendingKeys: string[] = [];
+    let pendingTall = false;
+    let pendingStart = 0;
+    const bodySize = this.bodySize();
+    const bodyLineHeight = this.bodyLineHeight();
+
+    const flushFlow = (): void => {
+      if (pendingSpans.length === 0) return;
+      items.push({
+        kind: 'flow',
+        key: 'flow:' + pendingStart + ':' + pendingKeys.join('||'),
+        flowSpans: pendingSpans,
+        hasTallMath: pendingTall,
+        blockIndex: pendingStart
+      });
+      pendingSpans = [];
+      pendingKeys = [];
+      pendingTall = false;
+    };
+
+    for (let i = 0; i < blocks.length; i += 1) {
+      const b = blocks[i];
+      const built = this.tryBuildFlowSpansForBlock(b);
+      if (built && built.items.length > 0) {
+        if (pendingSpans.length === 0) {
+          pendingStart = i;
+        } else {
+          pendingSpans.push({
+            kind: 'spacer',
+            text: '\n',
+            fontSize: bodySize,
+            lineHeight: bodyLineHeight,
+            weight: FontWeight.Normal
+          });
+          pendingSpans.push({
+            kind: 'spacer',
+            text: '\n',
+            fontSize: this.compact ? 6 : 8,
+            lineHeight: this.compact ? 6 : 8,
+            weight: FontWeight.Normal
+          });
+        }
+        if (built.hasTallMath) pendingTall = true;
+        for (let j = 0; j < built.items.length; j += 1) {
+          pendingSpans.push(built.items[j]);
+        }
+        pendingKeys.push(this.blockKey(b, i));
+      } else {
+        flushFlow();
+        items.push({
+          kind: 'block',
+          key: this.blockKey(b, i),
+          block: b,
+          blockIndex: i
+        });
+      }
+    }
+    flushFlow();
+    return items;
+  }
+
+  @Builder
+  flowTextGroup(spans: FlowTextSpan[], hasTallMath: boolean) {
+    Text() {
+      ForEach(spans, (span: FlowTextSpan) => {
+        if (span.kind === 'marker') {
+          Span(span.text)
+            .fontSize(span.fontSize)
+            .lineHeight(hasTallMath ? 0 : (span.lineHeight + 'fp'))
+            .fontWeight(span.weight)
+            .fontColor(span.accent ? $r('app.color.primary_text') : $r('app.color.muted'))
+        } else if (span.kind === 'spacer') {
+          Span(span.text)
+            .fontSize(span.fontSize)
+            .lineHeight(hasTallMath ? 0 : (span.lineHeight + 'fp'))
+        } else if (span.kind === 'strong') {
+          Span(span.text)
+            .fontSize(span.fontSize)
+            .lineHeight(hasTallMath ? 0 : (span.lineHeight + 'fp'))
+            .fontWeight(FontWeight.Bold)
+            .fontStyle(span.italic ? FontStyle.Italic : FontStyle.Normal)
+            .decoration({
+              type: span.strike ? TextDecorationType.LineThrough : TextDecorationType.None,
+              color: $r('app.color.muted')
+            })
+        } else if (span.kind === 'em') {
+          Span(span.text)
+            .fontSize(span.fontSize)
+            .lineHeight(hasTallMath ? 0 : (span.lineHeight + 'fp'))
+            .fontWeight(span.bold ? FontWeight.Bold : span.weight)
+            .fontStyle(FontStyle.Italic)
+            .decoration({
+              type: span.strike ? TextDecorationType.LineThrough : TextDecorationType.None,
+              color: $r('app.color.muted')
+            })
+        } else if (span.kind === 'strike') {
+          Span(span.text)
+            .fontSize(span.fontSize)
+            .lineHeight(hasTallMath ? 0 : (span.lineHeight + 'fp'))
+            .fontWeight(span.bold ? FontWeight.Bold : span.weight)
+            .fontStyle(span.italic ? FontStyle.Italic : FontStyle.Normal)
+            .decoration({ type: TextDecorationType.LineThrough, color: $r('app.color.muted') })
+        } else if (span.kind === 'code') {
+          if (isInlineFileLinkCode(span.text)) {
+            Span(span.text)
+              .fontFamily('monospace')
+              .fontSize(Math.max(11, span.fontSize - 2))
+              .lineHeight(hasTallMath ? 0 : (span.lineHeight + 'fp'))
+              .fontWeight(span.bold ? FontWeight.Bold : span.weight)
+              .fontStyle(span.italic ? FontStyle.Italic : FontStyle.Normal)
+              .fontColor($r('app.color.primary_text'))
+              .decoration({
+                type: span.strike ? TextDecorationType.LineThrough : TextDecorationType.Underline,
+                color: $r('app.color.primary_text')
+              })
+              .backgroundColor($r('app.color.control'))
+              .onClick(() => { this.onOpenLink(span.text); })
+          } else {
+            Span(span.text)
+              .fontFamily('monospace')
+              .fontSize(Math.max(11, span.fontSize - 2))
+              .lineHeight(hasTallMath ? 0 : (span.lineHeight + 'fp'))
+              .fontWeight(span.bold ? FontWeight.Bold : span.weight)
+              .fontStyle(span.italic ? FontStyle.Italic : FontStyle.Normal)
+              .decoration({
+                type: span.strike ? TextDecorationType.LineThrough : TextDecorationType.None,
+                color: $r('app.color.muted')
+              })
+              .backgroundColor($r('app.color.control'))
+          }
+        } else if (span.kind === 'link') {
+          if (span.href && span.href.startsWith('t3-context://')) {
+            Span(span.text)
+              .fontSize(span.fontSize)
+              .lineHeight(hasTallMath ? 0 : (span.lineHeight + 'fp'))
+              .fontColor($r('app.color.primary_text'))
+              .fontWeight(span.bold ? FontWeight.Bold : FontWeight.Medium)
+              .fontStyle(span.italic ? FontStyle.Italic : FontStyle.Normal)
+              .decoration({
+                type: span.strike ? TextDecorationType.LineThrough : TextDecorationType.None,
+                color: $r('app.color.primary_text')
+              })
+              .onClick(() => { if (span.href) this.onOpenLink(span.href); })
+          } else {
+            Span(span.text)
+              .fontSize(span.fontSize)
+              .lineHeight(hasTallMath ? 0 : (span.lineHeight + 'fp'))
+              .fontColor($r('app.color.primary_text'))
+              .fontWeight(span.bold ? FontWeight.Bold : span.weight)
+              .fontStyle(span.italic ? FontStyle.Italic : FontStyle.Normal)
+              .decoration({
+                type: span.strike ? TextDecorationType.LineThrough : TextDecorationType.Underline,
+                color: $r('app.color.primary_text')
+              })
+              .onClick(() => { if (span.href) this.onOpenLink(span.href); })
+          }
+        } else if (span.kind === 'math') {
+          if (span.rendered && span.rendered.ok && span.rendered.pixelMap) {
+            ImageSpan(span.rendered.pixelMap)
+              .width(span.rendered.widthVp)
+              .height(span.rendered.totalHeightVp)
+              .objectFit(ImageFit.Fill)
+              .verticalAlign(ImageSpanAlignment.BASELINE)
+              .baselineOffset(LengthMetrics.vp(-span.rendered.depthVp))
+              .onClick(() => {
+                if (span.href) this.onOpenLink(span.href);
+                else this.onCopy(span.raw || span.text);
+              })
+          } else {
+            Span(span.raw || span.text)
+              .fontFamily('monospace')
+              .fontSize(Math.max(11, span.fontSize - 1))
+              .lineHeight(hasTallMath ? 0 : (span.lineHeight + 'fp'))
+              .fontColor(span.href ? $r('app.color.primary_text') : this.bodyColor())
+              .fontWeight(span.bold ? FontWeight.Bold : span.weight)
+              .fontStyle(span.italic ? FontStyle.Italic : FontStyle.Normal)
+              .onClick(() => {
+                if (span.href) this.onOpenLink(span.href);
+              })
+          }
+        } else {
+          Span(span.text)
+            .fontSize(span.fontSize)
+            .lineHeight(hasTallMath ? 0 : (span.lineHeight + 'fp'))
+            .fontWeight(span.weight)
+        }
+      }, (span: FlowTextSpan, index: number) =>
+        index + ':' + this.themeTag() + ':' + span.kind + ':' + span.fontSize + ':' +
+        (span.bold ? 'b' : '') + (span.italic ? 'i' : '') + (span.strike ? 's' : '') + ':' +
+        span.text + ':' + (span.href || ''))
+    }
+    .width('100%')
+    .fontSize(this.bodySize())
+    .lineSpacing(hasTallMath ? LengthMetrics.vp(5) : LengthMetrics.vp(0))
+    .fontColor(this.bodyColor())
+    .textAlign(TextAlign.Start)
+    .copyOption(this.selectable ? CopyOptions.LocalDevice : CopyOptions.None)
+    .editMenuOptions(this.textEditMenuOptions())
   }
 
   @Builder
@@ -985,38 +1332,31 @@ export struct MarkdownView {
   @Builder
   codeLinesContent(lines: CodeToken[][], wrap: boolean) {
     if (wrap) {
-      Column({ space: 0 }) {
-        ForEach(lines, (tokens: CodeToken[], lineIndex: number) => {
-          Text() {
-            ForEach(tokens, (token: CodeToken, tokenIndex: number) => {
-              Span(token.text).fontColor(this.tokenColor(token.kind))
-            }, (token: CodeToken, tokenIndex: number) => tokenIndex + ':' + token.kind)
-          }
-          .fontFamily('monospace')
-          .fontSize(FontSize.mono)
-          .lineHeight(LineHeight.mono)
-          .constraintSize({ minHeight: LineHeight.mono })
-          .width('100%')
-          .copyOption(this.selectable ? CopyOptions.LocalDevice : CopyOptions.None)
-        }, (tokens: CodeToken[], lineIndex: number) => String(lineIndex))
-      }.width('100%').alignItems(HorizontalAlign.Start)
+      Text() {
+        ForEach(flattenCodeBlockTokens(lines), (token: CodeToken, tokenIndex: number) => {
+          Span(token.text).fontColor(this.tokenColor(token.kind))
+        }, (token: CodeToken, tokenIndex: number) => tokenIndex + ':' + token.kind + ':' + token.text.length)
+      }
+      .fontFamily('monospace')
+      .fontSize(FontSize.mono)
+      .lineHeight(LineHeight.mono)
+      .constraintSize({ minHeight: LineHeight.mono })
+      .width('100%')
+      .copyOption(this.selectable ? CopyOptions.LocalDevice : CopyOptions.None)
+      .editMenuOptions(this.textEditMenuOptions())
     } else {
       Scroll() {
-        Column({ space: 0 }) {
-          ForEach(lines, (tokens: CodeToken[], lineIndex: number) => {
-            Text() {
-              ForEach(tokens, (token: CodeToken, tokenIndex: number) => {
-                Span(token.text).fontColor(this.tokenColor(token.kind))
-              }, (token: CodeToken, tokenIndex: number) => tokenIndex + ':' + token.kind)
-            }
-            .fontFamily('monospace')
-            .fontSize(FontSize.mono)
-            .lineHeight(LineHeight.mono)
-            .constraintSize({ minHeight: LineHeight.mono })
-            .maxLines(1)
-            .copyOption(this.selectable ? CopyOptions.LocalDevice : CopyOptions.None)
-          }, (tokens: CodeToken[], lineIndex: number) => String(lineIndex))
-        }.alignItems(HorizontalAlign.Start)
+        Text() {
+          ForEach(flattenCodeBlockTokens(lines), (token: CodeToken, tokenIndex: number) => {
+            Span(token.text).fontColor(this.tokenColor(token.kind))
+          }, (token: CodeToken, tokenIndex: number) => tokenIndex + ':' + token.kind + ':' + token.text.length)
+        }
+        .fontFamily('monospace')
+        .fontSize(FontSize.mono)
+        .lineHeight(LineHeight.mono)
+        .constraintSize({ minHeight: LineHeight.mono })
+        .copyOption(this.selectable ? CopyOptions.LocalDevice : CopyOptions.None)
+        .editMenuOptions(this.textEditMenuOptions())
       }
       .scrollable(ScrollDirection.Horizontal)
       .scrollBar(BarState.Auto)
@@ -1180,6 +1520,7 @@ export struct MarkdownView {
           mediaScopeKey: this.mediaScopeKey,
           mediaReady: this.mediaReady,
           onCopy: this.onCopy,
+          onSelectText: this.onSelectText,
           onOpenLink: this.onOpenLink,
           onOpenImage: this.onOpenImage,
           onShareMedia: this.onShareMedia,
@@ -1260,9 +1601,17 @@ export struct MarkdownView {
 
   build() {
     Column({ space: this.compact ? 6 : 10 }) {
-      ForEach(markdownDocument(this.markdown, this.literalMath), (block: MarkdownBlock, index: number) => {
-        this.blockView(block, index)
-      }, (block: MarkdownBlock, index: number) => this.blockKey(block, index))
+      ForEach(
+        this.buildRenderedDocumentItems(markdownDocument(this.markdown, this.literalMath)),
+        (item: RenderedDocumentItem) => {
+          if (item.kind === 'flow' && item.flowSpans) {
+            this.flowTextGroup(item.flowSpans, item.hasTallMath === true)
+          } else if (item.block) {
+            this.blockView(item.block, item.blockIndex)
+          }
+        },
+        (item: RenderedDocumentItem) => item.key
+      )
     }.width('100%').alignItems(HorizontalAlign.Start).foregroundColor($r('app.color.ink'))
   }
 }

@@ -34,3 +34,46 @@ test('cancelled, failed, succeeded and expired flows are not active login',()=>{
   const expired=api.providerAuthView({...state,expiresAt:'2020-01-01T00:00:00Z'},'p');assert.equal(api.providerAuthActive(expired),false);assert.match(api.providerAuthLabel(expired),/过期/);
   assert.throws(()=>api.providerAuthView({...state,expiresAt:'bad'},'p'));
 });
+
+test('providerCatalog flags hidden models from settings and usage limit source helpers validate and build patches',()=>{
+  const cfg={
+    environment:{environmentId:'e'},
+    providers:[{...provider,models:[{slug:'m-1',name:'M1'},{slug:'m-2',name:'M2'},{slug:'m-c',name:'MC',isCustom:true}]}],
+    settings:{
+      providerModelPreferences:{p:{hiddenModels:['m-1','m-c'],modelOrder:['m-2','m-1']}},
+      usageLimitSources:{
+        'http-quota.example.com':{kind:'http',label:'My Quota',url:'https://quota.example.com/limits.json',enabled:true}
+      }
+    }
+  };
+  const [row]=api.providerCatalog(cfg,'e');
+  assert.deepEqual(row.models.map(m=>m.id),['m-2','m-1','m-c']);
+  assert.equal(row.models.find(m=>m.id==='m-1')?.hidden,true);
+  assert.equal(row.models.find(m=>m.id==='m-c')?.hidden,undefined);
+
+  const sources=api.parseUsageLimitSources(cfg);
+  assert.equal(sources.length,1);
+  assert.equal(sources[0].kind,'http');
+  assert.equal(sources[0].label,'My Quota');
+
+  const addPatch=api.buildAddUsageLimitSourcePatch('http','https://api.example.com:8080/quota','','Office',sources);
+  assert.deepEqual(addPatch,{
+    usageLimitSources:{
+      'http-api.example.com-8080':{
+        kind:'http',
+        url:'https://api.example.com:8080/quota',
+        managementKey:'',
+        enabled:true,
+        label:'Office'
+      }
+    }
+  });
+  const dupPatch=api.buildAddUsageLimitSourcePatch('http','https://quota.example.com/limits.json','','Updated',sources);
+  assert.ok('http-quota.example.com' in dupPatch.usageLimitSources);
+  assert.throws(()=>api.buildAddUsageLimitSourcePatch('http','https://user:pass@quota.example.com/a','','',sources));
+  assert.throws(()=>api.buildAddUsageLimitSourcePatch('http','ftp://quota.example.com/a','','',sources));
+  assert.throws(()=>api.buildAddUsageLimitSourcePatch('cliproxy','https://hub.example.com','','',sources));
+  assert.deepEqual(api.buildRemoveUsageLimitSourcePatch('http-quota.example.com'),{
+    usageLimitSources:{'http-quota.example.com':null}
+  });
+});

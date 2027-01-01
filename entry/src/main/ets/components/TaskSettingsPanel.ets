@@ -84,11 +84,13 @@ export struct TaskSettingsPanel {
     return this.effectiveFavoriteKeys().has(modelFavoriteKey(model.instanceId, model.model));
   }
   private hasLegacyModels(): boolean {
-    return this.models.some((model: ModelChoice) => model.legacy === true);
+    return this.models.some((model: ModelChoice) => model.legacy === true && model.hidden !== true);
   }
   private allProviderIds(): string[] {
     const ids: string[] = [];
     for (const m of this.models) {
+      const isSelected = this.selected.instanceId === m.instanceId && this.selected.model === m.model;
+      if (m.hidden === true && !isSelected) continue;
       if (!ids.includes(m.instanceId)) ids.push(m.instanceId);
     }
     return ids;
@@ -278,7 +280,7 @@ export struct TaskSettingsPanel {
                         FormRow({
                           kind: 'choice',
                           label: model.model,
-                          subtitle: model.label + (model.legacy ? ' · 旧模型' : ''),
+                          subtitle: model.label + (model.legacy ? ' · 旧模型' : '') + (model.hidden ? ' · 已隐藏' : ''),
                           checked: this.selected.instanceId === model.instanceId && this.selected.model === model.model,
                           disabled: this.busy,
                           isFirst: true,

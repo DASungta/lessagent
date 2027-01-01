@@ -467,7 +467,7 @@ export struct SettingsPanel {
   private envSectionKeywords(): string[] {
     return [
       WORKTREE_SEARCH,
-      'Provider 模型 账号 登录',
+      'Provider 模型 账号 登录 HTTP 配额源 限额 quota usageLimitSources',
       TOOLS_MCP_SEARCH,
       '会话 后续消息 排队 引导',
       '键盘 快捷键',
@@ -478,7 +478,7 @@ export struct SettingsPanel {
   private notifyToolsKeywords(): string[] {
     return [
       '通知 提醒 完成 任务 在线',
-      '用量 限额 费用 usage',
+      '用量 限额 费用 usage HTTP 配额源 quota',
       '定时任务 计划 scheduled',
       '存储 缓存 清理 临时 文件'
     ];
@@ -635,7 +635,9 @@ export struct SettingsPanel {
       StorageSettingsPanel({ environments: this.environments, onBack: () => this.section = '' })
     } else if (this.section === 'usage') {
       UsagePanel({ connection: this.connection, environments: this.environments,
-        connectionFor: this.connectionFor, onBack: () => this.section = '' })
+        connectionFor: this.connectionFor,
+        onManageQuotaSources: () => { this.section = 'providers'; },
+        onBack: () => this.section = '' })
     } else if (this.section === 'schedules') {
       ScheduledTasksPanel({ connection: this.connection, connectionKey: this.scheduledConnectionKey,
         scopedProjects: this.projects, activeLocalId: this.activeLocalId, onBack: () => this.section = '' })
@@ -1043,8 +1045,8 @@ export struct SettingsPanel {
                 if (settingsMatch(this.query, WORKTREE_SEARCH)) {
                   this.row('工作树', '远程起点、子模块与分支命名', '', this.isFirstVisible(this.envSectionKeywords(), 0), () => this.section = 'worktrees')
                 }
-                if (settingsMatch(this.query, 'Provider 模型 账号 登录')) {
-                  this.row('Provider 与模型', '模型目录、状态与登录', '', this.isFirstVisible(this.envSectionKeywords(), 1), () => this.section = 'providers')
+                if (settingsMatch(this.query, 'Provider 模型 账号 登录 HTTP 配额源 限额 quota usageLimitSources')) {
+                  this.row('Provider 与模型', '模型目录、登录与 HTTP 配额源', '', this.isFirstVisible(this.envSectionKeywords(), 1), () => this.section = 'providers')
                 }
                 if (settingsMatch(this.query, TOOLS_MCP_SEARCH)) {
                   this.row('工具与 MCP', 'MCP Gateway 登录、技能与服务发现', '', this.isFirstVisible(this.envSectionKeywords(), 2), () => this.section = 'tools')
@@ -1068,8 +1070,8 @@ export struct SettingsPanel {
                 if (settingsMatch(this.query, '通知 提醒 完成 任务 在线')) {
                   this.row('任务通知', '在线提醒、Push Kit 令牌与会话定位', '', this.isFirstVisible(this.notifyToolsKeywords(), 0), () => this.section = 'notifications')
                 }
-                if (settingsMatch(this.query, '用量 限额 费用 usage')) {
-                  this.row('用量与限额', '当前环境的历史用量与账号限额', '', this.isFirstVisible(this.notifyToolsKeywords(), 1), () => this.section = 'usage')
+                if (settingsMatch(this.query, '用量 限额 费用 usage HTTP 配额源 quota')) {
+                  this.row('用量与限额', '当前环境的历史用量、账号限额与 HTTP 配额源', '', this.isFirstVisible(this.notifyToolsKeywords(), 1), () => this.section = 'usage')
                 }
                 if (settingsMatch(this.query, '定时任务 计划 scheduled')) {
                   this.row('定时任务', '查看与管理当前环境的计划', '', this.isFirstVisible(this.notifyToolsKeywords(), 2), () => this.section = 'schedules')
@@ -1174,8 +1176,8 @@ export struct SettingsPanel {
               !settingsMatch(this.query, '子会话 侧聊 子智能体 链接会话 打开方式 面板 主视图 sideThreadOpenTarget') &&
               !settingsMatch(this.query, ISSUE_TRACKERS_SEARCH) &&
               !settingsMatch(this.query, WORKTREE_SEARCH) && !settingsMatch(this.query, '通知 提醒 完成 任务 在线') &&
-              !settingsMatch(this.query, 'Provider 模型 账号 登录') && !settingsMatch(this.query, '会话 后续消息 排队 引导') &&
-              !settingsMatch(this.query, '键盘 快捷键') && !settingsMatch(this.query, VOICE_SEARCH) && !settingsMatch(this.query, '用量 限额 费用 usage') &&
+              !settingsMatch(this.query, 'Provider 模型 账号 登录 HTTP 配额源 限额 quota usageLimitSources') && !settingsMatch(this.query, '会话 后续消息 排队 引导') &&
+              !settingsMatch(this.query, '键盘 快捷键') && !settingsMatch(this.query, VOICE_SEARCH) && !settingsMatch(this.query, '用量 限额 费用 usage HTTP 配额源 quota') &&
               !settingsMatch(this.query, '定时任务 计划 scheduled') && !settingsMatch(this.query, '存储 缓存 清理 临时 文件')) {
               GroupCard() {
                 Text('没有匹配的设置')

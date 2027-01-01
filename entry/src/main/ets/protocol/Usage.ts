@@ -307,6 +307,30 @@ export interface LimitEnvironmentSnapshot {
   config: Record<string, Object>;
 }
 
+export interface HttpQuotaWindowView {
+  id: string;
+  kind: string;
+  label: string;
+  usedPercent: number;
+  remaining: number;
+  resetsAt: string;
+}
+
+export interface HttpQuotaAccountView {
+  id: string;
+  label: string;
+  providerInstanceId: string;
+  windows: HttpQuotaWindowView[];
+}
+
+export interface HttpQuotaSourceView {
+  key: string;
+  id: string;
+  label: string;
+  checkedAt: string;
+  quotaAccounts: HttpQuotaAccountView[];
+}
+
 export interface PooledLimitWindowEntry {
   id: string;
   kind: string;
@@ -2716,15 +2740,117 @@ export function collectPooledLimitNotices(snapshots: LimitEnvironmentSnapshot[])
       const source = record(rawSource);
       const sourceLabel = text(source.label);
       const sourceErr = optionalText(source.error);
+      const sourceKind = optionalText(source.kind);
       const accts = source.accounts !== undefined && source.accounts !== null ? objects(source.accounts) : [];
+      const quotaAccts = source.quotaAccounts !== undefined && source.quotaAccounts !== null ? objects(source.quotaAccounts) : [];
+      const unreadProviders: string[] = [];
+      if (Array.isArray(source.unreadProviders)) {
+        for (const item of source.unreadProviders as Object[]) {
+          if (typeof item === 'string' && item.trim()) unreadProviders.push(item.trim());
+        }
+      }
       if (sourceErr) {
         addNotice(formatSubject(snap.label, sourceLabel) + ': ' + sourceErr);
-      } else if (accts.length === 0) {
+      } else if (accts.length === 0 && unreadProviders.length > 0) {
+        addNotice(formatSubject(snap.label, sourceLabel) + ': 无法读取 ' + unreadProviders.join('、') + ' 账号限额。');
+      } else if ((sourceKind === 'http' ? quotaAccts.length : accts.length) === 0) {
         addNotice(formatSubject(snap.label, sourceLabel) + ': 未上报账号。');
       }
     }
   }
   return notices;
+}
+
+interface HttpQuotaSourceBucket {
+  source: HttpQuotaSourceView;
+  environmentLabels: string[];
+}
+
+function parseHttpQuotaAccounts(raw: Object | undefined): HttpQuotaAccountView[] {
+  if (raw === undefined || raw === null || !Array.isArray(raw)) return [];
+  const accounts: HttpQuotaAccountView[] = [];
+  for (const item of raw as Object[]) {
+    if (item === undefined || item === null || typeof item !== 'object' || Array.isArray(item)) continue;
+    const row = item as Record<string, Object>;
+    const id = optionalText(row.id).trim();
+    const label = optionalText(row.label).trim();
+    if (!id || !label) continue;
+    const providerInstanceId = optionalText(row.providerInstanceId).trim();
+    const windows: HttpQuotaWindowView[] = [];
+    if (Array.isArray(row.windows)) {
+      for (const rawWin of row.windows as Object[]) {
+        if (rawWin === undefined || rawWin === null || typeof rawWin !== 'object' || Array.isArray(rawWin)) continue;
+        const w = rawWin as Record<string, Object>;
+        const winId = optionalText(w.id).trim();
+        const winLabel = optionalText(w.label).trim();
+        if (!winId || !winLabel || typeof w.usedPercent !== 'number' || !Number.isFinite(w.usedPercent as number)) continue;
+        const clampedUsed = Math.max(0, Math.min(100, w.usedPercent as number));
+        const usedPercent = Math.round(clampedUsed);
+        const remaining = Math.round(100 - clampedUsed);
+        windows.push({
+          id: winId,
+          kind: optionalText(w.kind).trim() || 'other',
+          label: winLabel,
+          usedPercent,
+          remaining,
+          resetsAt: optionalText(w.resetsAt).trim(),
+        });
+      }
+    }
+    accounts.push({ id, label, providerInstanceId, windows });
+  }
+  return accounts;
+}
+
+export function collectHttpQuotaSources(snapshots: LimitEnvironmentSnapshot[]): HttpQuotaSourceView[] {
+  const byKey = new Map<string, HttpQuotaSourceBucket>();
+  for (const snap of snapshots) {
+    for (const source of compactObjects(snap.config.usageLimitSources)) {
+      if (optionalText(source.kind) !== 'http') continue;
+      const quotaAccounts = parseHttpQuotaAccounts(source.quotaAccounts);
+      if (quotaAccounts.length === 0) continue;
+      const id = optionalText(source.id).trim();
+      const label = optionalText(source.label).trim() || id;
+      if (!id || !label) continue;
+      const checkedAt = optionalText(source.checkedAt).trim();
+      const key = hubIdentity(snap.environmentId, source);
+      const candidate: HttpQuotaSourceView = {
+        key,
+        id,
+        label,
+        checkedAt,
+        quotaAccounts,
+      };
+      const seen = byKey.get(key);
+      if (!seen) {
+        byKey.set(key, { source: candidate, environmentLabels: [snap.label] });
+      } else {
+        if (!seen.environmentLabels.includes(snap.label)) {
+          seen.environmentLabels.push(snap.label);
+        }
+        const seenTime = Date.parse(seen.source.checkedAt) || 0;
+        const nextTime = Date.parse(candidate.checkedAt) || 0;
+        if (nextTime > seenTime) {
+          seen.source = candidate;
+        }
+      }
+    }
+  }
+  const result: HttpQuotaSourceView[] = [];
+  byKey.forEach((bucket: HttpQuotaSourceBucket, key: string) => {
+    const label =
+      snapshots.length > 1 && bucket.environmentLabels.length === 1
+        ? bucket.environmentLabels[0] + ' · ' + bucket.source.label
+        : bucket.source.label;
+    result.push({
+      key,
+      id: bucket.source.id,
+      label,
+      checkedAt: bucket.source.checkedAt,
+      quotaAccounts: bucket.source.quotaAccounts,
+    });
+  });
+  return result;
 }
 
 export function collectExternalUsageLinks(snapshots: LimitEnvironmentSnapshot[]): UsageExternalLink[] {

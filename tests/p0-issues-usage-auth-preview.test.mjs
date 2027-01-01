@@ -407,7 +407,8 @@ test('P1-22: unansweredUsageAccessRequests and submitUsageAccessDecisions enforc
     'optionalRecord', 'record', 'cloneRecord',
     'captureUsageAccessSnapshot', 'unansweredUsageAccessRequests', 'submitUsageAccessDecisions', 'UsageAccessConflictError', 'usageProviderLabel',
     'mergeUsageSummaries', 'USAGE_CONTRACT_VERSION', 'usageSourceMessages',
-    'collectPooledLimitAccounts', 'collectPooledLimitGroups', 'collectPooledLimitNotices', 'collectExternalUsageLinks',
+    'collectPooledLimitAccounts', 'collectPooledLimitGroups', 'collectHttpQuotaSources', 'collectPooledLimitNotices', 'collectExternalUsageLinks',
+    'applyServerConfigCheckStampsUpdate',
     'makeUsageWindow', 'usageWindowPayload', 'parseUsageSummaryContract', 'parseUsageSummary',
     'toggleUsageEnvironmentSelection', 'consumeUsageResetCredit', 'enumerateUsageHourStarts', 'enumerateUsageDays',
     'buildUsageChartBars', 'formatResetsIn', 'paceRemainingPercent', 'formatUsageTokens', 'formatUsageUsd',
@@ -417,7 +418,8 @@ test('P1-22: unansweredUsageAccessRequests and submitUsageAccessDecisions enforc
     wireMod.optionalRecord, wireMod.record, obj => Object.assign({}, obj),
     Usage.captureUsageAccessSnapshot, Usage.unansweredUsageAccessRequests, Usage.submitUsageAccessDecisions, Usage.UsageAccessConflictError, Usage.usageProviderLabel,
     Usage.mergeUsageSummaries, Usage.USAGE_CONTRACT_VERSION, Usage.usageSourceMessages,
-    Usage.collectPooledLimitAccounts, Usage.collectPooledLimitGroups, Usage.collectPooledLimitNotices, Usage.collectExternalUsageLinks,
+    Usage.collectPooledLimitAccounts, Usage.collectPooledLimitGroups, Usage.collectHttpQuotaSources, Usage.collectPooledLimitNotices, Usage.collectExternalUsageLinks,
+    cfg => cfg,
     Usage.makeUsageWindow, Usage.usageWindowPayload, Usage.parseUsageSummaryContract, Usage.parseUsageSummary,
     Usage.toggleUsageEnvironmentSelection, Usage.consumeUsageResetCredit, Usage.enumerateUsageHourStarts, Usage.enumerateUsageDays,
     Usage.buildUsageChartBars, Usage.formatResetsIn, Usage.paceRemainingPercent, Usage.formatUsageTokens, Usage.formatUsageUsd,
@@ -669,7 +671,8 @@ test('H3: usage authorization preflight blocks stale driver reassignment, concur
     'optionalRecord', 'record', 'cloneRecord',
     'captureUsageAccessSnapshot', 'unansweredUsageAccessRequests', 'submitUsageAccessDecisions', 'UsageAccessConflictError', 'usageProviderLabel',
     'mergeUsageSummaries', 'USAGE_CONTRACT_VERSION', 'usageSourceMessages',
-    'collectPooledLimitAccounts', 'collectPooledLimitGroups', 'collectPooledLimitNotices', 'collectExternalUsageLinks',
+    'collectPooledLimitAccounts', 'collectPooledLimitGroups', 'collectHttpQuotaSources', 'collectPooledLimitNotices', 'collectExternalUsageLinks',
+    'applyServerConfigCheckStampsUpdate',
     'makeUsageWindow', 'usageWindowPayload', 'parseUsageSummaryContract', 'parseUsageSummary',
     'toggleUsageEnvironmentSelection', 'consumeUsageResetCredit', 'enumerateUsageHourStarts', 'enumerateUsageDays',
     'buildUsageChartBars', 'formatResetsIn', 'paceRemainingPercent', 'formatUsageTokens', 'formatUsageUsd',
@@ -679,7 +682,8 @@ test('H3: usage authorization preflight blocks stale driver reassignment, concur
     wireMod.optionalRecord, wireMod.record, obj => Object.assign({}, obj),
     Usage.captureUsageAccessSnapshot, Usage.unansweredUsageAccessRequests, Usage.submitUsageAccessDecisions, Usage.UsageAccessConflictError, Usage.usageProviderLabel,
     Usage.mergeUsageSummaries, Usage.USAGE_CONTRACT_VERSION, Usage.usageSourceMessages,
-    Usage.collectPooledLimitAccounts, Usage.collectPooledLimitGroups, Usage.collectPooledLimitNotices, Usage.collectExternalUsageLinks,
+    Usage.collectPooledLimitAccounts, Usage.collectPooledLimitGroups, Usage.collectHttpQuotaSources, Usage.collectPooledLimitNotices, Usage.collectExternalUsageLinks,
+    cfg => cfg,
     Usage.makeUsageWindow, Usage.usageWindowPayload, Usage.parseUsageSummaryContract, Usage.parseUsageSummary,
     Usage.toggleUsageEnvironmentSelection, Usage.consumeUsageResetCredit, Usage.enumerateUsageHourStarts, Usage.enumerateUsageDays,
     Usage.buildUsageChartBars, Usage.formatResetsIn, Usage.paceRemainingPercent, Usage.formatUsageTokens, Usage.formatUsageUsd,
@@ -903,7 +907,8 @@ test('R2-H2: batch submitUsageAccessDecisions re-reads config before each upsert
     'optionalRecord', 'record', 'cloneRecord',
     'captureUsageAccessSnapshot', 'unansweredUsageAccessRequests', 'submitUsageAccessDecisions', 'UsageAccessConflictError', 'usageProviderLabel',
     'mergeUsageSummaries', 'USAGE_CONTRACT_VERSION', 'usageSourceMessages',
-    'collectPooledLimitAccounts', 'collectPooledLimitGroups', 'collectPooledLimitNotices', 'collectExternalUsageLinks',
+    'collectPooledLimitAccounts', 'collectPooledLimitGroups', 'collectHttpQuotaSources', 'collectPooledLimitNotices', 'collectExternalUsageLinks',
+    'applyServerConfigCheckStampsUpdate',
     'makeUsageWindow', 'usageWindowPayload', 'parseUsageSummaryContract', 'parseUsageSummary',
     'toggleUsageEnvironmentSelection', 'consumeUsageResetCredit', 'enumerateUsageHourStarts', 'enumerateUsageDays',
     'buildUsageChartBars', 'formatResetsIn', 'paceRemainingPercent', 'formatUsageTokens', 'formatUsageUsd',
@@ -913,7 +918,8 @@ test('R2-H2: batch submitUsageAccessDecisions re-reads config before each upsert
     wireMod.optionalRecord, wireMod.record, obj => Object.assign({}, obj),
     Usage.captureUsageAccessSnapshot, Usage.unansweredUsageAccessRequests, Usage.submitUsageAccessDecisions, Usage.UsageAccessConflictError, Usage.usageProviderLabel,
     Usage.mergeUsageSummaries, Usage.USAGE_CONTRACT_VERSION, Usage.usageSourceMessages,
-    Usage.collectPooledLimitAccounts, Usage.collectPooledLimitGroups, Usage.collectPooledLimitNotices, Usage.collectExternalUsageLinks,
+    Usage.collectPooledLimitAccounts, Usage.collectPooledLimitGroups, Usage.collectHttpQuotaSources, Usage.collectPooledLimitNotices, Usage.collectExternalUsageLinks,
+    cfg => cfg,
     Usage.makeUsageWindow, Usage.usageWindowPayload, Usage.parseUsageSummaryContract, Usage.parseUsageSummary,
     Usage.toggleUsageEnvironmentSelection, Usage.consumeUsageResetCredit, Usage.enumerateUsageHourStarts, Usage.enumerateUsageDays,
     Usage.buildUsageChartBars, Usage.formatResetsIn, Usage.paceRemainingPercent, Usage.formatUsageTokens, Usage.formatUsageUsd,
@@ -1116,12 +1122,15 @@ test('P1-23: ProviderSettingsPanel submits callback via provider.auth.complete, 
   );
   const PanelClass = new Function(
     'providerCatalog', 'providerStatus', 'providerAuthView', 'providerAuthActive', 'providerAuthLabel',
-    'providerAuthCompletePayload', 'PROVIDER_CALLBACK_MAX_LENGTH', 'configEnvironmentId', 'pasteboard',
+    'providerAuthCompletePayload', 'parseUsageLimitSources', 'buildAddUsageLimitSourcePatch',
+    'buildRemoveUsageLimitSourcePatch', 'PROVIDER_CALLBACK_MAX_LENGTH', 'configEnvironmentId', 'pasteboard',
     ts.transpileModule('return class { ' + methodsSlice + ' }', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
   )(
     ProviderSettings.providerCatalog, ProviderSettings.providerStatus, ProviderSettings.providerAuthView,
     ProviderSettings.providerAuthActive, ProviderSettings.providerAuthLabel,
-    ProviderSettings.providerAuthCompletePayload, ProviderSettings.PROVIDER_CALLBACK_MAX_LENGTH,
+    ProviderSettings.providerAuthCompletePayload, ProviderSettings.parseUsageLimitSources,
+    ProviderSettings.buildAddUsageLimitSourcePatch, ProviderSettings.buildRemoveUsageLimitSourcePatch,
+    ProviderSettings.PROVIDER_CALLBACK_MAX_LENGTH,
     () => 'env-1',
     { getSystemPasteboard: () => ({ getData: async () => ({ getPrimaryText: async () => '  PASTED_CODE_777  ' }) }) }
   );
@@ -1236,12 +1245,15 @@ test('H6: ProviderSettingsPanel blocks cross-flow clipboard paste/submit race an
   let clipboardHandler = async () => 'DEFAULT_CODE';
   const PanelClass = new Function(
     'providerCatalog', 'providerStatus', 'providerAuthView', 'providerAuthActive', 'providerAuthLabel',
-    'providerAuthCompletePayload', 'PROVIDER_CALLBACK_MAX_LENGTH', 'configEnvironmentId', 'pasteboard',
+    'providerAuthCompletePayload', 'parseUsageLimitSources', 'buildAddUsageLimitSourcePatch',
+    'buildRemoveUsageLimitSourcePatch', 'PROVIDER_CALLBACK_MAX_LENGTH', 'configEnvironmentId', 'pasteboard',
     ts.transpileModule('return class { ' + methodsSlice + ' }', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
   )(
     ProviderSettings.providerCatalog, ProviderSettings.providerStatus, ProviderSettings.providerAuthView,
     ProviderSettings.providerAuthActive, ProviderSettings.providerAuthLabel,
-    ProviderSettings.providerAuthCompletePayload, ProviderSettings.PROVIDER_CALLBACK_MAX_LENGTH,
+    ProviderSettings.providerAuthCompletePayload, ProviderSettings.parseUsageLimitSources,
+    ProviderSettings.buildAddUsageLimitSourcePatch, ProviderSettings.buildRemoveUsageLimitSourcePatch,
+    ProviderSettings.PROVIDER_CALLBACK_MAX_LENGTH,
     cfg => (cfg && cfg.environment ? cfg.environment.environmentId : ''),
     { getSystemPasteboard: () => ({ getData: async () => ({ getPrimaryText: () => clipboardHandler() }) }) }
   );

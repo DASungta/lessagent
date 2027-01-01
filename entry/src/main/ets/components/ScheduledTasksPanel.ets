@@ -494,7 +494,8 @@ export struct ScheduledTasksPanel {
     return options.concat(this.providers.map((p: ProviderView): SelectOption => { return { value: p.name }; }));
   }
   private modelRows(): ProviderModelView[] {
-    return this.providers.find((p: ProviderView) => p.id === this.instanceId)?.models || [];
+    const all = this.providers.find((p: ProviderView) => p.id === this.instanceId)?.models || [];
+    return all.filter((m: ProviderModelView) => m.hidden !== true || m.id === this.model);
   }
   private modelOptions(): SelectOption[] {
     const options: SelectOption[] = [{ value: '请选择模型' }];

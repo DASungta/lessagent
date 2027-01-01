@@ -180,7 +180,7 @@ export function socketUrl(base: string, ticket: string, dpopProof?: string, ackW
   const dpop = dpopProof ? '&dpop=' + encodeURIComponent(dpopProof) : '';
   const baseUrl = base.replace(/^http/, 'ws') + '/ws?orchestrationProtocol=2&wsTicket=' +
     encodeURIComponent(ticket) + dpop +
-    '&clientSurface=mobile&clientOs=HarmonyOS&connectionMethod=direct&frameParts=1';
+    '&clientSurface=mobile&clientOs=HarmonyOS&connectionMethod=direct&frameParts=1&clientCapabilities=httpUsageLimitSources';
   return appendAckWindowParam(baseUrl, ackWindow);
 }
 

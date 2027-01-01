@@ -8,6 +8,7 @@ import {
   captureUsageAccessSnapshot,
   CHATGPT_USAGE_URL,
   collectExternalUsageLinks,
+  collectHttpQuotaSources,
   collectPooledLimitAccounts,
   collectPooledLimitGroups,
   collectPooledLimitNotices,
@@ -22,6 +23,9 @@ import {
   formatUsagePercent,
   formatUsageTokens,
   formatUsageUsd,
+  HttpQuotaAccountView,
+  HttpQuotaSourceView,
+  HttpQuotaWindowView,
   LimitEnvironmentSnapshot,
   makeUsageWindow,
   maskAccountEmail,
@@ -63,6 +67,7 @@ import {
   usageSourceMessages,
   usageWindowPayload,
 } from '../protocol/Usage';
+import { applyServerConfigCheckStampsUpdate } from '../protocol/ServerConfigWire';
 import { optionalRecord, record } from '../protocol/Wire';
 import { T3Client } from '../services/T3Client';
 import { AppButton } from './ui/AppButton';
@@ -234,6 +239,7 @@ export struct UsagePanel {
   @Prop bottomInset: number = 0;
   onDetailChange: (open: boolean) => void = () => {};
   onUsageAccessUpdated: (environmentId: string) => void = () => {};
+  onManageQuotaSources: (() => void) | undefined = undefined;
   onBack: () => void = () => {};
 
   @State activeView: string = 'cost';
@@ -255,6 +261,7 @@ export struct UsagePanel {
   @State limitSnapshots: LimitEnvironmentSnapshot[] = [];
   @State selectedSnapshots: LimitEnvironmentSnapshot[] = [];
   @State pooledGroups: PooledLimitGroup[] = [];
+  @State httpQuotaSources: HttpQuotaSourceView[] = [];
   @State pooledNotices: string[] = [];
   @State externalLinks: UsageExternalLink[] = [];
   @State failedLimitLabels: string[] = [];
@@ -448,6 +455,12 @@ export struct UsagePanel {
         this.rebuildLimitSnapshots();
       } else if (eventType === 'providerStatusDeltas') {
         void this.fetchOneLimitConfig(envId, client, this.limitsRequestSeq);
+      } else if (eventType === 'checkStampsUpdated' && event.payload !== undefined && event.payload !== null) {
+        const stamped: Record<string, Object> = applyServerConfigCheckStampsUpdate(base, record(event.payload));
+        if (stamped !== base) {
+          this.liveConfigs.set(envId, stamped);
+          this.rebuildLimitSnapshots();
+        }
       }
     } catch (_) {}
   }
@@ -474,6 +487,7 @@ export struct UsagePanel {
     this.selectedSnapshots = activeSnapshots;
     const accounts = collectPooledLimitAccounts(activeSnapshots);
     this.pooledGroups = collectPooledLimitGroups(accounts, this.limitsNowMs);
+    this.httpQuotaSources = collectHttpQuotaSources(activeSnapshots);
     this.pooledNotices = collectPooledLimitNotices(activeSnapshots);
     this.externalLinks = collectExternalUsageLinks(activeSnapshots);
   }
@@ -2368,11 +2382,120 @@ export struct UsagePanel {
     .alignItems(HorizontalAlign.Start)
   }
 
+  private httpQuotaBarColor(usedPercent: number): Resource {
+    if (usedPercent >= 95) return $r('app.color.danger');
+    if (usedPercent >= 80) return $r('app.color.warning');
+    return $r('app.color.primary');
+  }
+
+  @Builder
+  httpQuotaSourceCard(source: HttpQuotaSourceView) {
+    Column({ space: Space.md }) {
+      Row({ space: Space.xs }) {
+        Text(source.label)
+          .fontSize(FontSize.body)
+          .lineHeight(LineHeight.body)
+          .fontWeight(Weight.semibold)
+          .fontColor($r('app.color.ink'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+        Text('HTTP 配额源')
+          .fontSize(FontSize.caption)
+          .lineHeight(LineHeight.caption)
+          .fontColor($r('app.color.muted'))
+          .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+          .backgroundColor($r('app.color.card'))
+          .borderRadius(Radius.full)
+      }.width('100%').alignItems(VerticalAlign.Center)
+
+      ForEach(
+        source.quotaAccounts,
+        (account: HttpQuotaAccountView, acctIndex: number) => {
+          Column({ space: Space.xs }) {
+            Text(account.label)
+              .fontSize(FontSize.callout)
+              .lineHeight(LineHeight.callout)
+              .fontWeight(Weight.medium)
+              .fontColor($r('app.color.ink'))
+              .width('100%')
+
+            ForEach(
+              account.windows,
+              (win: HttpQuotaWindowView) => {
+                Column({ space: 4 }) {
+                  Row({ space: Space.xs }) {
+                    Text(win.label)
+                      .fontSize(FontSize.caption)
+                      .lineHeight(LineHeight.caption)
+                      .fontColor($r('app.color.muted'))
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .layoutWeight(1)
+                    Text(
+                      '已用 ' + String(win.usedPercent) + '%' +
+                        (formatResetsIn(win.resetsAt, this.limitsNowMs, true)
+                          ? ' · ↻ ' + formatResetsIn(win.resetsAt, this.limitsNowMs, true)
+                          : ''),
+                    )
+                      .fontSize(FontSize.caption)
+                      .lineHeight(LineHeight.caption)
+                      .fontWeight(Weight.medium)
+                      .fontColor($r('app.color.ink'))
+                  }.width('100%').alignItems(VerticalAlign.Center)
+
+                  Stack({ alignContent: Alignment.Start }) {
+                    Row()
+                      .width('100%')
+                      .height(8)
+                      .borderRadius(4)
+                      .backgroundColor($r('app.color.usage_track'))
+                    Row()
+                      .width(win.usedPercent + '%')
+                      .height(8)
+                      .borderRadius(4)
+                      .backgroundColor(this.httpQuotaBarColor(win.usedPercent))
+                  }
+                  .width('100%')
+                  .height(8)
+                  .clip(true)
+                }
+                .width('100%')
+                .accessibilityGroup(true)
+                .accessibilityText(
+                  account.label + '，' + win.label + '，已用 ' + String(win.usedPercent) + '%，剩余 ' + String(win.remaining) + '%',
+                )
+              },
+              (win: HttpQuotaWindowView) =>
+                account.id + ':' + win.id + ':' + win.usedPercent + ':' + win.resetsAt + ':' + this.limitsNowMs,
+            )
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+          .padding({ top: acctIndex === 0 ? 0 : Space.xs })
+          .border({
+            width: { top: acctIndex === 0 ? 0 : Sizes.hairline },
+            color: { top: $r('app.color.separator') }
+          })
+        },
+        (account: HttpQuotaAccountView) =>
+          account.id + ':' + account.windows.length + ':' + this.limitsNowMs,
+      )
+    }
+    .width('100%')
+    .padding(Space.md)
+    .backgroundColor($r('app.color.bubble'))
+    .borderRadius(24)
+    .clip(true)
+    .alignItems(HorizontalAlign.Start)
+  }
+
   @Builder
   limitsTabContent() {
     Column({ space: Space.lg }) {
       if (
         this.pooledGroups.length === 0 &&
+        this.httpQuotaSources.length === 0 &&
         this.pooledNotices.length === 0 &&
         this.failedLimitLabels.length === 0 &&
         this.externalLinks.length === 0
@@ -2389,6 +2512,15 @@ export struct UsagePanel {
             .textAlign(TextAlign.Center)
         }.width('100%').padding({ top: 48, bottom: 48 }).alignItems(HorizontalAlign.Center)
       }
+
+      ForEach(
+        this.httpQuotaSources,
+        (source: HttpQuotaSourceView) => {
+          this.httpQuotaSourceCard(source)
+        },
+        (source: HttpQuotaSourceView) =>
+          source.key + ':' + source.checkedAt + ':' + source.quotaAccounts.length + ':' + this.limitsNowMs,
+      )
 
       ForEach(
         this.pooledGroups,
@@ -2482,6 +2614,17 @@ export struct UsagePanel {
         .border({ width: Sizes.hairline, color: $r('app.color.warning_border') })
         .borderRadius(Radius.card)
         .alignItems(HorizontalAlign.Start)
+      }
+
+      if (this.onManageQuotaSources) {
+        AppButton({
+          label: '管理 HTTP 配额源',
+          kind: 'secondary',
+          fill: true,
+          onTap: () => {
+            if (this.onManageQuotaSources) this.onManageQuotaSources();
+          }
+        })
       }
     }.width('100%').alignItems(HorizontalAlign.Start)
   }

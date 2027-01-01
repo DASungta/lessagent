@@ -1,4 +1,4 @@
-import { ModelChoice } from './Core';
+import { isModelHiddenInSettings, ModelChoice, modelOrderRankMap } from './Core';
 import { isListedThread, ScopedThread } from './Projects';
 import { ComposerContextRecord, environmentContext, mentionContext, skillContext, threadContext } from './R4';
 import { compactObjects, record } from './Wire';
@@ -432,6 +432,8 @@ export function extractMentionModelCandidates(
   const seen: Set<string> = new Set();
   if (config !== undefined && config !== null && typeof config === 'object' && !Array.isArray(config)) {
     const root = record(config);
+    const settings = root.settings !== undefined && root.settings !== null && typeof root.settings === 'object' && !Array.isArray(root.settings)
+      ? root.settings as Record<string, Object> : {} as Record<string, Object>;
     for (const provider of compactObjects(root.providers)) {
       const instanceId = typeof provider.instanceId === 'string' ? provider.instanceId.trim() : '';
       if (!instanceId) continue;
@@ -449,10 +451,16 @@ export function extractMentionModelCandidates(
         (typeof provider.label === 'string' && provider.label.trim()) ||
         (typeof provider.name === 'string' && provider.name.trim()) ||
         instanceId;
+      const providerCandidates: MentionModelCandidate[] = [];
       for (const modelRow of compactObjects(provider.models)) {
         const slug = typeof modelRow.slug === 'string' ? modelRow.slug.trim() : '';
         if (!slug) continue;
-        if (modelRow.hidden === true || modelRow.legacy === true || modelRow.unavailable === true) continue;
+        if (
+          isModelHiddenInSettings(settings, instanceId, slug, modelRow) ||
+          modelRow.isLegacy === true ||
+          modelRow.legacy === true ||
+          modelRow.unavailable === true
+        ) continue;
         const key = instanceId + '\0' + slug;
         if (seen.has(key)) continue;
         seen.add(key);
@@ -461,7 +469,7 @@ export function extractMentionModelCandidates(
           (typeof modelRow.subProvider === 'string' && modelRow.subProvider.trim()) ||
           (typeof modelRow.subtitle === 'string' && modelRow.subtitle.trim()) ||
           '';
-        result.push({
+        providerCandidates.push({
           instanceId,
           model: slug,
           label,
@@ -470,6 +478,15 @@ export function extractMentionModelCandidates(
           subtitle
         });
       }
+      const order = modelOrderRankMap(settings, instanceId);
+      if (order.size > 0) {
+        providerCandidates.sort((a: MentionModelCandidate, b: MentionModelCandidate) => {
+          const ra = order.has(a.model) ? order.get(a.model)! : Number.MAX_SAFE_INTEGER;
+          const rb = order.has(b.model) ? order.get(b.model)! : Number.MAX_SAFE_INTEGER;
+          return ra - rb;
+        });
+      }
+      for (const candidate of providerCandidates) result.push(candidate);
     }
   }
   if (result.length > 0) return result;

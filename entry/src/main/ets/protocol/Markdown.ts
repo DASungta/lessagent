@@ -2040,3 +2040,26 @@ export function codeTokens(code: string, language: string): CodeToken[][] {
   }
   return lines;
 }
+
+/** Joins syntax-highlighted code lines into a single flat token list separated by newlines for multi-line selection. */
+export function flattenCodeBlockTokens(lines: CodeToken[][]): CodeToken[] {
+  const flat: CodeToken[] = [];
+  const pushToken = (kind: string, value: string): void => {
+    if (!value) return;
+    if (flat.length > 0 && flat[flat.length - 1].kind === kind) {
+      flat[flat.length - 1].text += value;
+      return;
+    }
+    flat.push({ kind, text: value });
+  };
+  for (let i = 0; i < lines.length; i += 1) {
+    if (i > 0) {
+      pushToken('plain', '\n');
+    }
+    const line = lines[i];
+    for (let j = 0; j < line.length; j += 1) {
+      pushToken(line[j].kind, line[j].text);
+    }
+  }
+  return flat;
+}

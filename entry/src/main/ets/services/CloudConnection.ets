@@ -331,7 +331,7 @@ export class CloudEnvironmentTransport {
       (socket.protocol === 'wss:' ? 'https:' : 'http:') + '//' + socket.host + socket.pathname, ticket);
     return socket.toString() + '?orchestrationProtocol=2&wsTicket=' + encodeURIComponent(ticket) +
       '&dpop=' + encodeURIComponent(proof) + '&clientSurface=mobile&clientOs=HarmonyOS' +
-      '&clientDeviceType=phone&connectionMethod=relay&frameParts=1';
+      '&clientDeviceType=phone&connectionMethod=relay&frameParts=1&clientCapabilities=httpUsageLimitSources';
   }
 
   async renew(): Promise<number> {

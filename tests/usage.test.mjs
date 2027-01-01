@@ -340,3 +340,80 @@ test('pooled limits dedupe across environments, suppress spent-weekly sessions, 
   assert.equal(links.length, 1);
   assert.equal(links[0].url, api.CHATGPT_USAGE_URL);
 });
+
+test('HTTP quota sources render quotaAccounts cards, dedupe by endpoint, and do not emit false empty-account notices', () => {
+  const snaps = [
+    {
+      environmentId: 'env-a',
+      label: 'Mac',
+      config: {
+        providers: [],
+        usageLimitSources: [
+          {
+            id: 'http-quota-1',
+            kind: 'http',
+            label: 'Team Quota',
+            endpoint: 'https://quota.example.com/v1/limits',
+            checkedAt: '2026-11-20T12:00:00Z',
+            accounts: [],
+            quotaAccounts: [
+              {
+                id: 'acct-1',
+                label: 'Main Account',
+                windows: [
+                  { id: 'w-5h', kind: 'session', label: '5h Window', usedPercent: 42.4, resetsAt: '2026-11-20T15:00:00Z' },
+                  { id: 'w-wk', kind: 'weekly', label: 'Weekly', usedPercent: 85 }
+                ]
+              }
+            ]
+          },
+          {
+            id: 'http-empty',
+            kind: 'http',
+            label: 'Empty Source',
+            checkedAt: '2026-11-20T12:00:00Z',
+            accounts: [],
+            quotaAccounts: []
+          }
+        ]
+      }
+    },
+    {
+      environmentId: 'env-b',
+      label: 'Linux',
+      config: {
+        providers: [],
+        usageLimitSources: [
+          {
+            id: 'http-quota-1',
+            kind: 'http',
+            label: 'Team Quota',
+            endpoint: 'https://quota.example.com/v1/limits',
+            checkedAt: '2026-11-20T12:05:00Z',
+            accounts: [],
+            quotaAccounts: [
+              {
+                id: 'acct-1',
+                label: 'Main Account',
+                windows: [
+                  { id: 'w-5h', kind: 'session', label: '5h Window', usedPercent: 50 }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ];
+
+  const sources = api.collectHttpQuotaSources(snaps);
+  assert.equal(sources.length, 1);
+  assert.equal(sources[0].label, 'Team Quota');
+  assert.equal(sources[0].quotaAccounts[0].label, 'Main Account');
+  assert.equal(sources[0].quotaAccounts[0].windows[0].usedPercent, 50);
+  assert.equal(sources[0].quotaAccounts[0].windows[0].remaining, 50);
+
+  const notices = api.collectPooledLimitNotices(snaps);
+  assert.equal(notices.some(n => n.includes('Team Quota')), false);
+  assert.equal(notices.some(n => n.includes('Empty Source') && n.includes('未上报账号')), true);
+});

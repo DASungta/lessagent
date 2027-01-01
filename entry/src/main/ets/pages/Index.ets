@@ -795,6 +795,7 @@ struct Index {
   @State extraBackground: BackgroundTaskView[] = [];
   @State extraGuest: GuestShareView | undefined = undefined;
   @State extraUsage: TokenUsage | undefined = undefined;
+  @StorageLink('t3SelectingMessageText') selectingMessageText: string = '';
   @State floatingCapsule: FloatingCapsuleModel = emptyFloatingCapsule();
   @State liveThinking: LiveThinkingRow = emptyLiveThinkingRow();
   @State turnSubagents: SubagentView[] = [];
@@ -3522,7 +3523,8 @@ struct Index {
       const attachments = await this.collectShareAttachments(plan, files, owner, current);
       if (!current()) throw new Error('分享或目标连接已变化，请重试');
       this.uploadingShare = false;
-      const model = owner.models[0];
+      const model = owner.models.find((item: ModelChoice) => item.hidden !== true && item.legacy !== true) ||
+        owner.models.find((item: ModelChoice) => item.hidden !== true) || owner.models[0];
       const preferredModel = defaults.modelSelection;
       const modelSelection: ModelSelection = preferredModel && preferredModel.instanceId && preferredModel.model
         ? (preferredModel.options && preferredModel.options.length > 0
@@ -5151,7 +5153,8 @@ struct Index {
 
   private isDraftModelSelectableForProject(selection: ModelSelection, projectId: string): boolean {
     if (!selection.instanceId || !selection.model) return false;
-    if (!this.models.some((item: ModelChoice) => item.instanceId === selection.instanceId && item.model === selection.model)) {
+    const matchedModel = this.models.find((item: ModelChoice) => item.instanceId === selection.instanceId && item.model === selection.model);
+    if (!matchedModel || matchedModel.hidden === true) {
       return false;
     }
     const rawConfig = client ? (client as Object as Record<string, Object>).config : undefined;
@@ -5271,7 +5274,8 @@ struct Index {
     this.picker.clear(); this.canRetryAttachment = false; this.attachmentName = ''; client.attachments = []; client.attachment = undefined;
     if (typeof client.clearWorktreeSetup === 'function') client.clearWorktreeSetup(); else client.worktreeSetup = undefined;
     this.worktreeSetup = undefined;
-    const model = this.models[0];
+    const model = this.models.find((item: ModelChoice) => item.hidden !== true && item.legacy !== true) ||
+      this.models.find((item: ModelChoice) => item.hidden !== true) || this.models[0];
     this.taskSettings = existing ? draftSettings(existing) : {
       modelSelection: this.resolveDraftModelChoice(defaults?.modelSelection, model),
       runtimeMode: defaults!.runtimeMode, interactionMode: 'default' };
@@ -5529,7 +5533,8 @@ struct Index {
       try { defaults = await this.newDraftDefaults(project.id); }
       finally { this.busy = false; }
       const droppedAttachments = envChanged && found.attachments.length > 0;
-      const fallbackModel = this.models[0];
+      const fallbackModel = this.models.find((item: ModelChoice) => item.hidden !== true && item.legacy !== true) ||
+        this.models.find((item: ModelChoice) => item.hidden !== true) || this.models[0];
       const explicitKeep = found.modelCustomized === true && this.isDraftModelSelectableForProject(found.modelSelection, project.id);
       found.localId = project.localId;
       found.environmentId = project.environmentId;
@@ -9365,6 +9370,10 @@ struct Index {
       void this.leaveLinkedThreadPage();
       return true;
     }
+    if (this.selectingMessageText && this.selectingMessageText.length > 0) {
+      this.selectingMessageText = '';
+      return true;
+    }
     if (this.page === 'chat' && this.chatSearchOpen) {
       this.chatSearchOpen = false;
       this.chatSearchFocused = false;
@@ -13110,11 +13119,39 @@ struct Index {
     }
   }
 
+  private openMessageTextSelect(value: string): void {
+    const text = value || '';
+    if (!text.trim()) return;
+    this.selectingMessageText = text;
+  }
+
+  private messageTextEditMenuOptions(fullText: string): EditMenuOptions {
+    return {
+      onCreateMenu: (menuItems: Array<TextMenuItem>): Array<TextMenuItem> => {
+        if (!fullText || !fullText.trim()) return menuItems;
+        const item: TextMenuItem = {
+          content: '自由选择全文',
+          id: TextMenuItemId.of('t3.free_select')
+        };
+        return menuItems.concat([item]);
+      },
+      onMenuItemClick: (menuItem: TextMenuItem, _range: TextRange): boolean => {
+        if (menuItem.id.equals(TextMenuItemId.of('t3.free_select'))) {
+          try { this.getUIContext().getFocusController().clearFocus(); } catch (_) {}
+          this.openMessageTextSelect(fullText);
+          return false;
+        }
+        return false;
+      }
+    };
+  }
+
   @Builder
   messageMenu(message: ChatMessage) {
     Menu() {
       MenuItem({ content: '复制消息' }).onClick(() => { void this.copy(message.text); })
       if (message.text && message.text.trim().length > 0) {
+        MenuItem({ content: '自由选择文本' }).onClick(() => { this.openMessageTextSelect(message.text); })
         MenuItem({ content: '朗读消息' }).onClick(() => { this.readMessageAloud(message.id, message.text); })
       }
       if (this.messageFooterMap[message.id]?.canFork && this.canOperateChat) {
@@ -13211,6 +13248,7 @@ struct Index {
                 .fontSize(FontSize.body).lineHeight(LineHeight.body)
                 .fontColor($r('app.color.bubble_ink'))
                 .copyOption(CopyOptions.LocalDevice)
+                .editMenuOptions(this.messageTextEditMenuOptions(message.text))
             }
           }.alignItems(HorizontalAlign.Start)
             .constraintSize({ maxWidth: '84%' }).clip(true)
@@ -13228,6 +13266,7 @@ struct Index {
                 mediaScopeKey: this.markdownMediaScopeKey(),
                 mediaReady: this.ready,
                 onCopy: (value: string) => { void this.copy(value); },
+                onSelectText: () => { this.openMessageTextSelect(message.text); },
                 onOpenLink: (url: string) => { void this.openLink(url); },
                 onOpenImage: (url: string) => { void this.openMarkdownImage(url); },
                 onShareMedia: (source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => {
@@ -13269,6 +13308,7 @@ struct Index {
         mediaScopeKey: this.markdownMediaScopeKey(),
         mediaReady: this.ready,
         onCopy: (value: string) => { void this.copy(value); },
+        onSelectText: () => { this.openMessageTextSelect(message.text); },
         onOpenLink: (url: string) => { void this.openLink(url); },
         onOpenImage: (url: string) => { void this.openMarkdownImage(url); },
         onShareMedia: (source: string, alt: string, kind: string, resolvedUrl: string, displayPath: string) => {
@@ -15755,6 +15795,11 @@ struct Index {
             connectionFor: (localId: string): T3Client | undefined => this.registry().clients.get(localId),
             embedded: true, bottomInset: this.homeTabBottomInset(),
             onDetailChange: (open: boolean) => { this.homeTabDetailOpen = open; },
+            onManageQuotaSources: () => {
+              this.homeTabDetailOpen = false;
+              this.settingsSection = 'providers';
+              this.page = 'settings';
+            },
             onBack: () => { this.homeTabDetailOpen = false; this.page = 'sessions'; } })
         } else if (this.page === 'choose-project') {
         ProjectPicker({ groups: this.pickerGroups(), environments: this.pickerEnvironments(), shareTarget: this.choosingShare,
@@ -16373,6 +16418,44 @@ struct Index {
           onOpenVoiceSettings: () => this.openVoiceSettings(),
           onCopyPreserved: (value: string) => { void this.copyVoiceTranscript(value); }
         })
+      }
+      if (this.selectingMessageText.length > 0) {
+        Column({ space: 0 }) {
+          TopBar({
+            title: '自由选择文本',
+            showBack: true,
+            closeStyle: true,
+            backLabel: '关闭',
+            onBack: () => { this.selectingMessageText = ''; }
+          }) {
+            AppButton({
+              label: '复制全部',
+              kind: 'text',
+              onTap: () => {
+                void this.copy(this.selectingMessageText);
+                this.selectingMessageText = '';
+              }
+            })
+          }
+          Scroll() {
+            Text(this.selectingMessageText)
+              .width('100%')
+              .fontSize(FontSize.body)
+              .lineHeight(LineHeight.body)
+              .fontColor($r('app.color.ink'))
+              .copyOption(CopyOptions.LocalDevice)
+              .textSelectable(TextSelectableMode.SELECTABLE_UNFOCUSABLE)
+              .padding({ left: Space.md, right: Space.md, top: Space.md, bottom: Space.xl })
+          }
+          .layoutWeight(1)
+          .width('100%')
+          .align(Alignment.TopStart)
+          .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor($r('app.color.screen'))
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
       }
       if (!this.privacyAccepted) {
         Column() {

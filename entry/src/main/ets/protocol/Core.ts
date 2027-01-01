@@ -18,23 +18,77 @@ export interface ModelChoice {
   legacy?: boolean;
   hidden?: boolean;
 }
+function optionalSettingsObj(value: Object | undefined): Record<string, Object> {
+  return value === undefined || value === null || typeof value !== 'object' || Array.isArray(value)
+    ? {} as Record<string, Object> : value as Record<string, Object>;
+}
+export function isModelCustomInSettings(
+  settings: Record<string, Object>,
+  instanceId: string,
+  slug: string,
+  modelRow?: Record<string, Object>
+): boolean {
+  if (modelRow && modelRow.isCustom === true) return true;
+  const customModels = optionalSettingsObj(optionalSettingsObj(optionalSettingsObj(settings.providerInstances)[instanceId]).config).customModels;
+  if (!Array.isArray(customModels)) return false;
+  for (const item of customModels as Object[]) {
+    if (typeof item === 'string' && item === slug) return true;
+    if (item !== null && typeof item === 'object' && !Array.isArray(item) && optionalSettingsObj(item).slug === slug) return true;
+  }
+  return false;
+}
+export function isModelHiddenInSettings(
+  settings: Record<string, Object>,
+  instanceId: string,
+  slug: string,
+  modelRow?: Record<string, Object>
+): boolean {
+  if (modelRow && modelRow.hidden === true) return true;
+  if (isModelCustomInSettings(settings, instanceId, slug, modelRow)) return false;
+  const prefs = optionalSettingsObj(optionalSettingsObj(settings.providerModelPreferences)[instanceId]);
+  return Array.isArray(prefs.hiddenModels) && (prefs.hiddenModels as Object[]).includes(slug);
+}
+export function modelOrderRankMap(settings: Record<string, Object>, instanceId: string): Map<string, number> {
+  const order = new Map<string, number>();
+  const raw = optionalSettingsObj(optionalSettingsObj(settings.providerModelPreferences)[instanceId]).modelOrder;
+  if (Array.isArray(raw)) {
+    for (let i = 0; i < (raw as Object[]).length; i += 1) {
+      const slug = (raw as Object[])[i];
+      if (typeof slug === 'string' && slug && !order.has(slug)) order.set(slug, i);
+    }
+  }
+  return order;
+}
 export function models(config: Object): ModelChoice[] {
+  const root = record(config);
+  const settings = optionalSettingsObj(root.settings);
   const result: ModelChoice[] = [];
-  for (const provider of compactObjects(record(config).providers)) {
+  for (const provider of compactObjects(root.providers)) {
     if (provider.enabled === false || provider.installed === false) continue;
     if (typeof provider.instanceId !== 'string' || !provider.instanceId) continue;
+    const instanceId = provider.instanceId;
+    const providerChoices: ModelChoice[] = [];
     for (const model of compactObjects(provider.models)) {
       if (typeof model.slug !== 'string' || !model.slug) continue;
       const name = typeof model.name === 'string' && model.name ? model.name : model.slug;
       const choice: ModelChoice = {
-        instanceId: provider.instanceId,
+        instanceId,
         model: model.slug,
-        label: provider.instanceId + ' / ' + name
+        label: instanceId + ' / ' + name
       };
-      if (model.legacy === true) choice.legacy = true;
-      if (model.hidden === true) choice.hidden = true;
-      result.push(choice);
+      if (model.isLegacy === true || model.legacy === true) choice.legacy = true;
+      if (isModelHiddenInSettings(settings, instanceId, model.slug, model)) choice.hidden = true;
+      providerChoices.push(choice);
     }
+    const order = modelOrderRankMap(settings, instanceId);
+    if (order.size > 0) {
+      providerChoices.sort((a: ModelChoice, b: ModelChoice) => {
+        const ra = order.has(a.model) ? order.get(a.model)! : Number.MAX_SAFE_INTEGER;
+        const rb = order.has(b.model) ? order.get(b.model)! : Number.MAX_SAFE_INTEGER;
+        return ra - rb;
+      });
+    }
+    for (const choice of providerChoices) result.push(choice);
   }
   return result;
 }

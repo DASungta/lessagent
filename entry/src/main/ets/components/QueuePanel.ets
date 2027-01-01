@@ -137,6 +137,14 @@ export struct QueuePanel {
     return '';
   }
 
+  private selectableModels(run: QueuedRun): ModelChoice[] {
+    const active = this.editingModelSelection || run.modelSelection;
+    return this.models.filter((choice: ModelChoice) =>
+      choice.hidden !== true ||
+      (active !== undefined && active.instanceId === choice.instanceId && active.model === choice.model)
+    );
+  }
+
   private editingModelSummary(run: QueuedRun): string {
     if (this.editingModelSelection !== undefined) return this.selectionSummary(this.editingModelSelection);
     if (run.followsThreadSelection === true) return '跟随会话模型';
@@ -326,7 +334,7 @@ export struct QueuePanel {
                       .maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
                       .layoutWeight(1)
-                    if (this.models.length > 0) {
+                    if (this.selectableModels(run).length > 0) {
                       AppButton({
                         label: this.editingModelPickerOpen ? '收起模型' : '调整模型',
                         kind: 'text',
@@ -341,9 +349,9 @@ export struct QueuePanel {
                     }
                   }.width('100%').alignItems(VerticalAlign.Center)
 
-                  if (this.editingModelPickerOpen && this.models.length > 0) {
+                  if (this.editingModelPickerOpen && this.selectableModels(run).length > 0) {
                     Column({ space: Space.xs }) {
-                      Select(this.models.map((choice: ModelChoice): SelectOption => { return { value: choice.label }; }))
+                      Select(this.selectableModels(run).map((choice: ModelChoice): SelectOption => { return { value: choice.label }; }))
                         .value(this.editingModelSelection ? this.modelLabel(this.editingModelSelection) : this.editingModelSummary(run))
                         .width('100%')
                         .constraintSize({ minHeight: 38 })
@@ -352,7 +360,7 @@ export struct QueuePanel {
                         .fontColor($r('app.color.ink'))
                         .onSelect((idx: number) => {
                           if (this.isPanelLocked()) return;
-                          const picked = this.models[idx];
+                          const picked = this.selectableModels(run)[idx];
                           if (!picked) return;
                           const prev = this.editingModelSelection;
                           if (prev && prev.instanceId === picked.instanceId && prev.model === picked.model) {
